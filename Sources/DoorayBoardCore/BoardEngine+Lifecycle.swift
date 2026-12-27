@@ -802,8 +802,8 @@ extension BoardEngine {
             }
             countedHandledMessageOrder.removeFirst(excess)
         }
-        if critical && _recentTitles.count > 5 {
-            _recentTitles = Array(_recentTitles.prefix(5))
+        if critical && recentRoomTitles.count > 5 {
+            recentRoomTitles.removeLast(recentRoomTitles.count - 5)
         }
         let maxSummaries = critical ? 40 : 100
         if summaryCacheOrder.count > maxSummaries {

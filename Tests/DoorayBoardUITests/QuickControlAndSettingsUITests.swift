@@ -3,6 +3,19 @@ import DoorayBoardCore
 @testable import DoorayBoardUI
 import XCTest
 
+extension QuickControlState {
+    func withSyntheticRecentRoomRules() -> Self {
+        var state = self
+        for (index, title) in recentTitles.enumerated() {
+            state.recentTitleRuleSources[title] = BoardEngine.RoomMuteSource(DoorayNotification(
+                recId: Int64(index + 1), title: title, subtitle: nil, body: "Test message",
+                deliveredDate: now, isTest: false, channelId: "\(index + 1)"
+            ))
+        }
+        return state
+    }
+}
+
 @MainActor
 final class QuickControlAndSettingsUITests: XCTestCase {
     override func setUp() async throws {
@@ -365,7 +378,10 @@ final class QuickControlAndSettingsUITests: XCTestCase {
 
         var callbacks = SettingsWindowCallbacks()
         callbacks.onUpdateMentionKeywords = { savedKeywords.append($0) }
-        callbacks.onMuteRoom = { muted.append($0) }
+        callbacks.onSetRecentTitleRule = { source, vip in
+            XCTAssertFalse(vip)
+            muted.append(source.title)
+        }
         callbacks.onUnmuteRoom = { unmuted.append($0) }
         callbacks.onToggleGlobalHotKeys = { toggledHotkeys += 1 }
         callbacks.onToggleDeepLinkOnCardClick = { toggledDeepLink += 1 }
@@ -405,7 +421,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             appVersion: "1.11.0",
             now: now,
             calendar: cal
-        )
+        ).withSyntheticRecentRoomRules()
 
         let controller = SettingsWindowController(state: state, callbacks: callbacks)
         defer { controller.close() }

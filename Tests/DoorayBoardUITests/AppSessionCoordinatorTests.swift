@@ -1726,6 +1726,126 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testRecentRoomButtonsPreserveVerifiedTitleAndRejectStaleOrUnknownRows() throws {
+        for change in ["unchanged", "title reused", "same-host account switched", "same title received", "unknown tenant"] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard, filterMode: .priorityAll, toastDuration: 0, enableOnDeviceSummary: false
+            ))
+            defer { h.overlay.stop() }
+            let title = "Reused Room"
+            h.readSyncWatcher.ownsTitleMappingCache = true
+            h.readSyncWatcher.routingAccountGeneration = 1
+            h.readSyncWatcher.titleToChannelId[title] = "106"
+
+            var note = DoorayNotification(
+                recId: 1, title: title, subtitle: nil, body: "Original message", priority: .group,
+                deliveredDate: h.clock.now(), isTest: false, channelId: "106"
+            )
+            if change == "unknown tenant" {
+                note.channelId = nil
+                note.hasUnverifiedTenantOrigin = true
+            } else {
+                note.tenantHost = "example.dooray.com"
+                note.roomReadAccountGeneration = 1
+                note.tenantDiscriminator = String(repeating: "a", count: 64)
+            }
+            h.coordinator.handleWatcherEvent(.notifications([note]))
+
+            func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: []) }
+            let controller = SettingsWindowController(state: state(), callbacks: h.coordinator.buildSettingsWindowCallbacks())
+            defer { controller.close() }
+            controller.selectTabForTesting(index: 2)
+            let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+            func descendants<T: NSView>(_ type: T.Type, in view: NSView) -> [T] {
+                view.subviews.flatMap { child in
+                    (child as? T).map { [$0] } ?? descendants(type, in: child)
+                }
+            }
+            func recentButtons() -> [NSButton] {
+                descendants(NSButton.self, in: page).filter { ["VIP 지정", "숨기기"].contains($0.title) && $0.isEnabled }
+            }
+
+            XCTAssertTrue(descendants(NSTextField.self, in: page).contains { $0.stringValue == title }, change)
+            let held = recentButtons()
+            XCTAssertEqual(Set(held.map(\.title)), change == "unknown tenant" ? [] : ["VIP 지정", "숨기기"], change)
+            if change == "title reused" {
+                h.readSyncWatcher.titleToChannelId[title] = "206"
+            } else if change == "same-host account switched" {
+                h.readSyncWatcher.routingAccountGeneration = 2
+            } else if change == "same title received" {
+                var sibling = DoorayNotification(
+                    recId: 2, title: title, subtitle: nil, body: "Different room", priority: .group,
+                    deliveredDate: h.clock.now(), isTest: false, channelId: "206"
+                )
+                sibling.tenantHost = note.tenantHost
+                sibling.roomReadAccountGeneration = note.roomReadAccountGeneration
+                sibling.tenantDiscriminator = note.tenantDiscriminator
+                h.readSyncWatcher.titleToChannelId.removeValue(forKey: title)
+                h.coordinator.handleWatcherEvent(.notifications([sibling]))
+                XCTAssertEqual(Set(h.engine.snapshot.cards.compactMap(\.channelId)), ["106", "206"])
+            }
+            for button in held { button.performClick(nil) }
+            let unchanged = change == "unchanged"
+            XCTAssertEqual(h.settings.load().vipChannelTitles, unchanged ? [title] : [], change)
+            XCTAssertEqual(h.settings.load().hiddenChannelTitles, unchanged ? [title] : [], change)
+            XCTAssertTrue(h.settings.load().hiddenChannelIds.isEmpty, change)
+            controller.refresh(state: state())
+            XCTAssertTrue(recentButtons().isEmpty, change)
+
+            if !unchanged {
+                for (label, action) in [("VIP 대화방 이름 입력", "VIP 추가"), ("숨길 대화방 이름 입력", "추가")] {
+                    let field = try XCTUnwrap(descendants(NSTextField.self, in: page).first { $0.accessibilityLabel() == label })
+                    field.stringValue = title
+                    try XCTUnwrap(descendants(NSButton.self, in: page).first { $0.title == action }).performClick(nil)
+                }
+                XCTAssertEqual(h.settings.load().vipChannelTitles, [title], change)
+                XCTAssertEqual(h.settings.load().hiddenChannelTitles, [title], change)
+            }
+        }
+    }
+
+    func testBoardHideChildButtonReportsRealAvailabilityAndResult() throws {
+        for origin in ["unknown", "current", "previous scoped", "previous unscoped"] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard, filterMode: .priorityAll, toastDuration: 0, enableOnDeviceSummary: false
+            ))
+            defer { h.overlay.stop() }
+            let title = "Board Room"
+            let scope = String(repeating: "a", count: 64)
+            h.readSyncWatcher.ownsTitleMappingCache = true
+            h.readSyncWatcher.routingAccountGeneration = 1
+            var note = DoorayNotification(
+                recId: 1, title: title, subtitle: nil, body: "Message", priority: .group,
+                deliveredDate: h.clock.now(), isTest: false, channelId: "106"
+            )
+            if origin == "unknown" {
+                note.channelId = nil
+                note.hasUnverifiedTenantOrigin = true
+            } else {
+                note.tenantHost = "example.dooray.com"
+                note.roomReadAccountGeneration = 1
+                if origin != "previous unscoped" { note.tenantDiscriminator = scope }
+            }
+            h.coordinator.handleWatcherEvent(.notifications([note]))
+            let card = try XCTUnwrap(h.overlay.boardPanelForTesting?.cardViewsForTesting.first)
+            func pill(in view: NSView) -> PillActionButton? {
+                if let button = view as? PillActionButton, button.leadingSymbolNameForTesting == "bell.slash.fill" {
+                    return button
+                }
+                return view.subviews.lazy.compactMap { pill(in: $0) }.first
+            }
+
+            let button = try XCTUnwrap(pill(in: card))
+            XCTAssertEqual(button.isEnabled, origin != "unknown", origin)
+            if origin.hasPrefix("previous") { h.readSyncWatcher.routingAccountGeneration = 2 }
+            let canHide = origin == "current" || origin == "previous scoped"
+            XCTAssertEqual(button.isAccessibilityEnabled(), canHide, origin)
+            XCTAssertEqual(button.accessibilityPerformPress(), canHide, origin)
+            XCTAssertEqual(h.settings.load().hiddenChannelTitles, origin == "current" ? [title] : [], origin)
+            XCTAssertEqual(h.settings.load().hiddenChannelIds, origin == "previous scoped" ? ["\(scope)/106"] : [], origin)
+        }
+    }
+
     func testBannerMuteMenuOpenedBeforeAccountSwitchCannotMuteByTitle() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .banner, filterMode: .priorityAll, toastDuration: 0, enableOnDeviceSummary: false

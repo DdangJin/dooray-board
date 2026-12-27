@@ -53,6 +53,7 @@ extension AppSessionCoordinator {
         let summarizerAvailability = summarizer?.availability ?? .unsupportedOS
 
         let recent = recentHistoryForControls()
+        let recentRooms = engine.recentTitleRuleState(settings: settings)
         let highPriority = engine.highPriorityNavigation
         var state = QuickControlState(
             settings: settings,
@@ -65,7 +66,7 @@ extension AppSessionCoordinator {
             recentItems: recent.items,
             dismissedHistory: snapshot.dismissedHistory,
             snoozedCards: snapshot.snoozedCards.sorted { $0.wakeAt < $1.wakeAt },
-            recentTitles: engine.recentTitles,
+            recentTitles: recentRooms.titles,
             visibleCount: engine.visibleStatusCount,
             pausedArrivalCount: snapshot.pausedArrivalCount,
             pausedCatchUpSummary: snapshot.pausedCatchUpSummary,
@@ -81,6 +82,7 @@ extension AppSessionCoordinator {
         )
         state.restartableInstalledUpdate = restartableInstalledUpdate
         state.bannerReplayAllCount = recent.bannerReplayAllCount
+        state.recentTitleRuleSources = recentRooms.sources
         state.settingsThreadParents = engine.settingsThreadParents
         if !settings.masksNotificationContent && (!settings.hiddenChannelIds.isEmpty || !settings.mutedUntilByChannelId.isEmpty) {
             state.mutedConversationTitles = engine.mutedConversationTitles
@@ -295,6 +297,16 @@ extension AppSessionCoordinator {
         }
         callbacks.onAddVIPRoom = { [weak self] title in
             performAction { self?.addVIPRoom(title: title) }
+        }
+        callbacks.onSetRecentTitleRule = { [weak self] source, vip in
+            performAction {
+                guard let self, let effects = self.engine.applyRecentTitleRule(source, vip: vip) else { return }
+                if vip {
+                    self.finishAddingVIPRoom(effects)
+                } else {
+                    self.finishApplyingRoomMute(effects)
+                }
+            }
         }
         callbacks.onToggleVIPRoom = { [weak self] title in
             performAction { self?.removeVIPRule(title: title) }

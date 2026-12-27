@@ -959,7 +959,10 @@ public final class AppSessionCoordinator {
     }
 
     func addVIPRoom(title: String) {
-        let effects = engine.addVIPChannel(title: title)
+        finishAddingVIPRoom(engine.addVIPChannel(title: title))
+    }
+
+    func finishAddingVIPRoom(_ effects: [BoardEffect]) {
         guard !effects.isEmpty else { return }
         applyEffects(effects)
         overlayCoordinator.refreshAppearance()
@@ -1373,7 +1376,11 @@ public final class AppSessionCoordinator {
     }
 
     private func applyRoomMute(_ target: RoomMuteTarget, duration: TimeInterval? = nil) {
-        applyEffects(engine.muteRoom(target, duration: duration))
+        finishApplyingRoomMute(engine.muteRoom(target, duration: duration))
+    }
+
+    func finishApplyingRoomMute(_ effects: [BoardEffect]) {
+        applyEffects(effects)
         overlayCoordinator.relayoutIfNeeded()
     }
 

@@ -836,11 +836,11 @@ extension BoardEngine {
         }
     }
 
-    func recordRecentTitleLocked(_ title: String) {
-        _recentTitles.removeAll { $0 == title }
-        _recentTitles.insert(title, at: 0)
-        if _recentTitles.count > maxRecentTitles {
-            _recentTitles = Array(_recentTitles.prefix(maxRecentTitles))
+    func recordRecentTitleLocked(_ item: DoorayNotification) {
+        recentRoomTitles.removeAll { $0.source.title == item.title }
+        recentRoomTitles.insert(RecentRoomTitle(deliveryID: item.id, source: RoomMuteSource(item)), at: 0)
+        if recentRoomTitles.count > maxRecentTitles {
+            recentRoomTitles.removeLast()
         }
     }
 

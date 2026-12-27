@@ -361,6 +361,6 @@ final class SettingsNavigationUITests: XCTestCase {
             recentTitles: recentTitles, visibleCount: 0, hasPinnedCards: false, hasUnpinnedCards: false,
             isSummarizerAvailable: false, updateStatus: .idle, loginItemState: nil,
             appVersion: "1.0.0", now: now, calendar: calendar
-        )
+        ).withSyntheticRecentRoomRules()
     }
 }

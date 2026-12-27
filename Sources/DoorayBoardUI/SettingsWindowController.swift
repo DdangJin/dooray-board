@@ -37,6 +37,7 @@ public struct SettingsWindowCallbacks {
     var onUnmuteConversation: (String, Bool) -> Void = { _, _ in }
     public var onUnmuteAllRooms: () -> Void = {}
     public var onAddVIPRoom: (String) -> Void = { _ in }
+    var onSetRecentTitleRule: (BoardEngine.RoomMuteSource, _ vip: Bool) -> Void = { _, _ in }
     public var onToggleVIPRoom: (String) -> Void = { _ in }
 
     public var onToggleGlobalHotKeys: () -> Void = {}
@@ -119,6 +120,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         }
         struct RecentRoom: Equatable {
             let room: TitleRow
+            let source: BoardEngine.RoomMuteSource?
             let canMarkVIP: Bool
         }
 
@@ -238,7 +240,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let roomsStackView = NSStackView()
     private var unmuteRuleByButtonId: [ObjectIdentifier: RoomMuteTarget] = [:]
     private var unmuteTempRuleByButtonId: [ObjectIdentifier: RoomMuteTarget] = [:]
-    private var muteTitleByButtonId: [ObjectIdentifier: String] = [:]
+    private var recentTitleSourceByButtonId: [ObjectIdentifier: BoardEngine.RoomMuteSource] = [:]
     private var vipTitleByButtonId: [ObjectIdentifier: String] = [:]
     private let addVIPField = NSTextField()
     private let addVIPButton = NSButton(title: "VIP 추가", target: nil, action: nil)
@@ -1446,7 +1448,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             }
         let recent = titleRows(state.recentTitles.lazy.filter { !settings.isChannelMuted($0, at: now) })
             .lazy.filter { matchesQuery($0.label) }.map {
-                RoomsRenderKey.RecentRoom(room: $0, canMarkVIP: !settings.isVIPChannel(title: $0.key))
+                let source = self.state.recentTitleRuleSources[$0.key]
+                return RoomsRenderKey.RecentRoom(
+                    room: $0, source: source, canMarkVIP: source != nil && !settings.isVIPChannel(title: $0.key)
+                )
             }
         let renderKey = RoomsRenderKey(
             hiddenCount: hidden.count,
@@ -1469,7 +1474,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         }
         unmuteRuleByButtonId.removeAll()
         unmuteTempRuleByButtonId.removeAll()
-        muteTitleByButtonId.removeAll()
+        recentTitleSourceByButtonId.removeAll()
         vipTitleByButtonId.removeAll()
 
         let vipHeader = makeSectionHeader("VIP 대화방 (\(renderKey.vipCount)개)")
@@ -1529,25 +1534,27 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
         addDivider(to: roomsStackView)
 
-        let recentHeader = makeSectionHeader("최근 대화방 이름으로 숨기기")
+        let recentHeader = makeSectionHeader("최근 대화방")
         roomsStackView.addArrangedSubview(recentHeader)
 
         if renderKey.recent.isEmpty {
-            let emptyLabel = NSTextField(labelWithString: renderKey.isSearching ? "검색 조건과 일치하는 최근 대화방이 없습니다." : "숨길 수 있는 최근 대화방이 없습니다.")
+            let emptyLabel = NSTextField(labelWithString: renderKey.isSearching ? "검색 조건과 일치하는 최근 대화방이 없습니다." : "최근 대화방이 없습니다.")
             emptyLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
             emptyLabel.textColor = .secondaryLabelColor
             roomsStackView.addArrangedSubview(emptyLabel)
         } else {
             for recent in renderKey.recent {
                 let room = recent.room
-                let row = makeRoomRow(title: room.label, buttonTitle: "숨기기", action: #selector(muteRoomClicked(_:)))
-                if let muteBtn = row.arrangedSubviews.last as? NSButton {
-                    muteTitleByButtonId[ObjectIdentifier(muteBtn)] = room.key
+                let row = makeRoomRow(title: room.label)
+                if let source = recent.source {
                     if recent.canMarkVIP {
                         let vipBtn = makeRoomButton(title: "VIP 지정", roomLabel: room.label, action: #selector(vipRecentRoomAddClicked(_:)))
-                        vipTitleByButtonId[ObjectIdentifier(vipBtn)] = room.key
-                        row.insertArrangedSubview(vipBtn, at: max(0, row.arrangedSubviews.count - 1))
+                        recentTitleSourceByButtonId[ObjectIdentifier(vipBtn)] = source
+                        row.addArrangedSubview(vipBtn)
                     }
+                    let muteBtn = makeRoomButton(title: "숨기기", roomLabel: room.label, action: #selector(muteRoomClicked(_:)))
+                    recentTitleSourceByButtonId[ObjectIdentifier(muteBtn)] = source
+                    row.addArrangedSubview(muteBtn)
                 }
                 roomsStackView.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: roomsStackView.widthAnchor).isActive = true
@@ -1555,7 +1562,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         }
     }
 
-    private func makeRoomRow(title: String, buttonTitle: String, action: Selector) -> NSStackView {
+    private func makeRoomRow(title: String, buttonTitle: String? = nil, action: Selector? = nil) -> NSStackView {
         let row = NSStackView()
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -1572,7 +1579,9 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
         row.addArrangedSubview(label)
         row.addArrangedSubview(spacer)
-        row.addArrangedSubview(makeRoomButton(title: buttonTitle, roomLabel: title, action: action))
+        if let buttonTitle, let action {
+            row.addArrangedSubview(makeRoomButton(title: buttonTitle, roomLabel: title, action: action))
+        }
         return row
     }
 
@@ -1926,8 +1935,8 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     @objc private func vipRecentRoomAddClicked(_ sender: NSButton) {
-        guard let title = vipTitleByButtonId[ObjectIdentifier(sender)] else { return }
-        callbacks.onAddVIPRoom(title)
+        guard let source = recentTitleSourceByButtonId[ObjectIdentifier(sender)] else { return }
+        callbacks.onSetRecentTitleRule(source, true)
     }
 
     @objc private func vipRoomToggleClicked(_ sender: NSButton) {
@@ -1957,8 +1966,8 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     @objc private func muteRoomClicked(_ sender: NSButton) {
-        guard let title = muteTitleByButtonId[ObjectIdentifier(sender)] else { return }
-        callbacks.onMuteRoom(title)
+        guard let source = recentTitleSourceByButtonId[ObjectIdentifier(sender)] else { return }
+        callbacks.onSetRecentTitleRule(source, false)
     }
 
     @objc private func openFullDiskAccessClicked() {

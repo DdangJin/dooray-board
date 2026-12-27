@@ -149,7 +149,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var observedSendersByChannelKey: [LearnedRoomKey: Set<String>] = [:]
     var observedSendersChannelKeyOrder: [LearnedRoomKey] = []
     var recentStandaloneBodies: [StandaloneBodyObservation] = []
-    var _recentTitles: [String] = []
+    struct RecentRoomTitle {
+        let deliveryID: UUID
+        let source: RoomMuteSource
+    }
+    var recentRoomTitles: [RecentRoomTitle] = []
     var bannerReplayCursor: Int = 0
     var readRecentIDs: Set<UUID> = []
     struct TenantChannelKey: Hashable {
@@ -197,7 +201,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     public var recentTitles: [String] {
         lock.lock()
         defer { lock.unlock() }
-        return _recentTitles
+        return recentRoomTitles.map(\.source.title)
     }
 
     public var visibleCount: Int {
@@ -434,8 +438,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             var dummyDirty = false
             var pausedEffects: [BoardEffect] = []
             for raw in notifications {
-                recordRecentTitleLocked(raw.title)
                 var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
+                recordRecentTitleLocked(item)
                 if origin == .delivery || origin == .enrichment {
                     if mergeDeliveredLocked(item, batch: notifications, recoveryNeeded: &recoveryNeeded, effects: &pausedEffects) { continue }
                 }
@@ -536,8 +540,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var updatedBannerNotifications: [DoorayNotification] = []
 
         for raw in notifications {
-            recordRecentTitleLocked(raw.title)
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
+            recordRecentTitleLocked(item)
             if origin == .delivery || origin == .enrichment {
                 if mergeDeliveredLocked(item, batch: notifications, recoveryNeeded: &recoveryNeeded, effects: &effects) { continue }
             }
@@ -725,8 +729,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var updatedBannerNotifications: [DoorayNotification] = []
 
         for raw in notifications {
-            recordRecentTitleLocked(raw.title)
             var item = keepReplayBatch ? raw : resolveChannelIdIfMissingLocked(raw, settings: settings)
+            recordRecentTitleLocked(item)
             if origin == .delivery || origin == .enrichment {
                 if mergeDeliveredLocked(
                     item, batch: notifications, suppressHiddenHistoryDuplicate: origin != .enrichment,

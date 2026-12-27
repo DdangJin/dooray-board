@@ -83,6 +83,7 @@ public final class PillActionButton: NSView {
     }
 
     public var onTap: (() -> Void)?
+    var performValidatedTap: (() -> Bool)?
     var makePointerTap: (() -> (NSEvent.ModifierFlags) -> Void)?
     private var pendingPointerTap: ((NSEvent.ModifierFlags) -> Void)?
     var canPerformAction: (() -> Bool)?
@@ -305,7 +306,7 @@ public final class PillActionButton: NSView {
 
     override public func resetCursorRects() {
         super.resetCursorRects()
-        if isEnabled {
+        if canPress {
             addCursorRect(bounds, cursor: .pointingHand)
         }
     }
@@ -326,6 +327,13 @@ public final class PillActionButton: NSView {
     override public func accessibilityHelp() -> String? { toolTip }
 
     override public func accessibilityPerformPress() -> Bool {
+        performTap()
+    }
+
+    @discardableResult
+    private func performTap() -> Bool {
+        guard isEnabled else { return false }
+        if let performValidatedTap { return performValidatedTap() }
         guard canPress, let onTap else { return false }
         onTap()
         return true
@@ -341,13 +349,14 @@ public final class PillActionButton: NSView {
         let wasPressed = isPressed
         let pointerTap = pendingPointerTap
         isPressed = false
-        guard canPress, wasPressed else { return }
+        guard wasPressed else { return }
         let pt = convert(event.locationInWindow, from: nil)
         guard bounds.contains(pt) else { return }
         if let pointerTap {
+            guard canPress else { return }
             pointerTap(event.modifierFlags)
         } else {
-            onTap?()
+            performTap()
         }
     }
 }

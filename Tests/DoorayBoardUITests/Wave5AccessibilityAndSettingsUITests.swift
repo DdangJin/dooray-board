@@ -1,6 +1,6 @@
 import AppKit
 import DoorayBoardCore
-import DoorayBoardUI
+@testable import DoorayBoardUI
 import XCTest
 
 @MainActor
@@ -292,7 +292,10 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         callbacks.onUpdateMutedKeywords = { savedMutedKeywords.append($0) }
         callbacks.onSelectAlertSound = { selectedSounds.append($0) }
         callbacks.onUpdateCustomQuietHours = { updatedCustomQuiet.append(($0, $1, $2)) }
-        callbacks.onAddVIPRoom = { addedVIP.append($0) }
+        callbacks.onSetRecentTitleRule = { source, vip in
+            XCTAssertTrue(vip)
+            addedVIP.append(source.title)
+        }
 
         let state = QuickControlState(
             settings: SettingsSnapshot(
@@ -321,7 +324,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             appVersion: "1.11.0",
             now: now,
             calendar: .autoupdatingCurrent
-        )
+        ).withSyntheticRecentRoomRules()
 
         let controller = SettingsWindowController(state: state, callbacks: callbacks)
         defer { controller.close() }

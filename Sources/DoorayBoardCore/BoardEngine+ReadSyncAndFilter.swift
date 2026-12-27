@@ -391,13 +391,53 @@ extension BoardEngine {
     }
 
     package func roomMuteTarget(for item: DoorayNotification) -> RoomMuteTarget? {
-        // An unknown OS origin is not a local delivery and cannot authorize a title rule.
-        guard !item.hasUnverifiedTenantOrigin else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return roomMuteTargetLocked(for: RoomMuteSource(item), settings: settingsStore.load())
+    }
+
+    package func recentTitleRuleState(settings: SettingsSnapshot) -> (titles: [String], sources: [String: RoomMuteSource]) {
         lock.lock()
         defer { lock.unlock() }
 
+        var sources: [String: RoomMuteSource] = [:]
+        for entry in recentRoomTitles {
+            if let source = recentTitleRuleSourceLocked(entry, settings: settings) {
+                sources[source.title] = source
+            }
+        }
+        return (recentRoomTitles.map(\.source.title), sources)
+    }
+
+    package func applyRecentTitleRule(_ source: RoomMuteSource, vip: Bool) -> [BoardEffect]? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let entry = recentRoomTitles.first(where: { $0.source.title == source.title }),
+              recentTitleRuleSourceLocked(entry, settings: settingsStore.load()) == source else { return nil }
+        return vip ? addVIPChannel(title: source.title) : muteRoom(.title(source.title))
+    }
+
+    private func recentTitleRuleSourceLocked(_ entry: RecentRoomTitle, settings: SettingsSnapshot) -> RoomMuteSource? {
+        let original = entry.source
+        guard !original.hasUnverifiedTenantOrigin else { return nil }
+        // A retained delivery can acquire verified room or parent information after it was received.
+        let source = _snapshot.recentNotifications.first {
+            $0.id == entry.deliveryID && $0.title == original.title
+        }.map(RoomMuteSource.init) ?? original
+        // Settings shows one row per title. A room-only rule needs the actual card or banner.
+        // With an account-owned directory, an unverified room cannot outlive reuse of its title.
+        guard (!requiresVerifiedRoomIdentity || source.verifiedChannelId != nil),
+              roomMuteTargetLocked(for: source, settings: settings) == .title(source.title) else { return nil }
+        return source
+    }
+
+    private func roomMuteTargetLocked(for item: RoomMuteSource, settings: SettingsSnapshot) -> RoomMuteTarget? {
+        // An unknown OS origin is not a local delivery and cannot authorize a title rule.
+        guard !item.hasUnverifiedTenantOrigin else { return nil }
+
         let title = item.title
-        let id = item.verifiedMuteChannelId
+        let id = item.verifiedChannelId
         var firstKey = id.map { TenantChannelKey(tenantHost: item.tenantHost, channelId: $0) }
         func isDistinct(_ candidate: String, tenantHost: String?) -> Bool {
             let candidateKey = TenantChannelKey(tenantHost: tenantHost, channelId: candidate)
@@ -410,7 +450,7 @@ extension BoardEngine {
                isDistinct(otherId, tenantHost: tenantHost) {
                 return true
             }
-            guard !item.isThread, let thread, let parentId = thread.parentChannelId,
+            guard item.thread == nil, let thread, let parentId = thread.parentChannelId,
                   DeepLinkValidator.isStrictAsciiDigits(parentId),
                   ChannelTitleMatcher.completeTitlesMatch(title, thread.parentRoom) else { return false }
             return isDistinct(parentId, tenantHost: tenantHost)
@@ -420,9 +460,8 @@ extension BoardEngine {
             guard let otherId = other.verifiedMuteChannelId else { return false }
             return competingRoom(other.title, otherId, other.tenantHost, other.thread)
         }
-        let settings = settingsStore.load()
         let ownsTitleMapping = readSyncWatcher?.ownsTitleMappingCache == true
-        let currentAccount = isCurrentRoutingAccount(tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration)
+        let currentAccount = isCurrentRoutingAccount(tenantHost: item.tenantHost, accountGeneration: item.accountGeneration)
         // A complete refresh can reassign a unique title before the new room delivers anything.
         func directoryTitleConflicts() -> Bool {
             guard ownsTitleMapping, item.tenantHost != nil, let id,
@@ -450,6 +489,28 @@ extension BoardEngine {
         guard let id, item.tenantDiscriminator != nil
                 || (currentAccount && item.tenantHost == nil && !ownsTitleMapping) else { return nil }
         return .conversation(RoomMuteTarget.conversationKey(id, tenantDiscriminator: item.tenantDiscriminator))
+    }
+
+    package struct RoomMuteSource: Equatable, Sendable {
+        package let title: String
+        let verifiedChannelId: String?
+        let thread: ThreadIdentity?
+        let tenantHost: String?
+        let accountGeneration: UInt64?
+        let tenantDiscriminator: String?
+        let hasUnverifiedTenantOrigin: Bool
+        let hasAmbiguousConversationTitle: Bool
+
+        package init(_ item: DoorayNotification) {
+            title = item.title
+            verifiedChannelId = item.verifiedMuteChannelId
+            thread = item.thread
+            tenantHost = item.tenantHost
+            accountGeneration = item.roomReadAccountGeneration
+            tenantDiscriminator = item.tenantDiscriminator
+            hasUnverifiedTenantOrigin = item.hasUnverifiedTenantOrigin
+            hasAmbiguousConversationTitle = item.hasAmbiguousConversationTitle
+        }
     }
 
     package var settingsThreadParents: [String: String] {

@@ -82,7 +82,9 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     private let onActivate: (Bool) -> Void
     private let onDismiss: () -> Void
-    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = { .title($0.title) }
+    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = { .title($0.title) } {
+        didSet { muteButton?.isEnabled = roomMuteTarget != nil }
+    }
     private var roomMuteTarget: RoomMuteTarget? { card.messages.first.flatMap(resolveRoomMuteTarget) }
     private var roomMuteAction: RoomMuteAction? {
         card.messages.first.flatMap { RoomMuteAction(for: $0, using: resolveRoomMuteTarget) }
@@ -1281,12 +1283,15 @@ public final class BoardCardView: AccessibleCardContainerView {
             baseAlpha: 0.16,
             hoverAlpha: 0.28,
             borderAlpha: 0.28,
-            toolTip: card.isThread ? "이 글타래 알림 숨기기" : "이 대화방 알림 숨기기",
-            onTap: { [weak self] in
-                guard let self, let target = self.roomMuteTarget else { return }
-                self.onMute(target)
-            }
+            toolTip: card.isThread ? "이 글타래 알림 숨기기" : "이 대화방 알림 숨기기"
         )
+        muteButton.isEnabled = roomMuteTarget != nil
+        muteButton.canPerformAction = { [weak self] in self?.roomMuteTarget != nil }
+        muteButton.performValidatedTap = { [weak self] in
+            guard let self, let target = self.roomMuteTarget else { return false }
+            self.onMute(target)
+            return true
+        }
 
         closeButton = PillActionButton(
             title: isCompactScale ? nil : "닫기",
@@ -2387,8 +2392,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     public func performMuteForTesting() {
-        guard let target = roomMuteTarget else { return }
-        onMute(target)
+        _ = muteButton.accessibilityPerformPress()
     }
 
     public func performMuteTemporarilyForTesting(_ duration: TimeInterval) {
