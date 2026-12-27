@@ -75,11 +75,32 @@ public struct DoorayRoomSummary: Equatable, Sendable {
     }
 }
 
-public protocol RoomDirectoryFetching: ChannelLogsFetching {
+/// Ownership of identifiers obtained from a confirmed room directory.
+public struct RoomRequestScope: Sendable {
+    public let host: String
+    public let accountGeneration: UInt64
+
+    public init(host: String, accountGeneration: UInt64) {
+        self.host = host
+        self.accountGeneration = accountGeneration
+    }
+}
+
+public protocol RoomDirectoryFetching: AnyObject, Sendable {
     /// Fetches every joined room, or one room when `channelId` is set. Threads are omitted; `nil` means the request failed.
     func fetchRooms(
         channelId: String?, expectedHost: String?, expectedAccountGeneration: UInt64?,
         completion: @escaping @Sendable ([DoorayRoomSummary]?) -> Void
+    )
+
+    func fetchRecentChannelLogs(
+        channelId: String, limit: Int, roomScope: RoomRequestScope,
+        completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
+    )
+
+    func resolveMemberNames(
+        memberIds: Set<String>, roomScope: RoomRequestScope,
+        completion: @escaping @Sendable ([String: String]) -> Void
     )
 }
 
@@ -224,6 +245,10 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var connection: UInt64 = 0
     private var accountGeneration: UInt64?
     private var tenantHost: String?
+    private var roomRequestScope: RoomRequestScope? {
+        guard let tenantHost, let accountGeneration else { return nil }
+        return RoomRequestScope(host: tenantHost, accountGeneration: accountGeneration)
+    }
     private var isCurrentConnection: Bool {
         guard let accountGeneration else { return false }
         return accountGenerationProvider(tenantHost) == accountGeneration && isLatestConnection(connection)
@@ -735,7 +760,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             let (gap, overflow) = latestSeq.subtractingReportingOverflow(receipt.through)
             if !overflow { limit = Int(min(Self.maxLogs - 10, gap) + 10) }
         }
-        fetcher.fetchRecentChannelLogs(channelId: receipt.channelId, limit: limit, bypassLogCache: true) { [weak self] page in
+        guard let roomScope = roomRequestScope else { return finishLookup() }
+        fetcher.fetchRecentChannelLogs(channelId: receipt.channelId, limit: limit, roomScope: roomScope) { [weak self] page in
             self?.onQueue(for: connection) { sync in
                 guard let firstUnread = page.flatMap({ Self.firstUnreadDate(in: $0, after: receipt.through) }) else {
                     if page == nil, retryOnFailure {
@@ -916,9 +942,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         of rooms: [String], limit: Int, into pages: [String: DoorayChannelLogsPage],
         completion: @escaping @Sendable (RoomReadSynchronizer, [String: DoorayChannelLogsPage]) -> Void
     ) {
-        guard canIdentifyByTitle, let room = rooms.first else { return completion(self, pages) }
+        guard canIdentifyByTitle, let room = rooms.first, let roomScope = roomRequestScope else { return completion(self, pages) }
         let connection = connection
-        fetcher.fetchRecentChannelLogs(channelId: room, limit: limit, bypassLogCache: true) { [weak self] page in
+        fetcher.fetchRecentChannelLogs(channelId: room, limit: limit, roomScope: roomScope) { [weak self] page in
             self?.onQueue(for: connection) { sync in
                 var pages = pages
                 pages[room] = page
@@ -1130,14 +1156,15 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         _ id: String?,
         completion: @escaping @Sendable (RoomReadSynchronizer, [DoorayRoomSummary]?, [String: String]) -> Void
     ) {
+        guard let roomScope = roomRequestScope else { return completion(self, nil, [:]) }
         let connection = connection
         fetcher.fetchRooms(
-            channelId: id, expectedHost: tenantHost, expectedAccountGeneration: accountGeneration
+            channelId: id, expectedHost: roomScope.host, expectedAccountGeneration: roomScope.accountGeneration
         ) { [weak self] rooms in
             self?.onQueue(for: connection) { sync in
                 let opponents = Set((rooms ?? []).compactMap(\.opponentId))
                 guard !opponents.isEmpty else { return completion(sync, rooms, [:]) }
-                sync.fetcher.resolveMemberNames(memberIds: opponents) { [weak sync] names in
+                sync.fetcher.resolveMemberNames(memberIds: opponents, roomScope: roomScope) { [weak sync] names in
                     sync?.onQueue(for: connection) { completion($0, rooms, names) }
                 }
             }

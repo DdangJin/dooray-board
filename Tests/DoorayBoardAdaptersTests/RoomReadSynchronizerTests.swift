@@ -13,7 +13,7 @@ struct RoomReadSynchronizerTests {
         func buildChannelURL(channelId: String?, memberId: String?) -> URL? { nil }
     }
 
-    private final class StubFetcher: RoomDirectoryFetching, @unchecked Sendable {
+    private final class StubFetcher: RoomDirectoryFetching, ChannelLogsFetching, @unchecked Sendable {
         let directory = LockedBox<[DoorayRoomSummary]?>([])
         let details = LockedBox<[String: DoorayRoomSummary]>([:])
         let pages = LockedBox<[String: DoorayChannelLogsPage]>([:])
@@ -51,6 +51,13 @@ struct RoomReadSynchronizerTests {
         }
 
         func fetchRecentChannelLogs(
+            channelId: String, limit: Int, roomScope: RoomRequestScope,
+            completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
+        ) {
+            fetchRecentChannelLogs(channelId: channelId, limit: limit, bypassLogCache: true, completion: completion)
+        }
+
+        func fetchRecentChannelLogs(
             channelId: String, limit: Int, bypassLogCache: Bool,
             completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
         ) {
@@ -62,6 +69,13 @@ struct RoomReadSynchronizerTests {
             } else {
                 completion(page)
             }
+        }
+
+        func resolveMemberNames(
+            memberIds: Set<String>, roomScope: RoomRequestScope,
+            completion: @escaping @Sendable ([String: String]) -> Void
+        ) {
+            resolveMemberNames(memberIds: memberIds, completion: completion)
         }
 
         func resolveMemberNames(memberIds: Set<String>, completion: @escaping @Sendable ([String: String]) -> Void) {

@@ -3750,6 +3750,130 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    enum RoomFollowup: CaseIterable {
+        case names, cutoff
+    }
+
+    enum RoomFollowupRotation: CaseIterable {
+        case stable, accountBeforeDispatch, hostBeforeDispatch, accountBeforeRetry
+    }
+
+    @Test("Room follow-up requests retain the outgoing room's account and host",
+          .timeLimit(.minutes(1)), arguments: RoomFollowup.allCases, RoomFollowupRotation.allCases)
+    func roomFollowupOwnership(followup: RoomFollowup, rotation: RoomFollowupRotation) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "room-followup-\(UUID().uuidString.lowercased()).example.invalid"
+            let otherHost = "other-\(host)"
+            let configFile = dir.appendingPathComponent("config.json")
+            let db = dir.appendingPathComponent("Cookies")
+            let replacement = dir.appendingPathComponent("Replacement")
+            let resolver = DoorayDeepLinkResolver(configPath: configFile.path)
+            @Sendable func setHost(_ host: String) throws {
+                try #"{"tenantDomains":[{"id":"1","domain":"\#(host)"}]}"#
+                    .write(to: configFile, atomically: true, encoding: .utf8)
+            }
+            @Sendable func rotate() throws {
+                _ = try FileManager.default.replaceItemAt(db, withItemAt: replacement)
+                if rotation == .hostBeforeDispatch { try setHost(otherHost) }
+            }
+            try setHost(host)
+            writeProfileSessionFixture(db, host: host, fixture: "first")
+            writeProfileSessionFixture(replacement, host: rotation == .hostBeforeDispatch ? otherHost : host, fixture: "second")
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let requests = LockedArray<String>()
+            let rotateOnNextAccountCheck = LockedBox(false)
+            let profile = "/messenger/v1/api/members/me"
+            let directory = "/messenger/v1/api/channels"
+            let detail = "/messenger/v1/api/channel/101"
+            let lookup = followup == .names ? "/v2/wapi/members" : "\(detail)/logs"
+            for registeredHost in [host, otherHost] {
+                StubURLProtocol.register(host: registeredHost) { request in
+                    let url = try #require(request.url)
+                    let alreadySent = requests.elements.contains("\(host)\(lookup)")
+                    requests.append("\(registeredHost)\(url.path)")
+                    if url.path == profile { return try Self.profileFixture(request, member: "910") }
+                    if (followup == .names ? url.path == directory : url.path == detail),
+                       rotation == .accountBeforeDispatch || rotation == .hostBeforeDispatch {
+                        rotateOnNextAccountCheck.value = true
+                    }
+                    let reject = url.path == lookup && rotation == .accountBeforeRetry && !alreadySent
+                    if reject { try rotate() }
+                    let body: String
+                    switch url.path {
+                    case directory:
+                        body = followup == .names
+                            ? #"{"result":{"contents":[{"channelId":"101","type":"direct","opponentId":"812","seq":2,"readSeq":2,"unreadCount":0}]}}"#
+                            : #"{"result":{"contents":[]}}"#
+                    case detail:
+                        body = #"{"result":{"content":{"channelId":"101","type":"private","title":"Room","seq":3,"readSeq":2,"unreadCount":1}}}"#
+                    case lookup where followup == .names:
+                        #expect(url.query == "ids=812")
+                        body = #"{"result":{"contents":[{"id":"812","name":"Sender"}]}}"#
+                    case lookup:
+                        body = #"{"result":{"content":{"hasPrev":false,"logs":[{"id":"81","seq":3,"sentAt":1800000000000,"text":"Unread"}]}}}"#
+                    default:
+                        Issue.record("Unexpected room request path")
+                        body = ""
+                    }
+                    let response = try #require(HTTPURLResponse(
+                        url: url, statusCode: reject ? 401 : 200, httpVersion: nil, headerFields: nil
+                    ))
+                    return (response, reject ? Data() : Data(body.utf8))
+                }
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: configuration)
+            defer {
+                session.invalidateAndCancel()
+                for registeredHost in [host, otherHost] { StubURLProtocol.unregister(host: registeredHost) }
+            }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: db.path, deepLinkResolver: resolver, session: session, callbackQueue: nil
+            )
+            try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
+            let generation = try #require(enricher.confirmedRoomAccountGeneration(forHost: host))
+            let updates = AsyncStream<[ServerRoom]>.makeStream()
+            let sync = RoomReadSynchronizer(
+                fetcher: enricher, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil,
+                accountGenerationProvider: { _ in
+                    // Freeze the socket's last confirmed answer. Rotate between that answer
+                    // and the adapter's queue checking the credentials for the follow-up.
+                    if rotateOnNextAccountCheck.withLock({ pending in
+                        defer { pending = false }
+                        return pending
+                    }) {
+                        #expect(throws: Never.self) { try rotate() }
+                    }
+                    return generation
+                },
+                readClockGeneration: { 0 }
+            ) { rooms, _, _, _, _, _, done in
+                updates.continuation.yield(rooms)
+                done(true)
+            }
+            var results = updates.stream.makeAsyncIterator()
+            sync.handle(.connected, tenantHost: host, connectedAccountGeneration: generation)
+            var published = await results.next()
+            if followup == .cutoff {
+                #expect(published?.isEmpty == true)
+                sync.handle(.read(channelId: "101", through: 2), tenantHost: host, connectedAccountGeneration: generation)
+                published = await results.next()
+            }
+
+            let room = try #require(published?.first)
+            if followup == .names {
+                #expect(room.title == (rotation == .stable ? "Sender" : nil))
+            } else {
+                #expect(room.receipt.unsequencedThrough == (rotation == .stable ? clock.now().addingTimeInterval(-1) : nil))
+            }
+            var expected = [profile, directory]
+            if followup == .cutoff { expected.append(detail) }
+            if rotation == .stable || rotation == .accountBeforeRetry { expected.append(lookup) }
+            #expect(requests.elements == expected.map { "\(host)\($0)" })
+        }
+    }
+
     @Test("Room requests and activation wait for the replacement session's profile", arguments: [false, true])
     func roomFetchAcrossUnconfirmedSession(changesMember: Bool) async throws {
         try await withTempDirectoryAsync { dir in

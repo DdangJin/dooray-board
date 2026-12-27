@@ -225,7 +225,7 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate 
 }
 
 public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnricherPort, RoomDirectoryFetching,
-    AuthenticatedSessionObserving {
+    ChannelLogsFetching, AuthenticatedSessionObserving {
     public static let defaultMentionNormalizer: @Sendable (String) -> String = { raw in
         DoorayTextNormalizer.normalizeMentions(raw)
     }
@@ -295,6 +295,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let channelId: String
         let limit: Int
         let generation: UInt64
+        let requiredAccount: String?
     }
 
     private struct ChannelLogsWaiter {
@@ -371,8 +372,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
     }
 
-    private struct MemberNameRequest: Hashable {
+    private struct MemberNameKey: Hashable {
         let id: String
+        let requiredAccount: String?
+    }
+
+    private struct MemberNameRequest: Hashable {
+        let member: MemberNameKey
         let generation: UInt64
     }
 
@@ -387,7 +393,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var channelLogsCache: [CachedLogs] = []
     private var cachedLogBytes = 0
     private var logExpiryToken: (any SchedulerToken)?
-    private var memberNameCache: [String: (name: String?, fetchedAtUptime: TimeInterval)] = [:]
+    private var memberNameCache: [MemberNameKey: (name: String?, fetchedAtUptime: TimeInterval)] = [:]
     private var purgeGeneration: UInt64 = 0
     private struct Tenant: Equatable, Sendable {
         var host: String?
@@ -529,7 +535,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
         for (request, waiters) in inFlightMemberWaiters {
             for waiter in waiters {
-                waiter(request.id, nil)
+                waiter(request.member.id, nil)
             }
         }
     }
@@ -608,7 +614,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         )
         // Join an ongoing fetch so its earlier deliveries match first. Only an exact
         // text match is strong enough to claim a row without looking for fresher logs.
-        let request = ChannelLogsRequest(channelId: key.channelId, limit: Self.enrichmentLogLimit, generation: generation)
+        let request = ChannelLogsRequest(
+            channelId: key.channelId, limit: Self.enrichmentLogLimit, generation: generation, requiredAccount: nil
+        )
         if notification.mediaKind == nil, inFlightByChannel[request] == nil,
            hasConfirmedAccount(requiredAccount, for: tenant),
            let cached = cachedLogs(channelId: key.channelId, limit: 0),
@@ -896,6 +904,15 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private func confirmedAccount(for tenant: Tenant) -> String? {
         tenantLock.withLock {
             guard let member = authenticatedMember, member.owner == tenant else { return nil }
+            return member.discriminator
+        }
+    }
+
+    private func confirmedRoomAccount(for scope: RoomRequestScope, tenant: Tenant) -> String? {
+        guard tenant.host == scope.host else { return nil }
+        return tenantLock.withLock {
+            guard observedTenant == tenant, let member = authenticatedMember,
+                  member.owner == tenant, accountGeneration == scope.accountGeneration else { return nil }
             return member.discriminator
         }
     }
@@ -1519,6 +1536,22 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         bypassLogCache: Bool = true,
         completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
     ) {
+        fetchRecentChannelLogs(channelId: channelId, limit: limit, bypassLogCache: bypassLogCache,
+                               roomScope: nil, completion: completion)
+    }
+
+    public func fetchRecentChannelLogs(
+        channelId: String, limit: Int, roomScope: RoomRequestScope,
+        completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
+    ) {
+        fetchRecentChannelLogs(channelId: channelId, limit: limit, bypassLogCache: true,
+                               roomScope: roomScope, completion: completion)
+    }
+
+    private func fetchRecentChannelLogs(
+        channelId: String, limit: Int, bypassLogCache: Bool, roomScope: RoomRequestScope?,
+        completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
+    ) {
         let cbQueue = callbackQueue
         guard DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else {
             if let cbQueue {
@@ -1538,7 +1571,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return
             }
             let tenant = self.currentTenant()
-            self.fetchChannelLogsPayloadOnQueue(channelId: channelId, limit: limit, bypassLogCache: bypassLogCache, tenant: tenant) { [weak self] logs, hasPrev, didSucceed in
+            let requiredAccount = roomScope.flatMap { self.confirmedRoomAccount(for: $0, tenant: tenant) }
+            guard roomScope == nil || requiredAccount != nil else {
+                Self.deliverOnQueue(cbQueue) { completion(nil) }
+                return
+            }
+            self.fetchChannelLogsPayloadOnQueue(
+                channelId: channelId, limit: limit, bypassLogCache: bypassLogCache, tenant: tenant, requiredAccount: requiredAccount
+            ) { [weak self] logs, hasPrev, didSucceed in
                 guard let self, didSucceed, let logs else {
                     if let cbQueue {
                         cbQueue.async { completion(nil) }
@@ -1557,7 +1597,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 let page = DoorayChannelLogsPage(
                     entries: entries, hasPrev: hasPrev, hasUndecodableRows: hasUndecodableRows
                 )
-                self.deliverTenantResult(page, fallback: nil, tenant: tenant, completion: completion)
+                self.deliverTenantResult(page, fallback: nil, tenant: tenant, requiredAccount: requiredAccount, completion: completion)
             }
         }
     }
@@ -1793,6 +1833,20 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         memberIds: Set<String>,
         completion: @escaping @Sendable ([String: String]) -> Void
     ) {
+        resolveMemberNames(memberIds: memberIds, expectedRoomScope: nil, completion: completion)
+    }
+
+    public func resolveMemberNames(
+        memberIds: Set<String>, roomScope: RoomRequestScope,
+        completion: @escaping @Sendable ([String: String]) -> Void
+    ) {
+        resolveMemberNames(memberIds: memberIds, expectedRoomScope: roomScope, completion: completion)
+    }
+
+    private func resolveMemberNames(
+        memberIds: Set<String>, expectedRoomScope: RoomRequestScope?,
+        completion: @escaping @Sendable ([String: String]) -> Void
+    ) {
         let cbQueue = callbackQueue
         let validIds = Set(
             memberIds
@@ -1810,11 +1864,17 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return
             }
             let tenant = self.currentTenant()
+            let requiredAccount = expectedRoomScope.flatMap { self.confirmedRoomAccount(for: $0, tenant: tenant) }
+            guard expectedRoomScope == nil || requiredAccount != nil else {
+                Self.deliverOnQueue(cbQueue) { completion([:]) }
+                return
+            }
             let now = self.uptime()
             var cachedNames: [String: String] = [:]
             var missingIds: [String] = []
             for id in validIds {
-                if let cached = self.memberNameCache[id],
+                let member = MemberNameKey(id: id, requiredAccount: requiredAccount)
+                if let cached = self.memberNameCache[member],
                    now - cached.fetchedAtUptime < (cached.name == nil ? self.memberNameMissTTL : self.memberNameHitTTL) {
                     cachedNames[id] = cached.name
                 } else {
@@ -1822,7 +1882,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
             }
             if missingIds.isEmpty {
-                self.deliverTenantResult(cachedNames, fallback: [:], tenant: tenant, completion: completion)
+                self.deliverTenantResult(cachedNames, fallback: [:], tenant: tenant, requiredAccount: requiredAccount, completion: completion)
                 return
             }
 
@@ -1833,7 +1893,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 batch.remaining -= 1
                 guard batch.remaining == 0 else { return }
                 if let self {
-                    self.deliverTenantResult(batch.names, fallback: [:], tenant: tenant, completion: completion)
+                    self.deliverTenantResult(batch.names, fallback: [:], tenant: tenant, requiredAccount: requiredAccount, completion: completion)
                 } else {
                     Self.deliverOnQueue(cbQueue) { completion([:]) }
                 }
@@ -1842,7 +1902,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             let generationAtStart = self.purgeGeneration
             var idsToFetch: [String] = []
             for id in missingIds {
-                let request = MemberNameRequest(id: id, generation: generationAtStart)
+                let request = MemberNameRequest(
+                    member: MemberNameKey(id: id, requiredAccount: requiredAccount), generation: generationAtStart
+                )
                 self.inFlightMemberWaiters[request, default: []].append(completeOne)
                 if self.inFlightMemberWaiters[request]?.count == 1 {
                     idsToFetch.append(id)
@@ -1857,14 +1919,15 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 let queryIds = chunk.joined(separator: ",")
                 self.fetchAuthenticatedWAPIAsync(
                     path: "/v2/wapi/members?ids=\(queryIds)",
-                    operation: .members,
-                    tenant: tenant
+                    operation: .members, expectedHost: expectedRoomScope?.host,
+                    tenant: tenant, requiredAccount: requiredAccount
                 ) { [weak self] data, owner in
                     guard let self else { return }
                     self.enrichQueue.async { [weak self] in
                         guard let self else { return }
                         let decodedNames: [String: String]?
-                        if self.currentTenant() == tenant, owner == tenant, self.purgeGeneration == generationAtStart {
+                        if self.currentTenant() == tenant, owner == tenant, self.purgeGeneration == generationAtStart,
+                           self.hasConfirmedAccount(requiredAccount, for: tenant) {
                             decodedNames = self.decodeMemberNamesPayload(from: data)
                         } else {
                             decodedNames = nil
@@ -1872,12 +1935,15 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         if let decodedNames {
                             let storeNow = self.uptime()
                             for id in chunk {
-                                self.memberNameCache[id] = (name: decodedNames[id], fetchedAtUptime: storeNow)
+                                let member = MemberNameKey(id: id, requiredAccount: requiredAccount)
+                                self.memberNameCache[member] = (name: decodedNames[id], fetchedAtUptime: storeNow)
                             }
                             self.trimMemberNameCacheIfNeededLocked()
                         }
                         for id in chunk {
-                            let request = MemberNameRequest(id: id, generation: generationAtStart)
+                            let request = MemberNameRequest(
+                                member: MemberNameKey(id: id, requiredAccount: requiredAccount), generation: generationAtStart
+                            )
                             guard let waiters = self.inFlightMemberWaiters.removeValue(forKey: request) else { continue }
                             for waiter in waiters {
                                 waiter(id, decodedNames?[id])
@@ -2207,6 +2273,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         limit: Int,
         bypassLogCache: Bool,
         tenant: Tenant,
+        requiredAccount: String? = nil,
         enrichment: EnrichmentKey? = nil,
         completion: @escaping (_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void
     ) {
@@ -2215,15 +2282,18 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             return
         }
 
-        let coalesceKey = ChannelLogsRequest(channelId: channelId, limit: limit, generation: purgeGeneration)
+        // A scoped room lookup must not join an unscoped request that can retry on rotation.
+        let coalesceKey = ChannelLogsRequest(
+            channelId: channelId, limit: limit, generation: purgeGeneration, requiredAccount: requiredAccount
+        )
         let waiter = ChannelLogsWaiter(completion: completion, enrichment: enrichment)
         inFlightByChannel[coalesceKey, default: []].append(waiter)
         guard inFlightByChannel[coalesceKey]?.count == 1 else { return }
 
         fetchAuthenticatedWAPIAsync(
             path: "/messenger/v1/api/channel/\(channelId)/logs?limit=\(limit)",
-            operation: .channelLogs(channelId),
-            tenant: tenant,
+            operation: .channelLogs(channelId), expectedHost: requiredAccount == nil ? nil : tenant.host,
+            tenant: tenant, requiredAccount: requiredAccount,
             onFreshSession: { [weak self] replacement in
                 self?.restartEnrichmentsForFreshSession(request: coalesceKey, tenant: replacement) ?? false
             }
@@ -2241,7 +2311,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 let parsedLogs = decoded?.logs
                 let hasPrev = decoded?.hasPrev ?? false
                 let resolvedSuccess = didSucceed && (parsedLogs != nil)
-                if let data, resolvedSuccess, self.purgeGeneration == coalesceKey.generation {
+                if let data, resolvedSuccess, requiredAccount == nil, self.purgeGeneration == coalesceKey.generation {
                     self.cacheLogs(data, channelId: channelId, limit: limit)
                 } else if didSucceed && data != nil && parsedLogs == nil {
                     self.logWAPIFailure(.channelLogs(channelId), reason: "invalidResponse")
