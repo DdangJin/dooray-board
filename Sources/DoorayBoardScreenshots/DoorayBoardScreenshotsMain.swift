@@ -24,13 +24,6 @@ struct DoorayBoardScreenshotsMain {
         exit(args.first == "--generate-icon" ? generateIconset(to: path) : renderAll(to: path))
     }
 
-    private struct RenderFailure: Error, CustomStringConvertible {
-        let path: String
-        let reason: String
-
-        var description: String { "\(path): \(reason)" }
-    }
-
     private enum Screenshot: String, CaseIterable {
         case boardMulti = "board-multi.png"
         case boardAttachments = "board-attachments.png"
@@ -38,15 +31,11 @@ struct DoorayBoardScreenshotsMain {
         case boardStandby = "board-standby.png"
         case bannerMode = "banner-mode.png"
         case bannerExpanded = "banner-expanded.png"
-
-        func inDirectory(_ directory: URL) -> URL {
-            directory.appendingPathComponent(rawValue, isDirectory: false)
-        }
     }
 
     private static func renderAll(to outputDir: String) -> Int32 {
         do {
-            try publishPNGs(named: Screenshot.allCases.map(\.rawValue), to: outputDir) { staging in
+            try PNGPublication.publishPNGs(named: Screenshot.allCases.map(\.rawValue), to: outputDir) { staging in
                 NSApplication.shared.setActivationPolicy(.prohibited)
                 try renderScreenshots(to: staging)
             }
@@ -58,171 +47,14 @@ struct DoorayBoardScreenshotsMain {
         return 0
     }
 
-    private struct PathSnapshot: Equatable {
-        let entry: stat
-
-        var type: mode_t { entry.st_mode & S_IFMT }
-
-        static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.type == rhs.type
-                && lhs.entry.st_dev == rhs.entry.st_dev
-                && lhs.entry.st_ino == rhs.entry.st_ino
-                && lhs.entry.st_birthtimespec.tv_sec == rhs.entry.st_birthtimespec.tv_sec
-                && lhs.entry.st_birthtimespec.tv_nsec == rhs.entry.st_birthtimespec.tv_nsec
-                && lhs.entry.st_mtimespec.tv_sec == rhs.entry.st_mtimespec.tv_sec
-                && lhs.entry.st_mtimespec.tv_nsec == rhs.entry.st_mtimespec.tv_nsec
-                && lhs.entry.st_size == rhs.entry.st_size
-        }
-    }
-
-    nonisolated private static func snapshot(at url: URL) throws -> PathSnapshot? {
-        var info = stat()
-        if lstat(url.path, &info) == 0 { return PathSnapshot(entry: info) }
-        let code = errno
-        if code == ENOENT { return nil }
-        throw filesystemFailure(at: url, action: "could not inspect path", code: code)
-    }
-
-    nonisolated private static func filesystemFailure(at url: URL, action: String, code: Int32) -> RenderFailure {
-        let error = NSError(domain: NSPOSIXErrorDomain, code: Int(code))
-        return RenderFailure(path: url.path, reason: "\(action): \(error.localizedDescription)")
-    }
-
-    struct PNGPublication {
-        let destination: URL
-        private let staged: URL
-        private let backup: URL
-        private let original: PathSnapshot?
-        private var hasBackup = false
-        private var published: PathSnapshot?
-
-        init(destination: URL, staged: URL) throws {
-            self.destination = destination
-            self.staged = staged
-            self.backup = staged.deletingLastPathComponent().appendingPathComponent(".previous-\(staged.lastPathComponent)")
-            original = try snapshot(at: destination)
-            if let original, original.type != S_IFREG {
-                throw RenderFailure(path: destination.path, reason: "expected a regular PNG destination, not a link or special file")
-            }
-        }
-
-        private func move(_ from: URL, to: URL, action: String) throws {
-            guard renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) == 0 else {
-                throw filesystemFailure(at: destination, action: action, code: errno)
-            }
-        }
-
-        mutating func publish() throws {
-            let action = "could not publish PNG"
-            guard let rendered = try snapshot(at: staged), rendered.type == S_IFREG else {
-                throw RenderFailure(path: destination.path, reason: "\(action): staged file is missing or not a regular PNG")
-            }
-            if let original {
-                let conflict = RenderFailure(path: destination.path, reason: "\(action): destination changed while rendering")
-                guard try snapshot(at: destination) == original else { throw conflict }
-                // Keep the actual displaced entry. A check before a rename cannot
-                // by itself prevent another writer from changing the source name.
-                try move(destination, to: backup, action: action)
-                hasBackup = true
-                guard try snapshot(at: backup) == original else { throw conflict }
-            }
-            try move(staged, to: destination, action: action)
-            published = rendered
-        }
-
-        func rollBack() throws {
-            let action = "could not roll back PNG"
-            if let published, try snapshot(at: destination) == published {
-                // Retire into private staging before deleting anything. If the
-                // source changed after the check, return the captured occupant.
-                try move(destination, to: staged, action: action)
-                if try snapshot(at: staged) != published {
-                    try move(staged, to: destination, action: action)
-                }
-            }
-            if hasBackup {
-                // Never replace a late occupant while restoring the original.
-                try move(backup, to: destination, action: action)
-            }
-        }
-    }
-
-    static func publishPNGs(named filenames: [String], to outputDir: String, render: (URL) throws -> Void) throws {
-        let directory = URL(fileURLWithPath: outputDir, isDirectory: true).standardizedFileURL
-        if try snapshot(at: directory) == nil { try createOutputDirectory(directory.path) }
-        guard try snapshot(at: directory)?.type == S_IFDIR else {
-            throw RenderFailure(path: directory.path, reason: "could not create directory: expected a real directory")
-        }
-
-        // mkdtemp makes a mode-0700 directory on the same filesystem as the final paths.
-        var template = directory.appendingPathComponent(".doorayboard-pngs.XXXXXX").path.utf8CString
-        let stagedPath = template.withUnsafeMutableBufferPointer { buffer in
-            mkdtemp(buffer.baseAddress!).map { String(cString: $0) }
-        }
-        guard let stagedPath else {
-            throw filesystemFailure(at: directory, action: "could not create private staging directory", code: errno)
-        }
-        let staging = URL(fileURLWithPath: stagedPath, isDirectory: true)
-        var keepStaging = false
-        defer {
-            if !keepStaging { try? FileManager.default.removeItem(at: staging) }
-        }
-
-        var files = try filenames.map {
-            try PNGPublication(destination: directory.appendingPathComponent($0), staged: staging.appendingPathComponent($0))
-        }
-        try render(staging)
-
-        var attempted = 0
-        do {
-            for index in files.indices {
-                attempted += 1
-                try files[index].publish()
-            }
-        } catch {
-            var unrestored: [String] = []
-            for file in files.prefix(attempted).reversed() {
-                do {
-                    try file.rollBack()
-                } catch {
-                    unrestored.append(file.destination.lastPathComponent)
-                }
-            }
-            if !unrestored.isEmpty {
-                keepStaging = true
-                throw RenderFailure(
-                    path: staging.path,
-                    reason: "\(error); could not roll back \(unrestored.joined(separator: ", ")); staging retained"
-                )
-            }
-            throw error
-        }
-    }
-
-    private static func createOutputDirectory(_ path: String) throws {
-        do {
-            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-        } catch {
-            throw RenderFailure(path: path, reason: "could not create directory: \(error.localizedDescription)")
-        }
-    }
-
-    private static func writePNG(_ bitmap: NSBitmapImageRep, to path: String) throws {
+    private static func writePNG(_ bitmap: NSBitmapImageRep, to output: PNGStaging.File) throws {
         guard let png = bitmap.representation(using: .png, properties: [:]) else {
-            throw RenderFailure(path: path, reason: "could not encode PNG")
+            throw RenderFailure(path: output.path, reason: "could not encode PNG")
         }
-        try writePNG(png, to: path)
+        try output.write(png)
     }
 
-    private static func writePNG(_ png: Data, to path: String) throws {
-        do {
-            try png.write(to: URL(fileURLWithPath: path))
-        } catch {
-            throw RenderFailure(path: path, reason: "could not write PNG: \(error.localizedDescription)")
-        }
-    }
-
-    private static func renderScreenshots(to outputDir: URL) throws {
+    private static func renderScreenshots(to staging: PNGStaging) throws {
         var kstCalendar = Calendar(identifier: .gregorian)
         kstCalendar.timeZone = TimeZone(secondsFromGMT: 9 * 3600) ?? .current
         let now = kstCalendar.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 10, minute: 13, second: 0))
@@ -412,7 +244,7 @@ struct DoorayBoardScreenshotsMain {
             displays: syntheticDisplays,
             now: now,
             calendar: kstCalendar,
-            to: Screenshot.boardMulti.inDirectory(outputDir).path
+            to: staging.file(Screenshot.boardMulti.rawValue)
         )
 
         let doorayNewsAtt = NotificationAttachment(
@@ -492,7 +324,7 @@ struct DoorayBoardScreenshotsMain {
             displays: syntheticDisplays,
             now: now,
             calendar: kstCalendar,
-            to: Screenshot.boardAttachments.inDirectory(outputDir).path
+            to: staging.file(Screenshot.boardAttachments.rawValue)
         )
 
         let heroCard = ChannelCard(
@@ -536,7 +368,7 @@ struct DoorayBoardScreenshotsMain {
             displays: syntheticDisplays,
             now: now,
             calendar: kstCalendar,
-            to: Screenshot.boardHero.inDirectory(outputDir).path
+            to: staging.file(Screenshot.boardHero.rawValue)
         )
 
         let standbySnapshot = BoardSnapshot(
@@ -552,7 +384,7 @@ struct DoorayBoardScreenshotsMain {
             displays: syntheticDisplays,
             now: now,
             calendar: kstCalendar,
-            to: Screenshot.boardStandby.inDirectory(outputDir).path
+            to: staging.file(Screenshot.boardStandby.rawValue)
         )
 
         let bannerSettings = SettingsSnapshot(
@@ -612,11 +444,11 @@ struct DoorayBoardScreenshotsMain {
         defer { panels.forEach { $0.close() } }
         try renderBannerShowcasePNG(
             size: NSSize(width: 1600, height: 900), banners: panels,
-            to: Screenshot.bannerMode.inDirectory(outputDir).path
+            to: staging.file(Screenshot.bannerMode.rawValue)
         )
         group.setExpanded(true, maxHeight: 480)
-        let expandedPath = Screenshot.bannerExpanded.inDirectory(outputDir).path
-        try writePNG(captureBanner(group, path: expandedPath), to: expandedPath)
+        let expanded = staging.file(Screenshot.bannerExpanded.rawValue)
+        try writePNG(captureBanner(group, path: expanded.path), to: expanded)
     }
 
     private static func captureBanner(_ panel: BannerPanel, path: String) throws -> NSBitmapImageRep {
@@ -635,8 +467,9 @@ struct DoorayBoardScreenshotsMain {
     private static func renderBannerShowcasePNG(
         size: NSSize,
         banners: [BannerPanel],
-        to outputPath: String
+        to output: PNGStaging.File
     ) throws {
+        let outputPath = output.path
         let width = Int(size.width)
         let height = Int(size.height)
         guard let canvasRep = NSBitmapImageRep(
@@ -783,7 +616,7 @@ struct DoorayBoardScreenshotsMain {
                 cursorTopY = destRect.minY - 12
             }
         }
-        try writePNG(canvasRep, to: outputPath)
+        try writePNG(canvasRep, to: output)
     }
 
     private static func renderBoardPNG(
@@ -793,8 +626,9 @@ struct DoorayBoardScreenshotsMain {
         displays: [DisplayDescriptor],
         now: Date,
         calendar: Calendar,
-        to outputPath: String
+        to output: PNGStaging.File
     ) throws {
+        let outputPath = output.path
         let board = DedicatedBoardPanel(
             frame: NSRect(origin: .zero, size: size),
             settings: settings,
@@ -859,7 +693,7 @@ struct DoorayBoardScreenshotsMain {
                 throw RenderFailure(path: outputPath, reason: "could not draw board")
             }
         }
-        try writePNG(canvasRep, to: outputPath)
+        try writePNG(canvasRep, to: output)
     }
 
     private static func generateIconset(to iconsetDir: String) -> Int32 {
@@ -877,14 +711,13 @@ struct DoorayBoardScreenshotsMain {
         ]
 
         do {
-            try publishPNGs(named: specs.map(\.filename), to: iconsetDir) { staging in
+            try PNGPublication.publishPNGs(named: specs.map(\.filename), to: iconsetDir) { staging in
                 NSApplication.shared.setActivationPolicy(.prohibited)
                 for spec in specs {
                     guard let pngData = renderIconPNG(pixels: spec.pixels) else {
                         throw RenderFailure(path: spec.filename, reason: "could not render PNG")
                     }
-                    let path = staging.appendingPathComponent(spec.filename, isDirectory: false).path
-                    try writePNG(pngData, to: path)
+                    try staging.file(spec.filename).write(pngData)
                 }
             }
         } catch {

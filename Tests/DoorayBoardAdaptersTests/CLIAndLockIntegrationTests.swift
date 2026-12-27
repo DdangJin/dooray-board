@@ -19,7 +19,7 @@ struct CLIAndLockIntegrationTests {
     private static func runSandboxed(
         binary: URL, arguments: [String], in directory: URL? = nil,
         renderingIn output: URL? = nil, forbidReplacing protectedFile: URL? = nil,
-        hardLinksUnavailable: Bool = false
+        hardLinksUnavailable: Bool = false, allowMachLookup: Bool = true
     ) throws -> (status: Int32, stdout: String, stderr: String) {
         let process = Process()
         // Screen capture needs AppKit services, but all writes stay under the synthetic fixture.
@@ -39,7 +39,8 @@ struct CLIAndLockIntegrationTests {
             if let protectedFile {
                 profile += " (deny file-write-unlink (literal \(try kernelPath(protectedFile).debugDescription)))"
             }
-        } else {
+        }
+        if output == nil || !allowMachLookup {
             // Even if parsing accepts a bad command, block live IPC.
             profile += " (deny mach-lookup)"
         }
@@ -432,9 +433,9 @@ struct CLIAndLockIntegrationTests {
 
             let names = [linked, regular, final].map(\.lastPathComponent)
             let publish = {
-                try DoorayBoardScreenshotsMain.publishPNGs(named: names, to: directory.path) { staging in
+                try PNGPublication.publishPNGs(named: names, to: directory.path) { staging in
                     for name in lateFailure ? names.dropLast() : names[...] {
-                        try rendered.write(to: staging.appendingPathComponent(name))
+                        try staging.file(name).write(rendered)
                     }
                 }
             }
@@ -476,11 +477,11 @@ struct CLIAndLockIntegrationTests {
             if previouslyOccupied { try original.write(to: second) }
 
             #expect(throws: (any Error).self) {
-                try DoorayBoardScreenshotsMain.publishPNGs(
+                try PNGPublication.publishPNGs(
                     named: [first.lastPathComponent, second.lastPathComponent], to: directory.path
                 ) { staging in
                     for name in [first.lastPathComponent, second.lastPathComponent] {
-                        try Data("new render".utf8).write(to: staging.appendingPathComponent(name))
+                        try staging.file(name).write(Data("new render".utf8))
                     }
                     try arrived.write(to: second, options: .atomic)
                 }
@@ -499,28 +500,203 @@ struct CLIAndLockIntegrationTests {
     func pngRollbackPreservesConcurrentArrival(previouslyOccupied: Bool) throws {
         try withTempDirectory { directory in
             let destination = directory.appendingPathComponent("updated.png")
-            let staging = directory.appendingPathComponent("staging", isDirectory: true)
-            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
-            let staged = staging.appendingPathComponent(destination.lastPathComponent)
+            let name = destination.lastPathComponent
             let original = Data("previous generation".utf8)
             let rendered = Data("new render".utf8)
             let arrived = Data("concurrent edit".utf8)
             if previouslyOccupied { try original.write(to: destination) }
 
-            var publication = try DoorayBoardScreenshotsMain.PNGPublication(destination: destination, staged: staged)
-            try rendered.write(to: staged)
-            try publication.publish()
-            try #require(Data(contentsOf: destination) == rendered)
-            try arrived.write(to: destination, options: .atomic)
+            var workspace: URL?
+            do {
+                try PNGPublication.publishPNGs(
+                    named: [name, "trigger.png", "missing.png"], to: directory.path,
+                    afterRename: { name, point in
+                        if name == "trigger.png", point == .published {
+                            try #require(Data(contentsOf: destination) == rendered)
+                            try arrived.write(to: destination, options: .atomic)
+                        }
+                    }
+                ) { staging in
+                    workspace = staging.url
+                    try staging.file(name).write(rendered)
+                    try staging.file("trigger.png").write(rendered)
+                }
+                Issue.record("Publication succeeded without the final staged PNG")
+            } catch {
+                #expect(String(describing: error).contains("missing.png: could not publish PNG"))
+                #expect(String(describing: error).contains("could not roll back \(name)") == previouslyOccupied)
+            }
+
+            let staging = try #require(workspace)
             if previouslyOccupied {
-                #expect(throws: (any Error).self) { try publication.rollBack() }
-                let recovery = staging.appendingPathComponent(".previous-\(destination.lastPathComponent)")
-                #expect(try Data(contentsOf: recovery) == original)
+                let recovery = try #require(FileManager.default.contentsOfDirectory(atPath: staging.path).first {
+                    $0.hasPrefix(".previous-\(name).")
+                })
+                #expect(try Data(contentsOf: staging.appendingPathComponent(recovery)) == original)
             } else {
-                try publication.rollBack()
-                #expect(try FileManager.default.contentsOfDirectory(atPath: staging.path).isEmpty)
+                #expect(!FileManager.default.fileExists(atPath: staging.path))
             }
             #expect(try Data(contentsOf: destination) == arrived)
+        }
+    }
+
+    @Test("PNG staging cleanup leaves an exchanged occupant and the moved workspace untouched",
+          arguments: [false, true])
+    func pngPublicationPreservesExchangedWorkspace(exchange: Bool) throws {
+        enum RenderStopped: Error { case fixture }
+        try withTempDirectory { directory in
+            let files = FileManager.default
+            let moved = directory.appendingPathComponent("moved-aside")
+            let expected = Data("keep this user file".utf8)
+            var replacement: URL?
+            #expect(throws: RenderStopped.fixture) {
+                try PNGPublication.publishPNGs(named: ["one.png"], to: directory.path) { staging in
+                    try staging.file("one.png").write(Data("initial work".utf8))
+                    if exchange {
+                        try files.moveItem(at: staging.url, to: moved)
+                        try files.createDirectory(at: staging.url, withIntermediateDirectories: false)
+                        let userFile = staging.url.appendingPathComponent("user.txt")
+                        try expected.write(to: userFile)
+                        replacement = userFile
+                    }
+                    throw RenderStopped.fixture
+                }
+            }
+            if exchange {
+                let userFile = try #require(replacement)
+                #expect((try? Data(contentsOf: userFile)) == expected)
+                #expect(try Data(contentsOf: moved.appendingPathComponent("one.png")) == Data("initial work".utf8))
+            } else {
+                #expect(try files.contentsOfDirectory(atPath: directory.path).isEmpty)
+            }
+        }
+    }
+
+    @Test("Publication cannot read or write an exchanged staging path after a successful render")
+    func pngPublicationRejectsExchangedWorkspace() throws {
+        try withTempDirectory { directory in
+            let files = FileManager.default
+            let name = "first.png"
+            let output = directory.appendingPathComponent(name)
+            let moved = directory.appendingPathComponent("moved-aside")
+            let original = Data("previous generation".utf8)
+            let foreign = Data("unrelated occupant".utf8)
+            let rendered = Data("new render".utf8)
+            try original.write(to: output)
+
+            var replacement: URL?
+            #expect(throws: RenderFailure.self) {
+                try PNGPublication.publishPNGs(named: [name], to: directory.path) { staging in
+                    try files.moveItem(at: staging.url, to: moved)
+                    try files.createDirectory(at: staging.url, withIntermediateDirectories: false)
+                    let occupant = staging.url.appendingPathComponent(name)
+                    try foreign.write(to: occupant)
+                    replacement = occupant
+                    try staging.file(name).write(rendered)
+                }
+            }
+            let occupant = try #require(replacement)
+            #expect(try Data(contentsOf: occupant) == foreign)
+            #expect(try Data(contentsOf: moved.appendingPathComponent(name)) == rendered)
+            #expect(try Data(contentsOf: output) == original)
+        }
+    }
+
+    @Test("Interrupting a PNG replacement leaves an existing pathname and its verified original recoverable",
+          arguments: ["prepared", "published"])
+    func pngPublicationPreservesDestinationOnExit(stop: String) throws {
+        try withTempDirectory { directory in
+            let files = FileManager.default
+            let output = directory.appendingPathComponent("output")
+            try files.createDirectory(at: output, withIntermediateDirectories: false)
+            let first = output.appendingPathComponent("first.png")
+            let second = output.appendingPathComponent("second.png")
+            let peer = directory.appendingPathComponent("peer.png")
+            let original = Data("first original".utf8)
+            let secondOriginal = Data("second original".utf8)
+            try original.write(to: peer)
+            try files.linkItem(at: peer, to: first)
+            try secondOriginal.write(to: second)
+
+            let fixture = directory.appendingPathComponent("fixture")
+            let compiler = Process()
+            compiler.executableURL = URL(fileURLWithPath: "/usr/bin/swiftc")
+            compiler.arguments = [
+                "-swift-version", "6", "-warnings-as-errors", "-module-cache-path",
+                directory.appendingPathComponent("modules").path, "-o", fixture.path,
+                Self.packageRoot.appendingPathComponent("Sources/DoorayBoardScreenshots/PNGPublication.swift").path,
+                Self.packageRoot.appendingPathComponent("Tests/Fixtures/PNGPublicationFixture.swift").path,
+            ]
+            try compiler.run()
+            compiler.waitUntilExit()
+            try #require(compiler.terminationStatus == 0)
+            let child = try Self.runSandboxed(
+                binary: fixture, arguments: [output.path, stop], in: directory, renderingIn: output, allowMachLookup: false
+            )
+            try #require(child.status == 75, "\(child.stderr)")
+
+            let published = stop == "published"
+            #expect((try? Data(contentsOf: first)) == (published ? Data("first render".utf8) : original))
+            #expect(try Data(contentsOf: second) == secondOriginal)
+            let retained = try files.contentsOfDirectory(atPath: output.path).filter { $0.hasPrefix(".doorayboard-pngs.") }
+            try #require(retained.count == 1)
+            let staging = output.appendingPathComponent(retained[0])
+            let candidate = try #require(files.contentsOfDirectory(atPath: staging.path).first {
+                $0.hasPrefix(".previous-first.png.")
+            })
+            let backup = staging.appendingPathComponent(candidate)
+            // Same entry-identity comparison as the documented stat command.
+            var info = stat()
+            try #require(lstat(backup.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG)
+            let identity = "\(info.st_dev).\(info.st_ino).\(info.st_birthtimespec.tv_sec)"
+            #expect(candidate.hasSuffix(".\(identity)") == published)
+            let recovered = directory.appendingPathComponent("recovered-first.png")
+            try files.moveItem(at: published ? backup : first, to: recovered)
+            #expect(try Data(contentsOf: recovered) == original)
+            let editedPeer = Data("hard link still points to the original inode".utf8)
+            try editedPeer.write(to: peer)
+            #expect(try Data(contentsOf: recovered) == editedPeer)
+        }
+    }
+
+    @Test("PNG exchange restores an occupant that arrives after destination inspection")
+    func pngPublicationRestoresCapturedOccupant() throws {
+        try withTempDirectory { directory in
+            let destination = directory.appendingPathComponent("first.png")
+            let original = Data("previous generation".utf8)
+            let arrived = Data("replacement before exchange".utf8)
+            try original.write(to: destination)
+            #expect(throws: RenderFailure.self) {
+                try PNGPublication.publishPNGs(
+                    named: ["first.png"], to: directory.path, afterRename: { _, point in
+                        if point == .prepared { try arrived.write(to: destination, options: .atomic) }
+                    }
+                ) { staging in
+                    try staging.file("first.png").write(Data("new render".utf8))
+                }
+            }
+            #expect(try Data(contentsOf: destination) == arrived)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["first.png"])
+        }
+    }
+
+    @Test("PNG cleanup will not infer ownership of a replaced staged file by name")
+    func pngPublicationPreservesReplacedStagedFile() throws {
+        enum RenderStopped: Error { case fixture }
+        try withTempDirectory { directory in
+            let original = Data("user data".utf8)
+            var userFile: URL?
+            #expect(throws: RenderStopped.fixture) {
+                try PNGPublication.publishPNGs(named: ["first.png"], to: directory.path) { staging in
+                    try staging.file("first.png").write(Data("new render".utf8))
+                    let replaced = staging.url.appendingPathComponent("first.png")
+                    try original.write(to: replaced, options: .atomic)
+                    userFile = replaced
+                    throw RenderStopped.fixture
+                }
+            }
+            let preserved = try #require(userFile)
+            #expect(try Data(contentsOf: preserved) == original)
         }
     }
 
