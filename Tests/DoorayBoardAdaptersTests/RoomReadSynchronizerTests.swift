@@ -387,6 +387,83 @@ struct RoomReadSynchronizerTests {
         #expect(h.identified.elements.compactMap(\.channelId) == (secondPage == "different" ? ["301"] : []))
     }
 
+    @Test("Room identification waits for logs to reach the observed socket sequence",
+          arguments: ["same", "different", "unknown", "latest"])
+    func roomIdentificationWaitsForSocketSequence(catchUp: String) {
+        final class Stream: ThreadEventStreaming, @unchecked Sendable {
+            let receiver = LockedBox<(@Sendable (ThreadSocketEvent) -> Void)?>(nil)
+            func start(_ receive: @escaping @Sendable (ThreadSocketEvent) -> Void) { receiver.value = receive }
+            func stop() { receiver.value = nil }
+        }
+        let h = Harness()
+        let stream = Stream()
+        let watcher = DoorayThreadReplyWatcher(
+            logsFetcher: h.fetcher, settingsStore: InMemorySettingsStore(initial: SettingsSnapshot()),
+            memberIdProvider: { nil }, activeChannelIdProvider: { nil }, clock: h.clock,
+            scheduler: h.scheduler, callbackQueue: nil, initialLowPowerMode: false,
+            eventStream: stream, apiHostProvider: { Self.host }
+        )
+        watcher.onRoomSyncSignal = { signal, host, _ in
+            h.sync.handle(signal, tenantHost: host, connectedAccountGeneration: h.accountGeneration.value)
+        }
+        watcher.start()
+        watcher.flushForTesting()
+        defer { watcher.stop() }
+
+        func send(_ event: ThreadSocketEvent) {
+            stream.receiver.value?(event)
+            watcher.flushForTesting()
+            h.sync.flushForTesting()
+        }
+        func receive(_ json: String) {
+            for event in ThreadSocket.decode(Data(json.utf8), memberId: "7").events { send(event) }
+        }
+        send(.connected(memberId: "7"))
+        let at = h.clock.now()
+        h.fetcher.pages.value = [
+            "301": page(entry(7, room: "301", at: at)),
+            "302": page(entry(3, room: "302", at: at, text: "다른 말")),
+        ]
+        if catchUp == "latest" {
+            h.fetcher.pages.withLock {
+                $0["302"] = page(
+                    entry(5, room: "302", at: at, text: "가장 최근"),
+                    entry(4, room: "302", at: at, text: "다른 말"),
+                    entry(3, room: "302", at: at, text: "이전 기록")
+                )
+            }
+        }
+        receive(#"{"type":"channelLogCreate","content":{"channelId":"301","seq":7}}"#)
+        let observed = #"{"type":"channelLogCreate","content":{"channelId":"302","seq":"4"}}"#
+        if catchUp == "same" || catchUp == "latest" { receive(observed) }
+        let delivery = h.delivery(1, "이름 없는 방", "기록", at: at)
+        h.resolve(delivery)
+        if catchUp == "different" { receive(observed) }
+        if catchUp != "unknown" {
+            receive(#"{"type":"channelLogCreate","content":{"channelId":"302","seq":3}}"#)
+        }
+        // Unknown fields and invalid sequences signal activity, not log coverage.
+        receive(#"{"type":"channelLogCreate","contents":[{"channelId":"302","latestSeq":99},{"channelId":"302","seq":true}]}"#)
+        h.scheduler.advance(by: 6) { h.sync.flushForTesting() }
+
+        #expect(h.fetcher.logRequests.elements == ["301", "302"])
+        if catchUp == "unknown" || catchUp == "latest" {
+            #expect(h.identifiedDeliveries.elements == [delivery.id])
+            #expect(h.identified.elements.compactMap(\.channelId) == ["301"])
+            return
+        }
+        #expect(h.identifiedDeliveries.elements.isEmpty)
+
+        h.fetcher.pages.withLock {
+            $0["302"] = page(entry(4, room: "302", at: at, text: catchUp == "same" ? "기록" : "다른 말"))
+        }
+        send(.disconnected)
+        send(.connected(memberId: "7"))
+        #expect(h.fetcher.logRequests.elements == ["301", "302", "301", "302"])
+        #expect(h.identifiedDeliveries.elements == (catchUp == "different" ? [delivery.id] : []))
+        #expect(h.identified.elements.compactMap(\.channelId) == (catchUp == "different" ? ["301"] : []))
+    }
+
     @Test("Repeated messages do not crowd out another room's pre-delivery evidence", arguments: [true, false])
     func unknownTitleRepeatedSocketBurst(sameBody: Bool) {
         let h = Harness()
@@ -1395,7 +1472,10 @@ struct RoomReadSynchronizerTests {
             }
 
             fetcher.directory.value = [room("101")]
-            fetcher.pages.value = ["101": page(), "202": page(entry(5, room: "202", at: at, text: "New room message"))]
+            fetcher.pages.value = [
+                "101": page(entry(5, room: "101", at: at, text: "A different message")),
+                "202": page(entry(5, room: "202", at: at, text: "New room message")),
+            ]
             let sync = RoomReadSynchronizer(
                 fetcher: fetcher, clock: clock, scheduler: scheduler, callbackQueue: nil,
                 directoryWatcher: watcher, accountGenerationProvider: { _ in generation.value },
@@ -1415,11 +1495,11 @@ struct RoomReadSynchronizerTests {
                 let frame = #"{"type":"channelLogCreate","content":{"channelId":"\#(id)","seq":5}}"#
                 let events = ThreadSocket.decode(Data(frame.utf8), memberId: "7").events
                 let event = try #require(events.first)
-                guard case .message(let channelId) = event else {
+                guard case .message(let channelId, let seq) = event else {
                     Issue.record("Expected ordinary-room activity, got \(event)")
                     return
                 }
-                sync.handle(.message(channelId: channelId), tenantHost: Self.host,
+                sync.handle(.message(channelId: channelId, seq: seq), tenantHost: Self.host,
                             connectedAccountGeneration: accountGeneration ?? generation.value)
             }
             func connect() {
@@ -1548,11 +1628,11 @@ struct RoomReadSynchronizerTests {
             func receive(_ id: String) throws {
                 let frame = #"{"type":"channelLogCreate","content":{"channelId":"\#(id)","seq":5}}"#
                 let events = ThreadSocket.decode(Data(frame.utf8), memberId: "7").events
-                guard case .message(let channelId) = try #require(events.first) else {
+                guard case .message(let channelId, let seq) = try #require(events.first) else {
                     Issue.record("Expected ordinary room activity")
                     return
                 }
-                h.send(.message(channelId: channelId))
+                h.send(.message(channelId: channelId, seq: seq))
             }
 
             let renamed = h.room("101", title: "Ops", seq: 5, read: 0)

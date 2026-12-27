@@ -6,7 +6,7 @@ public enum RoomSyncSignal: Equatable, Sendable {
     case disconnected
     case read(channelId: String, through: Int64)
     /// A room received a message.
-    case message(channelId: String)
+    case message(channelId: String, seq: Int64? = nil)
 }
 
 public struct DoorayRoomSummary: Equatable, Sendable {
@@ -142,17 +142,28 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         let accountGeneration: UInt64
         var rooms: Set<String> = []
         var messageRooms: Set<String> = []
+        var observedSequences: [String: Int64] = [:]
         var hasIncompleteMessageHistory = false
         var hasCompleteMessageWindow = false
         var attempts = 0
         var isDue = true
         var queuedResolution: UUID?
 
-        mutating func recordMessage(in room: String, during window: ClosedRange<Date>) -> Bool {
+        mutating func recordMessage(in room: String, during window: ClosedRange<Date>, seq: Int64?) -> Bool {
             // Retain one extra room to distinguish an oversized set from one we can check.
             guard messageRooms.count <= RoomReadSynchronizer.maxCandidates,
                   window.contains(delivery.deliveredDate) else { return false }
-            return messageRooms.insert(room).inserted
+            let newRoom = messageRooms.insert(room).inserted
+            guard let seq, seq > (observedSequences[room] ?? 0) else { return newRoom }
+            observedSequences[room] = seq
+            return true
+        }
+
+        func logsAreCaughtUp(_ sequences: [String: Int64]) -> Bool {
+            rooms.allSatisfy { room in
+                guard let observed = observedSequences[room] else { return true }
+                return (sequences[room] ?? 0) >= observed
+            }
         }
     }
 
@@ -208,7 +219,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var isIdentifying = false
     private var deferredIdentification: ((RoomReadSynchronizer) -> Void)?
     private var identifyWake: (at: Date, token: any SchedulerToken)?
-    private var recentMessageWindows: [(room: String, window: ClosedRange<Date>)] = []
+    private var recentMessageWindows: [(room: String, window: ClosedRange<Date>, seq: Int64?)] = []
     private var incompleteMessageHistoryThrough: Date?
 
     public init(
@@ -270,7 +281,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 } else {
                     for message in self.recentMessageWindows
                     where self.verifiesAccountOwnedTitles || !self.titledRooms.contains(message.room) {
-                        _ = item.recordMessage(in: message.room, during: message.window)
+                        _ = item.recordMessage(in: message.room, during: message.window, seq: message.seq)
                     }
                 }
             }
@@ -280,7 +291,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     }
 
     public func handle(_ signal: RoomSyncSignal, tenantHost: String?, connectedAccountGeneration: UInt64? = nil) {
-        if case .message(let id) = signal {
+        if case .message(let id, let seq) = signal {
             let receivedAt = clock.now()
             let needsDirectoryRefresh = connectedAccountGeneration.map {
                 directoryWatcher?.observeServerRoomMessage(id, tenantHost: tenantHost, accountGeneration: $0) == true
@@ -291,7 +302,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                     self.directoryReloadDue = true
                     self.lookUpNextRead()
                 }
-                self.recordMessage(in: id, at: receivedAt, tenantHost: tenantHost)
+                self.recordMessage(in: id, seq: seq, at: receivedAt, tenantHost: tenantHost)
             }
             return
         }
@@ -320,22 +331,22 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         }
     }
 
-    private func recordMessage(in id: String, at receivedAt: Date, tenantHost: String?) {
+    private func recordMessage(in id: String, seq: Int64?, at receivedAt: Date, tenantHost: String?) {
         guard isCurrentConnection, self.tenantHost == tenantHost,
               verifiesAccountOwnedTitles || pendingPublications > 0 || !titledRooms.contains(id) else { return }
         let window = receivedAt.addingTimeInterval(-Self.matchWindow)...receivedAt.addingTimeInterval(Self.matchWindow)
-        retainMessageWindow(window, for: id, receivedAt: receivedAt)
-        var isNewCandidate = false
+        retainMessageWindow(window, for: id, seq: seq, receivedAt: receivedAt)
+        var evidenceChanged = false
         for index in unidentified.indices where unidentified[index].delivery.tenantHost == tenantHost {
-            if unidentified[index].recordMessage(in: id, during: window) {
+            if unidentified[index].recordMessage(in: id, during: window, seq: seq) {
                 unidentified[index].isDue = true
-                isNewCandidate = true
+                evidenceChanged = true
             }
         }
-        if isNewCandidate { identifyNext() }
+        if evidenceChanged { identifyNext() }
     }
 
-    private func retainMessageWindow(_ window: ClosedRange<Date>, for room: String, receivedAt: Date) {
+    private func retainMessageWindow(_ window: ClosedRange<Date>, for room: String, seq: Int64?, receivedAt: Date) {
         let expiry = receivedAt.addingTimeInterval(Self.matchWindow - Self.messageRetention)
         var incompleteThrough = incompleteMessageHistoryThrough
         recentMessageWindows.removeAll { message in
@@ -349,13 +360,14 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         if let index = recentMessageWindows.lastIndex(where: { $0.room == room && $0.window.overlaps(window) }) {
             let existing = recentMessageWindows[index].window
             recentMessageWindows[index].window = min(existing.lowerBound, window.lowerBound)...max(existing.upperBound, window.upperBound)
+            if let seq, seq > (recentMessageWindows[index].seq ?? 0) { recentMessageWindows[index].seq = seq }
         } else if recentMessageWindows.count < Self.maxRecentMessageWindows {
-            recentMessageWindows.append((room, window))
+            recentMessageWindows.append((room, window, seq))
         } else if let oldest = recentMessageWindows.indices.min(by: {
             recentMessageWindows[$0].window.upperBound < recentMessageWindows[$1].window.upperBound
         }) {
             let oldestEnd = recentMessageWindows[oldest].window.upperBound
-            if oldestEnd <= window.upperBound { recentMessageWindows[oldest] = (room, window) }
+            if oldestEnd <= window.upperBound { recentMessageWindows[oldest] = (room, window, seq) }
             let discardedEnd = min(oldestEnd, window.upperBound)
             incompleteThrough = max(incompleteThrough ?? discardedEnd, discardedEnd)
         }
@@ -808,6 +820,12 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             return
         }
         guard canIdentifyByTitle else { isIdentifying = false; return }
+        let pageSequences = pages.reduce(into: [String: Int64]()) { sequences, result in
+            let (room, page) = result
+            var latest: Int64 = 0
+            for entry in page.entries where entry.channelId == room && entry.seq > latest { latest = entry.seq }
+            if latest > 0 { sequences[room] = latest }
+        }
         let handler = onResolved
         var remaining: [Unidentified] = []
         for var item in unidentified {
@@ -852,6 +870,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 : matches.count > 1 ? "sharedBody"
                 : rooms.contains(where: { pages[$0]?.hasUndecodableRows == true }) ? "incompleteLogs"
                 : rooms.contains(where: { pages[$0].map { !Self.coversMatchWindow($0, startingAt: earliestMatch) } == true }) ? "truncatedLogs"
+                : !item.logsAreCaughtUp(pageSequences) ? "laggingLogs"
                 : matches.isEmpty ? "noMatch"
                 : verifiesAccountOwnedTitles && matches[0].sender.map({ ChannelTitleMatcher.normalize($0).isEmpty }) != false
                     ? "unverifiedSender"
@@ -873,7 +892,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                     item.queuedResolution = resolution
                     remaining.append(item)
                     callbackQueue.async { [weak self] in
-                        guard let self, self.queue.sync(execute: { self.adoptResolution(resolution, for: id) }) else { return }
+                        guard let self, self.queue.sync(execute: {
+                            self.adoptResolution(resolution, for: id, pageSequences: pageSequences)
+                        }) else { return }
                         deliver()
                     }
                 } else {
@@ -897,7 +918,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         return rooms == item.rooms && closesAt.map { clock.now() > $0 } != false && canIdentifyByTitle
     }
 
-    private func adoptResolution(_ resolution: UUID, for id: UUID) -> Bool {
+    private func adoptResolution(_ resolution: UUID, for id: UUID, pageSequences: [String: Int64]) -> Bool {
         guard let index = unidentified.firstIndex(where: { $0.delivery.id == id && $0.queuedResolution == resolution }) else {
             return false
         }
@@ -907,7 +928,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             return false
         }
         if tenantHost == item.delivery.tenantHost, accountGeneration == item.accountGeneration,
-           !isLoadingDirectory, pendingPublications == 0, canIdentifyByTitle, candidatesStillMatch(item) {
+           !isLoadingDirectory, pendingPublications == 0, candidatesStillMatch(item), item.logsAreCaughtUp(pageSequences) {
             unidentified.remove(at: index)
             return true
         }
