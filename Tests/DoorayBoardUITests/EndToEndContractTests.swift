@@ -942,6 +942,79 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertTrue(h.workspace.openedURLs.isEmpty)
     }
 
+    func testImportantShortcutsOpenWaitingRoomsOnFullBoard() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .priorityAll, mentionKeywords: ["@Example"], doorayMemberId: "123456",
+            toastDuration: 0, enableGlobalHotKeys: false, useDeepLinkOnCardClick: true
+        ))
+        defer { h.overlay.stop() }
+
+        func add(_ receipt: Int, room: Int, title: String, body: String,
+                 priority: PriorityTier = .dm, offset: Int) -> DoorayNotification {
+            let item = DoorayNotification(
+                recId: Int64(receipt), title: title, subtitle: nil, body: body, priority: priority,
+                deliveredDate: h.clock.now().addingTimeInterval(Double(offset)), isTest: false, channelId: "\(room)"
+            )
+            h.coordinator.handleWatcherEvent(.notifications([item]))
+            return item
+        }
+
+        let residents = (101...130).map { room in
+            add(room, room: room, title: "Room \(room)", body: "Routine update", priority: .group, offset: 0)
+        }
+        let residentCards = h.engine.snapshot.cards
+        XCTAssertEqual(Set(residentCards.flatMap(\.messages).map(\.id)), Set(residents.map(\.id)))
+        XCTAssertEqual(h.engine.visibleHighPriorityCount, 0)
+        for card in residentCards { h.engine.togglePin(cardId: card.id) }
+        h.coordinator.selectDisplayMode(.banner)
+        let matching = add(131, room: 101, title: "Room 101", body: "@Example merged update", priority: .mention, offset: 1)
+        let newest = add(132, room: 41, title: "Waiting", body: "Latest DM", offset: 5)
+        _ = add(133, room: 41, title: "Waiting", body: "Older DM delivered late", offset: 2)
+        let read = add(134, room: 42, title: "Read", body: "Read this", offset: 3)
+        let hidden = add(135, room: 43, title: "Hidden", body: "Hide this", offset: 4)
+
+        h.coordinator.selectDisplayMode(.dedicatedBoard)
+        XCTAssertEqual(Set(h.engine.snapshot.cards.map(\.id)), Set(residentCards.map(\.id)))
+        XCTAssertEqual(h.engine.visibleStatusCount, 30)
+        XCTAssertEqual(h.engine.visibleHighPriorityCount, 1)
+        let merged = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == "101" })
+        XCTAssertEqual(merged.messages.first?.id, matching.id)
+        func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: [h.display]) }
+        let initial = state()
+        XCTAssertEqual(h.engine.totalHighPriorityRoomCount, 4)
+        XCTAssertEqual(Set(initial.highPriorityItems.map(\.id)), [merged.id, newest.id, read.id, hidden.id])
+
+        h.engine.markChannelRead(channelId: "42", knownTitles: [])
+        h.engine.hideChannel(title: hidden.title)
+        let afterRemoval = state()
+        XCTAssertEqual(h.engine.totalHighPriorityRoomCount, 2)
+        XCTAssertEqual(Set(afterRemoval.highPriorityItems.map(\.id)), [merged.id, newest.id])
+
+        let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
+        defer { panel.dismiss() }
+        panel.show(
+            anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
+            state: afterRemoval,
+            visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+        )
+        let labels = allSubviews(in: try XCTUnwrap(panel.contentView)).compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertTrue(labels.contains("중요 알림 바로 이동 · 대화방 2개"))
+        if let index = afterRemoval.highPriorityItems.firstIndex(where: { $0.id == newest.id }) {
+            XCTAssertEqual(panel.highPriorityRowLabelsListForTesting[index], "Waiting — Latest DM")
+            panel.simulateHighPriorityTapForTesting(index: index)
+        }
+        XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/41"])
+        XCTAssertEqual(state().highPriorityItems.map(\.id), [merged.id])
+
+        h.coordinator.selectDisplayMode(.banner)
+        _ = add(136, room: 44, title: "Next", body: "@Example waiting update", priority: .mention, offset: 6)
+        let lowerPriority = add(137, room: 45, title: "DM", body: "Later DM", offset: 7)
+        h.coordinator.selectDisplayMode(.dedicatedBoard)
+        h.coordinator.handleHotKeyAction(.openTopPriorityRoom)
+        XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/41", "/messenger/channel/44"])
+        XCTAssertEqual(Set(state().highPriorityItems.map(\.id)), [merged.id, lowerPriority.id])
+    }
+
     func testImportantRoomCountIsNotLimitedToJumpCandidates() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .dedicatedBoard, filterMode: .priorityAll, enableGlobalHotKeys: false

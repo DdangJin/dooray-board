@@ -258,6 +258,57 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 room = .title(ChannelTitleMatcher.normalize(title))
             }
         }
+
+        init?(card: ChannelCard) {
+            guard let anchor = card.conversationAnchor else { return nil }
+            self.init(anchor: anchor, channelId: card.channelId ?? anchor.conversationChannelId, title: card.title)
+        }
+    }
+
+    private struct HighPriorityBannerDestination {
+        let notification: DoorayNotification
+        let priority: PriorityTier
+        let room: HighPriorityRoomKey?
+    }
+
+    private func highPriorityBannerDestinationsLocked(
+        seenRooms: inout Set<HighPriorityRoomKey>
+    ) -> [HighPriorityBannerDestination] {
+        var destinations = bannerGroupsLocked.reversed().compactMap { group -> HighPriorityBannerDestination? in
+            let priority = Self.bannerGroupPriority(group)
+            guard priority.isHighPriority,
+                  let latest = group.reversed().max(by: { $0.deliveredDate < $1.deliveredDate }) else { return nil }
+            let channelId = latest.conversationChannelId ?? group.lazy.compactMap(\.conversationChannelId).first
+            return HighPriorityBannerDestination(
+                notification: latest, priority: priority,
+                room: HighPriorityRoomKey(anchor: latest, channelId: channelId, title: latest.title)
+            )
+        }
+        destinations.sort { $0.notification.deliveredDate > $1.notification.deliveredDate }
+        destinations.removeAll { destination in
+            guard let room = destination.room else { return false }
+            return !seenRooms.insert(room).inserted
+        }
+        return destinations
+    }
+
+    private func highPriorityBoardRoomKeysLocked() -> Set<HighPriorityRoomKey> {
+        Set(_snapshot.cards.lazy.filter { $0.highestPriority.isHighPriority }.compactMap(HighPriorityRoomKey.init(card:)))
+    }
+
+    func topWaitingHighPriorityBannerIDLocked(outranking card: ChannelCard?) -> UUID? {
+        guard !bannerNotifications.isEmpty else { return nil }
+        var seenRooms = highPriorityBoardRoomKeysLocked()
+        guard let banner = highPriorityBannerDestinationsLocked(seenRooms: &seenRooms)
+            .min(by: { $0.priority < $1.priority }) else { return nil }
+        if let card {
+            let priority = card.highestPriority
+            if priority < banner.priority
+                || (priority == banner.priority && (card.latestDate ?? .distantPast) >= banner.notification.deliveredDate) {
+                return nil
+            }
+        }
+        return banner.notification.id
     }
 
     public var activeHighPriorityItems: [HighPriorityMenuItem] {
@@ -284,30 +335,21 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
 
         let isBannerMode = _snapshot.displayMode == .banner
-        var seenRooms: Set<HighPriorityRoomKey> = []
-        if isBannerMode {
-            for group in bannerGroupsLocked.reversed() {
-                let groupPriority = Self.bannerGroupPriority(group)
-                guard groupPriority.isHighPriority, let notif = group.last else { continue }
-                let channelId = notif.conversationChannelId ?? group.lazy.compactMap(\.conversationChannelId).first
-                if let key = HighPriorityRoomKey(anchor: notif, channelId: channelId, title: notif.title),
-                   !seenRooms.insert(key).inserted { continue }
-                if record(HighPriorityMenuItem(
-                    id: notif.id,
-                    title: notif.title,
-                    priority: groupPriority,
-                    snippet: notif.cleanBody.replacingOccurrences(of: "\n", with: " "),
-                    thread: notif.thread
-                )) { return (items, totalCount) }
-            }
+        // Prefer the resident card when the same room is present in both sources in board mode.
+        var seenRooms: Set<HighPriorityRoomKey> = !isBannerMode && !bannerNotifications.isEmpty
+            ? highPriorityBoardRoomKeysLocked() : []
+        for destination in highPriorityBannerDestinationsLocked(seenRooms: &seenRooms) {
+            let notif = destination.notification
+            if record(HighPriorityMenuItem(
+                id: notif.id,
+                title: notif.title,
+                priority: destination.priority,
+                snippet: notif.cleanBody.replacingOccurrences(of: "\n", with: " "),
+                thread: notif.thread
+            )) { return (items, totalCount) }
         }
         for card in _snapshot.cards where card.highestPriority.isHighPriority {
-            if isBannerMode {
-                guard let anchor = card.conversationAnchor else { continue }
-                let channelId = card.channelId ?? anchor.conversationChannelId
-                if let key = HighPriorityRoomKey(anchor: anchor, channelId: channelId, title: card.title),
-                   !seenRooms.insert(key).inserted { continue }
-            }
+            if isBannerMode, let key = HighPriorityRoomKey(card: card), !seenRooms.insert(key).inserted { continue }
             if record(HighPriorityMenuItem(
                 id: card.id,
                 title: card.title,

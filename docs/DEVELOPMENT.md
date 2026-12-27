@@ -111,6 +111,7 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
 
 ### Grouped banner invariants
 
+- **Important-room shortcuts**: Include important banner groups still waiting after a switch to a full board, without adding them to the board's visible counts. Use the latest delivery for a group; a read or hidden group must stop contributing immediately.
 - **Collapse**: deactivate the list height constraint and detach the list and footer before measuring. A hidden expanded list can keep the panel taller than `cardSize`.
 - **Geometry**: use `BannerPanel.applyMeasuredFrame` even when the panel frame is unchanged. Size the surface from the final root bounds, reserving 8 pt for the collapsed stack. Do not resize the glass host separately.
 - **Photos**: fit grouped previews proportionally within 72 pt. Restore previews before placing siblings. Cancel `coalesceFade` on expansion changes; reserve the fade for incoming messages.

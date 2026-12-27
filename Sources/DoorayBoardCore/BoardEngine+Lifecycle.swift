@@ -349,7 +349,8 @@ extension BoardEngine {
             let topBoard = _snapshot.cards.first { $0.highestPriority == .mention }
                 ?? _snapshot.cards.first { $0.highestPriority == .dm }
             if settingsStore.load().displayMode == .dedicatedBoard {
-                return (topBoard ?? _snapshot.cards.first)?.id
+                return topWaitingHighPriorityBannerIDLocked(outranking: topBoard)
+                    ?? (topBoard ?? _snapshot.cards.first)?.id
             }
 
             let topBanner = bannerNotifications.reversed().lazy

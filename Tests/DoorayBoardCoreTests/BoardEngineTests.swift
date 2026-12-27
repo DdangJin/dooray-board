@@ -3999,12 +3999,16 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.dailyHandledCount == (knownAmbiguous ? 1 : 2))
     }
 
-    @Test(arguments: [true, false])
-    func importantBannerShortcutsRespectTitleAmbiguity(knownAmbiguous: Bool) throws {
+    @Test(arguments: [true, false], [DisplayMode.banner, .dedicatedBoard])
+    func importantBannerShortcutsRespectTitleAmbiguity(knownAmbiguous: Bool, mode: DisplayMode) throws {
         let title = "Weekly Updates"
         let watcher = StubReadSyncWatcher()
         if knownAmbiguous { watcher.ambiguousTitles.insert(title) }
-        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner), readSyncWatcher: watcher)
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode), readSyncWatcher: watcher)
+        if mode == .dedicatedBoard {
+            _ = try fillPinnedBoard(h.engine, now: h.clock.now())
+            h.engine.setDisplayMode(.banner)
+        }
         let first = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "Schedule posted", priority: .dm,
                                        deliveredDate: h.clock.now(), isTest: false)
         let second = DoorayNotification(recId: 2, title: title, subtitle: nil, body: "Notes published", priority: .dm,
@@ -4016,29 +4020,40 @@ struct BoardEngineTests {
         try #require(banners.map(\.id) == [first.id, second.id])
         try #require(banners.allSatisfy { $0.channelId == nil && $0.priority.isHighPriority })
         try #require(h.engine.visibleCount == (knownAmbiguous ? 2 : 1))
+        if mode == .dedicatedBoard {
+            h.engine.setDisplayMode(.dedicatedBoard)
+            try #require(h.engine.bannerNotifications.map(\.id) == [first.id, second.id])
+        }
         #expect(h.engine.activeHighPriorityItems.map(\.id) == (knownAmbiguous ? [second.id, first.id] : [second.id]))
         #expect(h.engine.totalHighPriorityRoomCount == (knownAmbiguous ? 2 : 1))
     }
 
-    @Test(arguments: [true, false])
-    func bannerAndRetainedCardShortcutsRespectChannelTenant(sameTenant: Bool) throws {
+    @Test(arguments: [true, false], [DisplayMode.banner, .dedicatedBoard])
+    func bannerAndRetainedCardShortcutsRespectChannelTenant(sameTenant: Bool, mode: DisplayMode) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        if mode == .dedicatedBoard { _ = try fillPinnedBoard(h.engine, now: h.clock.now(), count: 29) }
         let title = "Weekly Updates"
         var earlier = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "Schedule posted", priority: .dm,
                                          deliveredDate: h.clock.now(), isTest: false, channelId: "901")
         earlier.tenantHost = "a.example.com"
         h.engine.show(earlier)
-        let card = try #require(h.engine.snapshot.cards.first)
+        let card = try #require(h.engine.snapshot.cards.first { $0.channelId == earlier.channelId })
         try #require(card.highestPriority.isHighPriority)
+        h.engine.togglePin(cardId: card.id)
         h.engine.setDisplayMode(.banner)
         var later = DoorayNotification(recId: 2, title: title, subtitle: nil, body: "Notes published", priority: .dm,
                                        deliveredDate: h.clock.now().addingTimeInterval(1), isTest: false, channelId: "901")
         later.tenantHost = sameTenant ? earlier.tenantHost : "b.example.com"
         h.engine.show(later)
 
-        try #require(h.engine.snapshot.cards.map(\.id) == [card.id])
+        try #require(h.engine.snapshot.cards.filter { $0.highestPriority.isHighPriority }.map(\.id) == [card.id])
         try #require(h.engine.bannerNotifications.map(\.id) == [later.id])
-        #expect(h.engine.activeHighPriorityItems.map(\.id) == (sameTenant ? [later.id] : [later.id, card.id]))
+        if mode == .dedicatedBoard {
+            h.engine.setDisplayMode(.dedicatedBoard)
+            try #require(h.engine.bannerNotifications.map(\.id) == (sameTenant ? [] : [later.id]))
+        }
+        let sameRoomTarget = mode == .dedicatedBoard ? card.id : later.id
+        #expect(h.engine.activeHighPriorityItems.map(\.id) == (sameTenant ? [sameRoomTarget] : [later.id, card.id]))
         #expect(h.engine.totalHighPriorityRoomCount == (sameTenant ? 1 : 2))
     }
 
