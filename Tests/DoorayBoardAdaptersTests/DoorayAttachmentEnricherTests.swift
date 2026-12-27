@@ -381,8 +381,20 @@ struct DoorayAttachmentEnricherTests {
         #expect(path([photo, sticker], body) == "/messenger/v1/api/stickers/16/01?size=large")
         #expect(path([sticker, photo], "이미지를 전송했습니다.") == "/messenger/v2/api/channel/12/file/34")
         #expect(path([sticker], "스티커를 전송했습니다. 확인 부탁드립니다.") == nil)
+        let photoBody = "이미지를 전송했습니다."
+        let photoPath = "/messenger/v2/api/channel/12/file/34"
+        let explicitPhoto = photo.merging(["channelId": "12"]) { $1 }
+        #expect(path([explicitPhoto], photoBody) == photoPath)
+        for wrongRoom: Any in ["99", NSNull(), 12] {
+            let impostor = photo.merging([
+                "channelId": wrongRoom, "file": ["id": "35", "mimeType": "image/png"],
+            ]) { $1 }
+            #expect(path([impostor], photoBody) == nil)
+            #expect(path([impostor, photo], photoBody) == photoPath)
+            #expect(path([explicitPhoto, impostor], photoBody) == photoPath)
+        }
         for change: [String: Any] in [
-            ["channelId": "99"], ["sentAt": ms - 60_000], ["type": 1],
+            ["channelId": "99"], ["channelId": NSNull()], ["channelId": 12], ["sentAt": ms - 60_000], ["type": 1],
             ["text": #"{"stickerPackId":16,"stickerId":"../01"}"#],
         ] {
             #expect(path([sticker.merging(change) { $1 }], body) == nil)
@@ -390,6 +402,32 @@ struct DoorayAttachmentEnricherTests {
         #expect(MediaPreview.validatedImage(Data("not an image".utf8)) == nil)
         let animation = Data(base64Encoded: "R0lGODlhDAAMAPAAAP8A/wAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQADAAAACwAAAAADAAMAAACCoSPqcvtD6OclBUAIfkEAAwAAAAsAAAAAAwADACAAIAAAAAAAgqEj6nL7Q+jnJQVADs=")!
         #expect(MediaPreview.validatedImage(animation) == animation)
+    }
+
+    @Test("Attachments require either an omitted row channel or the requested channel")
+    func attachmentResponseRoom() {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let row: [String: Any] = [
+            "id": "20", "seq": 1, "sentAt": 1_800_000_000_000, "text": "Notice",
+            "attachments": [["title": "Expected"]],
+        ]
+        func match(_ rows: [[String: Any]], channel: String? = "12") -> String? {
+            let item = DoorayNotification(recId: 1, title: "Dooray! News", subtitle: nil, body: "Notice",
+                                          priority: .bot, deliveredDate: date, isTest: false, channelId: channel)
+            return DoorayAttachmentEnricher().matchAttachment(in: rows, for: item)?.title
+        }
+        #expect(match([row]) == "Expected")
+        #expect(match([row.merging(["channelId": "12"]) { $1 }]) == "Expected")
+        for wrongRoom: Any in ["99", NSNull(), 12] {
+            let impostor = row.merging([
+                "id": "21", "seq": 2, "channelId": wrongRoom, "attachments": [["title": "Wrong"]],
+            ]) { $1 }
+            #expect(match([impostor]) == nil)
+            #expect(match([impostor, row]) == "Expected")
+        }
+        for malformedRoom: Any in [NSNull(), 12] {
+            #expect(match([row.merging(["channelId": malformedRoom]) { $1 }], channel: nil) == nil)
+        }
     }
 
     private struct StubDeepLinkResolver: DeepLinkResolverPort {
@@ -2287,7 +2325,7 @@ struct DoorayAttachmentEnricherTests {
                     "parentChannelId": "5001001",
                     "memberId": "9001", "members": ["9001", "9002"],
                     "parentChannelLogId": "8001001",
-                    "threadLogs": ["8001002", "8001003", "8001004", "8002002", "8001006"],
+                    "threadLogs": ["8001002", "8001003", "8001004", "8002002", "8001006", "8001010", "8001011"],
                     "title": "{\"type\":\"createChannel\",\"createChannel\":{\"host\":\"9001\"}}",
                     "seq": 8,
                     "readSeq": 3,
@@ -2327,6 +2365,8 @@ struct DoorayAttachmentEnricherTests {
                     "8001004": {"id": "8001004", "channelId": "7001001", "seq": 6, "type": 0, "sentAt": \#(t2Ms), "text": "{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":123}}", "attachments": [{"title":"표시하면 안 되는 첨부"}], "file": {"fileName": "event.png", "mimeType": "image/png"}},
                     "8001005": {"id": "8001005", "channelId": "7001001", "seq": 7, "type": 5, "sentAt": \#(t2Ms), "text": "{\"stickerPackId\":12,\"stickerId\":\"01\"}"},
                     "8001006": {"seq": 8, "type": 0, "sentAt": \#(t2Ms), "text": "{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":true}}"},
+                    "8001010": {"channelId": null, "seq": 8, "sentAt": \#(t2Ms), "text": "Wrong null reference"},
+                    "8001011": {"channelId": 7001001, "seq": 8, "sentAt": \#(t2Ms), "text": "Wrong numeric reference"},
                     "8002001": {"id": "8002001", "channelId": "5001002", "seq": 4, "type": 0, "senderId": "9002", "sentAt": \#(t1Ms), "text": "{\"type\":\"joinMember\",\"joinMember\":{\"host\":\"9002\",\"members\":[\"9001\"]}}", "attachments": [{"title":"표시하면 안 되는 원글"}]},
                     "8002002": {"id": "8002002", "channelId": "7001002", "seq": 2, "type": 4, "senderId": "9002", "sentAt": \#(t1Ms), "text": "report.pdf", "file": {"fileName": "report.pdf", "mimeType": "application/pdf"}}
                   }
@@ -2385,6 +2425,16 @@ struct DoorayAttachmentEnricherTests {
                 let data: Data?
                 if pathAndQuery.hasPrefix("/messenger/v1/api/channel/7001001/logs") {
                     data = Data(logsPayload.utf8)
+                } else if pathAndQuery.hasPrefix("/messenger/v1/api/channel/7001002/logs") {
+                    data = Data(#"""
+                    {"result":{"content":{"logs":[
+                      {"text":"Older attachment","channelId":"7001002","attachments":[{"title":"Older"}]},
+                      {"text":"Expected attachment","attachments":[{"title":"Expected"}]},
+                      {"text":"Wrong attachment","channelId":"7001001","attachments":[{"title":"Wrong"}]},
+                      {"text":"Null attachment","channelId":null,"attachments":[{"title":"Null"}]},
+                      {"text":"Numeric attachment","channelId":7001002,"attachments":[{"title":"Numeric"}]}
+                    ]}}}
+                    """#.utf8)
                 } else if pathAndQuery.hasPrefix("/v2/wapi/members?") {
                     data = Data(memberPayload.utf8)
                 } else {
@@ -2496,6 +2546,8 @@ struct DoorayAttachmentEnricherTests {
             #expect(logEntries.first?.channelLogId == nil)
             #expect(logEntries.first(where: { $0.seq == 5 })?.fileName == "sample.csv")
             #expect(logEntries.first(where: { $0.seq == 6 })?.isImageFile == true)
+
+            #expect(enricher.probeLatestAttachment(channelId: "7001002")?.attachment.title == "Expected")
 
             // Batch resolveMemberNames (invalid non-digit IDs filtered out, valid IDs cached on reuse)
             let names1 = LockedBox<[String: String]?>(nil)

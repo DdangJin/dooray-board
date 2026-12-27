@@ -2974,6 +2974,45 @@ struct RoomReadSynchronizerTests {
         #expect(h.identified.elements.compactMap(\.channelId) == (evidence == "different body" ? ["201"] : []))
     }
 
+    enum ResponseRoom: CaseIterable {
+        case omitted, matching, wrong, null, number
+
+        var field: String {
+            switch self {
+            case .omitted: ""
+            case .matching: #","channelId":"201""#
+            case .wrong: #","channelId":"202""#
+            case .null: #","channelId":null"#
+            case .number: #","channelId":201"#
+            }
+        }
+
+        var isValid: Bool { self == .omitted || self == .matching }
+    }
+
+    @Test("A contradictory log row can neither identify a room nor rule out a competing room",
+          arguments: ResponseRoom.allCases, [false, true])
+    func decodedLogResponseRoom(room: ResponseRoom, targetInOtherRoom: Bool) async throws {
+        let h = Harness(sharedTitles: ["홍길동": ["201", "202"]])
+        let at = h.clock.now()
+        let ms = Int64(at.timeIntervalSince1970 * 1000)
+        let target = "확인했습니다"
+        let separate = "다른 말"
+        let checkedBody = targetInOtherRoom ? separate : target
+        let otherBody = targetInOtherRoom ? target : separate
+        let checked = #"{"seq":8,"sentAt":\#(ms),"senderName":"홍길동","text":"\#(checkedBody)"\#(room.field)}"#
+        let other = #"{"seq":8,"sentAt":\#(ms),"senderName":"홍길동","text":"\#(otherBody)"}"#
+        h.fetcher.pages.value = try await decodedLogPages(["201": [checked], "202": [other]])
+        h.send(.connected)
+
+        let delivery = h.delivery(1, "홍길동", target, at: at)
+        h.resolve(delivery)
+        #expect(h.fetcher.logRequests.elements == ["201", "202"])
+        let expectedRoom = targetInOtherRoom ? "202" : "201"
+        #expect(h.identifiedDeliveries.elements == (room.isValid ? [delivery.id] : []))
+        #expect(h.identified.elements.compactMap(\.channelId) == (room.isValid ? [expectedRoom] : []))
+    }
+
     enum LogProof: CaseIterable {
         case twoPhotos, twoPhotosAndCompetingRoom, namedPhoto, captionedPhoto, duplicatePhotoCaption, competingPhotoCaption,
              duplicateText, complete, truncated, missing, missingWithCoverage, null, string, number

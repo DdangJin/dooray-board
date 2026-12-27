@@ -27,6 +27,13 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
         return nil
     }
 
+    static func matchesChannel(in log: [String: Any], expected: String?) -> Bool {
+        // Only an absent field can inherit the request's channel.
+        guard let value = log["channelId"] else { return true }
+        guard let channelId = value as? String else { return false }
+        return expected == nil || channelId == expected
+    }
+
     static func positiveSequence(in log: [String: Any]) -> Int64? {
         guard let seq = wireSequence(log["seq"]), seq > 0 else { return nil }
         return seq
@@ -867,7 +874,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 if let self, let logs {
                     for log in logs.reversed() {
                         let rawText = log["text"] as? String
-                        guard (log["channelId"] as? String ?? channelId) == channelId,
+                        guard DoorayChannelLogEntry.matchesChannel(in: log, expected: channelId),
                               !MessageEnvelope.isChannelEvent(rawText),
                               let att = self.extractAttachment(from: log) else { continue }
                         let summary = self.cleanAttachmentText(rawText) ?? ""
@@ -1275,8 +1282,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
 
         for log in logs {
+            guard DoorayChannelLogEntry.matchesChannel(in: log, expected: channelId) else { continue }
             let logChannelId = log["channelId"] as? String
-            if let channelId, let logChannelId, logChannelId != channelId { continue }
             let embeddedID = log["id"] as? String
             let embeddedSequence = DoorayChannelLogEntry.positiveSequence(in: log)
             if let logID, logID != embeddedID { continue }
@@ -2125,7 +2132,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
         for logId in item["threadLogs"] as? [String] ?? [] {
             // Only listed entries may fall back to the thread ID when no channel was supplied.
-            if let rawLog = channelLogMap[logId], rawLog["channelId"] as? String == nil,
+            if let rawLog = channelLogMap[logId], rawLog["channelId"] == nil,
                let entry = parseChannelLogEntry(rawLog, fallbackChannelId: channelId, referencedLogId: logId),
                mergedById[entry.id] == nil {
                 mergedById[entry.id] = entry
@@ -2190,8 +2197,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         fallbackChannelId: String,
         referencedLogId: String? = nil
     ) -> DoorayChannelLogEntry? {
-        guard let sentMs = Self.parseTimestampMs(log["sentAt"]),
-              (log["channelId"] as? String ?? fallbackChannelId) == fallbackChannelId else {
+        guard DoorayChannelLogEntry.matchesChannel(in: log, expected: fallbackChannelId),
+              let sentMs = Self.parseTimestampMs(log["sentAt"]) else {
             return nil
         }
         let seq = DoorayChannelLogEntry.wireSequence(log["seq"]) ?? 0

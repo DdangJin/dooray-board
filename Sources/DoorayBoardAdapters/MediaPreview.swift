@@ -21,8 +21,8 @@ final class MediaPreview: @unchecked Sendable {
             ? item.cleanBody.dropFirst("[사진] ".count) : nil
         let delivered = item.deliveredDate.timeIntervalSince1970 * 1000
         for log in logs {
-            guard let sent = log["sentAt"] as? NSNumber,
-                  (log["channelId"] as? String ?? channelId) == channelId else { continue }
+            guard DoorayChannelLogEntry.matchesChannel(in: log, expected: channelId),
+                  let sent = log["sentAt"] as? NSNumber else { continue }
             if let logID, log["id"] as? String != logID { continue }
             if let sequence, DoorayChannelLogEntry.positiveSequence(in: log) != sequence { continue }
             let delta = abs(sent.doubleValue - delivered)
