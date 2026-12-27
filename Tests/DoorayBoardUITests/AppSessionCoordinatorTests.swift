@@ -3702,6 +3702,76 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.snapshot.cards.first?.summaryText, "승인 요청")
     }
 
+    func testSavingMentionKeywordsPreservesSummaryOnlyForRetainedBoardMessages() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, targetDisplayName: "Offscreen Display", targetDisplayId: 1,
+            enableOnDeviceSummary: true
+        ))
+        defer { h.overlay.stop() }
+        let ai = h.summarizer
+        ai.deferred = true
+
+        func note(_ id: Int64, keyword: String) -> DoorayNotification {
+            DoorayNotification(recId: id, title: "Release", subtitle: nil,
+                               body: "\(keyword) " + String(repeating: "Review the release plan before deployment. ", count: 4),
+                               sender: "Participant", priority: .group,
+                               deliveredDate: h.clock.now().addingTimeInterval(Double(id)), isTest: false, channelId: "50")
+        }
+        func view() throws -> BoardCardView {
+            try XCTUnwrap(h.overlay.boardPanelForTesting?.cardViewsForTesting.first)
+        }
+        func expectSummary(_ text: String, _ tag: String) throws {
+            XCTAssertEqual(try view().summaryLabelTextForTesting, text)
+            XCTAssertEqual(try view().summaryActionTagTextForTesting, tag)
+        }
+
+        let owner = note(301, keyword: "@owner")
+        let team = note(302, keyword: "@team")
+        h.coordinator.handleWatcherEvent(.notifications([owner]))
+        try XCTUnwrap(ai.replies.first)(.success(CardSummaryResult(text: "Review deployment", actionTag: "확인 요청")))
+        await drainSummaryCallbacks()
+        try expectSummary("Review deployment", "확인 요청")
+
+        h.coordinator.handleWatcherEvent(.notifications([team]))
+        let superseded = try XCTUnwrap(ai.replies.dropFirst().first)
+        let cardID = try XCTUnwrap(h.engine.snapshot.cards.first?.id)
+        h.coordinator.updateMentionKeywords(["@owner", "@team"])
+
+        XCTAssertEqual(h.engine.snapshot.cards.first?.messages.map(\.id), [team.id, owner.id])
+        XCTAssertEqual(h.engine.snapshot.cards.first?.messages.map(\.priority), [.mention, .mention])
+        XCTAssertEqual(ai.calls.count, 3)
+        XCTAssertEqual(ai.cancelled, [cardID])
+        XCTAssertNotEqual(ai.calls.dropFirst().first?.fingerprint, ai.calls.last?.fingerprint)
+        let replacement = try XCTUnwrap(ai.replies.dropFirst(2).first)
+        try expectSummary("Review deployment", "확인 요청")
+
+        superseded(.success(CardSummaryResult(text: "Obsolete result", actionTag: "승인 요청")))
+        await drainSummaryCallbacks()
+        XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, true)
+        try expectSummary("Review deployment", "확인 요청")
+
+        h.coordinator.setPrivacyMode(true)
+        XCTAssertNil(try view().summaryActionTagTextForTesting)
+        XCTAssertTrue((try view().summaryLabelTextForTesting ?? "").isEmpty)
+        replacement(.success(CardSummaryResult(text: "Review both deployment requests", actionTag: "답장 필요")))
+        await drainSummaryCallbacks()
+        XCTAssertNil(try view().summaryActionTagTextForTesting)
+        XCTAssertTrue((try view().summaryLabelTextForTesting ?? "").isEmpty)
+        h.coordinator.setPrivacyMode(false)
+        try expectSummary("Review both deployment requests", "답장 필요")
+
+        h.coordinator.selectFilterMode(.dmAndMentionOnly)
+        h.coordinator.updateMentionKeywords(["@owner"])
+        XCTAssertEqual(h.engine.snapshot.cards.first?.messages.map(\.id), [owner.id])
+        XCTAssertNil(h.engine.snapshot.cards.first?.summaryText)
+        XCTAssertNil(try view().summaryActionTagTextForTesting)
+        XCTAssertNotEqual(try view().summaryLabelTextForTesting, "Review both deployment requests")
+        XCTAssertEqual(ai.calls.count, 4)
+        try XCTUnwrap(ai.replies.dropFirst(3).first)(.success(CardSummaryResult(text: "Review the owner request", actionTag: "완료")))
+        await drainSummaryCallbacks()
+        try expectSummary("Review the owner request", "완료")
+    }
+
     func testCriticalMemoryPressureStopsBoardSummaryAndIgnoresLateResult() async throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .dedicatedBoard, targetDisplayName: "Offscreen Display", targetDisplayId: 1,

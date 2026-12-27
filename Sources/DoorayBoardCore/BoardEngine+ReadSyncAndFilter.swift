@@ -862,10 +862,9 @@ extension BoardEngine {
                 _snapshot.cards[cIdx].retainedMessages[mIdx] = updated
             }
             if changed {
-                cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &cancelledEffects)
-                _snapshot.cards[cIdx].summaryText = nil
-                _snapshot.cards[cIdx].summaryActionTag = nil
-                _snapshot.cards[cIdx].isSummarizing = false
+                // Reclassification only changes priority here. Filter pruning below
+                // clears the summary if any of the underlying messages are removed.
+                invalidateChangedSummaryLocked(for: beforeCard, at: cIdx, to: &cancelledEffects)
             }
         }
         for sIdx in _snapshot.snoozedCards.indices {
