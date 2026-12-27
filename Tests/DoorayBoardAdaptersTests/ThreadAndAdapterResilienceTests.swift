@@ -1762,31 +1762,56 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.compactMap(\.channelSeq) == (change == .unchanged ? [] : [3]))
     }
 
-    @Test("Initial detail delivers a live socket reply once without replaying pre-start history")
-    func liveSocketReplyDuringInitialDetail() throws {
+    enum InitialSocketReply: CaseIterable {
+        case unchangedClock, correctedClock, correctedWithoutNotification, correctedWithDelayedHistory, correctedWithoutSequence, correctedWithoutSocket
+    }
+
+    @Test("Initial detail delivers a live socket reply once without replaying pre-start history",
+          arguments: InitialSocketReply.allCases)
+    func liveSocketReplyDuringInitialDetail(scenario: InitialSocketReply) throws {
         let stream = Events()
-        let h = WatcherHarness(stream: stream)
+        let clockChanges = NotificationCenter()
+        let h = WatcherHarness(stream: stream, clockNotifications: clockChanges)
         defer { h.watcher.stop() }
-        let old = h.entry(1, at: h.clock.now().addingTimeInterval(-10))
+        let actualStart = h.clock.now()
+        let old = h.entry(1, at: actualStart.addingTimeInterval(-10))
+        let corrected = scenario != .unchangedClock
+        if corrected { h.clock.set(actualStart.addingTimeInterval(120)) }
         h.watcher.seedThreadCandidates(["9101"])
         h.fetcher.deferFeed(true)
         h.start()
         try #require(h.fetcher.requestedChannels.elements == [["9101"]])
 
         stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
         h.scheduler.advance(by: 2)
-        h.setFeed(2, read: 0, entries: [old, h.entry(2)])
-        stream.send(.changed(channelId: "9101", seq: 2))
+        if corrected {
+            h.clock.set(actualStart.addingTimeInterval(2))
+            if scenario != .correctedWithoutNotification {
+                clockChanges.post(name: .NSSystemClockDidChange, object: nil)
+            }
+        }
+        let isHistory = scenario == .correctedWithDelayedHistory
+        let reply = h.entry(2, at: isHistory ? actualStart.addingTimeInterval(-1) : h.clock.now())
+        h.setFeed(2, read: 0, entries: [old, reply])
+        if scenario != .correctedWithoutSocket {
+            stream.send(.changed(channelId: "9101", seq: scenario == .correctedWithoutSequence ? nil : 2))
+        }
         h.watcher.flushForTesting()
         try #require(h.emitted.elements.isEmpty)
         h.fetcher.deferFeed(false)
         h.fetcher.resolveFeed()
         h.watcher.flushForTesting()
-        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+        let expected: [Int64] = switch scenario {
+        case .unchangedClock, .correctedClock, .correctedWithoutNotification: [2]
+        case .correctedWithDelayedHistory, .correctedWithoutSequence, .correctedWithoutSocket: []
+        }
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == expected)
+        #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == (expected.isEmpty ? [2] : [2, 1]))
 
         stream.send(.changed(channelId: "9101", seq: 2))
         h.watcher.flushForTesting()
-        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == expected)
     }
 
     @Test("A startup socket hint does not turn pre-start history into a new reply")

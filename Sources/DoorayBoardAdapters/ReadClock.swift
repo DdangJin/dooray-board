@@ -3,6 +3,22 @@ import Foundation
 
 /// Process-local validity of wall-clock evidence used for read sync.
 public final class ReadClock: @unchecked Sendable {
+    struct Sample {
+        let date: Date
+        let generation: UInt64
+        fileprivate let elapsedBefore: Duration
+        fileprivate let elapsedAfter: Duration
+
+        func startupCutoff(for startup: Sample) -> Date {
+            guard generation != startup.generation else { return startup.date }
+            // Use the shortest elapsed time between the wall samples so that a
+            // pause during either reading cannot move the cutoff before startup.
+            let elapsed = (elapsedBefore - startup.elapsedAfter).components
+            let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+            return min(startup.date, date.addingTimeInterval(-seconds))
+        }
+    }
+
     private let clock: any ClockPort
     private let elapsed: @Sendable () -> Duration
     private let notificationCenter: NotificationCenter
@@ -35,6 +51,11 @@ public final class ReadClock: @unchecked Sendable {
     }
 
     func sample() -> (date: Date, generation: UInt64) {
+        let sample = sampleWithElapsed()
+        return (sample.date, sample.generation)
+    }
+
+    func sampleWithElapsed() -> Sample {
         lock.withLock {
             let elapsedBefore = elapsed()
             let date = clock.now()
@@ -48,7 +69,7 @@ public final class ReadClock: @unchecked Sendable {
                 }
             }
             previous = (date, elapsedAfter)
-            return (date, generation)
+            return Sample(date: date, generation: generation, elapsedBefore: elapsedBefore, elapsedAfter: elapsedAfter)
         }
     }
 }

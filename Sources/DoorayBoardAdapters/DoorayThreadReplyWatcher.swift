@@ -111,7 +111,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var fetchingDetails: Set<String> = []
     private var unfollowedDuringFetch: Set<String> = []
     private var retryDetails: [String: Date] = [:]
-    private var socketDiscoveries: Set<String> = []
+    private var socketDiscoveryCutoffs: [String: Date] = [:]
     private var pendingReads: [String: (seq: Int64, observedAt: Date)] = [:]
     private let maxPendingReads = 200
     private var expectedSequences: [String: Int64] = [:]
@@ -154,7 +154,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var unreadCheckToken: (any SchedulerToken)?
     private var overviewReadCheckToken: (any SchedulerToken)?
     private var pendingOverviewRead = false
-    private var watcherStartedAt: Date?
+    private var watcherStartup: ReadClock.Sample?
     private var feedBaselined = false
     private var feedInFlight = false
     private var lastFeedPollAt: Date = .distantPast
@@ -293,7 +293,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         watchQueue.async { [weak self] in
             guard let self, !self.isRunning else { return }
             self.isRunning = true
-            self.watcherStartedAt = self.clock.now()
+            self.watcherStartup = self.readClock.sampleWithElapsed()
             self.tenantHost = self.apiHostProvider?()?.lowercased()
             self.tenantDiscriminator = self.tenantHost.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
             self.sessionGeneration = self.sessionObserver?.authenticatedSessionGeneration
@@ -328,7 +328,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         fetchingDetails.removeAll()
         unfollowedDuringFetch.removeAll()
         retryDetails.removeAll()
-        socketDiscoveries.removeAll()
+        socketDiscoveryCutoffs.removeAll()
         pendingReads.removeAll()
         expectedSequences.removeAll()
         heldReplies.removeAll()
@@ -437,7 +437,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         changeViewerLocked(to: nil, retaining: hostChanged ? [] : accountReconciliationCandidates)
         if hostChanged {
             tenantDiscriminator = host.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
-            watcherStartedAt = clock.now()
+            watcherStartup = readClock.sampleWithElapsed()
             feedBaselined = false
         }
         updateSocketLocked()
@@ -518,7 +518,15 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 expectedSequences[id] = max(expectedSequences[id] ?? 0, seq)
             }
             enqueueDetailLocked(id)
-            if feedThreads[id] == nil, pendingDetails.contains(id) { socketDiscoveries.insert(id) }
+            if feedThreads[id] == nil, pendingDetails.contains(id), let startup = watcherStartup {
+                if let seq, seq > 0 {
+                    // An actual reply can arrive after correcting a fast startup
+                    // clock. Rebase only this thread, not other startup discoveries.
+                    socketDiscoveryCutoffs[id] = readClock.sampleWithElapsed().startupCutoff(for: startup)
+                } else if socketDiscoveryCutoffs[id] == nil {
+                    socketDiscoveryCutoffs[id] = startup.date
+                }
+            }
             refreshPendingLocked()
         case .message(let id, let seq):
             guard socketConnected, feedThreads[id] == nil, id != AppConstants.doorayThreadsOverviewChannelId else { return }
@@ -529,7 +537,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             pendingDetails.remove(id)
             retryDetails[id] = nil
             expectedSequences[id] = nil
-            socketDiscoveries.remove(id)
+            socketDiscoveryCutoffs[id] = nil
             if fetchingDetails.contains(id) { unfollowedDuringFetch.insert(id) }
         case .read(let id, let seq):
             // A socket read confirms only this prefix; a newer reply may still be in transit.
@@ -865,7 +873,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         for (id, failedAt) in retryDetails where failedAt < ttlCutoff {
             retryDetails[id] = nil
             expectedSequences[id] = nil
-            socketDiscoveries.remove(id)
+            socketDiscoveryCutoffs[id] = nil
         }
         if !pendingReads.isEmpty {
             pendingReads = pendingReads.filter { $0.value.observedAt >= ttlCutoff }
@@ -964,7 +972,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 )
                 for id in attempted where self.feedThreads[id] == nil && !self.pendingDetails.contains(id) && self.retryDetails[id] == nil {
                     self.expectedSequences[id] = nil
-                    self.socketDiscoveries.remove(id)
+                    self.socketDiscoveryCutoffs[id] = nil
                 }
                 afterPoll?()
                 self.resumeFeedOrRefreshPendingLocked()
@@ -1022,7 +1030,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             listedThreadIds.remove(id)
             pendingDetails.remove(id)
             expectedSequences[id] = nil
-            socketDiscoveries.remove(id)
+            socketDiscoveryCutoffs[id] = nil
             pendingReads[id] = nil
         }
         gapQueue.removeAll { ids.contains($0) }
@@ -1042,7 +1050,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
         lastFeedFailureAt = .distantPast
         let activeChannel = activeChannelIdProvider()
-        let startedAt = watcherStartedAt ?? now
+        let startedAt = watcherStartup?.date ?? now
         let baseline = !feedBaselined && !readSyncOnly && !targeted
         // REST/local discoveries treat equality as history; an actual socket event
         // can identify a live reply within the same clock tick as startup.
@@ -1061,9 +1069,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                   received.insert(id).inserted else { continue }
             listedThreadIds.insert(id)
             let previous = feedThreads[id]
-            let socketDiscovered = socketDiscoveries.remove(id) != nil
-            let cutoff = socketDiscovered ? startedAt : firstPostStartDate
-            let seed = previous == nil && !readSyncOnly && !socketDiscovered && summary.updatedAt < cutoff
+            let socketCutoff = socketDiscoveryCutoffs.removeValue(forKey: id)
+            let cutoff = socketCutoff ?? firstPostStartDate
+            let seed = previous == nil && !readSyncOnly && socketCutoff == nil && summary.updatedAt < cutoff
                 && !summary.recentEntries.contains { $0.channelId == id && $0.sentAt >= cutoff }
             if previous == nil { nextThreadIncarnation &+= 1 }
             var thread = previous ?? TrackedFeedThread(
