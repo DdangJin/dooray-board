@@ -3105,8 +3105,8 @@ struct BoardEngineTests {
         case dropsPriority, dropsLatestDate, retainsMention, pinnedSurvivor
     }
 
-    @Test(arguments: PartialReadAdmission.allCases)
-    func partialReadRetriesOverdueBoardSnooze(change: PartialReadAdmission) throws {
+    @Test(arguments: PartialReadAdmission.allCases, [false, true])
+    func partialReadRetriesBoardRecovery(change: PartialReadAdmission, muteUndo: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, mentionKeywords: ["@김개발"]))
         let engine = h.engine
         let now = h.clock.now()
@@ -3115,14 +3115,19 @@ struct BoardEngineTests {
         try #require(deferred.priority == .group)
         engine.show(deferred)
         let deferredID = try #require(engine.snapshot.cards.first?.id)
-        engine.snoozeCard(cardId: deferredID, duration: 60)
-        let strongerDeferred = makeNotif(recId: 4, title: "Another deferred | Topic", body: "Sender: Later note",
-                                         deliveredDate: now.addingTimeInterval(-5), channelId: "3")
-        try #require(strongerDeferred.priority == .group)
-        engine.show(strongerDeferred)
-        engine.snoozeCard(cardId: try #require(engine.snapshot.cards.first?.id), duration: 61)
+        let muteTarget = try #require(engine.roomMuteTarget(for: deferred))
+        if muteUndo {
+            _ = engine.muteRoom(muteTarget)
+        } else {
+            engine.snoozeCard(cardId: deferredID, duration: 60)
+            let strongerDeferred = makeNotif(recId: 4, title: "Another deferred | Topic", body: "Sender: Later note",
+                                             deliveredDate: now.addingTimeInterval(-5), channelId: "3")
+            try #require(strongerDeferred.priority == .group)
+            engine.show(strongerDeferred)
+            engine.snoozeCard(cardId: try #require(engine.snapshot.cards.first?.id), duration: 61)
+            try #require(engine.snapshot.snoozedCards.flatMap(\.card.messages).map(\.id) == [deferred.id, strongerDeferred.id])
+        }
         let waiting = engine.snapshot.snoozedCards
-        try #require(waiting.flatMap(\.card.messages).map(\.id) == [deferred.id, strongerDeferred.id])
 
         let pins = try fillPinnedBoard(engine, now: now, count: 29)
         let thread = ThreadIdentity(channelId: "2", parentRoom: "Room", topic: "Topic")
@@ -3143,7 +3148,12 @@ struct BoardEngineTests {
         try #require(Set(resident.messages.map(\.id)) == Set([read.id, survivor.id]))
         if change == .pinnedSurvivor { engine.togglePin(cardId: resident.id) }
 
-        h.scheduler.advance(by: 61)
+        if muteUndo {
+            _ = engine.undoRoomMute(muteTarget, temporarily: false)
+            try #require(Set(engine.snapshot.cards.map(\.id)) == pins.union([resident.id]))
+        } else {
+            h.scheduler.advance(by: 61)
+        }
         try #require(engine.snapshot.snoozedCards == waiting)
         try #require(h.scheduler.pendingCount == 0)
         try #require(engine.snapshot.cards.count == 30)
@@ -3155,7 +3165,7 @@ struct BoardEngineTests {
         #expect(engine.snapshot.cards.first { $0.id == expectedActive }?.messages.map(\.id)
                 == [admitted ? deferred.id : survivor.id])
         #expect(engine.snapshot.snoozedCards == (admitted ? Array(waiting.dropFirst()) : waiting))
-        #expect(effects.filter { $0 == .scheduleNextSnoozeWake(at: nil) }.count == (admitted ? 1 : 0))
+        #expect(effects.filter { $0 == .scheduleNextSnoozeWake(at: nil) }.count == (admitted && !muteUndo ? 1 : 0))
         #expect(effects.last == .renderBoard(engine.snapshot))
         #expect(engine.markThreadRead(channelId: thread.channelId, through: 1).isEmpty)
         #expect(h.scheduler.pendingCount == 0)
@@ -3647,6 +3657,59 @@ struct BoardEngineTests {
         #expect(engine.visibleCount == 1)
         engine.setDisplayMode(.dedicatedBoard)
         #expect(presented(engine.setDisplayMode(.banner)) == [waiting.id])
+    }
+
+    enum HandoffRoomVerification: CaseIterable {
+        case waitingBanner, residentCard, alreadyRead
+    }
+
+    @Test(arguments: HandoffRoomVerification.allCases)
+    func fullBoardMergesUnreadBannerAfterRoomVerification(verification: HandoffRoomVerification) throws {
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        watcher.ambiguousTitles = ["Shared room"]
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll),
+                            readSyncWatcher: watcher)
+        let engine = h.engine
+        let now = h.clock.now()
+        let pins = try fillPinnedBoard(engine, now: now, count: 29)
+        func message(_ record: Int64, channel: String? = nil, sequence: Int64? = nil) -> DoorayNotification {
+            var item = makeNotif(recId: record, title: "Shared room", body: "Sender: Message \(record)",
+                                 deliveredDate: now.addingTimeInterval(Double(record)), channelId: channel)
+            item.roomReadAccountGeneration = 0
+            item.channelSeq = sequence
+            return item
+        }
+        let resolvesResident = verification == .residentCard
+        let existing = resolvesResident ? message(1) : message(1, channel: "1", sequence: 12)
+        engine.show(existing)
+        let resident = try #require(engine.snapshot.cards.first { !$0.isPinned })
+        let residentIDs = pins.union([resident.id])
+        let matching = resolvesResident ? message(2, channel: "1", sequence: 11) : message(2)
+        let unrelated = message(3)
+
+        engine.setDisplayMode(.banner)
+        #expect(Set(presented(engine.showBatch([matching, unrelated]))) == [matching.id, unrelated.id])
+        engine.setDisplayMode(.dedicatedBoard)
+        try #require(Set(engine.snapshot.cards.map(\.id)) == residentIDs)
+        try #require(engine.snapshot.cards.first { $0.id == resident.id }?.messages.map(\.id) == [existing.id])
+
+        let alreadyRead = verification == .alreadyRead
+        if alreadyRead {
+            engine.markRoomsRead([RoomReadReceipt(channelId: "1", through: 11, unsequencedThrough: nil)],
+                                 tenantHost: nil, accountGeneration: 0)
+        }
+        _ = engine.correlateReply(message(0, channel: "2", sequence: 11), with: unrelated.id)
+        let verified = message(0, channel: "1", sequence: resolvesResident ? 12 : 11)
+        let resolvingID = resolvesResident ? existing.id : matching.id
+        let effects = engine.correlateReply(verified, with: resolvingID)
+        _ = engine.correlateReply(verified, with: resolvingID)
+        #expect(Set(engine.snapshot.cards.map(\.id)) == residentIDs)
+        #expect(Set(engine.snapshot.cards.filter(\.isPinned).map(\.id)) == pins)
+        let rows = try #require(engine.snapshot.cards.first { $0.id == resident.id }?.messages)
+        #expect(rows.map(\.id) == (alreadyRead ? [existing.id] : [matching.id, existing.id]))
+        #expect(effects.contains(.renderBoard(engine.snapshot)))
+        #expect(presented(engine.setDisplayMode(.banner)) == [unrelated.id])
     }
 
     @Test func lockedModeReversalPresentsWaitingBannersOnlyAfterUnlock() throws {

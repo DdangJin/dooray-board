@@ -222,7 +222,8 @@ extension BoardEngine {
         var weakenedBoardAdmission = false
         let boardCountBeforeRead = _snapshot.cards.count
         let checkBoardAdmission = retryRecoveries && _snapshot.displayMode == .dedicatedBoard
-            && _snapshot.snoozedCards.first.map { $0.wakeAt <= clock.now() } == true
+            && (mutedCardRestoreBuffer.contains(where: \.undoRequested)
+                || _snapshot.snoozedCards.first.map { $0.wakeAt <= clock.now() } == true)
         // Read sync must not mutate replay history. Bound suppression to IDs in the recent list.
         if !readRecentIDs.isEmpty {
             readRecentIDs.formIntersection(_snapshot.recentNotifications.lazy.map(\.id))

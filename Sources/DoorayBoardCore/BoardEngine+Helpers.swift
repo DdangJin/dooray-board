@@ -588,6 +588,16 @@ extension BoardEngine {
         if !resolvedReads.isEmpty {
             effects += retireResolvedReadsLocked(resolvedReads, reason: item.isThread ? "threadRead" : "roomRead")
         }
+        if boardChanged || routingChanged {
+            if routingChanged { repartitionBoardCardsLocked(settings: settings, to: &effects) }
+            sortAndCapCardsLocked(effects: &effects)
+        }
+        // New identity can make a waiting banner match a resident without opening a slot.
+        // Leave vacancy admission to the normal recovery pass.
+        if bannerRoomChanged || routingChanged, settings.displayMode == .dedicatedBoard,
+           !transferBannersToBoardLocked(settings: settings, fillVacancies: false, to: &effects).isEmpty {
+            boardChanged = true
+        }
         if countChanged {
             enforceBannerCapacityLocked(to: &effects)
             if let splitBanner {
@@ -597,13 +607,10 @@ extension BoardEngine {
                 effects.append(.updateBanner(message))
             }
         }
-        if boardChanged || routingChanged {
-            if routingChanged { repartitionBoardCardsLocked(settings: settings, to: &effects) }
-            sortAndCapCardsLocked(effects: &effects)
-            if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
-                syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
-                effects.append(.renderBoard(_snapshot))
-            }
+        if (boardChanged || routingChanged) && settings.displayMode == .dedicatedBoard
+            && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+            syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+            effects.append(.renderBoard(_snapshot))
         }
         if countChanged || boardChanged { effects.append(.notifyActiveCountChanged(visibleCountLocked)) }
 
@@ -1584,13 +1591,14 @@ extension BoardEngine {
         }
     }
 
-    /// Merge matching conversations and fill vacancies; overflow stays in the bounded banner queue.
+    /// Merge matching conversations and optionally fill vacancies; overflow stays in the bounded banner queue.
     @discardableResult
     func transferBannersToBoardLocked(
-        settings: SettingsSnapshot, replayRowsByCard: [UUID: Set<UUID>] = [:], to effects: inout [BoardEffect]
+        settings: SettingsSnapshot, replayRowsByCard: [UUID: Set<UUID>] = [:], fillVacancies: Bool = true,
+        to effects: inout [BoardEffect]
     ) -> Set<UUID> {
         guard !bannerNotifications.isEmpty else { return [] }
-        let matchedOnly = _snapshot.cards.count >= maxBoardCards
+        let matchedOnly = !fillVacancies || _snapshot.cards.count >= maxBoardCards
         let protectedIDs = matchedOnly ? [] : Set(_snapshot.cards.lazy.map(\.id))
         var destinations: [UUID: UUID] = [:]
         for banner in bannerNotifications {
