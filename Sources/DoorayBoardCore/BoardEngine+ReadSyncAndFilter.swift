@@ -398,11 +398,19 @@ extension BoardEngine {
             return competingRoom(other.title, otherId, other.tenantHost, other.thread)
         }
         let settings = settingsStore.load()
+        let ownsTitleMapping = readSyncWatcher?.ownsTitleMappingCache == true
         let currentAccount = isCurrentRoutingAccount(tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration)
+        // A complete refresh can reassign a unique title before the new room delivers anything.
+        func directoryTitleConflicts() -> Bool {
+            guard ownsTitleMapping, item.tenantHost != nil, let id,
+                  let mappedId = readSyncWatcher?.lookupChannelId(forTitle: title) else { return false }
+            return id != mappedId
+        }
         // The current directory cannot prove that a name from a previous account is unique.
         let requiresScopedMute = !currentAccount || item.hasAmbiguousConversationTitle
             || readSyncWatcher?.isTitleMappingAmbiguous(title) == true
-            || (readSyncWatcher?.ownsTitleMappingCache != true
+            || directoryTitleConflicts()
+            || (!ownsTitleMapping
                 && settings.cachedAmbiguousTitles.contains { ChannelTitleMatcher.completeTitlesMatch(title, $0) })
             || _snapshot.recentNotifications.contains(where: competingDelivery)
             || bannerNotifications.contains(where: competingDelivery)
@@ -417,7 +425,7 @@ extension BoardEngine {
         if !requiresScopedMute { return .title(title) }
         // An individual rule requires verified room identity, including its opaque tenant scope if present.
         guard let id, item.tenantDiscriminator != nil
-                || (currentAccount && item.tenantHost == nil && readSyncWatcher?.ownsTitleMappingCache != true) else { return nil }
+                || (currentAccount && item.tenantHost == nil && !ownsTitleMapping) else { return nil }
         return .conversation(RoomMuteTarget.conversationKey(id, tenantDiscriminator: item.tenantDiscriminator))
     }
 

@@ -1825,13 +1825,13 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     private func makeVIPAccessibilityAction() -> NSAccessibilityCustomAction? {
-        guard !isClosing, onToggleVIPRequested != nil else { return nil }
+        guard !isClosing, onToggleVIPRequested != nil,
+              let selection = RoomMuteAction(for: notification, using: resolveRoomMuteTarget),
+              selection.isTitleRule else { return nil }
         let actionTitle = vipActionTitle
         return NSAccessibilityCustomAction(name: actionTitle) { [weak self] in
-            guard let self, !self.isClosing, self.vipActionTitle == actionTitle,
-                  let toggle = self.onToggleVIPRequested else { return false }
-            toggle(self)
-            return true
+            guard let self else { return false }
+            return self.toggleContextualVIP(selection, label: actionTitle)
         }
     }
 
@@ -1862,13 +1862,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             addCopyItem("첨부 링크 복사", action: #selector(contextCopyAttachmentLink))
         }
 
-        if onToggleVIPRequested != nil {
+        let mute = RoomMuteAction(for: notification, using: resolveRoomMuteTarget)
+        if onToggleVIPRequested != nil, let mute, mute.isTitleRule {
             let vipItem = NSMenuItem(
                 title: vipActionTitle,
-                action: #selector(contextToggleVIP),
+                action: #selector(contextToggleVIP(_:)),
                 keyEquivalent: ""
             )
             vipItem.target = self
+            vipItem.representedObject = mute
             menu.addItem(vipItem)
         }
 
@@ -1901,7 +1903,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             menu.addItem(snoozeRoot)
         }
 
-        let mute = RoomMuteAction(for: notification, using: resolveRoomMuteTarget)
         if let mute, onMuteChannelRequested != nil {
             let muteItem = NSMenuItem(
                 title: mute.target.actionTitle(isThread: notification.isThread),
@@ -1988,9 +1989,17 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         pb.setString(url.absoluteString, forType: .string)
     }
 
-    @objc private func contextToggleVIP() {
-        guard !isClosing else { return }
-        onToggleVIPRequested?(self)
+    @discardableResult
+    private func toggleContextualVIP(_ selection: RoomMuteAction, label: String) -> Bool {
+        guard !isClosing, vipActionTitle == label, let toggle = onToggleVIPRequested,
+              selection.validatesTitleRule(for: notification, using: resolveRoomMuteTarget) else { return false }
+        toggle(self)
+        return true
+    }
+
+    @objc private func contextToggleVIP(_ sender: NSMenuItem) {
+        guard let selection = sender.representedObject as? RoomMuteAction else { return }
+        toggleContextualVIP(selection, label: sender.title)
     }
 
     @objc private func contextSnoozeScheduleSelected(_ sender: NSMenuItem) {

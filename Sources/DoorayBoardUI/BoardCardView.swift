@@ -30,6 +30,18 @@ struct RoomMuteAction {
         if let titleSource, resolve(titleSource) != target { return nil }
         return target
     }
+
+    var isTitleRule: Bool { titleSource != nil }
+
+    // VIP only has name rules. Don't turn a stale or room-scoped selection into a name rule.
+    func validatesTitleRule(for current: DoorayNotification?, using resolve: (DoorayNotification) -> RoomMuteTarget?) -> Bool {
+        guard let source = titleSource, let current,
+              current.title == source.title, current.thread == source.thread,
+              current.tenantHost == source.tenantHost,
+              current.roomReadAccountGeneration == source.roomReadAccountGeneration,
+              current.channelId == source.channelId else { return false }
+        return resolve(current) == target
+    }
 }
 
 @MainActor
@@ -1941,13 +1953,13 @@ public final class BoardCardView: AccessibleCardContainerView {
                 }
             )
         }
-        if onToggleVIP != nil {
+        let mute = roomMuteAction
+        if onToggleVIP != nil, let mute, mute.isTitleRule {
             let actionTitle = vipActionTitle
             actions.append(
                 NSAccessibilityCustomAction(name: actionTitle) { [weak self] in
-                    guard let self, self.vipActionTitle == actionTitle, let toggle = self.onToggleVIP else { return false }
-                    toggle()
-                    return true
+                    guard let self else { return false }
+                    return self.toggleContextualVIP(mute, label: actionTitle)
                 }
             )
         }
@@ -1960,7 +1972,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                 }
             )
         }
-        if let mute = roomMuteAction {
+        if let mute {
             actions.append(
                 NSAccessibilityCustomAction(name: mute.target.actionTitle(isThread: card.isThread)) { [weak self] in
                     guard let self, let target = mute.validatedTarget(using: self.resolveRoomMuteTarget) else { return false }
@@ -2204,13 +2216,15 @@ public final class BoardCardView: AccessibleCardContainerView {
             addCopyItem("AI 요약 복사", action: #selector(contextCopySummary))
         }
 
-        if onToggleVIP != nil {
+        let mute = roomMuteAction
+        if onToggleVIP != nil, let mute, mute.isTitleRule {
             let vipItem = NSMenuItem(
                 title: vipActionTitle,
-                action: #selector(contextToggleVIP),
+                action: #selector(contextToggleVIP(_:)),
                 keyEquivalent: ""
             )
             vipItem.target = self
+            vipItem.representedObject = mute
             menu.addItem(vipItem)
         }
 
@@ -2238,7 +2252,6 @@ public final class BoardCardView: AccessibleCardContainerView {
             menu.addItem(snoozeRoot)
         }
 
-        let mute = roomMuteAction
         if let mute {
             let muteItem = NSMenuItem(
                 title: mute.target.actionTitle(isThread: card.isThread),
@@ -2312,8 +2325,17 @@ public final class BoardCardView: AccessibleCardContainerView {
         pb.setString(summary, forType: .string)
     }
 
-    @objc private func contextToggleVIP() {
-        onToggleVIP?()
+    @discardableResult
+    private func toggleContextualVIP(_ selection: RoomMuteAction, label: String) -> Bool {
+        guard vipActionTitle == label, let toggle = onToggleVIP,
+              selection.validatesTitleRule(for: card.messages.first, using: resolveRoomMuteTarget) else { return false }
+        toggle()
+        return true
+    }
+
+    @objc private func contextToggleVIP(_ sender: NSMenuItem) {
+        guard let selection = sender.representedObject as? RoomMuteAction else { return }
+        toggleContextualVIP(selection, label: sender.title)
     }
 
     @objc private func contextToggleExpand() {

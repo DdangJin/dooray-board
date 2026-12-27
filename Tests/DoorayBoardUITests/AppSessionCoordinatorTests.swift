@@ -1,6 +1,6 @@
 import AppKit
 @testable import DoorayBoard
-import DoorayBoardAdapters
+@testable import DoorayBoardAdapters
 import DoorayBoardCore
 @testable import DoorayBoardUI
 import XCTest
@@ -1168,6 +1168,39 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func resolve(_ delivery: DoorayNotification) { asked.append(delivery.id) }
     }
 
+    private final class SyntheticRoomDirectory: RoomDirectoryFetching, @unchecked Sendable {
+        private let lock = NSLock()
+        private var rooms: [DoorayRoomSummary] = []
+
+        func replace(with rooms: [DoorayRoomSummary]) {
+            lock.withLock { self.rooms = rooms }
+        }
+
+        func fetchRooms(
+            channelId: String?, expectedHost: String?, expectedAccountGeneration: UInt64?,
+            completion: @escaping @Sendable ([DoorayRoomSummary]?) -> Void
+        ) {
+            XCTAssertNil(channelId)
+            XCTAssertEqual(expectedHost, "example.dooray.com")
+            XCTAssertEqual(expectedAccountGeneration, 7)
+            completion(lock.withLock { rooms })
+        }
+
+        func fetchRecentChannelLogs(
+            channelId: String, limit: Int, roomScope: RoomRequestScope,
+            completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
+        ) {
+            XCTFail("The directory need not fetch logs without a new read position")
+            completion(nil)
+        }
+
+        func resolveMemberNames(memberIds: Set<String>, roomScope: RoomRequestScope,
+                                completion: @escaping @Sendable ([String: String]) -> Void) {
+            XCTFail("A titled room needs no member lookup")
+            completion([:])
+        }
+    }
+
     private struct Harness {
         let clock: FixedClock
         let calendar: FixedCalendar
@@ -1198,7 +1231,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         bannerCalendar: Calendar? = nil,
         canResolveDeepLink: Bool = true,
         makeFocusWatcher: ((FixedClock) -> any FocusModeWatcherPort)? = nil,
-        roomResolver: (any RoomResolverPort)? = nil
+        roomResolver: (any RoomResolverPort)? = nil,
+        makeReadSyncWatcher: ((FixedClock, MemorySettings) -> any ReadSyncWatcherPort)? = nil
     ) -> Harness {
         let clock = FixedClock(now)
         let cal = FixedCalendar()
@@ -1221,6 +1255,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let settings = MemorySettings(defaultSettings)
         let watcher = FakeNotificationWatcher()
         let readSync = FakeReadSyncWatcher()
+        let readSyncWatcher = makeReadSyncWatcher?(clock, settings) ?? readSync
         let focus = FakeFocusWatcher()
         let enricher = FakeAttachmentEnricher()
         let threadReplyWatcher = FakeThreadReplyWatcher()
@@ -1236,7 +1271,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             scheduler: InlineScheduler(),
             deepLinkResolver: canResolveDeepLink ? FakeDeepLinkResolver() : nil,
             workspace: workspace,
-            readSyncWatcher: readSync,
+            readSyncWatcher: readSyncWatcher,
             elapsedTime: { clock.elapsedTime }
         )
         let overlay = OverlayCoordinator(
@@ -1259,7 +1294,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             logger: logger,
             workspace: workspace,
             watcher: watcher,
-            doorayLogWatcher: readSync,
+            doorayLogWatcher: readSyncWatcher,
             focusWatcher: makeFocusWatcher?(clock) ?? focus,
             attachmentEnricher: enricher,
             threadReplyWatcher: threadReplyWatcher,
@@ -1776,8 +1811,176 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testContextualRulesRecheckSameAccountDirectoryBeforeNewDelivery() async throws {
+        let cases: [(RoomMuteSurface, ContextualRule)] = [
+            (.board, .hide), (.board, .temporary), (.board, .vip), (.board, .directHide), (.board, .directTemporary),
+            (.banner, .hide), (.banner, .temporary), (.banner, .vip), (.bannerVoiceOver, .vip),
+            (.boardVoiceOver, .hide), (.boardVoiceOver, .vip), (.botTicker, .hide),
+        ]
+        for (surface, rule) in cases {
+            for remaps in [false, true] {
+                try await exerciseDirectoryRule(surface, rule: rule, remaps: remaps)
+            }
+        }
+    }
+
+    private enum ContextualRule {
+        case hide, temporary, vip, directHide, directTemporary
+    }
+
+    private func exerciseDirectoryRule(_ surface: RoomMuteSurface, rule: ContextualRule, remaps: Bool) async throws {
+        let host = "example.dooray.com"
+        let owner: UInt64 = 7
+        let scope = String(repeating: "a", count: 64)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mode: DisplayMode = surface == .banner || surface == .bannerVoiceOver ? .banner : .dedicatedBoard
+        var log: DoorayLogWatcher?
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: mode, filterMode: .priorityAll, toastDuration: 0, enableOnDeviceSummary: false
+        ), makeReadSyncWatcher: { clock, settings in
+            let watcher = DoorayLogWatcher(
+                logDirPath: directory.path, logFilePath: directory.appendingPathComponent("log.log").path,
+                clock: clock, scheduler: InlineScheduler(), settingsStore: settings, callbackQueue: .main,
+                apiHostProvider: { host },
+                accountScopeProvider: { _ in .init(generation: owner, discriminator: scope, session: .confirmed(1)) }
+            )
+            log = watcher
+            return watcher
+        })
+        defer { h.overlay.stop() }
+        let watcher = try XCTUnwrap(log)
+        watcher.seedForTesting()
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+
+        let fetcher = SyntheticRoomDirectory()
+        let sync = RoomReadSynchronizer(
+            fetcher: fetcher, clock: h.clock, scheduler: InlineScheduler(), callbackQueue: nil,
+            directoryWatcher: watcher, accountGenerationProvider: { $0 == host ? owner : nil },
+            readClockGeneration: watcher.captureReadClockGeneration
+        ) { rooms, update, tenant, generation, clockGeneration, isCurrent, published in
+            XCTAssertEqual(update, .complete)
+            XCTAssertEqual(tenant, host)
+            XCTAssertEqual(generation, owner)
+            watcher.recordServerRooms(rooms, tenantHost: tenant, accountGeneration: generation, update: update,
+                                      isCurrent: isCurrent, originatingClockGeneration: clockGeneration) { result in
+                XCTAssertEqual(result, .accepted)
+                published(result)
+            }
+        }
+        let title = "Reused"
+        func publish(_ id: String) async {
+            fetcher.replace(with: [
+                DoorayRoomSummary(channelId: id, title: title, seq: 5, readSeq: 1, unreadCount: 4, updatedAt: h.clock.now())
+            ])
+            sync.handle(.connected, tenantHost: host, connectedAccountGeneration: owner)
+            sync.flushForTesting()
+            watcher.syncForTesting()
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            sync.flushForTesting()
+            XCTAssertEqual(watcher.lookupChannelId(forTitle: title), id)
+            XCTAssertFalse(watcher.isTitleMappingAmbiguous(title))
+            XCTAssertTrue(watcher.isCurrentRoutingAccount(tenantHost: host, accountGeneration: owner))
+        }
+
+        func note(_ record: Int64, _ id: String, _ name: String) -> DoorayNotification {
+            var item = DoorayNotification(
+                recId: record, title: name, subtitle: nil, body: "Message \(record)",
+                priority: surface == .botTicker && name == title ? .bot : .group,
+                deliveredDate: h.clock.now().addingTimeInterval(Double(record) - 10),
+                isTest: false, channelId: id, channelSeq: 5
+            )
+            item.tenantHost = host
+            item.roomReadAccountGeneration = owner
+            item.tenantDiscriminator = scope
+            return item
+        }
+
+        func action(in menu: NSMenu) throws -> () -> Void {
+            if rule == .temporary {
+                let submenu = try XCTUnwrap(menu.items.first { $0.title == "이 대화방 일시 알림 끄기" }?.submenu)
+                let index = try XCTUnwrap(submenu.items.firstIndex { $0.title == "1시간 동안 알림 끄기" })
+                return { submenu.performActionForItem(at: index) }
+            }
+            let name = rule == .vip ? "VIP 지정" : "이 대화방 숨기기"
+            let index = try XCTUnwrap(menu.items.firstIndex { $0.title == name })
+            return { menu.performActionForItem(at: index) }
+        }
+
+        await publish("106")
+        let original = note(1, "106", title)
+        let witness = note(2, "103", "Unchanged")
+        h.coordinator.handleWatcherEvent(.notifications([original, witness]))
+        XCTAssertEqual(h.engine.roomMuteTarget(for: original), .title(title))
+
+        let activate: () -> Void
+        if mode == .banner {
+            let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == original.id })
+            if surface == .bannerVoiceOver {
+                let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+                let accessibility = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name == "VIP 지정" })
+                activate = { XCTAssertEqual(accessibility.handler?(), !remaps) }
+            } else {
+                activate = try action(in: panel.contextMenuForTesting())
+            }
+        } else {
+            let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+            let index = try XCTUnwrap(h.engine.snapshot.cards.firstIndex { $0.channelId == "106" })
+            if surface == .botTicker {
+                let ticker = panel.botTickerMenuForTesting(for: [h.engine.snapshot.cards[index]])
+                let manage = try XCTUnwrap(ticker.items.first { $0.title.hasPrefix("개별 관리") }?.submenu)
+                activate = try action(in: XCTUnwrap(manage.items.first?.submenu))
+            } else {
+                let card = try XCTUnwrap(panel.cardViewsForTesting[index])
+                switch (surface, rule) {
+                case (_, .directHide): activate = card.performMuteForTesting
+                case (_, .directTemporary): activate = { card.performMuteTemporarilyForTesting(3600) }
+                case (.boardVoiceOver, _):
+                    let name = rule == .vip ? "VIP 지정" : "이 대화방 숨기기"
+                    let accessibility = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name == name })
+                    activate = { XCTAssertEqual(accessibility.handler?(), !remaps) }
+                default: activate = try action(in: card.contextMenuForTesting())
+                }
+            }
+        }
+
+        await publish(remaps ? "206" : "106")
+        XCTAssertFalse(h.engine.snapshot.recentNotifications.contains { $0.channelId == "206" })
+        activate()
+        let settings = h.settings.load()
+        let controls = h.coordinator.buildSettingsWindowCallbacks()
+        let direct = rule == .directHide || rule == .directTemporary
+        let hides = rule == .hide || rule == .directHide
+        let temporary = rule == .temporary || rule == .directTemporary
+        let context = "\(surface) \(rule) remaps=\(remaps)"
+        XCTAssertEqual(settings.hiddenChannelTitles, !remaps && hides ? [title] : [], context)
+        XCTAssertEqual(Set(settings.mutedUntilByTitle.keys), !remaps && temporary ? [title] : [], context)
+        XCTAssertEqual(settings.hiddenChannelIds, remaps && direct && hides ? ["\(scope)/106"] : [], context)
+        XCTAssertEqual(Set(settings.mutedUntilByChannelId.keys), remaps && direct && temporary ? ["\(scope)/106"] : [], context)
+        XCTAssertEqual(settings.vipChannelTitles, !remaps && rule == .vip ? [title] : [], context)
+
+        if remaps {
+            if !direct { XCTAssertFalse(h.overlay.boardPanelForTesting?.isUndoToastVisibleForTesting == true, context) }
+            let replacement = note(3, "206", title)
+            h.coordinator.handleWatcherEvent(.notifications([replacement]))
+            func visible() -> Set<UUID> {
+                let notes = mode == .banner
+                    ? h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications)
+                    : h.engine.snapshot.cards.flatMap(\.messages)
+                return Set(notes.map(\.id))
+            }
+            XCTAssertEqual(visible(), direct ? [replacement.id, witness.id] : [original.id, replacement.id, witness.id], context)
+            controls.onAddVIPRoom(title)
+            XCTAssertEqual(h.settings.load().vipChannelTitles, [title], context)
+            controls.onMuteRoom(title)
+            XCTAssertEqual(h.settings.load().hiddenChannelTitles, [title], context)
+            XCTAssertEqual(visible(), [witness.id], context)
+        }
+    }
+
     private enum RoomMuteSurface {
-        case banner, board, botTicker, boardVoiceOver
+        case banner, bannerVoiceOver, board, botTicker, boardVoiceOver
     }
 
     private func exerciseOpenRoomMuteAction(
