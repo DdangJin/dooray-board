@@ -32,9 +32,7 @@ extension BoardEngine {
         if !copy.isTest, let id = copy.channelId,
            let thread = confirmedThreads[TenantChannelKey(tenantHost: copy.tenantHost, channelId: id)],
            copy.thread != thread {
-            if let issue = copy.confirmThread(thread) {
-                envelopeAnomalies.record(issue, source: "os", logger: logger)
-            }
+            copy.thread = thread
             copy = reclassifyNotification(copy, rule: settings.mentionRule)
         }
         return copy

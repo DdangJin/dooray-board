@@ -475,7 +475,7 @@ struct Wave4CoreTests {
     }
 
     enum ConfirmationSummaryCase: CaseIterable {
-        case revisedBody, unchangedBody, noLongerEligible, hiddenParent
+        case visible, hiddenParent
     }
 
     @Test("Late thread confirmation keeps the prior summary for a still-eligible visible card",
@@ -488,13 +488,10 @@ struct Wave4CoreTests {
             settings.hiddenChannelTitles = [identity.parentRoom]
         }
         let h = makeHarness(settings: settings)
-        let length = scenario == .noLongerEligible ? 115 : 130
-        let sentence = "Confirm the release checklist before deployment. "
-        let body = String(String(repeating: sentence, count: 3).prefix(length))
-        let raw = scenario == .unchangedBody ? body : #"{"type":0,"text":"\#(body)"}"#
+        let body = String(repeating: "Confirm the release checklist before deployment. ", count: 3)
         let message = DoorayNotification(
             recId: 1, title: "개발팀 | 배포", subtitle: nil,
-            body: raw, sender: "참여자 A", priority: .group, deliveredDate: h.clock.now(),
+            body: body, sender: "참여자 A", priority: .group, deliveredDate: h.clock.now(),
             isTest: false, channelId: identity.channelId
         )
         func requests(_ effects: [BoardEffect]) -> [String] {
@@ -504,15 +501,13 @@ struct Wave4CoreTests {
         let original = try #require(requests(h.engine.show(message)).first)
         let before = try #require(h.engine.snapshot.cards.first)
         #expect(before.messages.first?.thread == nil)
-        #expect(before.messages.first?.cleanBody == raw)
         h.engine.applyCardSummary(cardId: before.id, fingerprint: original, summary: "Review release checklist",
                                   actionTag: "확인 요청", isTransientFailure: false)
         #expect(h.engine.snapshot.cards.first?.summaryText == "Review release checklist")
 
-        let replacementRequests = requests(h.engine.confirmThreads([identity]))
+        #expect(requests(h.engine.confirmThreads([identity])).isEmpty)
         if scenario == .hiddenParent {
             #expect(h.engine.snapshot.cards.isEmpty)
-            #expect(replacementRequests.isEmpty)
             return
         }
 
@@ -521,43 +516,18 @@ struct Wave4CoreTests {
         #expect(after.messages.map(\.id) == [message.id])
         #expect(after.messages.first?.thread == identity)
         #expect(after.messages.first?.cleanBody == body)
-        if scenario == .noLongerEligible {
-            #expect(!CardSummaryPolicy.shouldSummarize(after))
-            #expect(after.summaryText == nil)
-            #expect(after.summaryActionTag == nil)
-            #expect(replacementRequests.isEmpty)
-            return
-        }
-
         #expect(after.summaryText == "Review release checklist")
         #expect(after.summaryActionTag == "확인 요청")
-        if scenario == .unchangedBody {
-            #expect(replacementRequests.isEmpty)
-            return
-        }
-
-        #expect(replacementRequests.count == 1)
-        let replacement = try #require(replacementRequests.first)
-        #expect(replacement != original)
-        #expect(requests(h.engine.confirmThreads([identity])).isEmpty)
-        h.engine.applyCardSummary(cardId: before.id, fingerprint: original, summary: "Stale response",
-                                  actionTag: "승인 요청", isTransientFailure: false)
-        #expect(h.engine.snapshot.cards.first?.summaryText == "Review release checklist")
-        #expect(h.engine.snapshot.cards.first?.summaryActionTag == "확인 요청")
-        h.engine.applyCardSummary(cardId: before.id, fingerprint: replacement, summary: "Verify checklist before launch",
-                                  actionTag: "완료", isTransientFailure: false)
-        #expect(h.engine.snapshot.cards.first?.summaryText == "Verify checklist before launch")
-        #expect(h.engine.snapshot.cards.first?.summaryActionTag == "완료")
     }
 
-    @Test func lateThreadConfirmationCancelsOnlyChangedInFlightSummary() throws {
+    @Test func lateThreadConfirmationKeepsInFlightSummary() throws {
         var settings = SettingsSnapshot(displayMode: .dedicatedBoard)
         settings.enableOnDeviceSummary = true
         let h = makeHarness(settings: settings)
         let identity = ThreadIdentity(channelId: "50", parentRoom: "Example", topic: "Release")
         let body = String(repeating: "Confirm the release checklist before deployment. ", count: 3)
         let message = DoorayNotification(
-            recId: 1, title: "Example | Release", subtitle: nil, body: #"{"type":0,"text":"\#(body)"}"#,
+            recId: 1, title: "Example | Release", subtitle: nil, body: body,
             sender: "Sender", priority: .group, deliveredDate: h.clock.now(),
             isTest: false, channelId: identity.channelId
         )
@@ -567,17 +537,9 @@ struct Wave4CoreTests {
             if case .requestCardSummary(_, let fingerprint) = $0 { fingerprint } else { nil }
         }.first)
         let effects = h.engine.confirmThreads([identity])
-        #expect(effects.filter { $0 == .cancelCardSummary(cardId: card.id) }.count == 1)
-        let requests = effects.compactMap {
-            if case .requestCardSummary(_, let fingerprint) = $0 { fingerprint } else { nil }
-        }
-        #expect(requests.count == 1)
-        let replacement = try #require(requests.first)
-        #expect(replacement != original)
-        h.engine.applyCardSummary(cardId: card.id, fingerprint: original, summary: "Expired response",
-                                  actionTag: nil, isTransientFailure: false)
-        #expect(h.engine.snapshot.cards.first?.summaryText == nil)
-        h.engine.applyCardSummary(cardId: card.id, fingerprint: replacement, summary: "Verify checklist before launch",
+        #expect(!effects.contains(.cancelCardSummary(cardId: card.id)))
+        #expect(!effects.contains { if case .requestCardSummary = $0 { true } else { false } })
+        h.engine.applyCardSummary(cardId: card.id, fingerprint: original, summary: "Verify checklist before launch",
                                   actionTag: nil, isTransientFailure: false)
         #expect(h.engine.snapshot.cards.first?.summaryText == "Verify checklist before launch")
     }

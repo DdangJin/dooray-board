@@ -44,22 +44,10 @@ package enum ServerLogContent {
         return number as? Int
     }
 
-    private static func object(_ text: String) -> [String: Any]? {
-        try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
-    }
-}
-
-/// The wrapper around a macOS notification body. A notification has no row type, so only the exact shape counts.
-package enum MessageEnvelope: Equatable, Sendable {
-    case plain
-    case decoded(String)
-    case skipped(MessageAnomaly)
-
     /// For thread titles, which carry a system record without a row type.
     package static func isChannelEvent(_ text: String?) -> Bool {
-        guard let text, text.first(where: { !$0.isWhitespace }) == "{",
-              let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
-              let kind = object["type"] as? String, let payload = object[kind] as? [String: Any],
+        guard let text, text.first(where: { !$0.isWhitespace }) == "{", let record = object(text),
+              let kind = record["type"] as? String, let payload = record[kind] as? [String: Any],
               let host = payload["host"] else { return false }
         if kind == "createChannel" { return true }
         if kind == "joinMember" { return payload["members"] is [Any] }
@@ -69,23 +57,8 @@ package enum MessageEnvelope: Equatable, Sendable {
         return DeepLinkValidator.isStrictAsciiDigits(id.stringValue)
     }
 
-    package var text: String? {
-        if case let .decoded(value) = self { return value }
-        return nil
-    }
-
-    // Only inspect the original transport field. Decoded text can itself be a JSON example.
-    package static func inspect(_ raw: String) -> Self {
-        guard raw.first(where: { !$0.isWhitespace }) == "{" else { return .plain }
-        guard let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
-            return raw.contains("\"type\"") && raw.contains("\"text\"") ? .skipped(.malformedEnvelope) : .plain
-        }
-        guard let kind = object["type"], let content = object["text"] else { return .plain }
-        guard object.count == 2, ServerLogContent.integer(kind) == 0,
-              let text = content as? String, text.contains(where: { !$0.isWhitespace }) else {
-            return .skipped(.unsupportedEnvelope)
-        }
-        return .decoded(text)
+    private static func object(_ text: String) -> [String: Any]? {
+        try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
     }
 }
 
@@ -119,20 +92,6 @@ public enum MessageParser {
 
     public static func parse(body: String) -> (sender: String?, cleanBody: String) {
         parse(body: body, extractLeadingSender: true)
-    }
-
-    static func threadEnvelope(fromOSBody body: String) -> MessageEnvelope {
-        guard body.utf8.contains(0x7B) else { return .plain }
-        let first = body.prefix { !$0.isNewline }
-        let raw: String
-        if let prefix = extractSenderPrefix(from: String(first)) {
-            raw = prefix.remainder + body[first.endIndex...]
-        } else {
-            raw = body
-        }
-        let envelope = MessageEnvelope.inspect(raw)
-        guard let text = envelope.text else { return envelope }
-        return .decoded(cleanBodyPreservingPrefix(text))
     }
 
     public static func cleanBodyPreservingPrefix(_ body: String) -> String {

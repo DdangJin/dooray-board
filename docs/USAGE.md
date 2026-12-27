@@ -337,7 +337,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 
 | `source` | `reason` | 해석 |
 |---|---|---|
-| `server` 또는 `os` | `malformedEnvelope`, `unsupportedEnvelope`, `unsupportedLogType` | 형식이 깨졌거나 앱이 모르는 종류임. `server`이면 본문 대신 `지원하지 않는 형식의 메시지`를 표시하므로 `logType`의 숫자를 확인. `os`이면 받은 본문을 그대로 표시 |
+| `server` | `malformedEnvelope`, `unsupportedEnvelope`, `unsupportedLogType` | 형식이 깨졌거나 앱이 모르는 종류임. 본문 대신 `지원하지 않는 형식의 메시지`를 표시하므로 `logType`의 숫자를 확인 |
 | `correlation` | `bodyMismatch`, `senderMismatch`, `timeMismatch`, `identityMismatch`, `ambiguous` | 비슷한 macOS 알림과 서버 답글을 합치지 않은 이유. 각각 본문·발신자·시각·식별 정보 차이 또는 후보가 여러 개인 경우 |
 
 `count`는 수신 경로와 사유별로 관찰한 횟수입니다. 1, 2, 4, 8회처럼 두 배가 될 때만 기록합니다.

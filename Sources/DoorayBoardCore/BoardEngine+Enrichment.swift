@@ -104,7 +104,7 @@ extension BoardEngine {
         func muted(_ message: DoorayNotification) -> Bool {
             !message.isTest && settings.isChannelMuted(message, at: now)
         }
-        func update(_ message: inout DoorayNotification, enrich: Bool = false, observeEnvelope: Bool = false) -> Bool {
+        func update(_ message: inout DoorayNotification, enrich: Bool = false) -> Bool {
             guard !message.isTest, !message.hasUnverifiedHistoricalOrigin,
                   message.tenantHost == tenantHost else { return false }
             let titleMapping = canUseCurrentMapping && (message.channelId == nil || message.channelIdInferredFromTitle)
@@ -134,9 +134,7 @@ extension BoardEngine {
             }
             if let thread = confirmedThreads[TenantChannelKey(tenantHost: tenantHost, channelId: id)],
                thread != message.thread {
-                if let issue = message.confirmThread(thread), observeEnvelope {
-                    envelopeAnomalies.record(issue, source: "os", logger: logger)
-                }
+                message.thread = thread
                 message = reclassifyNotification(message, rule: settings.mentionRule)
             } else if !mapped { return false }
             if mapped && enrich && !muted(message) { backfilled.append(message) }
@@ -197,8 +195,7 @@ extension BoardEngine {
             else { changedBanners.insert(bannerNotifications[i].id) }
         }
         for i in _snapshot.recentNotifications.indices.reversed() {
-            // Count late confirmation once, not once per banner, card and history copy.
-            guard update(&_snapshot.recentNotifications[i], observeEnvelope: true) else { continue }
+            guard update(&_snapshot.recentNotifications[i]) else { continue }
             if muted(_snapshot.recentNotifications[i]) { _snapshot.recentNotifications.remove(at: i) }
         }
         for i in pausedArrivals.indices.reversed() {

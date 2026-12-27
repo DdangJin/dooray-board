@@ -230,34 +230,7 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public let title: String
     public private(set) var subtitle: String?
 
-    // Only OS envelopes need a second representation. Copies across history, board and snooze share it.
-    private enum SourceBody: Equatable, Sendable {
-        case plain(String)
-        indirect case inspected(raw: String, envelope: MessageEnvelope, displayBeforeConfirmation: String)
-
-        init(_ raw: String, cleanBody: String?, recId: Int64) {
-            if recId > 0 {
-                let result = MessageParser.threadEnvelope(fromOSBody: raw)
-                if result != .plain {
-                    self = .inspected(raw: raw, envelope: result, displayBeforeConfirmation: cleanBody ?? raw)
-                    return
-                }
-            }
-            self = .plain(raw)
-        }
-
-        var envelope: MessageEnvelope {
-            if case .inspected(_, let result, _) = self { return result }
-            return .plain
-        }
-    }
-
-    private var sourceBody: SourceBody
-    public var body: String {
-        switch sourceBody {
-        case .plain(let raw), .inspected(let raw, _, _): raw
-        }
-    }
+    public private(set) var body: String
     public var sender: String?
     public var cleanBody: String
     // A learned broadcast survives a mention override but does not apply to replacement text.
@@ -320,9 +293,9 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
         self.recId = recId
         self.title = title
         self.subtitle = subtitle
-        sourceBody = SourceBody(body, cleanBody: cleanBody, recId: recId)
+        self.body = body
         self.sender = sender
-        self.cleanBody = (thread == nil ? nil : sourceBody.envelope.text) ?? cleanBody ?? body
+        self.cleanBody = cleanBody ?? body
         self.priority = priority
         self.deliveredDate = deliveredDate
         self.isTest = isTest
@@ -340,22 +313,7 @@ extension DoorayNotification {
         !hasUnverifiedHistoricalOrigin && (tenantHost == nil || tenantHost == currentHost)
     }
 
-    mutating func confirmThread(_ identity: ThreadIdentity) -> MessageAnomaly? {
-        let newlyConfirmed = thread == nil
-        thread = identity
-        guard newlyConfirmed else { return nil }
-        switch sourceBody.envelope {
-        case .decoded(let text): cleanBody = text
-        case .skipped(let issue): return issue
-        default: break
-        }
-        return nil
-    }
-
     mutating func revokeTitleInferredChannel() {
-        if thread != nil, case let .inspected(_, .decoded, originalDisplay) = sourceBody {
-            cleanBody = originalDisplay
-        }
         channelId = nil
         channelIdInferredFromTitle = false
         thread = nil
@@ -492,7 +450,7 @@ extension DoorayNotification {
         if recId == 0 && other.recId > 0 {
             result.recId = other.recId
             result.osDatabaseEpoch = other.osDatabaseEpoch
-            result.sourceBody = other.sourceBody
+            result.body = other.body
         }
         // Server text includes filenames and canonical sticker labels. A repeated OS delivery
         // must not replace those with its generic placeholder, even after reclassification.
@@ -557,14 +515,6 @@ extension DoorayNotification {
             result.priority = .mention
         }
         return result
-    }
-
-    private func comparisonBody(against other: Self) -> String {
-        guard other.isThread, other.recId == 0,
-              case .inspected(_, .decoded(let text), let literal) = sourceBody else { return cleanBody }
-        // A server row knows whether the sender typed this JSON; the notification text alone does not.
-        if other.cleanBody == literal { return literal }
-        return isThread ? cleanBody : text
     }
 
     var conversationChannelId: String? {
@@ -685,10 +635,8 @@ extension DoorayNotification {
                 } ?? false) else { return .unrelated }
         }
 
-        let selfBody = comparisonBody(against: other)
-        let otherBody = other.comparisonBody(against: self)
-        let lhs = Self.hasUploadName(selfBody) ? selfBody : selfBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rhs = Self.hasUploadName(otherBody) ? otherBody : otherBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lhs = hasUploadName ? cleanBody : cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rhs = other.hasUploadName ? other.cleanBody : other.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !lhs.isEmpty, !rhs.isEmpty else { return .unrelated }
         let sameBody = lhs == rhs || (!isCaptionedPhoto && !other.isCaptionedPhoto && Self.hasEquivalentMedia(lhs, rhs))
         if !sameBody {
@@ -756,9 +704,7 @@ extension DoorayNotification {
                 if let log = channelLogId, !log.isEmpty, log == other.channelLogId { return (index, nil) }
             }
             if isUpload(against: other) {
-                let named = !isCaptionedPhoto && !other.isCaptionedPhoto
-                    && Self.hasUploadName(comparisonBody(against: other))
-                    && Self.hasUploadName(other.comparisonBody(against: self))
+                let named = !isCaptionedPhoto && !other.isCaptionedPhoto && hasUploadName && other.hasUploadName
                 if best != nil && named == namedMatch {
                     ambiguous = true
                 } else if best == nil || named {
@@ -785,9 +731,8 @@ extension DoorayNotification {
     }
 
     private func isUpload(against other: Self) -> Bool {
-        let body = comparisonBody(against: other)
-        return isCaptionedPhoto || other.isCaptionedPhoto
-            || MediaKind(body: body) == .photo || Self.isFile(body)
+        isCaptionedPhoto || other.isCaptionedPhoto
+            || MediaKind(body: cleanBody) == .photo || Self.isFile(cleanBody)
     }
 
     private static func isFile(_ body: String) -> Bool {

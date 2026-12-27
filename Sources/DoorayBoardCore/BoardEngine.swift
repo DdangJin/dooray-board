@@ -76,7 +76,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     let workspace: (any WorkspacePort)?
     let readSyncWatcher: (any ReadSyncWatcherPort)?
     let logger: (any LoggerPort)?
-    var envelopeAnomalies = AnomalyCounter()
 
     var dailyCountDayKey: String = ""
     var countedHandledMessageIds: Set<UUID> = []

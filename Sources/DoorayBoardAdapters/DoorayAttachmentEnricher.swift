@@ -1949,7 +1949,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             parentChannelOpponentId: parentOpponentId,
             parentChannelLogId: parentLogId,
             rootMessageText: rootMessageText,
-            title: MessageEnvelope.isChannelEvent(rawTitle) ? nil : cleanAttachmentText(rawTitle),
+            title: ServerLogContent.isChannelEvent(rawTitle) ? nil : cleanAttachmentText(rawTitle),
             seq: DoorayChannelLogEntry.wireSequence(item["seq"]) ?? 0,
             readSeq: DoorayChannelLogEntry.wireSequence(item["readSeq"]) ?? 0,
             unreadCount: Int(DoorayChannelLogEntry.wireSequence(item["unreadCount"]) ?? 0),
