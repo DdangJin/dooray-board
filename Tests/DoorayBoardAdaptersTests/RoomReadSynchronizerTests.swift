@@ -811,7 +811,7 @@ struct RoomReadSynchronizerTests {
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
                 clock: clock, settingsStore: InMemorySettingsStore(initial: SettingsSnapshot()), callbackQueue: nil,
-                apiHostProvider: { Self.host }, accountGenerationProvider: { 0 }
+                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
             )
             watcher.seedForTesting()
             let h = Harness(
@@ -1512,7 +1512,7 @@ struct RoomReadSynchronizerTests {
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
                 clock: clock, scheduler: scheduler, callbackQueue: nil,
-                apiHostProvider: { Self.host }, accountGenerationProvider: { generation.value }
+                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: generation.value) }
             )
             watcher.start()
             watcher.syncForTesting()
@@ -1658,7 +1658,7 @@ struct RoomReadSynchronizerTests {
             let log = dir.appendingPathComponent("log.log")
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler, callbackQueue: nil,
-                apiHostProvider: { Self.host }, accountGenerationProvider: { 0 }
+                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
             )
             watcher.start()
             watcher.syncForTesting()
@@ -1819,7 +1819,7 @@ struct RoomReadSynchronizerTests {
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
                 clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil,
-                apiHostProvider: { Self.host }, accountGenerationProvider: { generation.value }
+                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: generation.value) }
             )
             let events = LockedArray<ReadSyncEvent>()
             let entered = DispatchSemaphore(value: 0)
@@ -1953,7 +1953,7 @@ struct RoomReadSynchronizerTests {
             let callbacks = DispatchQueue(label: "test.room-membership-callbacks")
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
-                clock: clock, callbackQueue: nil, apiHostProvider: { Self.host }, accountGenerationProvider: { 0 }
+                clock: clock, callbackQueue: nil, apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
             )
             watcher.seedForTesting()
             let h = Harness(
@@ -2149,7 +2149,7 @@ struct RoomReadSynchronizerTests {
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
                 clock: clock, scheduler: scheduler, callbackQueue: nil,
-                apiHostProvider: { Self.host }, accountGenerationProvider: { 0 }
+                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
             )
             watcher.seedForTesting()
             let h = Harness(

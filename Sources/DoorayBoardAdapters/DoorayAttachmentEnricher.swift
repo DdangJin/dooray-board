@@ -869,16 +869,25 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
     }
 
-    // Last confirmed profile for log ownership; does not observe or read credentials.
-    public func observedAccountDiscriminator(forHost host: String) -> String? {
+    // The log watcher consumes observed ownership without inspecting credentials
+    // or triggering a profile request to make local reads usable.
+    public func observedLogAccount(forHost host: String?) -> DoorayLogWatcher.AccountScope {
         tenantLock.withLock {
-            guard let member = authenticatedMember, member.owner.host == host else { return nil }
-            return member.discriminator
+            guard let host, let member = authenticatedMember, member.owner.host == host else {
+                return .init(generation: accountGeneration)
+            }
+            guard member.owner == observedTenant else {
+                return .init(generation: accountGeneration, session: .awaitingProfile)
+            }
+            return .init(generation: accountGeneration, discriminator: member.discriminator,
+                         session: .confirmed(member.owner.generation))
         }
     }
 
     public func matchesObservedThreadViewer(host: String, memberId: String) -> Bool {
-        guard let observed = observedAccountDiscriminator(forHost: host) else { return true }
+        guard let observed = tenantLock.withLock({
+            authenticatedMember.flatMap { $0.owner.host == host ? $0.discriminator : nil }
+        }) else { return true }
         return observed == DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: memberId)
     }
 

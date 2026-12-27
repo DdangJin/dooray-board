@@ -1121,7 +1121,7 @@ struct UserNotedWatcherTests {
             let readSync = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
                 settingsStore: settings, callbackQueue: nil, apiHostProvider: { resolver.apiHost },
-                accountGenerationProvider: { 0 }
+                accountScopeProvider: { _ in .init(generation: 0) }
             )
             readSync.seedForTesting()
             let watcher = UserNotedWatcher(

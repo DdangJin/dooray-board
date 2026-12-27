@@ -489,7 +489,7 @@ struct DoorayLogWatcherTests {
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: log.path, clock: clock,
                 scheduler: scheduler, settingsStore: settings, callbackQueue: nil,
-                apiHostProvider: { resolver.apiHost }, accountGenerationProvider: { generation.value }
+                apiHostProvider: { resolver.apiHost }, accountScopeProvider: { _ in .init(generation: generation.value) }
             )
             watcher.seedForTesting()
             let engine = BoardEngine(
@@ -614,7 +614,8 @@ struct DoorayLogWatcherTests {
             let accountGeneration = LockedBox(UInt64(0))
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
-                callbackQueue: nil, apiHostProvider: { host }, accountGenerationProvider: { accountGeneration.value }
+                callbackQueue: nil, apiHostProvider: { host },
+                accountScopeProvider: { _ in .init(generation: accountGeneration.value) }
             )
             let engine = BoardEngine(
                 clock: clock, calendar: SystemCalendar(), settingsStore: InMemorySettingsStore(),
@@ -683,7 +684,8 @@ struct DoorayLogWatcherTests {
             let callbacks = DispatchQueue(label: "Same-host account receipts")
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
-                callbackQueue: callbacks, apiHostProvider: { host }, accountGenerationProvider: { accountGeneration.value }
+                callbackQueue: callbacks, apiHostProvider: { host },
+                accountScopeProvider: { _ in .init(generation: accountGeneration.value) }
             )
             let receipts = LockedArray<Date>()
             watcher.onEvent = { event in
@@ -724,11 +726,11 @@ struct DoorayLogWatcherTests {
             let clock = FakeClock()
             let scheduler = FakeScheduler(clock: clock)
             let generation = LockedBox(UInt64(0))
-            let provider: (@Sendable () -> UInt64)?
-            if sameHost { provider = { generation.value } } else { provider = nil }
+            let provider: (@Sendable (String?) -> DoorayLogWatcher.AccountScope)?
+            if sameHost { provider = { _ in .init(generation: generation.value) } } else { provider = nil }
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
-                callbackQueue: nil, apiHostProvider: { resolver.apiHost }, accountGenerationProvider: provider
+                callbackQueue: nil, apiHostProvider: { resolver.apiHost }, accountScopeProvider: provider
             )
             watcher.seedForTesting()
             let engine = BoardEngine(
@@ -757,7 +759,7 @@ struct DoorayLogWatcherTests {
                 return item
             }
             func visibleIDs() -> Set<UUID> { Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) }
-            let alpha = reply("alpha", host: resolver.apiHost, account: provider?())
+            let alpha = reply("alpha", host: resolver.apiHost, account: sameHost ? generation.value : nil)
             engine.show(alpha)
             if sameHost {
                 generation.withLock { $0 += 1 }
@@ -769,8 +771,8 @@ struct DoorayLogWatcherTests {
             try append("[info] ViewUrlStore.data :: Set\n[info] TenantDataStore.data :: Set\n\"\" -> \"\(channel)\"\n", to: log.path)
             watcher.readIncrementalForTesting()
             try #require(watcher.activeChannelId == channel)
-            let beta = reply("beta", host: resolver.apiHost, account: provider?())
-            let betaOther = reply("beta other room", host: resolver.apiHost, channelId: "202", account: provider?())
+            let beta = reply("beta", host: resolver.apiHost, account: sameHost ? generation.value : nil)
+            let betaOther = reply("beta other room", host: resolver.apiHost, channelId: "202", account: sameHost ? generation.value : nil)
             engine.showBatch([beta, betaOther])
             try #require(visibleIDs() == [alpha.id, beta.id, betaOther.id])
             let lateAlpha = reply("late alpha", host: alpha.tenantHost, account: alpha.roomReadAccountGeneration)

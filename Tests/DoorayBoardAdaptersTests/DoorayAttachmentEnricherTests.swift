@@ -3443,6 +3443,131 @@ struct DoorayAttachmentEnricherTests {
         return (response, try JSONSerialization.data(withJSONObject: ["result": ["content": wire]]))
     }
 
+    enum LegacyLogSessionScenario: CaseIterable {
+        case unprofiled, unchanged, sameMember, otherMember, sameMemberBeforeParsing
+    }
+
+    @Test("Legacy log reads wait for the observed session's owner without requesting its profile",
+          arguments: LegacyLogSessionScenario.allCases)
+    func legacyLogAcrossUnconfirmedSession(scenario: LegacyLogSessionScenario) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "legacy-session-\(UUID().uuidString.lowercased()).example.invalid"
+            let configFile = dir.appendingPathComponent("config.json")
+            try #"{"tenantDomains":[{"id":"1","default":true,"domain":"\#(host)"}]}"#
+                .write(to: configFile, atomically: true, encoding: .utf8)
+            let resolver = DoorayDeepLinkResolver(configPath: configFile.path)
+            let db = dir.appendingPathComponent("Cookies")
+            let replacement = dir.appendingPathComponent("Replacement")
+            writeProfileSessionFixture(db, host: host, fixture: "first")
+            writeProfileSessionFixture(replacement, host: host, fixture: "second")
+            let member = LockedBox("910")
+            let requests = LockedArray<String>()
+            StubURLProtocol.register(host: host) { request in
+                requests.append(request.url?.path ?? "")
+                return try Self.profileFixture(request, member: member.value)
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: db.path, deepLinkResolver: resolver, session: session, callbackQueue: nil
+            )
+            if scenario != .unprofiled {
+                try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
+            }
+            let oldSession = enricher.authenticatedSessionGeneration
+            let oldGeneration = enricher.observedAccountGeneration
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let file = try FileHandle(forWritingTo: log)
+            defer { try? file.close() }
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let settings = InMemorySettingsStore()
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
+                settingsStore: settings, callbackQueue: nil, apiHostProvider: { resolver.apiHost },
+                accountScopeProvider: { enricher.observedLogAccount(forHost: $0) }
+            )
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: settings,
+                scheduler: scheduler, readSyncWatcher: watcher
+            )
+            let receipts = LockedArray<UInt64?>()
+            watcher.onEvent = { event in
+                if case .allReadBefore(let date, let host, let generation) = event {
+                    receipts.append(generation)
+                    engine.markAllRead(includeTest: false, before: date, tenantHost: host, accountGeneration: generation)
+                }
+            }
+            watcher.setLowPowerMode(true)
+            watcher.seedForTesting()
+            func addAlert(_ id: Int64, generation: UInt64) -> UUID {
+                var alert = DoorayNotification(
+                    recId: id, title: "Room", subtitle: nil, body: "Alert \(id)",
+                    deliveredDate: clock.now(), isTest: false
+                )
+                alert.tenantHost = host
+                alert.roomReadAccountGeneration = generation
+                engine.show(alert)
+                return alert.id
+            }
+            func appendZero() throws {
+                try file.write(contentsOf: Data("[info] CountStore.data :: Set\n2 -> 0\n".utf8))
+            }
+            func processLog() {
+                watcher.readIncrementalForTesting()
+                scheduler.advance(by: 4, drain: watcher.syncForTesting)
+            }
+            func visibleAlerts() -> [UUID] {
+                engine.snapshot.cards.flatMap(\.messages).map(\.id)
+            }
+
+            let oldAlert = addAlert(1, generation: oldGeneration)
+            if scenario != .unchanged {
+                try FileManager.default.removeItem(at: db)
+                try FileManager.default.moveItem(at: replacement, to: db)
+                // Observe the replacement without a socket or a profile request.
+                #expect(enricher.authenticatedSessionGeneration != oldSession)
+                #expect(enricher.observedAccountGeneration == oldGeneration)
+            }
+            try appendZero()
+            if scenario == .sameMemberBeforeParsing {
+                try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
+            }
+            processLog()
+            if scenario == .unprofiled || scenario == .unchanged {
+                #expect(receipts.elements == [oldGeneration])
+                #expect(visibleAlerts().isEmpty)
+                #expect(requests.elements == (scenario == .unprofiled ? [] : ["/messenger/v1/api/members/me"]))
+                return
+            }
+            #expect(receipts.elements.isEmpty)
+            #expect(visibleAlerts() == [oldAlert])
+            if scenario != .sameMemberBeforeParsing {
+                #expect(requests.elements == ["/messenger/v1/api/members/me"])
+                if scenario == .otherMember { member.value = "920" }
+                try #require(await enricher.authorizeThreadSocket()?.memberId == member.value)
+            }
+            let generation = enricher.observedAccountGeneration
+            processLog()
+            #expect(receipts.elements.isEmpty)
+            #expect(visibleAlerts() == [oldAlert])
+
+            let newAlert = addAlert(2, generation: generation)
+            #expect(visibleAlerts().contains(newAlert))
+            try appendZero()
+            processLog()
+            #expect(receipts.elements == [generation])
+            #expect(visibleAlerts() == (scenario == .otherMember ? [oldAlert] : []))
+            #expect(requests.elements == Array(repeating: "/messenger/v1/api/members/me", count: 2))
+        }
+    }
+
     @Test("Room requests and activation wait for the replacement session's profile", arguments: [false, true])
     func roomFetchAcrossUnconfirmedSession(changesMember: Bool) async throws {
         try await withTempDirectoryAsync { dir in
@@ -3501,8 +3626,7 @@ struct DoorayAttachmentEnricherTests {
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
                 clock: clock, scheduler: scheduler, settingsStore: settings, callbackQueue: callbacks,
-                apiHostProvider: { resolver.apiHost }, accountGenerationProvider: { enricher.observedAccountGeneration },
-                accountDiscriminatorProvider: { enricher.observedAccountDiscriminator(forHost: $0) }
+                apiHostProvider: { resolver.apiHost }, accountScopeProvider: { enricher.observedLogAccount(forHost: $0) }
             )
             let engine = BoardEngine(
                 clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
@@ -3775,8 +3899,7 @@ struct DoorayAttachmentEnricherTests {
                 let watcher = DoorayLogWatcher(
                     logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
                     settingsStore: settings, callbackQueue: nil, apiHostProvider: { resolver.apiHost },
-                    accountGenerationProvider: { enricher.observedAccountGeneration },
-                    accountDiscriminatorProvider: { enricher.observedAccountDiscriminator(forHost: $0) }
+                    accountScopeProvider: { enricher.observedLogAccount(forHost: $0) }
                 )
                 let engine = BoardEngine(
                     clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
