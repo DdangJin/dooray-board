@@ -37,6 +37,24 @@ matching_signing_fingerprints() {
     '
 }
 
+verify_signing_identity() {
+    local failure="$1" expected="${2:-}" identities fingerprints
+    if ! identities="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null)"; then
+        echo "$failure" >&2
+        return 1
+    fi
+    fingerprints="$(matching_signing_fingerprints <<<"$identities")" || return
+    if [[ "$fingerprints" == *$'\n'* ]]; then
+        echo "Error: Signing identity '$CERT_NAME' is ambiguous in $KEYCHAIN." >&2
+        return 1
+    fi
+    if [[ -z "$fingerprints" || ( -n "$expected" && "$fingerprints" != "$expected" ) ]]; then
+        echo "$failure" >&2
+        return 1
+    fi
+    printf '%s\n' "$identities"
+}
+
 # Serialize setup for the login keychain, even from separate source trees.
 # Bash retains the directory lock from the first lookup through EXIT cleanup.
 exec 9< "$KEYCHAIN_DIR"
@@ -45,7 +63,10 @@ exec 9< "$KEYCHAIN_DIR"
     flock $directory, LOCK_EX or die "Cannot lock the keychain directory: $!\n";
 '
 
-EXISTING_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
+if ! EXISTING_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null)"; then
+    echo "Error: Could not list signing identities in $KEYCHAIN." >&2
+    exit 1
+fi
 EXISTING_FINGERPRINTS="$(matching_signing_fingerprints <<<"$EXISTING_IDS")"
 if [[ "$EXISTING_FINGERPRINTS" == *$'\n'* ]]; then
     echo "Error: Signing identity '$CERT_NAME' is ambiguous in $KEYCHAIN. Specify the intended fingerprint in SIGN_IDENTITY when running ./build.sh." >&2
@@ -56,12 +77,20 @@ if [[ -n "$EXISTING_FINGERPRINTS" ]]; then
     exit 0
 fi
 
+# A successful empty search or errSecItemNotFound (-25300, shell exit 44)
+# without any results establishes absence; other failures leave it unknown.
+CERT_LOOKUP_STATUS=0
+EXISTING_CERT_PEM="$(security find-certificate -a -c "$CERT_NAME" -p "$KEYCHAIN" 2>/dev/null)" || CERT_LOOKUP_STATUS=$?
+if [[ "$CERT_LOOKUP_STATUS" != 0 && ( "$CERT_LOOKUP_STATUS" != 44 || -n "$EXISTING_CERT_PEM" ) ]]; then
+    echo "Error: Could not look up certificate '$CERT_NAME' in $KEYCHAIN (security exited $CERT_LOOKUP_STATUS)." >&2
+    exit 1
+fi
+
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 # Find the certificate belonging to the key-backed identity, not the first
 # certificate returned by the common-name search.
-EXISTING_CERT_PEM="$(security find-certificate -a -c "$CERT_NAME" -p "$KEYCHAIN" 2>/dev/null || true)"
 if [[ -n "$EXISTING_CERT_PEM" ]]; then
     if ! ALL_CODESIGN_IDS="$(security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null)"; then
         echo "Error: Could not list signing identities in $KEYCHAIN." >&2
@@ -108,12 +137,7 @@ if [[ -n "$EXISTING_CERT_PEM" ]]; then
     fi
     echo "Found existing untrusted certificate '$CERT_NAME' in $KEYCHAIN; requesting trust..."
     security add-trusted-cert -p codeSign -k "$KEYCHAIN" "$RECOVERY_CERT"
-    if ! FINAL_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null)" ||
-       ! grep -Fxq "$RECOVERY_FINGERPRINT" <<<"$(matching_signing_fingerprints <<<"$FINAL_IDS")"; then
-        echo "Error: '$CERT_NAME' was not trusted as a valid codesigning identity." >&2
-        exit 1
-    fi
-    printf '%s\n' "$FINAL_IDS"
+    verify_signing_identity "Error: '$CERT_NAME' was not trusted as a valid codesigning identity." "$RECOVERY_FINGERPRINT"
     exit 0
 fi
 
@@ -167,11 +191,7 @@ security import "$TMP_DIR/cert.p12" \
 echo "Trusting '$CERT_NAME' for code signing (macOS may prompt for your password or Touch ID once)..."
 security add-trusted-cert -p codeSign -k "$KEYCHAIN" "$TMP_DIR/cert.pem"
 
-if ! FINAL_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null)" ||
-   ! grep -Fq "\"$CERT_NAME\"" <<<"$FINAL_IDS"; then
-    echo "Error: '$CERT_NAME' was not registered as a valid codesigning identity." >&2
-    exit 1
-fi
+FINAL_IDS="$(verify_signing_identity "Error: '$CERT_NAME' was not registered as a valid codesigning identity.")"
 
 echo "Done. Available code signing identities:"
 printf '%s\n' "$FINAL_IDS"

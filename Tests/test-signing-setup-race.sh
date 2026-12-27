@@ -27,6 +27,7 @@ case "$1" in
         while [[ $# -gt 1 && $1 != -out ]]; do shift; done
         [[ $1 == -out && $2 == "$TMPDIR/"* ]]
         if [[ $mode == req ]]; then
+            touch "$TMPDIR/generated"
             printf '%s\n' '-----BEGIN CERTIFICATE-----' "$caller" '-----END CERTIFICATE-----' > "$2"
         else
             printf '%s\n' "$caller" > "$2"
@@ -57,6 +58,10 @@ gate() {
 case "$*" in
     "find-identity -v -p codesigning $keychain"|"find-identity -p codesigning $keychain")
         if [[ $2 == -v ]]; then
+            if [[ $scenario == identity-lookup-error && ! -e "$TMPDIR/lookup-failed" ]]; then
+                touch "$TMPDIR/lookup-failed"
+                exit 12
+            fi
             state=trusted
             if [[ -f "$TMPDIR/trusted-first" ]]; then
                 gate verify
@@ -75,6 +80,10 @@ case "$*" in
             esac
         done ;;
     "find-certificate -a -c $SIGN_IDENTITY -p $keychain")
+        case "$scenario" in
+            certificate-lookup-error) exit 12 ;;
+            certificate-not-found) exit 44 ;;
+        esac
         for entry in first second; do
             [[ -f "$TMPDIR/imported-$entry" ]] || continue
             printf '%s\n' '-----BEGIN CERTIFICATE-----' "$entry" '-----END CERTIFICATE-----'
@@ -91,7 +100,10 @@ case "$*" in
         gate trust
         printf '%s trust %s\n' "$caller" "$entry" >> "$TMPDIR/events"
         if [[ $scenario == retry && $caller == first ]]; then exit 1; fi
-        touch "$TMPDIR/trusted-$entry" ;;
+        touch "$TMPDIR/trusted-$entry"
+        case "$scenario" in
+            verify-ambiguous|recover-ambiguous) touch "$TMPDIR/trusted-second" ;;
+        esac ;;
     *) printf 'Unexpected synthetic security argument: <%s>\n' "$@" >&2; exit 90 ;;
 esac
 SH
@@ -99,6 +111,45 @@ chmod +x "$sandbox/bin/"{mktemp,openssl,security}
 export PATH="$sandbox/bin:/usr/bin:/bin"
 
 failed=0
+for scenario in identity-lookup-error certificate-lookup-error certificate-not-found verify-ambiguous recover-ambiguous; do
+    if ! (
+        export scenario caller=first pause_at=never HOME="$sandbox/$scenario/home" TMPDIR="$sandbox/$scenario"
+        mkdir -p "$HOME/Library/Keychains" || exit
+        case "$scenario" in
+            identity-lookup-error)
+                caller=second
+                touch "$TMPDIR/"{imported-first,trusted-first} || exit
+                diagnostic='Could not list signing identities' ;;
+            certificate-lookup-error)
+                caller=second
+                touch "$TMPDIR/imported-first" || exit
+                diagnostic='Could not look up certificate' ;;
+            verify-ambiguous|recover-ambiguous)
+                if [[ $scenario == recover-ambiguous ]]; then touch "$TMPDIR/imported-first" || exit; fi
+                diagnostic='ambiguous' ;;
+        esac
+        status=0
+        /bin/bash "$sandbox/copy-a/setup.sh" > "$TMPDIR/setup.log" 2>&1 || status=$?
+        case "$scenario" in
+            *-lookup-error)
+                [[ $status != 0 && ! -e "$TMPDIR/generated" && ! -e "$TMPDIR/events" ]] &&
+                    grep -Fq "$diagnostic" "$TMPDIR/setup.log" && ! grep -q '^Done\.' "$TMPDIR/setup.log" ;;
+            certificate-not-found)
+                [[ $status == 0 && -f "$TMPDIR/trusted-first" ]] && grep -q '^Done\.' "$TMPDIR/setup.log" ;;
+            *-ambiguous)
+                [[ $status != 0 ]] && grep -Fq "$diagnostic" "$TMPDIR/setup.log" &&
+                    ! grep -Eq '^Done\.|^[[:space:]]*[12]\)' "$TMPDIR/setup.log" ;;
+        esac || {
+            printf 'Signing setup (%s): unexpected result (exit %s).\n' "$scenario" "$status" >&2
+            cat "$TMPDIR/setup.log" >&2
+            exit 1
+        }
+        printf 'Signing setup (%s): passed.\n' "$scenario"
+    ); then
+        failed=1
+    fi
+done
+
 for scenario in lookup create recover retry verify; do
     if ! (
         export scenario HOME="$sandbox/$scenario/home" TMPDIR="$sandbox/$scenario"

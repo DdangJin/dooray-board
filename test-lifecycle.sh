@@ -1664,10 +1664,10 @@ case "$1" in
     find-identity)
         if [[ -e "$SIGNING_FIXTURE/trusted" ]]; then
             touch "$SIGNING_FIXTURE/verified"
-            if [[ "$VALID_IDENTITY" != 0 ]]; then printf '1) "%s"\n' "$SIGN_IDENTITY"; fi
+            if [[ "$VALID_IDENTITY" != 0 ]]; then printf '1) %s "%s"\n' "$KEYED_FINGERPRINT" "$SIGN_IDENTITY"; fi
             if [[ "$VALID_IDENTITY" == error ]]; then exit 12; fi
         fi ;;
-    find-certificate) exit 1 ;;
+    find-certificate) exit 44 ;;
     import) [[ -f $2 ]]; touch "$SIGNING_FIXTURE/imported" ;;
     add-trusted-cert)
         [[ -e "$SIGNING_FIXTURE/imported" && -f ${!#} ]]
