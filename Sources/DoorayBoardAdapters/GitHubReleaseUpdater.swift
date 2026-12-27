@@ -335,6 +335,13 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             return .failure(.missingAsset)
         }
 
+        let swap: UpdateBundleSwap
+        do {
+            swap = try UpdateBundleSwap(at: URL(fileURLWithPath: bundlePath))
+        } catch {
+            return .failure(.installFailed(error.localizedDescription))
+        }
+
         // 1. Download the selected DMG's checksum manifest.
         let sumsData: Data
         switch transferSync(url: sumsURL, timeout: 15, maxBytes: Self.maxChecksumsBytes, destination: nil) {
@@ -421,7 +428,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             let mayNeedTCCRegrant = AppUpdatePolicy.isAdHocSignature(codesignOutput: infoRes.stderr)
 
             // Prepare a private sibling copy and detach before replacing the installed app.
-            let retainedWorkspace = try UpdateBundleSwap.install(at: URL(fileURLWithPath: bundlePath), validateExisting: { installedApp in
+            let retainedWorkspace = try swap.install(validateExisting: { installedApp in
                 guard let plist = Self.bundleInfo(at: installedApp),
                       (plist["CFBundleIdentifier"] as? String) == AppConstants.bundleID,
                       let installedVersion = plist["CFBundleShortVersionString"] as? String,

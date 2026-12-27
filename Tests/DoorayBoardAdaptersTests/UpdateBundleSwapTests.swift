@@ -19,7 +19,7 @@ struct UpdateBundleSwapTests {
             defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path) }
             try #require(access(parent.path, W_OK) == -1 && errno == EACCES)
             do {
-                _ = try UpdateBundleSwap.install(at: target, validateExisting: { _ in
+                _ = try UpdateBundleSwap(at: target).install(validateExisting: { _ in
                     Issue.record("Unexpected validation of a nonexistent installation")
                 }) { _ in
                     Issue.record("Unexpected preparation in a nonwritable directory")
@@ -43,7 +43,7 @@ struct UpdateBundleSwapTests {
             if installed { try writeBundle("old", at: target) }
 
             #expect(throws: CopyFailure.interrupted) {
-                _ = try UpdateBundleSwap.install(at: target, validateExisting: { _ in }) { staged in
+                _ = try UpdateBundleSwap(at: target).install(validateExisting: { _ in }) { staged in
                     try writeBundle("partial", at: staged)
                     throw CopyFailure.interrupted
                 }
@@ -55,7 +55,7 @@ struct UpdateBundleSwapTests {
                 #expect(!FileManager.default.fileExists(atPath: target.path))
             }
 
-            let retained = try UpdateBundleSwap.install(at: target, validateExisting: { _ in }) { staged in
+            let retained = try UpdateBundleSwap(at: target).install(validateExisting: { _ in }) { staged in
                 try writeBundle("new", at: staged)
             }
             #expect(retained == nil)
@@ -72,7 +72,7 @@ struct UpdateBundleSwapTests {
             try writeBundle("unrelated", at: replacement)
             var workspace: URL?
             do {
-                _ = try UpdateBundleSwap.install(at: target, validateExisting: { existing in
+                _ = try UpdateBundleSwap(at: target).install(validateExisting: { existing in
                     try #require(try readBundle(at: existing) == script("validated"))
                     try exchange(existing, replacement)
                 }) { staged in
@@ -106,7 +106,7 @@ struct UpdateBundleSwapTests {
             var conflict: UpdateBundleSwap.Conflict?
 
             do {
-                _ = try UpdateBundleSwap.install(at: target, rename: { from, to, flags in
+                _ = try UpdateBundleSwap(at: target).install(rename: { from, to, flags in
                     if flags == UInt32(RENAME_SWAP) {
                         try rename(from, to, flags)
                         if arrival == .afterExchange { try exchange(target, arrivalBundle) }
@@ -167,7 +167,7 @@ struct UpdateBundleSwapTests {
                 try #require(access(directory.path, W_OK) == -1 && errno == EACCES)
             }
 
-            let reported = try UpdateBundleSwap.install(at: target, validateExisting: { _ in }) { staged in
+            let reported = try UpdateBundleSwap(at: target).install(validateExisting: { _ in }) { staged in
                 workspace = staged.deletingLastPathComponent()
                 try writeBundle("new", at: staged)
             }

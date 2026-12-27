@@ -1,8 +1,30 @@
 import Darwin
 import Foundation
 
-enum UpdateBundleSwap {
+final class UpdateBundleSwap {
     typealias Rename = (URL, URL, UInt32) throws -> Void
+
+    private static let directoryFlags = O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    private let target: URL
+    private let originalFD: Int32
+
+    init(at target: URL) throws {
+        self.target = target
+        // Pin the original inode across download and staging, so deleting it
+        // cannot let a replacement inherit the same device and inode numbers.
+        let descriptor = open(target.path, Self.directoryFlags)
+        if descriptor < 0 {
+            let failure = errno
+            guard failure == ENOENT else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(failure))
+            }
+        }
+        originalFD = descriptor
+    }
+
+    deinit {
+        if originalFD >= 0 { close(originalFD) }
+    }
 
     struct Conflict: LocalizedError {
         let recoveryDirectory: URL?
@@ -31,8 +53,7 @@ enum UpdateBundleSwap {
     }
 
     /// Returns the private workspace if publication succeeded but cleanup left it behind.
-    static func install(
-        at target: URL,
+    func install(
         rename: Rename = renameItem,
         validateExisting: (URL) throws -> Void,
         prepare: (URL) throws -> Void
@@ -46,7 +67,7 @@ enum UpdateBundleSwap {
         let fm = FileManager.default
         do {
             try prepare(staged)
-            try publish(staged, at: target, rename: rename, validateExisting: validateExisting)
+            try publish(staged, rename: rename, validateExisting: validateExisting)
         } catch let conflict as Conflict where conflict.recoveryDirectory != nil {
             throw conflict
         } catch {
@@ -65,9 +86,8 @@ enum UpdateBundleSwap {
         }
     }
 
-    static func publish(
+    func publish(
         _ staged: URL,
-        at target: URL,
         rename: Rename = renameItem,
         validateExisting: (URL) throws -> Void
     ) throws {
@@ -81,28 +101,26 @@ enum UpdateBundleSwap {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
 
-        // Keep both inodes alive even if another process removes their names.
-        let directoryFlags = O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        let stagedFD = open(staged.path, directoryFlags)
+        let stagedFD = open(staged.path, Self.directoryFlags)
         guard stagedFD >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         defer { close(stagedFD) }
-        let update = try identity(of: stagedFD)
+        let update = try Self.identity(of: stagedFD)
 
-        let existingFD = open(target.path, directoryFlags)
-        if existingFD < 0 {
-            let failure = errno
-            guard failure == ENOENT else {
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(failure))
+        if originalFD < 0 {
+            // A destination absent at the start may only be filled if it is
+            // still empty; the exclusive rename checks that atomically.
+            do {
+                try rename(staged, target, UInt32(RENAME_EXCL))
+            } catch let failure as NSError where failure.domain == NSPOSIXErrorDomain && failure.code == Int(EEXIST) {
+                throw Conflict(recoveryDirectory: nil)
             }
-            // Only an absent destination allows publication without validation.
-            try rename(staged, target, UInt32(RENAME_EXCL))
             guard Identity(at: target) == update else { throw Conflict(recoveryDirectory: nil) }
             return
         }
-        defer { close(existingFD) }
-        let existing = try identity(of: existingFD)
+        let existing = try Self.identity(of: originalFD)
+        guard Identity(at: target) == existing else { throw Conflict(recoveryDirectory: nil) }
 
         try validateExisting(target)
         try rename(staged, target, UInt32(RENAME_SWAP))
@@ -112,7 +130,7 @@ enum UpdateBundleSwap {
             throw Conflict(recoveryDirectory: workspace)
         }
         guard displaced == existing else {
-            let restored = restoreDisplaced(staged, at: target, update: update, rename: rename)
+            let restored = Self.restoreDisplaced(staged, at: target, update: update, rename: rename)
             throw Conflict(recoveryDirectory: restored ? nil : workspace)
         }
     }

@@ -544,10 +544,16 @@ STUB
                 if [[ $case_name == mixed-writers ]]; then
                     (
                         swap_status=0
-                        "$sandbox/updater" "$APP_PARENT" publish || swap_status=$?
+                        "$sandbox/updater" "$APP_PARENT" publish >&5 || swap_status=$?
                         printf '%s\n' "$swap_status" >&5
                     ) &
                     updater=$!
+                    if ! read -r -t 5 ready <&5 || [[ $ready != captured ]]; then
+                        printf 'interrupt\n' >&8
+                        wait "$first" || true
+                        wait "$updater"
+                        fail 'updater did not capture the bundle before build rollback'
+                    fi
                     completed_while_locked=false
                     if read -r -t 1 swap_status <&5; then completed_while_locked=true; fi
                     cp "$binary" during
@@ -561,8 +567,10 @@ STUB
                 if [[ $case_name == mixed-writers ]]; then
                     wait "$updater"
                     if ! $completed_while_locked; then read -r -t 1 swap_status <&5; fi
+                    # The updater captured the now-rolled-back build, not the restored app.
                     if $completed_while_locked || ! cmp -s during first/DoorayBoard ||
-                        [[ $status != 143 || $swap_status != 0 || $(<"$binary") != update ]]; then
+                        [[ $status != 143 || $swap_status != 76 || $(<"$binary") != previous ||
+                           $(<"$APP_PARENT/staged.app/Contents/MacOS/DoorayBoard") != update ]]; then
                         fail "build lock: updater completed early=$completed_while_locked, exit=$status/$swap_status, final=$(<"$binary")"
                     fi
                 else

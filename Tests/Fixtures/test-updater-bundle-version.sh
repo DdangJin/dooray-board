@@ -39,6 +39,7 @@ private final class InstallFixture {
     let dmg = Data("synthetic DMG bytes".utf8)
     let allowedHosts: Set<String> = ["fixture.example.invalid"]
     let currentVersion = "1.15.0"
+    var duringManifestDownload: (() throws -> Void)?
     var afterCopy: (() throws -> Void)?
     enum AttachFailure: CaseIterable {
         case beforeAttachment, partial, timeout, stillAttaching, unknown, busy, stillAttached
@@ -81,6 +82,7 @@ private final class InstallFixture {
         precondition(url.host == "fixture.example.invalid")
         switch (url.lastPathComponent, destination) {
         case (let manifest, nil) where manifest == "SHA256SUMS.txt" || manifest == nativeChecksum:
+            do { try duringManifestDownload?() } catch { return .failure(.installFailed(error.localizedDescription)) }
             let hash = SHA256.hash(data: dmg).map { String(format: "%02x", $0) }.joined()
             let listedFilename = manifest == "SHA256SUMS.txt" ? sharedChecksumFilename ?? filename : filename
             return .success(Data("\(hash)  \(listedFilename)\n".utf8))
@@ -322,9 +324,8 @@ for (relativePath, identifier) in [
     let entry = target.appendingPathComponent(relativePath)
     let backupEntry = linkedApp.appendingPathComponent(relativePath)
     fixture.afterCopy = {
-        // Replace a valid destination after the incoming signature gate.
-        // The installed entry itself is never signature-checked.
-        try files.removeItem(at: target)
+        // Change the original directory in place so its identity still matches
+        // and validation must reject the link in the modified contents.
         try writeBundle(target, version: fixture.currentVersion, identifier: identifier)
         try markerData.write(to: marker)
         try files.removeItem(at: entry)
@@ -362,6 +363,53 @@ if case .success = missing {
     expect(installed == payloadVersion, "missing-destination recovery did not install the prepared version")
 } else {
     expect(false, "missing-destination recovery failed: \(missing)")
+}
+
+do {
+    let fm = FileManager.default
+    let markerData = Data("a different installation".utf8)
+    let marker = target.appendingPathComponent("replacement-marker")
+    let moved = root.appendingPathComponent("Moved.app")
+    enum DestinationChange: CaseIterable { case removed, replaced, arrived }
+
+    for duringDownload in [true, false] {
+        for change in DestinationChange.allCases {
+            if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
+            if change != .arrived { try writeBundle(target, version: fixture.currentVersion) }
+            let mutate = {
+                if change != .arrived { try fm.moveItem(at: target, to: moved) }
+                if change != .removed {
+                    try writeBundle(target, version: fixture.currentVersion)
+                    try markerData.write(to: marker)
+                }
+            }
+            if duringDownload { fixture.duringManifestDownload = mutate }
+            else { fixture.afterCopy = mutate }
+
+            let outcome = fixture.install(release: release(payloadVersion))
+            fixture.duringManifestDownload = nil
+            fixture.afterCopy = nil
+            let phase = duringDownload ? "download" : "staging"
+            if case .failure(.installFailed(let detail)) = outcome {
+                expect(detail.contains("설치 경로의 항목이 바뀌어"), "\(change) during \(phase): expected destination conflict; got \(detail)")
+            } else {
+                expect(false, "\(change) during \(phase): destination change was not rejected")
+            }
+            if change == .removed {
+                expect(!fm.fileExists(atPath: target.path), "removed during \(phase): destination was recreated")
+            } else {
+                let data = try? Data(contentsOf: marker)
+                let version = try? bundleField(target)
+                expect(data == markerData && version == fixture.currentVersion,
+                       "\(change) during \(phase): different installation was not preserved")
+            }
+            if change != .arrived {
+                let version = try bundleField(moved)
+                expect(version == fixture.currentVersion, "\(change) during \(phase): moved installation was not preserved")
+                try fm.removeItem(at: moved)
+            }
+        }
+    }
 }
 
 fixture.failDetach = true
