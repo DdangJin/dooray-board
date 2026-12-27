@@ -1742,7 +1742,7 @@ SWIFT
     ' "$ROOT/.github/workflows/release.yml" > "$verify"
     [[ -s "$verify" ]] || { echo 'Release verification shell step missing' >&2; exit 1; }
     cd "$work/repo"
-    cp "$ROOT/"{bump-version.sh,README.md,AGENTS.md,build.sh} .
+    cp "$ROOT/"{bump-version.sh,lifecycle-paths.sh,README.md,AGENTS.md,build.sh} .
     cp "$ROOT/docs/"{PARITY_MATRIX.md,USAGE.md} docs/
     cp "$ROOT/Sources/DoorayBoardCore/DomainModels.swift" Sources/DoorayBoardCore/
     version=$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' Sources/DoorayBoardCore/DomainModels.swift)
@@ -1832,6 +1832,7 @@ SWIFT
     mkdir -p "$work"/{bin,docs,Sources/DoorayBoardCore}
     cd "$work"
     cp "$ROOT/"{bump-version.sh,build.sh} .
+    sed 's|/usr/bin/ruby|ruby|' "$ROOT/lifecycle-paths.sh" > lifecycle-paths.sh
     files=(README.md AGENTS.md docs/PARITY_MATRIX.md docs/USAGE.md Sources/DoorayBoardCore/DomainModels.swift)
     cp "$ROOT/"{README.md,AGENTS.md} .
     cp "$ROOT/docs/"{PARITY_MATRIX.md,USAGE.md} docs/
@@ -1877,13 +1878,37 @@ fi
 /usr/bin/sed "$@"
 "$BUMP_FIXTURE/bin/bump-event" "$@"
 SH
-    cat > bin/mv <<'SH'
+    cat > bin/editor-save <<'SH'
 #!/bin/bash
 set -eu
-/bin/mv "$@"
-[[ $2 == */original/* ]] || "$BUMP_FIXTURE/bin/bump-event" "$@"
+cd "$BUMP_FIXTURE"
+cat "${1:-README.md}" > editor-replacement
+printf '\n%s\n' "$BUMP_EDITOR_LINE" >> editor-replacement
+cp editor-replacement editor-expected
+/bin/mv -fh editor-replacement README.md
+touch editor-saved
 SH
-    chmod +x bin/{sed,mv,bump-event}
+    cat > bin/ruby <<'SH'
+#!/bin/bash
+set -eu
+source=${@: -2:1}
+destination=${!#}
+[[ $PWD == "$BUMP_FIXTURE" && $source != /* && $destination != /* ]]
+case "${BUMP_EVENT:-}:$source:$destination" in
+    publish-race:README.md:*/displaced/README.md|rollback-race:README.md:*/staged/README.md)
+        "$BUMP_FIXTURE/bin/editor-save" ;;
+    publish-occupied:*/staged/README.md:README.md|rollback-occupied:*/displaced/README.md:README.md)
+        [[ ! -e README.md && ! -L README.md ]]
+        "$BUMP_FIXTURE/bin/editor-save" "${source%/*}/../original/README.md" ;;
+    rollback-race:*/staged/AGENTS.md:AGENTS.md|rollback-occupied:*/staged/AGENTS.md:AGENTS.md)
+        exit 49 ;;
+esac
+/usr/bin/ruby "$@"
+if [[ $source == */staged/* ]]; then
+    "$BUMP_FIXTURE/bin/bump-event" '' "$source" "$destination"
+fi
+SH
+    chmod +x bin/{sed,ruby,bump-event,editor-save}
     export PATH="$work/bin:$PATH"
 
     status=0
@@ -1910,13 +1935,17 @@ SH
     assert_restored publication
 
     export BUMP_EDITOR_LINE='Independent README edit from another process.'
-    for event in concurrent-staging concurrent-rollback; do
+    for event in concurrent-staging concurrent-rollback publish-race rollback-race publish-occupied rollback-occupied; do
         rm -f editor-saved
         status=0
         BUMP_EVENT="$event" /bin/bash ./bump-version.sh "$candidate" > "$event.log" 2>&1 || status=$?
         [[ -f editor-saved ]] || { cat "$event.log" >&2; exit 1; }
         if ! grep -Fxq "$BUMP_EDITOR_LINE" README.md; then
             printf 'Version bump (%s): expected the independent README edit; actual edit missing (exit %s).\n' "$event" "$status" >&2
+            failed=1
+        fi
+        if [[ "$event" == *-race || "$event" == *-occupied ]] && ! cmp -s editor-expected README.md; then
+            printf 'Version bump (%s): expected exact contents of the atomic editor save.\n' "$event" >&2
             failed=1
         fi
         if [[ "$status" == 0 ]]; then
@@ -1929,10 +1958,14 @@ SH
                 failed=1
             fi
         done
-        if [[ "$event" == concurrent-rollback ]]; then
+        if [[ "$event" == concurrent-rollback || "$event" == rollback-race || "$event" == *-occupied ]]; then
             recovery=$(sed -n 's/^Error: Remaining version backups are in \(.*\)\.$/\1/p' "$event.log")
             if [[ -z "$recovery" ]] || ! cmp -s "$ROOT/README.md" "$recovery/README.md"; then
                 printf 'Version bump (%s): expected a reported recovery directory with the original README.\n' "$event" >&2
+                failed=1
+            fi
+            if [[ "$event" == *-occupied ]] && ! cmp -s "$ROOT/README.md" "$recovery/../displaced/README.md"; then
+                printf 'Version bump (%s): expected the actual displaced README to be available for recovery.\n' "$event" >&2
                 failed=1
             fi
         fi

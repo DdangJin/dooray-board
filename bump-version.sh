@@ -119,26 +119,39 @@ version_file_matches() {
         [[ "$(version_file_identity "$file")" == "$identity" ]]
 }
 
+restore_version_file() {
+    local i="$1" file="${version_files[$1]}" original staged
+    original="$transaction/displaced/$file"
+    staged="$transaction/staged/$file"
+    # Inspect paths, not command status: a signal may arrive just after
+    # either rename and before Bash gets to the following command.
+    path_exists "$original" || return 0
+    if ! path_exists "$staged"; then
+        if ! version_file_matches "$file" "$transaction/published/$file" "${published_identities[i]}"; then
+            echo "Error: $file changed after publication; leaving it untouched." >&2
+            return 1
+        fi
+        rename_exclusively "$file" "$staged" || return 1
+        if ! version_file_matches "$staged" "$transaction/published/$file" "${published_identities[i]}"; then
+            echo "Error: $file changed during rollback." >&2
+            rename_exclusively "$staged" "$file"
+            return 1
+        fi
+    fi
+    rename_exclusively "$original" "$file"
+}
+
 finish_bump() {
-    local status=$? file i restore_failed=0
+    local status=$? i restore_failed=0
     trap '' HUP INT TERM
     [[ -n "$transaction" ]] || return "$status"
     if [[ "$committed" == 0 ]]; then
         for ((i = attempted - 1; i >= 0; i--)); do
-            file="${version_files[i]}"
-            # A signal can arrive after mv consumes the staged file but before
-            # Bash returns from mv. Its absence identifies a replacement.
-            [[ ! -e "$transaction/staged/$file" ]] || continue
-            if ! version_file_matches "$file" "$transaction/published/$file" "${published_identities[i]}"; then
-                echo "Error: $file changed after publication; leaving it untouched." >&2
-                restore_failed=1
-            elif ! mv -fh "$transaction/original/$file" "$file"; then
-                echo "Error: Could not restore $file." >&2
-                restore_failed=1
-            fi
+            restore_version_file "$i" || restore_failed=1
         done
         if [[ "$restore_failed" == 1 ]]; then
             echo "Error: Remaining version backups are in $transaction/original." >&2
+            echo "Error: Retained files from interrupted moves are in $transaction." >&2
             exit 1
         fi
     fi
@@ -154,7 +167,10 @@ apply_bump() {
         exit 2
     fi
 
-    local file staged_file original_file published_file i
+    # The mutation path needs macOS exclusive renames. Read-only checks also
+    # run on Linux and do not need this helper.
+    source ./lifecycle-paths.sh
+    local file staged_file original_file published_file displaced_file i
     version_files=("$DOMAIN_MODELS" "$README_FILE" "$AGENTS_FILE" "$PARITY_FILE" "$USAGE_FILE")
     original_identities=() published_identities=()
     transaction="" attempted=0 committed=0
@@ -163,7 +179,7 @@ apply_bump() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     transaction="$(mktemp -d ./.bump-version.XXXXXXXX)"
-    local staged="$transaction/staged" original="$transaction/original" published="$transaction/published"
+    local staged="$transaction/staged" original="$transaction/original" published="$transaction/published" displaced="$transaction/displaced"
 
     for ((i = 0; i < ${#version_files[@]}; i++)); do
         file="${version_files[i]}"
@@ -173,7 +189,8 @@ apply_bump() {
         fi
         staged_file="$staged/$file"
         original_file="$original/$file"
-        mkdir -p "${staged_file%/*}" "${original_file%/*}"
+        displaced_file="$displaced/$file"
+        mkdir -p "${staged_file%/*}" "${original_file%/*}" "${displaced_file%/*}"
         cp -p "$file" "$original_file"
         cp -p "$original_file" "$staged_file"
     done
@@ -213,11 +230,19 @@ apply_bump() {
             exit 1
         fi
         attempted=$((i + 1))
-        mv -fh "$staged/$file" "$file"
+        # The precheck only avoids disturbing a known edit. Check what
+        # actually moved, then publish only into the now-vacant live path.
+        rename_exclusively "$file" "$displaced/$file"
+        if ! version_file_matches "$displaced/$file" "$original/$file" "${original_identities[i]}"; then
+            echo "Error: $file changed during the version bump." >&2
+            exit 1
+        fi
+        rename_exclusively "$staged/$file" "$file"
     done
     for ((i = 0; i < ${#version_files[@]}; i++)); do
         file="${version_files[i]}"
-        if ! version_file_matches "$file" "$published/$file" "${published_identities[i]}"; then
+        if ! version_file_matches "$file" "$published/$file" "${published_identities[i]}" ||
+            ! version_file_matches "$displaced/$file" "$original/$file" "${original_identities[i]}"; then
             echo "Error: $file changed before the version bump completed." >&2
             exit 1
         fi
