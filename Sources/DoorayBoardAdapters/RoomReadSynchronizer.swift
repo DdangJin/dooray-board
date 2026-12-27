@@ -185,8 +185,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     }
 
     private struct ReadFailure {
-        static let pending = ReadFailure()
-        // An unverified socket read, retained until detail or directory evidence covers it.
+        // A socket hint or a cutoff position that has not yet been accepted.
         var requested: Int64?
         var exhaustedOn: UInt64?
     }
@@ -433,7 +432,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 } else {
                     self.waitingReads.append((id, through))
                 }
-                self.waitingDirectoryReads.removeAll { $0.id == id }
                 self.lookUpNextRead()
             }
         }
@@ -634,36 +632,39 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             var positions: [String: Int64] = [:]
             positions.reserveCapacity(rooms.count)
             var pendingFailures: [String: ReadFailure] = [:]
+            var directoryReads: [DirectoryRead] = []
             let liveReads = Set(sync.waitingReads.map(\.id))
             let served = rooms.map { room in
-                let isRead = Self.isFullyRead(room, through: room.readSeq)
+                let id = room.channelId
+                let previous = sync.directoryReadPositions[id]
+                let failure = sync.failedReads[id]
+                pendingFailures[id] = failure
+                // Recover against both a pending socket hint and already published sequence evidence.
+                let minimum = failure.flatMap { failure in
+                    failure.requested.map { max(previous ?? $0, $0) } ?? previous
+                }
                 var through = room.readSeq
-                if isRead, let latest = room.seq { through = max(through ?? latest, latest) }
-                let served = Self.serverRoom(room, names: names, through: through, cutoff: isRead ? requestedAt : nil)
-                let previous = sync.directoryReadPositions[room.channelId]
-                positions[room.channelId] = room.readSeq ?? previous
-                let failure = sync.failedReads[room.channelId]
-                // A failed recovery can be tried again after reconnecting, not on unrelated reloads.
+                let fullyRead = Self.isFullyRead(room, through: through)
+                if fullyRead, let latest = room.seq { through = max(through ?? latest, latest) }
+                let needsDetail = minimum.map { minimum in through.map { $0 < minimum } ?? true } ?? false
+                let hasCutoff = fullyRead && !needsDetail
+                let served = Self.serverRoom(room, names: names, through: through, cutoff: hasCutoff ? requestedAt : nil)
+
                 let recovering = failure != nil && failure?.exhaustedOn != sync.connection
-                let hasLiveRead = liveReads.contains(room.channelId)
-                if let requested = failure?.requested, through.map({ $0 >= requested }) != true {
-                    pendingFailures[room.channelId] = failure
-                    if recovering && !hasLiveRead {
-                        sync.waitingDirectoryReads.append(.detail(id: room.channelId, requested: requested))
-                    }
-                } else if !isRead {
-                    pendingFailures[room.channelId] = failure
-                    if let read = room.readSeq {
-                        let advanced = previous.map { $0 < read } ?? false
-                        // Keep unverified progress discoverable if the connection drops between batches.
-                        if advanced { positions[room.channelId] = previous }
-                        // Do not scan all partial rooms at startup or refetch rooms awaiting a live read lookup.
-                        if (recovering || advanced), !hasLiveRead {
-                            sync.waitingDirectoryReads.append(.cutoff(DirectoryCutoff(
-                                room: served, through: read, latestSeq: room.seq, clockGeneration: clockGeneration,
-                                retryOnFailure: !recovering
-                            )))
-                        }
+                let hasLiveRead = liveReads.contains(id)
+                positions[id] = previous.map { max(room.readSeq ?? $0, $0) } ?? room.readSeq
+                if needsDetail, let minimum {
+                    if recovering && !hasLiveRead { directoryReads.append(.detail(id: id, requested: minimum)) }
+                } else if !hasCutoff, let read = room.readSeq {
+                    let advanced = previous.map { $0 < read } ?? false
+                    // Keep new work discoverable if disconnected before reaching its batch.
+                    if advanced, failure == nil { positions[id] = previous }
+                    // An exhausted recovery waits for a new connection, not an unrelated reload.
+                    if (recovering || (failure == nil && advanced)), !hasLiveRead {
+                        directoryReads.append(.cutoff(DirectoryCutoff(
+                            room: served, through: read, latestSeq: room.seq, clockGeneration: clockGeneration,
+                            retryOnFailure: !recovering
+                        )))
                     }
                 }
                 if !served.hasTitle {
@@ -683,7 +684,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             ]
             let update: RoomDirectoryUpdate = hasMissingNames ? .incompleteNames : .complete
             if hasMissingNames { sync.hasCompleteTitles = false }
-            sync.publish(served, update: update, clockGeneration: clockGeneration) { [positions, pendingFailures] sync, publication in
+            sync.publish(served, update: update, clockGeneration: clockGeneration) { [positions, pendingFailures, directoryReads] sync, publication in
                 sync.isLoadingDirectory = false
                 guard publication != .rejected else {
                     sync.setDirectoryReady(false)
@@ -693,12 +694,12 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 }
                 sync.directoryReadPositions = positions
                 sync.failedReads = pendingFailures
-                if publication == .sequencesOnly {
-                    for room in served where room.receipt.unsequencedThrough != nil {
-                        if sync.failedReads[room.receipt.channelId] == nil {
-                            sync.failedReads[room.receipt.channelId] = .pending
-                        }
-                    }
+                sync.waitingDirectoryReads = directoryReads[...]
+                for room in served where room.receipt.unsequencedThrough != nil {
+                    let id = room.receipt.channelId
+                    sync.failedReads[id] = publication == .sequencesOnly
+                        ? ReadFailure(requested: room.receipt.through, exhaustedOn: pendingFailures[id] == nil ? nil : sync.connection)
+                        : nil
                 }
                 sync.setDirectoryReady(true)
                 sync.hasCompleteTitles = update == .complete
@@ -760,7 +761,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         guard hasDirectory else { return }
         if !waitingReads.isEmpty {
             let (id, through) = waitingReads.removeFirst()
-            lookUpDetail(id, requested: max(through, failedReads[id]?.requested ?? through), retryOnFailure: true)
+            waitingDirectoryReads.removeAll { $0.id == id }
+            lookUpDetail(id, requested: max(through, failedReads[id]?.requested ?? through, directoryReadPositions[id] ?? through),
+                         retryOnFailure: true)
             return
         }
         guard !waitingDirectoryReads.isEmpty, cutoffBatchPause == nil else { return }
@@ -771,6 +774,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         remainingCutoffBudget -= 1
         let read = waitingDirectoryReads.removeFirst()
         if waitingDirectoryReads.isEmpty { waitingDirectoryReads = [] }
+        failedReads[read.id]?.exhaustedOn = connection
         switch read {
         case .detail(let id, let requested):
             lookUpDetail(id, requested: requested, retryOnFailure: false)
@@ -806,7 +810,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             let through = max(room.readSeq ?? requested, requested)
             if Self.isFullyRead(room, through: through) {
                 sync.finishLookup(Self.serverRoom(room, names: names, through: max(room.seq ?? through, through), cutoff: requestedAt),
-                                  clockGeneration: clockGeneration, cutoffReadPosition: through)
+                                  clockGeneration: clockGeneration, readPosition: through, retryOnFailure: retryOnFailure)
                 return
             }
             sync.lookUpCutoff(
@@ -833,14 +837,14 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         fetcher.fetchRecentChannelLogs(channelId: channelId, limit: limit, roomScope: roomScope) { [weak self] page in
             self?.onQueue(for: connection) { sync in
                 guard let firstUnread = page.flatMap({ Self.firstUnreadDate(in: $0, after: through) }) else {
-                    if page == nil, retryOnFailure {
-                        sync.recordFailedRead(channelId)
+                    if fromDirectory {
+                        // The directory already published the sequence, but no date was verified.
+                        sync.advanceReadPosition(channelId, through: through)
+                        sync.recordFailedRead(channelId, retryOnFailure: retryOnFailure)
+                        sync.finishLookup()
                     } else {
-                        sync.failedReads[channelId] = page == nil ? ReadFailure(exhaustedOn: connection) : nil
-                        // The directory already applied the sequence without a time cutoff.
-                        if fromDirectory { sync.advanceReadPosition(channelId, through: through) }
+                        sync.finishLookup(room, clockGeneration: clockGeneration, readPosition: through, retryOnFailure: retryOnFailure)
                     }
-                    sync.finishLookup(fromDirectory ? nil : room, clockGeneration: clockGeneration)
                     return
                 }
                 sync.finishLookup(ServerRoom(
@@ -849,7 +853,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                         channelId: channelId, through: through,
                         unsequencedThrough: firstUnread.addingTimeInterval(-Self.clockTolerance)
                     )
-                ), clockGeneration: clockGeneration, cutoffReadPosition: through)
+                ), clockGeneration: clockGeneration, readPosition: through, retryOnFailure: retryOnFailure)
             }
         }
     }
@@ -860,45 +864,42 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         identifyNext()
     }
 
-    private func finishLookup(_ room: ServerRoom?, clockGeneration: UInt64, cutoffReadPosition: Int64? = nil) {
-        if let room {
-            if cutoffReadPosition != nil {
-                // A reconnect must recover any cutoff that delivery has not accepted.
-                failedReads[room.receipt.channelId] = .pending
+    private func finishLookup(_ room: ServerRoom, clockGeneration: UInt64, readPosition: Int64, retryOnFailure: Bool) {
+        let id = room.receipt.channelId
+        let hasCutoff = room.receipt.unsequencedThrough != nil
+        if hasCutoff {
+            // A reconnect must recover any cutoff that delivery has not accepted.
+            failedReads[id] = ReadFailure(requested: readPosition, exhaustedOn: retryOnFailure ? nil : connection)
+        }
+        var fields: [String: LogValue] = [
+            "channelId": .id(id),
+            "hasCutoff": .bool(hasCutoff), "hasTitle": .bool(room.hasTitle),
+        ]
+        fields["readSeq"] = room.receipt.through.map { .number($0) }
+        logger?.log("read-sync", "roomRead", level: .debug, fields: fields)
+        publish([room], update: .read, clockGeneration: clockGeneration) { sync, publication in
+            defer {
+                sync.isLookingUp = false
+                sync.lookUpNextRead()
             }
-            var fields: [String: LogValue] = [
-                "channelId": .id(room.receipt.channelId),
-                "hasCutoff": .bool(room.receipt.unsequencedThrough != nil), "hasTitle": .bool(room.hasTitle),
-            ]
-            fields["readSeq"] = room.receipt.through.map { .number($0) }
-            logger?.log("read-sync", "roomRead", level: .debug, fields: fields)
-            publish([room], update: .read, clockGeneration: clockGeneration) { sync, publication in
-                defer {
-                    sync.isLookingUp = false
-                    sync.lookUpNextRead()
-                }
-                guard publication != .rejected else { return }
-                let id = room.receipt.channelId
-                if let through = cutoffReadPosition ?? room.receipt.through {
-                    sync.advanceReadPosition(id, through: through)
-                }
-                if cutoffReadPosition != nil {
-                    sync.failedReads[id] = publication == .sequencesOnly ? .pending : nil
-                }
-                if sync.hasCompleteTitles {
-                    if room.hasTitle { sync.titledRooms.insert(id) } else { sync.titledRooms.remove(id) }
-                    let title = room.title?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    for index in sync.unidentified.indices {
-                        let item = sync.unidentified[index]
-                        if item.rooms.contains(id) || item.delivery.title.trimmingCharacters(in: .whitespacesAndNewlines) == title {
-                            sync.unidentified[index].isDue = true
-                        }
+            guard publication != .rejected else { return }
+            sync.advanceReadPosition(id, through: readPosition)
+            if !hasCutoff {
+                sync.recordFailedRead(id, retryOnFailure: retryOnFailure)
+            } else if publication == .accepted {
+                sync.failedReads[id] = nil
+            }
+            if sync.hasCompleteTitles {
+                if room.hasTitle { sync.titledRooms.insert(id) } else { sync.titledRooms.remove(id) }
+                let title = room.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                for index in sync.unidentified.indices {
+                    let item = sync.unidentified[index]
+                    if item.rooms.contains(id) || item.delivery.title.trimmingCharacters(in: .whitespacesAndNewlines) == title {
+                        sync.unidentified[index].isDue = true
                     }
                 }
             }
-            return
         }
-        finishLookup()
     }
 
     // One round at a time, so that deliveries arriving together share one request per room.

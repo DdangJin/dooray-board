@@ -1343,6 +1343,112 @@ struct RoomReadSynchronizerTests {
         #expect(h.fetcher.logRequests.elements == ["101", "101", "101"])
     }
 
+    enum RecoveryListPosition: CaseIterable {
+        case missing, behind, equal, advanced
+
+        var readSeq: Int64? {
+            switch self {
+            case .missing: nil
+            case .behind: 4
+            case .equal: 5
+            case .advanced: 6
+            }
+        }
+    }
+
+    enum RecoveryLogResult: CaseIterable {
+        case valid, failed, incomplete, sequencesOnly
+    }
+
+    @Test("Accepted detail progress scopes a single cutoff retry and survives only same-account reconnects",
+          arguments: RecoveryListPosition.allCases.flatMap { position in RecoveryLogResult.allCases.map { (position, $0) } },
+          [false, true].flatMap { incomplete in [false, true].map { (incomplete, $0) } })
+    func acceptedDetailCutoffRecovery(
+        scenario: (RecoveryListPosition, RecoveryLogResult), control: (initialIncomplete: Bool, accountSwap: Bool)
+    ) {
+        let (position, result) = scenario
+        let applied = LockedArray<RoomReadReceipt>()
+        let acceptCutoffs = LockedBox(true)
+        let h = Harness(publish: { rooms, _, _, done in
+            let acceptsCutoffs = acceptCutoffs.value
+            applied.append(contentsOf: rooms.map { room in
+                RoomReadReceipt(channelId: room.receipt.channelId, through: room.receipt.through,
+                                unsequencedThrough: acceptsCutoffs ? room.receipt.unsequencedThrough : nil)
+            })
+            done(acceptsCutoffs ? .accepted : .sequencesOnly)
+        })
+        let id = "101"
+        let at = h.clock.now()
+        let read = entry(5, room: id, at: at)
+        let next = entry(6, room: id, at: at.addingTimeInterval(10))
+        let newest = entry(7, room: id, at: at.addingTimeInterval(20))
+        let complete = page(hasPrev: true, read, next, newest)
+        func list(_ through: Int64?) -> DoorayRoomSummary {
+            DoorayRoomSummary(channelId: id, title: "Room", seq: 7, readSeq: through,
+                              unreadCount: 1, updatedAt: at)
+        }
+        func cutoff(_ through: Int64) -> RoomReadReceipt {
+            RoomReadReceipt(channelId: id, through: through,
+                            unsequencedThrough: (through == 5 ? next : newest).sentAt.addingTimeInterval(-1))
+        }
+
+        h.fetcher.directory.value = [list(nil)]
+        h.fetcher.details.value[id] = list(5)
+        h.send(.connected)
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+        if control.initialIncomplete { h.fetcher.pages.value[id] = page(hasPrev: true, newest) }
+        h.send(.read(channelId: id, through: 5))
+        #expect(applied.elements.last == RoomReadReceipt(channelId: id, through: 5, unsequencedThrough: nil))
+        #expect(h.fetcher.requests.elements == ["all", id])
+        #expect(h.fetcher.logRequests.elements == [id])
+
+        let through = max(5, position.readSeq ?? 5)
+        let needsDetail = position.readSeq.map { $0 < 5 } ?? true
+        h.fetcher.directory.value = [list(position.readSeq)]
+        acceptCutoffs.value = result != .sequencesOnly
+        switch result {
+        case .valid, .sequencesOnly: h.fetcher.pages.value[id] = complete
+        case .failed: h.fetcher.pages.value[id] = nil
+        case .incomplete: h.fetcher.pages.value[id] = page(hasPrev: true, newest)
+        }
+        h.scheduler.advance(by: 59, drain: h.sync.flushForTesting)
+        #expect(h.fetcher.logRequests.elements == [id])
+        h.scheduler.advance(by: 1, drain: h.sync.flushForTesting)
+        let retryRequests = ["all", id, "all"] + (needsDetail ? [id] : [])
+        #expect(h.fetcher.requests.elements == retryRequests)
+        #expect(h.fetcher.logRequests.elements == [id, id])
+        let accepted = result == .valid
+        #expect(applied.elements.filter { $0.unsequencedThrough != nil } == (accepted ? [cutoff(through)] : []))
+
+        h.scheduler.advance(by: 180, drain: h.sync.flushForTesting)
+        #expect(h.fetcher.requests.elements == retryRequests)
+        if !accepted { h.fetcher.directory.value = [list(6)] }
+        h.send(.read(channelId: "102", through: 1))
+        h.scheduler.advance(by: 60, drain: h.sync.flushForTesting)
+        let unrelatedRequests = retryRequests + ["102", "all"]
+        #expect(h.fetcher.requests.elements == unrelatedRequests)
+        #expect(h.fetcher.logRequests.elements == [id, id])
+
+        h.send(.disconnected)
+        if control.accountSwap { h.accountGeneration.value += 1 }
+        acceptCutoffs.value = true
+        let shouldRecover = !accepted && !control.accountSwap
+        // Neither this list nor the lagging detail contains the newer published cursor.
+        h.fetcher.details.value[id] = list(5)
+        h.fetcher.directory.value = [list(nil)]
+        h.fetcher.pages.value[id] = complete
+        applied.removeAll()
+        h.send(.connected)
+        let reconnectRequests = unrelatedRequests + ["all"] + (shouldRecover ? [id] : [])
+        #expect(h.fetcher.requests.elements == reconnectRequests)
+        #expect(h.fetcher.logRequests.elements == (shouldRecover ? [id, id, id] : [id, id]))
+        #expect(applied.elements.filter { $0.unsequencedThrough != nil } == (shouldRecover ? [cutoff(6)] : []))
+
+        h.send(.connected)
+        #expect(h.fetcher.requests.elements == reconnectRequests + ["all"])
+        #expect(h.fetcher.logRequests.elements == (shouldRecover ? [id, id, id] : [id, id]))
+    }
+
     enum ReadClockChange: CaseIterable {
         case unchanged, sampledRollback, elapsedRollback, clockChangeEvent
     }
