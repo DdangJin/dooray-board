@@ -3496,6 +3496,7 @@ struct DoorayAttachmentEnricherTests {
 
     enum LegacyLogSessionScenario: CaseIterable {
         case unprofiled, unchanged, sameMember, otherMember, sameMemberBeforeParsing
+        case passiveSameMember, passiveOtherMember
         case returnToProfiledTenant, returnToUnprofiledTenant
     }
 
@@ -3643,8 +3644,10 @@ struct DoorayAttachmentEnricherTests {
             if scenario != .unchanged {
                 try FileManager.default.removeItem(at: db)
                 try FileManager.default.moveItem(at: replacement, to: db)
-                // Observe the replacement without a socket or a profile request.
-                #expect(enricher.authenticatedSessionGeneration != oldSession)
+                // In Low Power Mode the log can run before any active session observer.
+                if scenario != .passiveSameMember && scenario != .passiveOtherMember {
+                    #expect(enricher.authenticatedSessionGeneration != oldSession)
+                }
                 #expect(enricher.observedAccountGeneration == oldGeneration)
             }
             try appendZero()
@@ -3660,9 +3663,10 @@ struct DoorayAttachmentEnricherTests {
             }
             #expect(receipts.elements.isEmpty)
             #expect(visibleAlerts() == [oldAlert])
+            let changesMember = scenario == .otherMember || scenario == .passiveOtherMember
             if scenario != .sameMemberBeforeParsing {
                 #expect(requests.elements == ["/messenger/v1/api/members/me"])
-                if scenario == .otherMember { member.value = "920" }
+                if changesMember { member.value = "920" }
                 try #require(await enricher.authorizeThreadSocket()?.memberId == member.value)
             }
             let generation = enricher.observedAccountGeneration
@@ -3675,7 +3679,7 @@ struct DoorayAttachmentEnricherTests {
             try appendZero()
             processLog()
             #expect(receipts.elements == [generation])
-            #expect(visibleAlerts() == (scenario == .otherMember ? [oldAlert] : []))
+            #expect(visibleAlerts() == (changesMember ? [oldAlert] : []))
             #expect(requests.elements == Array(repeating: "/messenger/v1/api/members/me", count: 2))
         }
     }

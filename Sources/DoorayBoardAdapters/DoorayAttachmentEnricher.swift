@@ -929,10 +929,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     // The log watcher consumes observed ownership without inspecting credentials
-    // or triggering a profile request to make local reads usable.
+    // or requesting a profile. File metadata can invalidate that snapshot before
+    // a normal session observer runs, including while the connection is paused.
     public func observedLogAccount(forHost host: String?) -> DoorayLogWatcher.AccountScope {
         tenantLock.withLock {
-            if let host, let member = authenticatedMember, member.owner.host == host, member.owner == observedTenant {
+            if let host, let member = authenticatedMember, member.owner.host == host, member.owner == observedTenant,
+               let observedSession, observedSession.signature == CookieFileSignature.capture(dbPath: cookieDBPath) {
                 return .init(generation: accountGeneration, discriminator: member.discriminator,
                              session: .confirmed(member.owner.generation))
             }
