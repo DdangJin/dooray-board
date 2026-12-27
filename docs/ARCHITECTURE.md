@@ -149,6 +149,10 @@ macOS 알림과 합치면 수신 순서와 관계없이 macOS 원문을 보존�
 
 복원은 대화방별 묶기와 우선순위에 따른 최대 4개 선정을 마친 뒤 한 번만 실행합니다. 기존 알림의 소리·첨부 요청·이력 추가는 반복하지 않습니다.
 
+### 앱 내 업데이트
+
+`GitHubReleaseUpdater`는 교체 전에 새 앱의 번들에 선언된 최소 macOS 버전과 현재 아키텍처용 실행 파일의 최소 버전을 확인합니다. 호환 여부를 확인할 수 없거나 현재 macOS에서 실행할 수 없으면 기존 앱을 교체하지 않습니다.
+
 ## 3. 포커스 비탈취, Calm UX & UI 불변 규칙
 
 - **절대 포커스 비탈취**: `DedicatedBoardPanel`, `BannerPanel`, `QuickControlPanel` 모두 `NonActivatingOverlayPanel`(`.borderless`, `.nonactivatingPanel`, `canBecomeKey/Main = false`, `orderFrontRegardless()`)과 `.darkAqua` 외관을 사용하며 `makeKeyAndOrderFront` 및 UI 타깃 내 `NSApp.activate`를 금지합니다.

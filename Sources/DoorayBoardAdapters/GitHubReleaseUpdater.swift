@@ -2,6 +2,8 @@ import CryptoKit
 import Darwin
 import DoorayBoardCore
 import Foundation
+import MachO
+import MachO.dyld.utils
 
 struct BoundedReleaseTransfer {
     typealias Outcome = Result<(HTTPURLResponse, Data), AppUpdateError>
@@ -504,6 +506,92 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
               bundle.executableArchitectures?.contains(where: { $0.int32Value == cpuType }) == true else {
             throw .installFailed("다운로드한 앱이 이 Mac의 아키텍처에서 실행 가능한지 확인할 수 없습니다. 기존 앱은 교체하지 않았습니다.")
         }
+        try Self.validateMinimumOS(plist: plist, architecture: host.stdout, executable: executable, cpuType: cpuType)
+    }
+
+    private static func validateMinimumOS(
+        plist: [String: Any], architecture: String, executable: URL, cpuType: cpu_type_t
+    ) throws(AppUpdateError) {
+        let unknown = AppUpdateError.installFailed("다운로드한 앱이 요구하는 macOS 버전을 확인할 수 없습니다. 기존 앱은 교체하지 않았습니다.")
+        func require(_ minimum: OperatingSystemVersion) throws(AppUpdateError) {
+            guard ProcessInfo.processInfo.isOperatingSystemAtLeast(minimum) else {
+                let version = "\(minimum.majorVersion).\(minimum.minorVersion).\(minimum.patchVersion)"
+                throw .installFailed("다운로드한 앱은 macOS \(version) 이상이 필요합니다. 기존 앱은 교체하지 않았습니다.")
+            }
+        }
+
+        func checkDeclaration(_ value: Any?) throws(AppUpdateError) {
+            guard let value else { return }
+            guard let string = value as? String else { throw unknown }
+            let parts = string.split(separator: ".", omittingEmptySubsequences: false)
+            let numbers = parts.compactMap { part -> Int? in
+                guard part.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+                return Int(part)
+            }
+            guard (1...3).contains(parts.count), numbers.count == parts.count else { throw unknown }
+            try require(OperatingSystemVersion(
+                majorVersion: numbers[0], minorVersion: numbers.count > 1 ? numbers[1] : 0,
+                patchVersion: numbers.count > 2 ? numbers[2] : 0
+            ))
+        }
+
+        try checkDeclaration(plist["LSMinimumSystemVersion"])
+        if let value = plist["LSMinimumSystemVersionByArchitecture"] {
+            guard let minimums = value as? [String: Any] else { throw unknown }
+            try checkDeclaration(minimums[architecture])
+        }
+
+        // The app's declared minimum and the linker deployment target are
+        // independent. Inspect the mapped host slices without launching the app.
+        var minimum: UInt32?
+        let status = macho_for_each_slice(executable.path) { slice, _, size, stop in
+            let bytes = UnsafeRawBufferPointer(start: slice, count: size)
+            guard size >= MemoryLayout<mach_header_64>.size,
+                  slice.pointee.cputype == cpuType else { return }
+            guard let target = minimumDeploymentTarget(in: bytes) else {
+                minimum = nil
+                stop.pointee = true
+                return
+            }
+            minimum = max(minimum ?? 0, target)
+        }
+        guard status == 0, let minimum else { throw unknown }
+        try require(OperatingSystemVersion(
+            majorVersion: Int(minimum >> 16), minorVersion: Int((minimum >> 8) & 0xff),
+            patchVersion: Int(minimum & 0xff)
+        ))
+    }
+
+    private static func minimumDeploymentTarget(in bytes: UnsafeRawBufferPointer) -> UInt32? {
+        let header = bytes.loadUnaligned(as: mach_header_64.self)
+        var cursor = MemoryLayout<mach_header_64>.size
+        guard header.magic == MH_MAGIC_64, header.filetype == MH_EXECUTE,
+              Int(header.sizeofcmds) <= bytes.count - cursor else { return nil }
+
+        let end = cursor + Int(header.sizeofcmds)
+        var minimum: UInt32?
+        for _ in 0..<header.ncmds {
+            guard end - cursor >= MemoryLayout<load_command>.size else { return nil }
+            let command = bytes.loadUnaligned(fromByteOffset: cursor, as: load_command.self)
+            let size = Int(command.cmdsize)
+            guard size >= MemoryLayout<load_command>.size, size <= end - cursor else { return nil }
+
+            switch command.cmd {
+            case UInt32(LC_BUILD_VERSION):
+                guard size >= MemoryLayout<build_version_command>.size else { return nil }
+                let version = bytes.loadUnaligned(fromByteOffset: cursor, as: build_version_command.self)
+                guard version.platform == PLATFORM_MACOS else { return nil }
+                minimum = max(minimum ?? 0, version.minos)
+            case UInt32(LC_VERSION_MIN_MACOSX):
+                guard size >= MemoryLayout<version_min_command>.size else { return nil }
+                let version = bytes.loadUnaligned(fromByteOffset: cursor, as: version_min_command.self)
+                minimum = max(minimum ?? 0, version.version)
+            default:
+                break
+            }
+            cursor += size
+        }
+        return minimum
     }
 
     private func transferSync(

@@ -12,14 +12,18 @@ trap 'rm -rf -- "$work"' EXIT
 export TMPDIR="$work/"
 # These Mach-O fixtures are inspected, never executed or signed.
 printf 'int main(void) { return 0; }\n' > "$work/executable.c"
-clang -arch arm64 -Wl,-no_adhoc_codesign "$work/executable.c" -o "$work/arm64"
-clang -arch arm64 -arch x86_64 -Wl,-no_adhoc_codesign "$work/executable.c" -o "$work/universal"
+clang -arch arm64 -mmacosx-version-min=14.0 -Wl,-no_adhoc_codesign "$work/executable.c" -o "$work/arm64"
+clang -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 -Wl,-no_adhoc_codesign "$work/executable.c" -o "$work/universal"
+clang -arch x86_64 -mmacosx-version-min=99.1 -Wl,-no_adhoc_codesign "$work/executable.c" -o "$work/future-x86_64"
+lipo -create "$work/arm64" "$work/future-x86_64" -output "$work/mixed-minimum"
 updater="$repo/Sources/DoorayBoardAdapters/GitHubReleaseUpdater.swift"
 {
     cat <<'SWIFT'
 import CryptoKit
 import Darwin
 import Foundation
+import MachO
+import MachO.dyld.utils
 
 private enum AppConstants {
     static let bundleID = "io.github.ddangjin.dooray-board"
@@ -129,16 +133,23 @@ private func plistURL(_ app: URL) -> URL { app.appendingPathComponent("Contents/
 
 private func executableURL(_ app: URL) -> URL { app.appendingPathComponent("Contents/MacOS/DoorayBoard") }
 
-private func writeBundle(_ app: URL, version: String, buildVersion: String? = nil, identifier: String = AppConstants.bundleID) throws {
+private func writeBundle(
+    _ app: URL, version: String, buildVersion: String? = nil,
+    identifier: String = AppConstants.bundleID, minimumOS: String? = nil,
+    minimumOSByArchitecture: [String: String]? = nil
+) throws {
     let plist = plistURL(app)
     try FileManager.default.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let data = try PropertyListSerialization.data(fromPropertyList: [
+    var fields: [String: Any] = [
         "CFBundleIdentifier": identifier,
         "CFBundlePackageType": "APPL",
         "CFBundleExecutable": "DoorayBoard",
         "CFBundleShortVersionString": version,
         "CFBundleVersion": buildVersion ?? version,
-    ], format: .xml, options: 0)
+    ]
+    fields["LSMinimumSystemVersion"] = minimumOS
+    fields["LSMinimumSystemVersionByArchitecture"] = minimumOSByArchitecture
+    let data = try PropertyListSerialization.data(fromPropertyList: fields, format: .xml, options: 0)
     try data.write(to: plist)
     let executable = executableURL(app)
     let fm = FileManager.default
@@ -150,7 +161,7 @@ private func writeBundle(_ app: URL, version: String, buildVersion: String? = ni
 
 private func bundleField(_ app: URL, _ key: String = "CFBundleShortVersionString") throws -> String {
     let object = try PropertyListSerialization.propertyList(from: Data(contentsOf: plistURL(app)), options: [], format: nil)
-    return (object as? [String: String])?[key] ?? "(missing)"
+    return (object as? [String: Any])?[key] as? String ?? "(missing)"
 }
 
 private let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true).resolvingSymlinksInPath()
@@ -413,7 +424,38 @@ if case .success = native, nativeVersion == advertisedVersion {
 } else {
     expect(false, "matching arm64 fallback should install; got \(native), installed \(nativeVersion)")
 }
+let hostOS = ProcessInfo.processInfo.operatingSystemVersion
+let exactMinimum = "\(hostOS.majorVersion).\(hostOS.minorVersion).\(hostOS.patchVersion)"
+let futureMinimum = "\(hostOS.majorVersion).\(hostOS.minorVersion).\(hostOS.patchVersion + 1)"
+for (name, architecture, binary, minimumOS, minimums, compatible) in [
+    ("declared current patch", "x86_64", "universal", exactMinimum, nil, true),
+    ("declared newer patch", "x86_64", "universal", futureMinimum, nil, false),
+    ("malformed declared minimum", "x86_64", "universal", "14..1", nil, false),
+    ("architecture-specific newer patch", "x86_64", "universal", "14.0", ["x86_64": futureMinimum], false),
+    ("other architecture's declared minimum", "arm64", "universal", "14.0", ["x86_64": futureMinimum], true),
+    ("thin deployment target newer than host", "x86_64", "future-x86_64", "14.0", nil, false),
+    ("native deployment target newer than host", "x86_64", "mixed-minimum", "14.0", nil, false),
+    ("other slice's newer deployment target", "arm64", "mixed-minimum", "14.0", nil, true),
+] as [(String, String, String, String, [String: String]?, Bool)] {
+    fixture.hostArchitecture = architecture
+    try writeBundle(fixture.artifact, version: advertisedVersion, minimumOS: minimumOS, minimumOSByArchitecture: minimums)
+    try fm.removeItem(at: incoming)
+    try fm.copyItem(at: root.appendingPathComponent(binary), to: incoming)
+    try writeBundle(target, version: fixture.currentVersion)
+    let outcome = fixture.install(release: fallback)
+    let installed = try bundleField(target)
+    switch (compatible, outcome) {
+    case (true, .success):
+        expect(installed == advertisedVersion, "\(name): compatible update was not installed")
+    case (false, .failure(.installFailed(let detail))):
+        expect(detail.contains("macOS") && installed == fixture.currentVersion,
+               "\(name): expected a macOS compatibility failure preserving the original; got \(detail), installed \(installed)")
+    default:
+        expect(false, "\(name): expected compatibility \(compatible); got \(outcome), installed \(installed)")
+    }
+}
 if regressionFailures != 0 { exit(1) }
+print("Verified minimum macOS declarations and native deployment targets before publication")
 SWIFT
 } > "$work/main.swift"
 core="$repo/Sources/DoorayBoardCore"
