@@ -4242,6 +4242,89 @@ final class AppSessionCoordinatorTests: XCTestCase {
         )
     }
 
+    func testBoardWindowResetRequiresConnectedEffectiveDisplayInBothControls() throws {
+        let primaryFrame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let targetFrame = DisplayRect(x: -3720, y: -5000, width: 1280, height: 800)
+        let primary = DisplayDescriptor(
+            displayId: 1, name: "Primary", frame: primaryFrame, visibleFrame: primaryFrame, isPrimary: true
+        )
+        let target = DisplayDescriptor(
+            displayId: 2, name: "External", frame: targetFrame, visibleFrame: targetFrame, isPrimary: false
+        )
+        for usesOverride in [false, true] {
+            let savedTarget = usesOverride ? primary : target
+            let saved = DisplayRect(x: savedTarget.visibleFrame.x + 20, y: -4970, width: 900, height: 560)
+            var settings = SettingsSnapshot(
+                displayMode: .dedicatedBoard, targetDisplayName: savedTarget.name, targetDisplayId: savedTarget.displayId,
+                boardPlacement: .window, boardWindowFrame: saved
+            )
+            if usesOverride { settings.cliDisplayOverride = target.name }
+            var displays = [primary, target]
+            let h = makeHarness(initialSettings: settings, displaysProvider: { displays })
+            defer { h.overlay.stop() }
+            let motion = AccessibilityMotionInput(reduceMotion: true)
+            h.workspace.motionInput = motion
+            h.coordinator.applyEffects([.renderBoard(h.engine.snapshot)])
+            let beforeDisconnect = try XCTUnwrap(h.overlay.boardPanelForTesting).frame
+
+            let quick = QuickControlPanel(
+                callbacks: h.coordinator.buildQuickControlCallbacks(), motionInputProvider: { motion }
+            )
+            defer { quick.dismiss() }
+            let state = h.coordinator.buildQuickControlState(displays: displays)
+            let controller = SettingsWindowController(state: state, callbacks: h.coordinator.buildSettingsWindowCallbacks())
+            defer { controller.close() }
+            let reset = controller.boardWindowResetButtonForTesting
+            quick.show(
+                anchoredTo: NSRect(x: -4900, y: -4224, width: 32, height: 24),
+                state: state, visibleFrameOverride: NSRect(displayRect: primaryFrame)
+            )
+            func refreshControls() {
+                let state = h.coordinator.buildQuickControlState(displays: displays)
+                quick.update(state: state)
+                controller.refresh(state: state)
+            }
+
+            XCTAssertTrue(try XCTUnwrap(quick.boardWindowResetButtonForTesting).isAccessibilityEnabled())
+            XCTAssertTrue(reset.isEnabled)
+
+            displays = [primary]
+            h.overlay.relayoutIfNeeded()
+            refreshControls()
+            XCTAssertNil(h.overlay.boardPanelForTesting)
+            let disconnectedReset = try XCTUnwrap(quick.boardWindowResetButtonForTesting)
+            XCTAssertFalse(disconnectedReset.isAccessibilityEnabled(), "Override: \(usesOverride)")
+            XCTAssertFalse(disconnectedReset.accessibilityPerformPress(), "Override: \(usesOverride)")
+            XCTAssertFalse(reset.isEnabled, "Override: \(usesOverride)")
+            reset.performClick(nil)
+            XCTAssertEqual(h.settings.load().boardWindowFrame, saved)
+            XCTAssertEqual(h.settings.load().targetDisplayId, savedTarget.displayId)
+
+            displays = [primary, target]
+            h.overlay.relayoutIfNeeded()
+            refreshControls()
+            let restored = try XCTUnwrap(h.overlay.boardPanelForTesting)
+            XCTAssertEqual(restored.frame, beforeDisconnect)
+            XCTAssertTrue(reset.isEnabled)
+
+            let expected = BoardWindowGeometry.defaultFrame(in: targetFrame)
+            XCTAssertTrue(try XCTUnwrap(quick.boardWindowResetButtonForTesting).accessibilityPerformPress())
+            XCTAssertEqual(restored.frame, NSRect(displayRect: expected))
+            h.coordinator.stepResizeBoardWindow(grow: true)
+            XCTAssertNotEqual(restored.frame, NSRect(displayRect: expected))
+            reset.performClick(nil)
+            XCTAssertEqual(restored.frame, NSRect(displayRect: expected))
+            XCTAssertEqual(h.settings.load().boardWindowFrame, usesOverride ? saved : expected)
+
+            h.coordinator.selectBoardPlacement(.fullScreen)
+            refreshControls()
+            XCTAssertNil(quick.boardWindowResetButtonForTesting)
+            XCTAssertFalse(reset.isEnabled)
+            XCTAssertEqual(restored.frame, NSRect(displayRect: targetFrame))
+            XCTAssertEqual(h.settings.load().boardWindowFrame, usesOverride ? saved : expected)
+        }
+    }
+
     func testBoardWindowResetAndStepResizeRouteThroughCoordinatorAndPersist() throws {
         var initial = SettingsSnapshot(
             displayMode: .dedicatedBoard,

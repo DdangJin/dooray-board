@@ -388,7 +388,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         boardPlacementPopup.isEnabled = true
         boardAlwaysOnTopCheckbox.state = s.boardWindowAlwaysOnTop ? .on : .off
         boardAlwaysOnTopCheckbox.isEnabled = s.boardPlacement == .window
-        boardWindowResetButton.isEnabled = s.boardPlacement == .window
+        boardWindowResetButton.isEnabled = state.canResetBoardWindowFrame
 
         if pendingFontScalePercent == nil {
             showFontScale(s.fontScalePercent)

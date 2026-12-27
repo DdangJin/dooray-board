@@ -36,6 +36,7 @@ public struct QuickControlState: Sendable {
     public var watcherStatus: WatcherStatus
     public var displays: [DisplayDescriptor]
     public var resolvedDisplay: DisplayDescriptor?
+    var canResetBoardWindowFrame: Bool { settings.boardPlacement == .window && resolvedDisplay != nil }
     public var targetDisplayName: String
     public var highPriorityItems: [HighPriorityMenuItem]
     private let totalHighPriorityRoomCount: Int?
@@ -1856,6 +1857,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                     toolTip: DedicatedBoardPanel.resetWindowFrameTitle,
                     onTap: { [weak self] in self?.callbacks.onResetBoardWindowFrame() }
                 )
+                resetBtn.isEnabled = state.canResetBoardWindowFrame
                 boardWindowResetButton = resetBtn
                 let resetSpacer = NSView()
                 resetSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
