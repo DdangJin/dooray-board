@@ -422,6 +422,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         let settings = settingsStore.load()
         let now = clock.now()
         let boardCountBeforeBatch = _snapshot.cards.count
+        var recoveryNeeded = false
         _ = rolloverDailyCountIfNeededLocked(now: now)
         _snapshot.displayMode = settings.displayMode
         _snapshot.isBoardHidden = settings.isBoardHidden
@@ -436,7 +437,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 recordRecentTitleLocked(raw.title)
                 var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
                 if origin == .delivery || origin == .enrichment {
-                    if mergeDeliveredLocked(item, batch: notifications, effects: &pausedEffects) { continue }
+                    if mergeDeliveredLocked(item, batch: notifications, recoveryNeeded: &recoveryNeeded, effects: &pausedEffects) { continue }
                 }
                 recordChannelTypeObservationLocked(item)
                 item = applyLearnedNonDMClassificationLocked(item)
@@ -508,7 +509,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     }
                 }
             }
-            if _snapshot.cards.count < boardCountBeforeBatch { retryBoardRecoveriesLocked(to: &pausedEffects) }
+            if recoveryNeeded || _snapshot.cards.count < boardCountBeforeBatch { retryBoardRecoveriesLocked(to: &pausedEffects) }
             return pausedEffects
         }
 
@@ -538,7 +539,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             recordRecentTitleLocked(raw.title)
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
             if origin == .delivery || origin == .enrichment {
-                if mergeDeliveredLocked(item, batch: notifications, effects: &effects) { continue }
+                if mergeDeliveredLocked(item, batch: notifications, recoveryNeeded: &recoveryNeeded, effects: &effects) { continue }
             }
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
@@ -631,7 +632,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         guard acceptedCount > 0 else {
             if boardDirty {
                 if settings.filterMode != .priorityAll {
-                    return effects + applyFilterChangesLocked(retryBoardRecoveries: _snapshot.cards.count < boardCountBeforeBatch)
+                    return effects + applyFilterChangesLocked(retryBoardRecoveries: recoveryNeeded || _snapshot.cards.count < boardCountBeforeBatch)
                 }
                 sortAndCapCardsLocked(effects: &effects)
                 effects.append(.notifyActiveCountChanged(visibleCountLocked))
@@ -640,7 +641,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     effects.append(.renderBoard(_snapshot))
                 }
             }
-            if _snapshot.cards.count < boardCountBeforeBatch { retryBoardRecoveriesLocked(to: &effects) }
+            if recoveryNeeded || _snapshot.cards.count < boardCountBeforeBatch { retryBoardRecoveriesLocked(to: &effects) }
             return effects
         }
 
@@ -689,8 +690,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             logger?.log("board", "renderRequested", level: .debug, fields: ["cardCount": .number(_snapshot.cards.count), "acceptedCount": .number(acceptedCount)])
             effects.append(.renderBoard(_snapshot))
         }
-        // A correlated delivery can free a slot. Wait until all arrivals in the batch have settled.
-        if _snapshot.cards.count < boardCountBeforeBatch { retryBoardRecoveriesLocked(to: &effects) }
+        if recoveryNeeded || _snapshot.cards.count < boardCountBeforeBatch { retryBoardRecoveriesLocked(to: &effects) }
         return effects
     }
 
@@ -713,6 +713,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         let recordInRecentHistory = origin != .replay
         let keepReplayBatch = origin == .replay && notifications.count > 1
         let canPresent = canPresentBackgroundAlertsLocked
+        var recoveryNeeded = false
         var effects: [BoardEffect] = []
         var wokeSnoozed = false
         var hasNonTestHighPriority = false
@@ -728,7 +729,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             var item = keepReplayBatch ? raw : resolveChannelIdIfMissingLocked(raw, settings: settings)
             if origin == .delivery || origin == .enrichment {
                 if mergeDeliveredLocked(
-                    item, batch: notifications, suppressHiddenHistoryDuplicate: origin != .enrichment, effects: &effects
+                    item, batch: notifications, suppressHiddenHistoryDuplicate: origin != .enrichment,
+                    recoveryNeeded: &recoveryNeeded, effects: &effects
                 ) { continue }
             }
             recordChannelTypeObservationLocked(item)
@@ -899,6 +901,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         if hasNonTestHighPriority && origin != .correlation {
             appendHighPrioritySoundIfNeededLocked(isTest: false, settings: settings, to: &effects)
         }
+        if recoveryNeeded { retryDueBannerSnoozesLocked(to: &effects) }
         return effects
     }
 

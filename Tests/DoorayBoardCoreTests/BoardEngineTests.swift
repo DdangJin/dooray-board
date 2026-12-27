@@ -2632,7 +2632,7 @@ struct BoardEngineTests {
     }
 
     enum CorrelationBannerChange: CaseIterable {
-        case alreadyRead, mutedByAttachment, joinedConversation, readWithSibling, unchangedGroup
+        case alreadyRead, mutedByAttachment, joinedConversation, readWithSibling, unchangedGroup, replacedInBatch
     }
 
     @Test(arguments: CorrelationBannerChange.allCases, [true, false])
@@ -2662,7 +2662,7 @@ struct BoardEngineTests {
         try #require((matching + dms).allSatisfy { $0.priority < bot.priority })
         engine.showBatch(matching + dms)
         try #require(engine.visibleCount == 4)
-        if change == .alreadyRead || change == .readWithSibling {
+        if change == .alreadyRead || change == .readWithSibling || change == .replacedInBatch {
             #expect(engine.markThreadRead(channelId: thread.channelId, through: 3).isEmpty)
         }
         h.scheduler.advance(by: 1)
@@ -2678,19 +2678,26 @@ struct BoardEngineTests {
             thread: thread, channelSeq: 3
         )
         try #require(reply.matchesDelivery(of: os))
+        let replacement = makeNotif(recId: 100, title: "Another room | Topic", body: "Sender: Another group message",
+                                    deliveredDate: now, channelId: "100")
+        try #require(replacement.priority == .group)
         func correlate() -> [BoardEffect] {
             explicit ? engine.correlateReply(reply, with: os.id) : engine.show(reply)
         }
-        let effects = correlate()
+        // A new delivery in the same batch gets the vacancy before background recovery.
+        let replaced = !explicit && change == .replacedInBatch
+        let effects = replaced ? engine.showBatch([reply, replacement]) : correlate()
         let retired = change == .alreadyRead || change == .readWithSibling || change == .mutedByAttachment
-        let woke = change != .readWithSibling && change != .unchangedGroup
+            || change == .replacedInBatch
+        let woke = !replaced && change != .readWithSibling && change != .unchangedGroup
         #expect(effects.contains(.dismissBanner(os.id)) == retired)
-        #expect(presented(effects) == (woke ? [bot.id] : []))
+        #expect(presented(effects) == (woke ? [bot.id] : (replaced ? [replacement.id] : [])))
         #expect(!effects.contains(.playHighPrioritySound))
         #expect(engine.snapshot.recentNotifications.first { $0.id == os.id }?.channelSeq == 3)
         #expect(engine.snapshot.snoozedCards == (woke ? [] : [snooze]))
         #expect(engine.visibleCount == 4)
-        let expected = (matching + dms).map(\.id).filter { !retired || $0 != os.id } + (woke ? [bot.id] : [])
+        let expected = (matching + dms).map(\.id).filter { !retired || $0 != os.id }
+            + (woke ? [bot.id] : (replaced ? [replacement.id] : []))
         #expect(engine.bannerNotifications.map(\.id) == expected)
 
         #expect(presented(correlate()).isEmpty)
@@ -3165,12 +3172,59 @@ struct BoardEngineTests {
         #expect(h.scheduler.pendingCount == 0)
     }
 
+    @Test(arguments: [true, false])
+    func verifiedRoomCorrelationRetriesBannerSnoozeAfterRetirementOrDowngrade(retire: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@김개발"], toastDuration: 0))
+        let engine = h.engine
+        let due = makeNotif(recId: 1, title: "Deferred", body: "Sender: Earlier note",
+                            deliveredDate: h.clock.now(), channelId: "101")
+        try #require(due.priority == .group)
+        engine.show(due)
+        engine.snoozeCard(cardId: due.id, duration: 60)
+        let waiting = try #require(engine.snapshot.snoozedCards.first)
+
+        var receipt = makeNotif(recId: 2, title: "Room", body: "Sender: Ordinary message",
+                                deliveredDate: h.clock.now(), channelId: retire ? nil : "102",
+                                attachment: NotificationAttachment(title: "@김개발", text: nil, titleLink: nil, colorHex: nil))
+        receipt.channelIdInferredFromTitle = !retire
+        receipt.roomReadAccountGeneration = 0
+        let others = (3...5).map { n in
+            makeNotif(recId: Int64(n), title: "Person \(n)", body: "Direct message \(n)",
+                      deliveredDate: h.clock.now(), channelId: String(n))
+        }
+        engine.showBatch([receipt] + others)
+        try #require(engine.visibleCount == 4)
+        try #require(engine.bannerNotifications.first?.priority == .mention)
+        #expect(engine.markRoomsRead([RoomReadReceipt(channelId: "103", through: 1, unsequencedThrough: nil)],
+                                    tenantHost: nil, accountGeneration: 0).isEmpty)
+        h.scheduler.advance(by: 60)
+        try #require(engine.snapshot.snoozedCards == [waiting])
+
+        var verified = DoorayNotification(
+            recId: 0, title: receipt.title, subtitle: nil, body: receipt.cleanBody, sender: receipt.sender,
+            priority: .group, deliveredDate: receipt.deliveredDate, isTest: false,
+            channelId: "103", channelSeq: retire ? 1 : 2
+        )
+        verified.roomReadAccountGeneration = 0
+        let effects = engine.correlateReply(verified, with: receipt.id)
+        #expect(effects.contains(.dismissBanner(receipt.id)))
+        #expect(presented(effects) == [due.id])
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        #expect(Set(engine.bannerNotifications.map(\.id)) == Set(others.map(\.id) + [due.id]))
+        #expect(presented(engine.correlateReply(verified, with: receipt.id)).isEmpty)
+        #expect(h.scheduler.pendingCount == 0)
+    }
+
     enum PartialReadAdmission: CaseIterable {
         case dropsPriority, dropsLatestDate, retainsMention, pinnedSurvivor
     }
 
-    @Test(arguments: PartialReadAdmission.allCases, [false, true])
-    func partialReadRetriesBoardRecovery(change: PartialReadAdmission, muteUndo: Bool) throws {
+    @Test(arguments: PartialReadAdmission.allCases,
+          ["known", "explicit", "automatic", "verified room"].flatMap { sequence in
+              [false, true].map { (sequence, $0) }
+          })
+    func partialReadRetriesBoardRecovery(change: PartialReadAdmission, scenario: (sequence: String, muteUndo: Bool)) throws {
+        let (sequence, muteUndo) = scenario
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, mentionKeywords: ["@김개발"]))
         let engine = h.engine
         let now = h.clock.now()
@@ -3201,10 +3255,27 @@ struct BoardEngineTests {
             item.channelSeq = seq
             return item
         }
-        let read = reply(1, body: change == .dropsLatestDate ? "Sender: Read this" : "Sender: @김개발 Read this",
+        var read = reply(1, body: change == .dropsLatestDate ? "Sender: Read this" : "Sender: @김개발 Read this",
                          date: now)
-        let survivor = reply(2, body: change == .retainsMention ? "Sender: @김개발 Keep this" : "Sender: Keep this",
+        var survivor = reply(2, body: change == .retainsMention ? "Sender: @김개발 Keep this" : "Sender: Keep this",
                              date: now.addingTimeInterval(-20))
+        if sequence != "known" { read.channelSeq = nil }
+        if sequence == "verified room" {
+            read.thread = nil
+            survivor.thread = nil
+            read.roomReadAccountGeneration = 0
+            survivor.roomReadAccountGeneration = 0
+        }
+        func resolve(_ item: DoorayNotification, through seq: Int64) -> DoorayNotification {
+            var result = DoorayNotification(
+                recId: 0, title: item.title, subtitle: nil, body: item.cleanBody, sender: item.sender,
+                priority: item.priority, deliveredDate: item.deliveredDate, isTest: false, channelId: item.channelId,
+                thread: item.thread, channelSeq: seq
+            )
+            result.roomReadAccountGeneration = item.roomReadAccountGeneration
+            return result
+        }
+        let resolved = resolve(read, through: 1)
         try #require(read.priority == (change == .dropsLatestDate ? .group : .mention))
         try #require(survivor.priority == (change == .retainsMention ? .mention : .group))
         engine.showBatch([read, survivor])
@@ -3222,7 +3293,24 @@ struct BoardEngineTests {
         try #require(h.scheduler.pendingCount == 0)
         try #require(engine.snapshot.cards.count == 30)
 
-        let effects = engine.markThreadRead(channelId: thread.channelId, through: 1)
+        func markRead(through: Int64) -> [BoardEffect] {
+            if sequence == "verified room" {
+                return engine.markRoomsRead([RoomReadReceipt(channelId: thread.channelId, through: through, unsequencedThrough: nil)],
+                                            tenantHost: nil, accountGeneration: 0)
+            }
+            return engine.markThreadRead(channelId: thread.channelId, through: through)
+        }
+        func correlate(_ item: DoorayNotification, with id: UUID) -> [BoardEffect] {
+            sequence == "automatic" ? engine.show(item) : engine.correlateReply(item, with: id)
+        }
+        let readEffects = markRead(through: 1)
+        if sequence != "known" {
+            #expect(readEffects.isEmpty)
+            _ = correlate(resolve(survivor, through: 2), with: survivor.id)
+            #expect(Set(engine.snapshot.cards.map(\.id)) == pins.union([resident.id]))
+            #expect(engine.snapshot.snoozedCards == waiting)
+        }
+        let effects = sequence == "known" ? readEffects : correlate(resolved, with: read.id)
         let admitted = change == .dropsPriority || change == .dropsLatestDate
         let expectedActive = admitted ? deferredID : resident.id
         #expect(Set(engine.snapshot.cards.map(\.id)) == pins.union([expectedActive]))
@@ -3231,7 +3319,12 @@ struct BoardEngineTests {
         #expect(engine.snapshot.snoozedCards == (admitted ? Array(waiting.dropFirst()) : waiting))
         #expect(effects.filter { $0 == .scheduleNextSnoozeWake(at: nil) }.count == (admitted && !muteUndo ? 1 : 0))
         #expect(effects.last == .renderBoard(engine.snapshot))
-        #expect(engine.markThreadRead(channelId: thread.channelId, through: 1).isEmpty)
+        #expect(markRead(through: 1).isEmpty)
+        if sequence != "known" {
+            let afterRead = engine.snapshot.cards
+            _ = correlate(resolved, with: read.id)
+            #expect(engine.snapshot.cards == afterRead)
+        }
         #expect(h.scheduler.pendingCount == 0)
     }
 

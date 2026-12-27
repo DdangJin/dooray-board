@@ -295,10 +295,11 @@ extension BoardEngine {
     public func correlateReply(_ reply: DoorayNotification, with notificationID: UUID) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
-        let boardCountBeforeMerge = _snapshot.cards.count
+        var recoveryNeeded = false
         var effects: [BoardEffect] = []
-        _ = mergeDeliveredLocked(reply, matchedID: notificationID, effects: &effects)
-        if _snapshot.cards.count < boardCountBeforeMerge {
+        _ = mergeDeliveredLocked(reply, matchedID: notificationID, recoveryNeeded: &recoveryNeeded, effects: &effects)
+        if recoveryNeeded {
+            retryDueBannerSnoozesLocked(to: &effects)
             retryBoardRecoveriesLocked(to: &effects)
         }
         return effects
@@ -306,7 +307,7 @@ extension BoardEngine {
 
     func mergeDeliveredLocked(
         _ item: DoorayNotification, batch: [DoorayNotification] = [], matchedID: UUID? = nil,
-        suppressHiddenHistoryDuplicate: Bool = true, effects: inout [BoardEffect]
+        suppressHiddenHistoryDuplicate: Bool = true, recoveryNeeded: inout Bool, effects: inout [BoardEffect]
     ) -> Bool {
         guard !item.isTest else { return false }
         let isRoomCorrelation = matchedID != nil && item.recId == 0 && !item.isThread
@@ -391,10 +392,10 @@ extension BoardEngine {
             if let identity { return messages.firstIndex { matchesReceipt($0, id: identity) } }
             return item.matchingDeliveryIndex(in: messages, batch: batch)
         }
-        func merge(_ messages: inout [DoorayNotification]) -> (
+        func merge(_ messages: inout [DoorayNotification], matchingIndex: Int? = nil) -> (
             index: Int, changed: Bool, previousRoom: String?, split: FoldedReceiptSplit?, previousPriority: PriorityTier
         )? {
-            guard let index = match(in: messages) else { return nil }
+            guard let index = matchingIndex ?? match(in: messages) else { return nil }
             matched = true
             let previousRoom = room(of: messages[index])
             let split: FoldedReceiptSplit?
@@ -444,12 +445,20 @@ extension BoardEngine {
             mergeStoredCard(&mutedCardRestoreBuffer[index].card)
         }
 
-        let bannerCountBeforeMerge = bannerNotifications.count
+        let hasDueSnooze = _snapshot.snoozedCards.first.map { $0.wakeAt <= now } == true
+        func bannerPriorities() -> [PriorityTier] {
+            bannerGroupsLocked.map(Self.bannerGroupPriority).sorted()
+        }
+        let matchingBanner = match(in: bannerNotifications)
+        let compareBanners = !recoveryNeeded && hasDueSnooze && settings.displayMode == .banner
+        let beforeBannerCount = bannerNotifications.count
+        let beforeBannerPriorities = compareBanners && matchingBanner != nil ? bannerPriorities() : []
         var bannerRoomChanged = false
         var countChanged = false
         var updatedBannerID: UUID?
         var splitBanner: FoldedReceiptSplit?
-        if let (index, changed, previousRoom, split, _) = merge(&bannerNotifications), changed {
+        if let matchingBanner,
+           let (index, changed, previousRoom, split, _) = merge(&bannerNotifications, matchingIndex: matchingBanner), changed {
             splitBanner = split
             if let split {
                 inheritBannerAdmissionLocked(split)
@@ -534,6 +543,7 @@ extension BoardEngine {
 
         var boardChanged = false
         var routingChanged = false
+        var beforeBoardOrders: [UUID: BoardCardOrder] = [:]
         for index in _snapshot.cards.indices.reversed() {
             let before = _snapshot.cards[index]
             if wasFolded(in: before) {
@@ -542,6 +552,11 @@ extension BoardEngine {
             }
             guard let (messageIndex, changed, previousRoom, split, _) = merge(&_snapshot.cards[index].retainedMessages),
                   changed else { continue }
+            if !recoveryNeeded && !before.isPinned
+                && (hasDueSnooze || (settings.displayMode == .dedicatedBoard
+                    && mutedCardRestoreBuffer.contains(where: \.undoRequested))) {
+                beforeBoardOrders[before.id] = BoardCardOrder(before)
+            }
             let message = _snapshot.cards[index].retainedMessages[messageIndex]
             let previous = before.retainedMessages[messageIndex]
             routingChanged = routingChanged || previous.channelId != message.channelId || previous.thread != message.thread
@@ -681,11 +696,24 @@ extension BoardEngine {
             }
         }
 
-        // Retry only after retiring all copies and updating the live banner's grouping.
-        if bannerNotifications.count < bannerCountBeforeMerge || _snapshot.cards.count < boardCountBeforeMerge
-            || (bannerRoomChanged && _snapshot.snoozedCards.first.map { $0.wakeAt <= now } == true
-                && bannerGroupsLocked.count < maxVisibleBanners) {
-            retryDueBannerSnoozesLocked(to: &effects)
+        // Report the opportunity only after correlation settles. Batch callers must
+        // finish admitting their arrivals before retrying any background recovery.
+        if !recoveryNeeded {
+            recoveryNeeded = _snapshot.cards.count < boardCountBeforeMerge
+                || (!beforeBoardOrders.isEmpty && _snapshot.cards.contains { card in
+                    guard !card.isPinned, let prior = beforeBoardOrders[card.id] else { return false }
+                    return prior < BoardCardOrder(card)
+                })
+            if !recoveryNeeded && compareBanners {
+                if bannerNotifications.count < beforeBannerCount {
+                    recoveryNeeded = true
+                } else if !beforeBannerPriorities.isEmpty && (countChanged || !resolvedReads.isEmpty) {
+                    let after = bannerPriorities()
+                    recoveryNeeded = after.count < beforeBannerPriorities.count
+                        || (bannerRoomChanged && after.count < maxVisibleBanners)
+                        || zip(beforeBannerPriorities, after).contains { prior, current in prior < current }
+                }
+            }
         }
 
         if let request = correctedAttachmentRequest, let channelId = request.channelId,
