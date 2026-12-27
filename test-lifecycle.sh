@@ -2343,7 +2343,17 @@ if [[ $source == */staged/* ]]; then
     "$BUMP_FIXTURE/bin/bump-event" '' "$source" "$destination"
 fi
 SH
-    chmod +x bin/{sed,ruby,bump-event,editor-save}
+    cat > bin/rm <<'SH'
+#!/bin/bash
+set -eu
+if [[ ${FAIL_BUMP_CLEANUP:-0} == 1 && $# == 2 && $1 == -rf && $2 == ./.bump-version.???????? ]]; then
+    [[ $PWD == "$BUMP_FIXTURE" && -d $2 ]] || exit 99
+    printf '%s/%s\n' "$PWD" "${2#./}" > cleanup-attempted
+    exit 50
+fi
+exec /bin/rm "$@"
+SH
+    chmod +x bin/{sed,ruby,bump-event,editor-save,rm}
     export PATH="$work/bin:$PATH"
 
     status=0
@@ -2368,6 +2378,52 @@ SH
     BUMP_EVENT=fail /bin/bash ./bump-version.sh "$candidate" > publish.log 2>&1 || status=$?
     [[ -e publish-rejected && "$status" == 48 ]]
     assert_restored publication
+
+    git init -q
+    git add -- "${files[@]}"
+    for phase in precommit postcommit normal; do
+        status=0
+        cleanup_failure=0 event=
+        case "$phase" in
+            precommit) cleanup_failure=1 event=fail; rm -f publish-rejected ;;
+            postcommit) cleanup_failure=1 ;;
+        esac
+        FAIL_BUMP_CLEANUP="$cleanup_failure" BUMP_EVENT="$event" \
+            /bin/bash ./bump-version.sh "$candidate" > "$phase.out" 2> "$phase.err" || status=$?
+        if [[ "$phase" == precommit ]]; then
+            if [[ ! -f publish-rejected || "$status" != 48 ]] ||
+                grep -Fq 'Version metadata synced' "$phase.out" || ! git diff --quiet -- "${files[@]}"; then
+                printf 'Version bump (%s): expected rollback and original publication exit 48, got %s.\n' "$phase" "$status" >&2
+                failed=1
+            fi
+        elif [[ "$status" != 0 ]] ||
+            ! grep -Fxq "Version metadata synced at v${candidate}." "$phase.out" ||
+            ! /bin/bash ./bump-version.sh --check-tag "v$candidate" >/dev/null; then
+            printf 'Version bump (%s): expected success and synchronized versions, got exit %s.\n' "$phase" "$status" >&2
+            failed=1
+        fi
+        if [[ "$cleanup_failure" == 1 ]]; then
+            [[ -f cleanup-attempted ]] || { echo "Version bump ($phase): did not attempt cleanup." >&2; exit 1; }
+            recovery=$(<cleanup-attempted)
+            if ! grep -Fxq "Warning: Could not remove version transaction files at $recovery." "$phase.err"; then
+                printf 'Version bump (%s): expected a cleanup warning with the recovery path.\n' "$phase" >&2
+                failed=1
+            fi
+            for file in "${files[@]}"; do
+                if ! cmp -s "$ROOT/$file" "$recovery/original/$file"; then
+                    printf 'Version bump (%s): expected remaining original %s at the recovery path.\n' "$phase" "$file" >&2
+                    failed=1
+                fi
+            done
+            rm -f cleanup-attempted
+            [[ "$recovery" == "$work"/.bump-version.???????? ]]
+            /bin/rm -rf "$recovery"
+        elif compgen -G '.bump-version.*' >/dev/null || [[ -s "$phase.err" ]]; then
+            printf 'Version bump (%s): expected no transaction residue or cleanup warning.\n' "$phase" >&2
+            failed=1
+        fi
+        for file in "${files[@]}"; do cp "$ROOT/$file" "$file"; done
+    done
 
     status=0
     BUMP_EVENT=rollback-vacant BUMP_CANDIDATE="$candidate" \

@@ -575,6 +575,7 @@ grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Lib
 `~/Applications` 등 다른 경로에 설치했다면 로그인 항목을 먼저 정리한 뒤 제거할 앱만 Finder에서 휴지통으로 옮기세요.
 
 빌드·설치·제거·DMG 패키징 스크립트는 저장소에서 함께 사용합니다. 설치와 제거에는 `launchagent-common.sh`가 필요하며, 네 스크립트와 `bump-version.sh`의 버전 변경 기능은 같은 디렉터리의 `lifecycle-paths.sh`를 사용합니다. 버전 변경 중 편집과 충돌하거나 DMG·체크섬을 교체할 경로에 다른 항목이 생기면 기존 항목을 덮어쓰지 않고 중단합니다. 버전 변경이 실패하면 스크립트가 새로 쓴 파일이 제거되었더라도 경로가 비어 있으면 원래 파일을 복원합니다. 자동으로 복원하지 못한 파일은 오류에 안내된 경로에서 확인하세요.
+임시 파일 정리에만 실패한 경우 버전 변경 결과는 바뀌지 않습니다. 남은 파일은 경고에 안내된 경로에서 확인하세요.
 
 `package-dmg.sh`를 인수 없이 실행하면 직접 빌드해 DMG를 만듭니다. 빈 인수나 지정된 형식보다 많은 인수를 주면 빌드하지 않습니다.
 DMG에 서명할 인증서는 `SIGN_IDENTITY`에 정확한 이름이나 지문으로 지정하세요. 같은 이름의 인증서가 여러 개면 지문으로 지정하세요. `NOTARY_PROFILE`은 Developer ID Application 인증서로 서명할 때만 쓸 수 있습니다.

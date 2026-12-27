@@ -156,7 +156,9 @@ finish_bump() {
             exit 1
         fi
     fi
-    rm -rf "$transaction"
+    if ! rm -rf "$transaction"; then
+        echo "Warning: Could not remove version transaction files at ${PWD}/${transaction#./}." >&2
+    fi
     return "$status"
 }
 

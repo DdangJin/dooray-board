@@ -189,6 +189,7 @@ accuracy of either.
 ### Release publication
 
 The macOS version bump checks the files it moves out of the way, and both publication and rollback refuse to replace a file that appears in a live path. If a newly written file is removed before rollback, the script restores the original into the vacant path. The five files are not replaced as a group: wait for the bump to finish before building or packaging. When automatic recovery cannot safely restore a file, the script reports the directory containing the retained files.
+If only the removal of temporary files fails, the script warns with the remaining directory's path and preserves the bump's exit status.
 
 The updater reads GitHub's `/releases/latest`.
 Before publishing a verified draft, the publish job checks all release pages for a higher published `vX.Y.Z` stable version.
