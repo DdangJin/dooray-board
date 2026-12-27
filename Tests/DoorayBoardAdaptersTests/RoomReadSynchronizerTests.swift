@@ -2128,8 +2128,8 @@ struct RoomReadSynchronizerTests {
     }
 
     enum LogProof: CaseIterable {
-        case twoPhotos, twoPhotosAndCompetingRoom, namedPhoto, duplicateText, complete, truncated, missing,
-             missingWithCoverage, null, string, number
+        case twoPhotos, twoPhotosAndCompetingRoom, namedPhoto, captionedPhoto, duplicatePhotoCaption, competingPhotoCaption,
+             duplicateText, complete, truncated, missing, missingWithCoverage, null, string, number
     }
 
     @Test("Decoded logs only route and auto-read a delivery with sufficient evidence", arguments: LogProof.allCases)
@@ -2176,24 +2176,29 @@ struct RoomReadSynchronizerTests {
                 })
             }
 
-            let photos = proof == .twoPhotos || proof == .twoPhotosAndCompetingRoom || proof == .namedPhoto
-            let body = photos ? (proof == .namedPhoto ? "[사진] a.png" : "[사진]") : "검토했습니다"
+            let captioned = proof == .captionedPhoto || proof == .duplicatePhotoCaption || proof == .competingPhotoCaption
+            let photos = captioned || proof == .twoPhotos || proof == .twoPhotosAndCompetingRoom || proof == .namedPhoto
+            let caption = "검토했습니다"
+            let body = captioned || !photos ? caption : (proof == .namedPhoto ? "[사진] a.png" : "[사진]")
             func row(_ seq: Int, _ body: String, file: String? = nil) -> String {
-                let fields = file.map { #","file":{"fileName":"\#($0)","mimeType":"image/png"}"# } ?? ""
+                let fields = file.map { #","file":{"id":"\#(seq + 80)","fileName":"\#($0)","mimeType":"image/png"}"# } ?? ""
                 return #"{"seq":\#(seq),"sentAt":\#(ms + Int64(seq - 8) * 1000),"senderName":"홍길동","text":"\#(body)"\#(fields)}"#
             }
-            let roomRows = photos ? [row(8, "", file: "a.png"), row(9, "", file: "b.png")] :
-                [row(8, body), row(9, proof == .duplicateText ? body : "다음 메시지")]
+            let roomRows = photos ? [
+                row(8, captioned ? caption : "", file: "a.png"),
+                row(9, captioned ? (proof == .duplicatePhotoCaption ? caption : "다른 사진 설명") : "", file: "b.png"),
+            ] : [row(8, body), row(9, proof == .duplicateText ? body : "다음 메시지")]
             let paging: String = switch proof {
             case .missing, .missingWithCoverage: ""
             case .null: #","hasPrev":null"#
             case .string: #","hasPrev":"false""#
             case .number: #","hasPrev":0"#
             case .truncated: #","hasPrev":true"#
-            case .twoPhotos, .twoPhotosAndCompetingRoom, .namedPhoto, .duplicateText, .complete: #","hasPrev":false"#
+            default: #","hasPrev":false"#
             }
             let competingRows: [String] = switch proof {
             case .twoPhotosAndCompetingRoom: [row(9, "", file: "c.png")]
+            case .competingPhotoCaption: [row(9, caption, file: "c.png")]
             case .missingWithCoverage: [row(1, body), row(9, "다른 메시지")]
             default: [row(9, "다른 메시지")]
             }
@@ -2211,24 +2216,47 @@ struct RoomReadSynchronizerTests {
 
             h.send(.connected)
             _ = board.showBatch([delivery, thread], bypassFilter: true)
+            var resident = h.delivery(3, "Ops", "홍길동: 기존 메시지", at: at.addingTimeInterval(-1))
+            resident.channelId = "201"
+            resident.channelSeq = 7
+            if captioned {
+                _ = board.showBatch([resident], bypassFilter: true)
+                #expect(card(for: delivery.id)?.id != card(for: resident.id)?.id)
+            }
             h.resolve(delivery)
             scheduler.advance(by: 5.01, drain: h.sync.flushForTesting)
             #expect(h.fetcher.logRequests.elements == ["201", "202"])
 
             let expectedSequence: Int64? = switch proof {
-            case .namedPhoto, .complete, .missingWithCoverage: 8
+            case .namedPhoto, .captionedPhoto, .complete, .missingWithCoverage: 8
             case .duplicateText: 9
             default: nil
             }
             let current = try #require(card(for: delivery.id))
+            let message = try #require(current.messages.first { $0.id == delivery.id })
             #expect(current.channelId == (expectedSequence == nil ? nil : "201"))
-            #expect(current.messages.first?.channelSeq == expectedSequence)
-            if proof == .namedPhoto {
+            #expect(message.channelSeq == expectedSequence)
+            if captioned {
+                #expect((current.id == card(for: resident.id)?.id) == (expectedSequence != nil))
+                #expect(message.cleanBody == caption && message.deliveredDate == delivery.deliveredDate)
+                #expect(!message.isThread)
+            }
+            if proof == .namedPhoto || proof == .captionedPhoto {
                 #expect(enrichment.elements.count == 1)
                 if case .requestAttachmentEnrichment(let upload, let room)? = enrichment.elements.first {
                     #expect(room == "201" && upload.channelSeq == 8)
+                    #expect(upload.id == delivery.id && upload.deliveredDate == delivery.deliveredDate)
+                    let logs = try #require(JSONSerialization.jsonObject(
+                        with: Data("[\(roomRows.joined(separator: ","))]".utf8)
+                    ) as? [[String: Any]])
+                    #expect(MediaPreview.path(in: logs, for: upload, channelId: room) == "/messenger/v2/api/channel/201/file/88")
+                    if proof == .captionedPhoto {
+                        var unsequenced = upload
+                        unsequenced.channelSeq = nil
+                        #expect(MediaPreview.path(in: logs, for: unsequenced, channelId: room) == nil)
+                    }
                 }
-            } else if expectedSequence == nil {
+            } else {
                 #expect(enrichment.elements.isEmpty)
             }
             let link = try #require(links.buildChannelURL(channelId: "201", memberId: nil))

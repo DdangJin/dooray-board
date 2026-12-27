@@ -378,6 +378,8 @@ extension BoardEngine {
                     }
                 }
             }
+            // A verified room lookup can identify an image whose OS body is just the caption.
+            if isRoomCorrelation && item.isCaptionedPhoto { merged.isCaptionedPhoto = true }
             if (original.channelSeq != merged.channelSeq || room(of: original) != room(of: merged)),
                let revision = readRevision(merged) {
                 resolvedReads[merged.id] = revision
