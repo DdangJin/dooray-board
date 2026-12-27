@@ -2031,6 +2031,21 @@ SWIFT
 
     panel_source="$ROOT/Sources/DoorayBoardUI/QuickControlPanel.swift"
     panel="$work/Sources/DoorayBoardUI/QuickControlPanel.swift"
+    printf '%s\n' 'import AppKit' \
+        'func ratio(총량: Int, 수량: Int) -> Int { 총량/수량 } // makeKeyAndOrderFront' > "$panel"
+    printf '%s\n' 'func setSharing(_ panel: NSPanel) { panel.sharingType = .none }' >> "$panel"
+    if ! run_scanner > "$work/unicode-comment.log" 2>&1; then
+        echo 'A line comment after unspaced division of Korean identifiers must not violate focus protection.' >&2
+        cat "$work/unicode-comment.log" >&2
+        failed=1
+    fi
+    printf '%s\n' 'import AppKit' \
+        'func ratio(총량: Int, 수량: Int) -> Int { 총량/수량 }' \
+        'func setSharing(_ panel: NSPanel) { panel.sharingType = .none }' \
+        'func show(_ panel: NSPanel) { panel.makeKeyAndOrderFront(nil) }' > "$panel"
+    expect_static_rejection 'Forbidden makeKeyAndOrderFront' || failed=1
+    cp "$panel_source" "$panel"
+
     slash_operator=$'infix operator /?!\nfunc /?!(lhs: Int, rhs: Int) -> Int { lhs / rhs }\nprefix operator /+\nprefix func /+(value: Int) -> Int { value }'
     for slash_expression in \
         'var value = 4; value /= 2' \
@@ -2039,7 +2054,11 @@ SWIFT
         'var value = 4; value /* Dividend. */ /= "/tmp".count' \
         'let value = 4 /?! 2' \
         'let value = /+2' \
-        'let copy = 4; let value = copy/2'; do
+        'let copy = 4; let value = copy/2' \
+        'let 총량 = 4, 수량 = 2; let value = 총량/수량' \
+        'let 총량return = 4; let value = 총량return/"/*".count' \
+        'let 수량 = 2; let value = /+수량' \
+        'let 🧮 = 4, 🔢 = 2; let value = 🧮/🔢'; do
         cp "$panel_source" "$panel"
         printf '%s\nfunc slashFixture() { %s /* Date() */; _ = value }\n' \
             "$slash_operator" "$slash_expression" > "$fixture"
@@ -2058,7 +2077,7 @@ SWIFT
             "$slash_operator" "$slash_expression" > "$panel"
         expect_static_rejection 'QuickControlPanel.swift must enforce window sharingType' || failed=1
     done
-    for regex in ' /fi\/xture/' ' /= "literal/' ' #/fixture/#' $' ##/\n  fixture /# " /* \\/##\n/##' '/"/'; do
+    for regex in ' /fi\/xture/' ' /총량\/수량/' ' /= "literal/' ' #/fixture/#' $' ##/\n  fixture /# " /* \\/##\n/##' '/"/'; do
         printf 'func fixturePattern() -> Regex<Substring> { return%s /* Date() */ }\n' "$regex" > "$fixture"
         cp "$panel_source" "$panel"
         if ! run_scanner > "$work/regex-comment.log" 2>&1; then
@@ -2091,7 +2110,7 @@ SWIFT
     fi
     [[ $failed == 0 ]] || exit 1
     printf 'Shell lint: malformed signing fixture rejected before compilation.\n'
-    printf 'Static scanner: 55 compiler-free cases passed.\n'
+    printf 'Static scanner: 73 compiler-free cases passed.\n'
 )
 
 # Exercise the actual publish verification shell and both onboarding surfaces.

@@ -26,11 +26,52 @@ strip_swift_comments() {
     local target=$1 expectation=$2 scanner='
         use strict;
         use warnings;
+        use Encode qw(decode FB_QUIET);
         my $expectation = shift @ARGV;
+
+        # Swift identifier-head and identifier-character are scalar ranges,
+        # not ASCII word characters or Unicode letter categories. Keep their
+        # boundaries distinct from the slash-led operator alphabet.
+        my $supplementary = join "", map { chr($_ << 16) . "-" . chr(($_ << 16) + 0xfffd) } 1..14;
+        my $identifier_head = qr{[
+            A-Z a-z _
+            \x{00a8} \x{00aa} \x{00ad} \x{00af} \x{00b2}-\x{00b5} \x{00b7}-\x{00ba} \x{00bc}-\x{00be}
+            \x{00c0}-\x{00d6} \x{00d8}-\x{00f6} \x{00f8}-\x{02ff}
+            \x{0370}-\x{167f} \x{1681}-\x{180d} \x{180f}-\x{1dbf} \x{1e00}-\x{1fff}
+            \x{200b}-\x{200d} \x{202a}-\x{202e} \x{203f}-\x{2040} \x{2054} \x{2060}-\x{20cf}
+            \x{2100}-\x{218f} \x{2460}-\x{24ff} \x{2776}-\x{2793} \x{2c00}-\x{2dff} \x{2e80}-\x{2fff}
+            \x{3004}-\x{3007} \x{3021}-\x{302f} \x{3031}-\x{303f} \x{3040}-\x{d7ff}
+            \x{f900}-\x{fd3d} \x{fd40}-\x{fdcf} \x{fdf0}-\x{fe1f} \x{fe30}-\x{fe44} \x{fe47}-\x{fffd}
+            $supplementary
+        ]}xx;
+        my $identifier_char = qr{$identifier_head|[\x{0300}-\x{036f}\x{1dc0}-\x{1dff}\x{20d0}-\x{20ff}\x{fe20}-\x{fe2f}]};
+        my $utf8_scalar = qr{[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}};
+        my %expression_keyword = map { $_ => 1 } qw(if in try case await catch guard throw where while return switch);
+        my %spaced_expression_keyword = map { $_ => 1 } qw(yield repeat each);
+
         # Consume a complete ASCII slash-led operator, never the start of a
         # following comment. In Swift a comment also separates operator tokens.
         my $slash_operator = qr{/(?:(?!/[*/])[-/=+!*%<>&|^?~])*+};
         my $right_separator = qr{(?=\s|[),;\}\]]|/[*/]|\z)};
+
+        # Keep the scanner and comment offsets byte-based. Decode only the
+        # adjacent scalar when classifying a non-ASCII operand boundary.
+        sub swift_identifier_ends_at {
+            my ($source, $end) = @_;
+            return 0 unless $end;
+            my $last = substr($$source, $end - 1, 1);
+            return 1 if $last =~ /[a-zA-Z0-9_]/;
+            return 0 unless $last =~ /[\x80-\xbf]/;
+            my $width = $end < 4 ? $end : 4;
+            my ($scalar) = substr($$source, $end - $width, $width) =~ /($utf8_scalar)\z/;
+            return defined $scalar && decode("UTF-8", $scalar, FB_QUIET) =~ /$identifier_char/;
+        }
+
+        sub swift_unicode_identifier_starts_at {
+            my ($source, $start) = @_;
+            my ($scalar) = substr($$source, $start, 4) =~ /\A($utf8_scalar)/;
+            return defined $scalar && decode("UTF-8", $scalar, FB_QUIET) =~ /$identifier_head/;
+        }
 
         sub swift_infix_slash {
             my ($source, $comments) = @_;
@@ -50,23 +91,18 @@ strip_swift_comments() {
                     last;
                 }
             }
-            pos($$source) = $left;
-            my $after_operand = $$source =~ m{\G
-                (?<=[a-zA-Z0-9_)\]"])
-                (?<!(?<![\w.])(?:if|in))
-                (?<!(?<![\w.])try)
-                (?<!(?<![\w.])case)
-                (?<!(?<![\w.])(?:await|catch|guard|throw|where|while))
-                (?<!(?<![\w.])(?:return|switch))
-            }gcx;
+            return 0 unless $left && (substr($$source, $left - 1, 1) =~ /[)\]"`]/ ||
+                                      swift_identifier_ends_at($source, $left));
             my $attached = $left == $slash;
-            my $introduces_expression = !$attached && $$source =~ m{\G
-                (?:(?<=(?<![\w.])yield)|(?<=(?<![\w.])repeat)|(?<=(?<![\w.])each))
-            }gcx;
-            pos($$source) = $slash;
-            return $after_operand && !$introduces_expression &&
-                   ($attached ? $$source =~ /\G$slash_operator/gc
-                              : $$source =~ /\G$slash_operator$right_separator/gc);
+            my $width = $left < 6 ? $left : 6; # Longest expression-introducing keyword.
+            my ($word) = substr($$source, $left - $width, $width) =~ /([a-z]{2,6})\z/;
+            if (defined $word && ($expression_keyword{$word} || (!$attached && $spaced_expression_keyword{$word}))) {
+                my $start = $left - length($word);
+                return 0 unless $start && (substr($$source, $start - 1, 1) eq "." ||
+                                           swift_identifier_ends_at($source, $start));
+            }
+            return $attached ? $$source =~ /\G$slash_operator/gc
+                             : $$source =~ /\G$slash_operator$right_separator/gc;
         }
 
         sub swift_comments {
@@ -114,7 +150,10 @@ strip_swift_comments() {
                     next if $$source =~ m{\G/(?=\S)(?:\\[^\r\n]|[^\s/\\]++|[^\S\r\n](?!/))*+/(?![*/])}gc;
                     # With no closing delimiter, accept an operator at a token
                     # boundary or attached to the start of a prefix operand.
-                    next if $$source =~ /\G$slash_operator(?:$right_separator|(?=[a-zA-Z0-9_(]))/gc;
+                    if ($$source =~ /\G$slash_operator/gc) {
+                        next if $$source =~ /\G(?:$right_separator|(?=[a-zA-Z0-9_(\$`]))/gc ||
+                                swift_unicode_identifier_starts_at($source, pos($$source));
+                    }
                     last;
                 } else {
                     $$source =~ m{\G(?:[^/"#()]+|.)}gcs;
