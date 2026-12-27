@@ -27,7 +27,7 @@ public struct RecentNotificationMenuItem: Equatable, Sendable, Identifiable {
     public let priority: PriorityTier
     public let deliveredDate: Date
     public let isCurrentlyVisible: Bool
-    package var isReplayLatestCandidate: Bool
+    public internal(set) var isReplayLatestCandidate: Bool
 
     public init(
         id: UUID,
