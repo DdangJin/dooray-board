@@ -228,10 +228,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     public var totalHighPriorityRoomCount: Int {
         lock.lock()
         defer { lock.unlock() }
-        if _snapshot.displayMode == .dedicatedBoard {
-            return _snapshot.cards.filter { $0.highestPriority.isHighPriority }.count
-        }
-        return bannerGroupsLocked.filter { Self.bannerGroupPriority($0).isHighPriority }.count
+        return highPriorityNavigationLocked(itemLimit: 0).totalCount
     }
 
     public var hasLatestNotification: Bool {
@@ -269,54 +266,60 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     public var activeHighPriorityItems: [HighPriorityMenuItem] {
         lock.lock()
         defer { lock.unlock() }
-        if _snapshot.displayMode == .dedicatedBoard {
-            return _snapshot.cards
-                .filter { $0.highestPriority.isHighPriority }
-                .prefix(8)
-                .map { card in
-                    let latest = card.retainedMessages.first
-                    let snippet = latest?.cleanBody.replacingOccurrences(of: "\n", with: " ") ?? ""
-                    return HighPriorityMenuItem(
-                        id: card.id,
-                        title: card.title,
-                        priority: card.highestPriority,
-                        snippet: snippet,
-                        thread: card.thread
-                    )
-                }
-        }
+        return highPriorityNavigationLocked(countAll: false).items
+    }
+
+    package var highPriorityNavigation: (items: [HighPriorityMenuItem], totalCount: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return highPriorityNavigationLocked()
+    }
+
+    private func highPriorityNavigationLocked(
+        itemLimit: Int = 8, countAll: Bool = true
+    ) -> (items: [HighPriorityMenuItem], totalCount: Int) {
         var items: [HighPriorityMenuItem] = []
+        var totalCount = 0
+        func record(_ item: @autoclosure () -> HighPriorityMenuItem) -> Bool {
+            totalCount += 1
+            if items.count < itemLimit { items.append(item()) }
+            return !countAll && items.count == itemLimit
+        }
+
+        let isBannerMode = _snapshot.displayMode == .banner
         var seenRooms: Set<HighPriorityRoomKey> = []
-        for group in bannerGroupsLocked.reversed() {
-            let groupPriority = Self.bannerGroupPriority(group)
-            guard groupPriority.isHighPriority, let notif = group.last else { continue }
-            let channelId = notif.conversationChannelId ?? group.lazy.compactMap(\.conversationChannelId).first
-            if let key = HighPriorityRoomKey(anchor: notif, channelId: channelId, title: notif.title),
-               !seenRooms.insert(key).inserted { continue }
-            items.append(HighPriorityMenuItem(
-                id: notif.id,
-                title: notif.title,
-                priority: groupPriority,
-                snippet: notif.cleanBody.replacingOccurrences(of: "\n", with: " "),
-                thread: notif.thread
-            ))
+        if isBannerMode {
+            for group in bannerGroupsLocked.reversed() {
+                let groupPriority = Self.bannerGroupPriority(group)
+                guard groupPriority.isHighPriority, let notif = group.last else { continue }
+                let channelId = notif.conversationChannelId ?? group.lazy.compactMap(\.conversationChannelId).first
+                if let key = HighPriorityRoomKey(anchor: notif, channelId: channelId, title: notif.title),
+                   !seenRooms.insert(key).inserted { continue }
+                if record(HighPriorityMenuItem(
+                    id: notif.id,
+                    title: notif.title,
+                    priority: groupPriority,
+                    snippet: notif.cleanBody.replacingOccurrences(of: "\n", with: " "),
+                    thread: notif.thread
+                )) { return (items, totalCount) }
+            }
         }
         for card in _snapshot.cards where card.highestPriority.isHighPriority {
-            guard let anchor = card.conversationAnchor else { continue }
-            let channelId = card.channelId ?? anchor.conversationChannelId
-            if let key = HighPriorityRoomKey(anchor: anchor, channelId: channelId, title: card.title),
-               !seenRooms.insert(key).inserted { continue }
-            let latest = card.retainedMessages.first
-            let snippet = latest?.cleanBody.replacingOccurrences(of: "\n", with: " ") ?? ""
-            items.append(HighPriorityMenuItem(
+            if isBannerMode {
+                guard let anchor = card.conversationAnchor else { continue }
+                let channelId = card.channelId ?? anchor.conversationChannelId
+                if let key = HighPriorityRoomKey(anchor: anchor, channelId: channelId, title: card.title),
+                   !seenRooms.insert(key).inserted { continue }
+            }
+            if record(HighPriorityMenuItem(
                 id: card.id,
                 title: card.title,
                 priority: card.highestPriority,
-                snippet: snippet,
+                snippet: card.retainedMessages.first?.cleanBody.replacingOccurrences(of: "\n", with: " ") ?? "",
                 thread: card.thread
-            ))
+            )) { break }
         }
-        return Array(items.prefix(8))
+        return (items, totalCount)
     }
 
     public init(

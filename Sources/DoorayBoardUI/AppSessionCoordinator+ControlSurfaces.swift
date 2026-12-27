@@ -53,14 +53,15 @@ extension AppSessionCoordinator {
         let summarizerAvailability = summarizer?.availability ?? .unsupportedOS
 
         let recent = recentHistoryForControls()
+        let highPriority = engine.highPriorityNavigation
         var state = QuickControlState(
             settings: settings,
             watcherStatus: snapshot.watcherStatus,
             displays: displays,
             resolvedDisplay: resolvedDisplay,
             targetDisplayName: targetName ?? ScreenMatcher.defaultDisplayName(from: displays),
-            highPriorityItems: engine.activeHighPriorityItems,
-            totalHighPriorityRoomCount: engine.totalHighPriorityRoomCount,
+            highPriorityItems: highPriority.items,
+            totalHighPriorityRoomCount: highPriority.totalCount,
             recentItems: recent.items,
             dismissedHistory: snapshot.dismissedHistory,
             snoozedCards: snapshot.snoozedCards.sorted { $0.wakeAt < $1.wakeAt },

@@ -859,6 +859,20 @@ final class EndToEndContractTests: XCTestCase {
             XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [retained.id])
 
             h.coordinator.selectDisplayMode(.banner)
+            let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
+            defer { panel.dismiss() }
+            panel.show(
+                anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
+                state: h.coordinator.buildQuickControlState(displays: [h.display]),
+                visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+            )
+            func headings() throws -> [String] {
+                allSubviews(in: try XCTUnwrap(panel.contentView)).compactMap { ($0 as? NSTextField)?.stringValue }
+                    .filter { $0.hasPrefix("중요 알림 바로 이동 · 대화방 ") }
+            }
+            XCTAssertEqual(try headings(), ["중요 알림 바로 이동 · 대화방 1개"])
+            XCTAssertEqual(panel.highPriorityRowLabelsListForTesting, ["Example Room — Earlier message"])
+
             var banner = DoorayNotification(
                 recId: 2, title: retained.title, subtitle: nil, body: "Later message",
                 priority: .dm, deliveredDate: h.clock.now().addingTimeInterval(1), isTest: false, channelId: "110"
@@ -869,15 +883,10 @@ final class EndToEndContractTests: XCTestCase {
             XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [retained.id])
             XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.id), [banner.id])
 
-            let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
-            defer { panel.dismiss() }
-            panel.show(
-                anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
-                state: h.coordinator.buildQuickControlState(displays: [h.display]),
-                visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
-            )
+            panel.update(state: h.coordinator.buildQuickControlState(displays: [h.display]))
             let expected = sameGeneration ? ["Example Room — Later message"]
                 : ["Example Room — Later message", "Example Room — Earlier message"]
+            XCTAssertEqual(try headings(), ["중요 알림 바로 이동 · 대화방 \(expected.count)개"])
             XCTAssertEqual(panel.highPriorityRowLabelsListForTesting, expected)
             if !sameGeneration {
                 panel.simulateHighPriorityTapForTesting(index: 1)
@@ -888,11 +897,20 @@ final class EndToEndContractTests: XCTestCase {
         }
     }
 
-    func testImportantShortcutRowsKeepUnverifiedSameTitleRecordsSeparate() {
+    func testImportantShortcutRowsKeepUnverifiedSameTitleRecordsSeparate() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(
-            displayMode: .banner, toastDuration: 0, enableGlobalHotKeys: false
+            displayMode: .dedicatedBoard, toastDuration: 0, enableGlobalHotKeys: false
         ))
         defer { h.overlay.stop() }
+        var retained = DoorayNotification(
+            recId: 3, title: "Example Room", subtitle: nil, body: "Retained message",
+            priority: .dm, deliveredDate: h.clock.now().addingTimeInterval(-1), isTest: false
+        )
+        retained.hasUnverifiedTenantOrigin = true
+        h.coordinator.handleWatcherEvent(.notifications([retained]))
+        XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [retained.id])
+        h.coordinator.selectDisplayMode(.banner)
+
         var first = DoorayNotification(
             recId: 1, title: "Example Room", subtitle: nil, body: "Earlier message",
             priority: .dm, deliveredDate: h.clock.now(), isTest: false
@@ -913,8 +931,11 @@ final class EndToEndContractTests: XCTestCase {
             state: h.coordinator.buildQuickControlState(displays: [h.display]),
             visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
         )
+        let root = try XCTUnwrap(panel.contentView)
+        let labels = allSubviews(in: root).compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertTrue(labels.contains("중요 알림 바로 이동 · 대화방 3개"))
         XCTAssertEqual(panel.highPriorityRowLabelsListForTesting, [
-            "Example Room — Later message", "Example Room — Earlier message",
+            "Example Room — Later message", "Example Room — Earlier message", "Example Room — Retained message",
         ])
         panel.simulateHighPriorityTapForTesting(index: 1)
         XCTAssertEqual(h.workspace.activateCount, 1)
@@ -964,6 +985,16 @@ final class EndToEndContractTests: XCTestCase {
         addMessage(10, room: 9)
         XCTAssertEqual(h.engine.totalHighPriorityRoomCount, 9)
         try checkRoomLabels(total: 9)
+
+        h.coordinator.selectDisplayMode(.banner)
+        try checkRoomLabels(total: 9)
+
+        addMessage(11, room: 9)
+        try checkRoomLabels(total: 9)
+
+        addMessage(12, room: 10)
+        try checkRoomLabels(total: 10)
+        XCTAssertEqual(h.engine.activeHighPriorityItems.count, 8)
     }
 
     func testSharingProtectionMasksAlreadyVisibleContentWithoutChangingPrivacyPreference() throws {

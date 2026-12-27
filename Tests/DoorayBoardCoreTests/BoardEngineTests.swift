@@ -3857,6 +3857,7 @@ struct BoardEngineTests {
         try #require(banners.allSatisfy { $0.channelId == nil && $0.priority.isHighPriority })
         try #require(h.engine.visibleCount == (knownAmbiguous ? 2 : 1))
         #expect(h.engine.activeHighPriorityItems.map(\.id) == (knownAmbiguous ? [second.id, first.id] : [second.id]))
+        #expect(h.engine.totalHighPriorityRoomCount == (knownAmbiguous ? 2 : 1))
     }
 
     @Test(arguments: [true, false])
@@ -3878,6 +3879,7 @@ struct BoardEngineTests {
         try #require(h.engine.snapshot.cards.map(\.id) == [card.id])
         try #require(h.engine.bannerNotifications.map(\.id) == [later.id])
         #expect(h.engine.activeHighPriorityItems.map(\.id) == (sameTenant ? [later.id] : [later.id, card.id]))
+        #expect(h.engine.totalHighPriorityRoomCount == (sameTenant ? 1 : 2))
     }
 
     @Test(arguments: [false, true])
@@ -6939,11 +6941,13 @@ struct BoardEngineTests {
         // Switch to banner mode with no banners shown yet -> board P1 remains reachable
         _ = h.engine.setDisplayMode(.banner)
         #expect(h.engine.activeHighPriorityItems.contains(where: { $0.title == "이디자인" }))
+        #expect(h.engine.totalHighPriorityRoomCount == 1)
 
         // Same channel arrives as a banner -> deduplicated without duplicate P1 entry
         let dmBanner = makeNotif(recId: 22, title: "이디자인", body: "후속 DM", deliveredDate: h.clock.now().addingTimeInterval(10), channelId: "2021")
         h.engine.show(dmBanner)
         #expect(h.engine.activeHighPriorityItems.filter { $0.title == "이디자인" }.count == 1)
+        #expect(h.engine.totalHighPriorityRoomCount == 1)
 
         // Clear active banner -> openTopPriorityCard falls back to remaining unread board P1 card
         _ = h.engine.dismissBanner(notificationId: dmBanner.id)
@@ -6955,6 +6959,47 @@ struct BoardEngineTests {
             }
             return false
         }))
+    }
+
+    @Test func importantDestinationTotalIncludesRoomsBeyondTheShortcutLimit() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+        let now = h.clock.now()
+        func item(_ receipt: Int64, room: Int64, priority: PriorityTier = .dm) -> DoorayNotification {
+            var notification = DoorayNotification(
+                recId: receipt, title: "Room \(room)", subtitle: nil, body: "Message \(receipt)",
+                priority: priority, deliveredDate: now.addingTimeInterval(TimeInterval(receipt)),
+                isTest: false, channelId: "\(room)"
+            )
+            notification.tenantHost = "example.dooray.com"
+            notification.roomReadAccountGeneration = 1
+            return notification
+        }
+        for room in Int64(1)...9 { h.engine.show(item(room, room: room)) }
+        h.engine.show(item(10, room: 10, priority: .group))
+        let retained = h.engine.snapshot.cards.filter { $0.highestPriority.isHighPriority }
+        try #require(retained.count == 9)
+        #expect(h.engine.totalHighPriorityRoomCount == 9)
+        #expect(h.engine.activeHighPriorityItems.map(\.id) == retained.prefix(8).map(\.id))
+
+        h.engine.setDisplayMode(.banner)
+        #expect(h.engine.totalHighPriorityRoomCount == 9)
+        #expect(h.engine.activeHighPriorityItems.map(\.id) == retained.prefix(8).map(\.id))
+
+        let overlap = item(11, room: 9)
+        var otherAccount = item(12, room: 9)
+        otherAccount.roomReadAccountGeneration = 2
+        var unverified = DoorayNotification(
+            recId: 13, title: "Room 9", subtitle: nil, body: "Unverified message",
+            priority: .dm, deliveredDate: now.addingTimeInterval(13), isTest: false
+        )
+        unverified.hasUnverifiedTenantOrigin = true
+        h.engine.showBatch([overlap, otherAccount, unverified])
+        try #require(h.engine.bannerNotifications.map(\.id) == [overlap.id, otherAccount.id, unverified.id])
+
+        let expectedCandidates = [unverified.id, otherAccount.id, overlap.id]
+            + retained.lazy.filter { $0.channelId != "9" }.prefix(5).map(\.id)
+        #expect(h.engine.totalHighPriorityRoomCount == 11)
+        #expect(h.engine.activeHighPriorityItems.map(\.id) == expectedCandidates)
     }
 
     @Test("activateNotification matches board message ID, active banner ID, and disappeared recent history")
