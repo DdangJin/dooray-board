@@ -1639,6 +1639,85 @@ struct RoomReadSynchronizerTests {
         #expect(DoorayRoomSummary.decode(Data(#"{"result":{}}"#.utf8)) == nil)
     }
 
+    private func decodedLogPages(_ rowsByRoom: [String: [String]]) async throws -> [String: DoorayChannelLogsPage] {
+        var pages: [String: DoorayChannelLogsPage] = [:]
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'fixture', 100, 100);")
+            }
+            let host = "room-logs-\(UUID().uuidString.lowercased()).dooray.com"
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                let parts = url.pathComponents
+                let id = try #require(parts.dropLast().last)
+                #expect(url.path == "/messenger/v1/api/channel/\(id)/logs")
+                let rows = try #require(rowsByRoom[id]).joined(separator: ",")
+                let body = #"{"result":{"content":{"logs":[\#(rows)],"hasPrev":false}}}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            defer { StubURLProtocol.unregister(host: host) }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer { session.invalidateAndCancel() }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host), session: session, callbackQueue: nil
+            )
+            for id in rowsByRoom.keys.sorted() {
+                let page: DoorayChannelLogsPage? = await withCheckedContinuation { done in
+                    enricher.fetchRecentChannelLogs(channelId: id) { done.resume(returning: $0) }
+                }
+                let decoded: DoorayChannelLogsPage = try #require(page)
+                pages[id] = decoded
+            }
+        }
+        return pages
+    }
+
+    @Test("HTTP logs must rule out a competing match before assigning the room",
+          arguments: ["missing timestamp", "same body", "different body"])
+    func decodedLogUniqueness(evidence: String) async throws {
+        let h = Harness(sharedTitles: ["홍길동": ["201", "202"]])
+        let at = h.clock.now()
+        let ms = Int64(at.timeIntervalSince1970 * 1000)
+        let match = #"{"seq":8,"sentAt":\#(ms),"senderName":"홍길동","text":"확인했습니다"}"#
+        let separate = #"{"seq":8,"sentAt":\#(ms),"senderName":"홍길동","text":"다른 말"}"#
+        let incomplete = #"{"seq":8,"senderName":"홍길동","text":"확인했습니다"}"#
+        h.fetcher.pages.value = try await decodedLogPages([
+            "201": [match],
+            "202": [evidence == "missing timestamp" ? incomplete : evidence == "same body" ? match : separate],
+        ])
+        h.send(.connected)
+
+        let delivery = h.delivery(1, "홍길동", "확인했습니다", at: at)
+        h.resolve(delivery)
+        #expect(h.fetcher.logRequests.elements == ["201", "202"])
+        #expect(h.identifiedDeliveries.elements == (evidence == "different body" ? [delivery.id] : []))
+        #expect(h.identified.elements.compactMap(\.channelId) == (evidence == "different body" ? ["201"] : []))
+    }
+
+    @Test("HTTP logs with a missing first unread timestamp still publish the read sequence", arguments: [false, true])
+    func decodedLogUnreadCutoff(complete: Bool) async throws {
+        let h = Harness()
+        let unreadAt = h.clock.now().addingTimeInterval(-15)
+        let ms = Int64(unreadAt.timeIntervalSince1970 * 1000)
+        let head = complete
+            ? #"{"seq":9,"sentAt":\#(ms),"text":"첫 미읽음"}"#
+            : #"{"seq":9,"text":"첫 미읽음"}"#
+        let next = #"{"seq":10,"sentAt":\#(ms + 10_000),"text":"둘째 미읽음"}"#
+        h.fetcher.pages.value = try await decodedLogPages(["101": [head, next]])
+        h.send(.connected)
+        h.fetcher.details.value["101"] = h.room("101", seq: 10, read: 8)
+        h.send(.read(channelId: "101", through: 8))
+
+        #expect(h.fetcher.logRequests.elements == ["101"])
+        #expect(h.applied.elements.map(\.receipt) == [
+            RoomReadReceipt(channelId: "101", through: 8, unsequencedThrough: complete ? unreadAt.addingTimeInterval(-1) : nil),
+        ])
+    }
+
     @Test("Room requests use the list and single-room endpoints of the current tenant")
     func roomEndpoints() async throws {
         try await withTempDirectoryAsync { dir in

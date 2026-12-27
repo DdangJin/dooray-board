@@ -786,10 +786,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 pages[room]?.entries.lazy.compactMap { Self.message($0, in: room, matching: item.delivery) }
                     .max { ($0.channelSeq ?? 0) < ($1.channelSeq ?? 0) }
             }
-            // A failed or truncated log could hide a second match.
+            // A failed, incomplete, or truncated log could hide a second match.
             let earliestMatch = item.delivery.deliveredDate.addingTimeInterval(-Self.matchWindow)
             let reason: LogValue? = rooms.contains(where: { pages[$0] == nil }) ? "fetchFailed"
                 : matches.count > 1 ? "sharedBody"
+                : rooms.contains(where: { pages[$0]?.hasUndecodableRows == true }) ? "incompleteLogs"
                 : rooms.contains(where: { pages[$0].map { !Self.coversMatchWindow($0, startingAt: earliestMatch) } == true }) ? "truncatedLogs"
                 : matches.isEmpty ? "noMatch" : nil
             guard let reason else {
@@ -872,8 +873,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     }
 
     private static func firstUnreadDate(in page: DoorayChannelLogsPage, after through: Int64) -> Date? {
-        // Otherwise an older unread message may precede this page.
-        guard !page.hasPrev || page.entries.contains(where: { $0.seq <= through }) else { return nil }
+        // An unread message may be missing from the decoded entries or precede the page.
+        guard !page.hasUndecodableRows,
+              !page.hasPrev || page.entries.contains(where: { $0.seq <= through }) else { return nil }
         return page.entries.lazy.filter { $0.seq > through }.min { $0.seq < $1.seq }?.sentAt
     }
 

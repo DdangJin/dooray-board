@@ -154,10 +154,16 @@ public struct DoorayThreadChannelsSnapshot: Equatable, Sendable {
 public struct DoorayChannelLogsPage: Equatable, Sendable {
     public let entries: [DoorayChannelLogEntry]
     public let hasPrev: Bool
+    let hasUndecodableRows: Bool
 
     public init(entries: [DoorayChannelLogEntry], hasPrev: Bool) {
+        self.init(entries: entries, hasPrev: hasPrev, hasUndecodableRows: false)
+    }
+
+    init(entries: [DoorayChannelLogEntry], hasPrev: Bool, hasUndecodableRows: Bool) {
         self.entries = entries
         self.hasPrev = hasPrev
+        self.hasUndecodableRows = hasUndecodableRows
     }
 }
 
@@ -1524,7 +1530,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     return
                 }
                 let entries = logs.compactMap { self.parseChannelLogEntry($0, fallbackChannelId: channelId) }
-                let page = DoorayChannelLogsPage(entries: entries, hasPrev: hasPrev)
+                let page = DoorayChannelLogsPage(
+                    entries: entries, hasPrev: hasPrev, hasUndecodableRows: entries.count != logs.count
+                )
                 self.deliverTenantResult(page, fallback: nil, tenant: tenant, completion: completion)
             }
         }
