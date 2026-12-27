@@ -343,6 +343,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 
 **방 ID가 없는 알림:** `[board] event=accepted`의 `room=sharedTitle`은 같은 제목의 대화방이 여럿이라는 뜻이고, `room=unknownTitle`은 대화방 목록에 없는 제목이라는 뜻입니다.
 `unknownTitle`이 많으면 `[read-sync] event=directoryLoaded`에서 제목 없는 단체 대화방(`untitledRooms`)과 상대 이름을 얻지 못한 1:1 대화방(`unnamedDirect`)의 수를 확인하세요. 그런 방을 읽으면 `event=roomRead`에 `hasTitle=false`가 남습니다.
+ 상대 ID가 있지만 이름을 얻지 못한 방이 있으면 이름을 다시 확인할 때까지 제목만으로는 대화방을 열거나 읽음 처리하지 않습니다. 방 ID를 확인한 읽음은 계속 반영됩니다.
 두 경우 모두 방을 찾으면 `[read-sync] event=roomIdentified`가 남습니다. 찾지 못하면 `roomUnidentified`와 이유가 남습니다: 같은 내용이 여러 방에 있음(`sharedBody`), 일치하는 메시지 없음(`noMatch`), 조회 실패(`fetchFailed`).
 
 **`event=messageAnomaly` 확인:** 이 경고에는 본문, 발신자, 대화방 이름이나 ID를 기록하지 않습니다.

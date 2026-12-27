@@ -59,7 +59,7 @@ struct RoomReadSynchronizerTests {
     }
 
     private struct Harness {
-        let clock = FakeClock()
+        let clock: FakeClock
         let scheduler: FakeScheduler
         let fetcher = StubFetcher()
         let applied = LockedArray<ServerRoom>()
@@ -72,20 +72,21 @@ struct RoomReadSynchronizerTests {
         let sync: RoomReadSynchronizer
 
         init(
-            sharedTitles: [String: Set<String>] = [:], callbackQueue: DispatchQueue? = nil,
+            sharedTitles: [String: Set<String>] = [:], callbackQueue: DispatchQueue? = nil, clock: FakeClock = FakeClock(),
             candidates: (@Sendable (String) -> Set<String>)? = nil,
-            publish: @escaping @Sendable ([ServerRoom], Bool, @escaping @Sendable (Bool) -> Void) -> Void = { _, _, done in done(true) }
+            publish: @escaping @Sendable ([ServerRoom], RoomDirectoryUpdate, @escaping @Sendable (Bool) -> Void) -> Void = { _, _, done in done(true) }
         ) {
+            self.clock = clock
             scheduler = FakeScheduler(clock: clock)
             let (applied, completeLists, identified, identifiedDeliveries, order) = (applied, completeLists, identified, identifiedDeliveries, order)
             sync = RoomReadSynchronizer(fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, callbackQueue: callbackQueue, accountGenerationProvider: { [accountGeneration] _ in accountGeneration.value }, candidates: { title, host in
                 host == RoomReadSynchronizerTests.host ? candidates?(title) ?? sharedTitles[title] ?? [] : []
-            }) { rooms, isCompleteList, host, _, published in
+            }) { rooms, update, host, _, published in
                 #expect(host == RoomReadSynchronizerTests.host)
                 applied.append(contentsOf: rooms)
-                completeLists.append(isCompleteList)
+                completeLists.append(update == .complete)
                 order.append(contentsOf: rooms.map { "read \($0.receipt.channelId)" })
-                publish(rooms, isCompleteList, published)
+                publish(rooms, update, published)
             }
             sync.onResolved = { message, delivery in
                 identified.append(message)
@@ -283,8 +284,8 @@ struct RoomReadSynchronizerTests {
     func directoryTitlePublicationWakesIdentification() {
         let titles = LockedBox<Set<String>>([])
         let publishDirectory = LockedBox<(@Sendable () -> Void)?>(nil)
-        let h = Harness(candidates: { title in title == "홍길동" ? titles.value : [] }) { rooms, isCompleteList, done in
-            guard isCompleteList else { done(true); return }
+        let h = Harness(candidates: { title in title == "홍길동" ? titles.value : [] }) { rooms, update, done in
+            guard update == .complete else { done(true); return }
             publishDirectory.withLock { $0 = {
                 titles.withLock { $0 = Set(rooms.filter { $0.title == "홍길동" }.map(\.receipt.channelId)) }
                 done(true)
@@ -315,8 +316,8 @@ struct RoomReadSynchronizerTests {
     func changedTitleCandidatesInvalidateActiveLookup() {
         let titles = LockedBox<Set<String>>(["301"])
         let publishRoom = LockedBox<(@Sendable () -> Void)?>(nil)
-        let h = Harness(candidates: { title in title == "홍길동" ? titles.value : [] }) { _, isCompleteList, done in
-            guard !isCompleteList else { done(true); return }
+        let h = Harness(candidates: { title in title == "홍길동" ? titles.value : [] }) { _, update, done in
+            guard update == .read else { done(true); return }
             publishRoom.withLock { $0 = {
                 titles.withLock { _ = $0.insert("302") }
                 done(true)
@@ -470,6 +471,85 @@ struct RoomReadSynchronizerTests {
         h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
         #expect(h.fetcher.requests.elements == ["all", "101"])
         #expect(h.completeLists.elements == [true, false])
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+    }
+
+    @Test("Missing member names cannot narrow a shared title on startup or reconnect", arguments: [false, true])
+    func incompleteMemberNamesCannotResolveTitle(reconnect: Bool) throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, settingsStore: InMemorySettingsStore(initial: SettingsSnapshot()), callbackQueue: nil,
+                apiHostProvider: { Self.host }
+            )
+            watcher.seedForTesting()
+            let h = Harness(clock: clock, candidates: { watcher.candidateChannelIds(forTitle: $0, tenantHost: Self.host) }) { rooms, update, done in
+                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0,
+                                          update: update, published: done)
+                watcher.syncForTesting()
+            }
+            let rooms = [
+                h.room("201", opponent: "901", seq: 8, read: 8),
+                h.room("202", opponent: "902", seq: 10, read: 3),
+            ]
+            h.fetcher.directory.value = rooms
+            if reconnect {
+                h.fetcher.names.value = ["901": "Alex", "902": "Alex"]
+                h.send(.connected)
+                #expect(watcher.isTitleMappingAmbiguous("Alex"))
+                #expect(watcher.candidateChannelIds(forTitle: "Alex", tenantHost: Self.host) == ["201", "202"])
+                h.applied.removeAll()
+            }
+            h.fetcher.names.value = ["901": "Alex"]
+            h.send(.connected)
+            #expect(watcher.lookupChannelId(forTitle: "Alex") == nil)
+            #expect(watcher.candidateChannelIds(forTitle: "Alex", tenantHost: Self.host).isEmpty)
+            #expect(h.applied.elements.map(\.receipt) == [
+                RoomReadReceipt(channelId: "201", through: 8, unsequencedThrough: h.clock.now()),
+                RoomReadReceipt(channelId: "202", through: 3, unsequencedThrough: nil),
+            ])
+            #expect(watcher.isAlreadyRead(channelId: "201", title: "Alex", deliveredDate: h.clock.now(),
+                                          tenantHost: Self.host, accountGeneration: 0))
+            #expect(!watcher.isAlreadyRead(channelId: nil, title: "Alex", deliveredDate: h.clock.now(),
+                                           tenantHost: Self.host, accountGeneration: 0))
+
+            let at = h.clock.now()
+            let delivery = h.delivery(1, "Alex", "Same message", at: at)
+            h.fetcher.pages.value = [
+                "201": page(entry(8, room: "201", at: at, text: "Same message")),
+                "202": page(entry(4, room: "202", at: at, text: "Same message")),
+            ]
+            h.send(.message(channelId: "202"))
+            h.resolve(delivery)
+            h.scheduler.advance(by: 6) { h.sync.flushForTesting() }
+            #expect(h.identified.elements.isEmpty)
+            #expect(h.fetcher.logRequests.elements.isEmpty)
+
+            // A real read can still verify where the unread messages begin, without exposing a name.
+            let unreadAt = at.addingTimeInterval(6)
+            h.fetcher.details.value = ["202": h.room("202", opponent: "902", seq: 10, read: 4)]
+            h.fetcher.pages.value["202"] = page(entry(5, room: "202", at: unreadAt))
+            h.send(.read(channelId: "202", through: 4))
+            #expect(h.fetcher.logRequests.elements == ["202"])
+            #expect(h.applied.elements.last?.receipt == RoomReadReceipt(
+                channelId: "202", through: 4, unsequencedThrough: unreadAt.addingTimeInterval(-1)
+            ))
+            #expect(h.applied.elements.last?.title == nil)
+            #expect(watcher.isAlreadyRead(channelId: "202", title: "Alex", deliveredDate: unreadAt.addingTimeInterval(-1),
+                                          tenantHost: Self.host, accountGeneration: 0))
+            #expect(!watcher.isAlreadyRead(channelId: "202", title: "Alex", deliveredDate: unreadAt,
+                                           tenantHost: Self.host, accountGeneration: 0))
+
+            h.fetcher.names.value = ["901": "Alex", "902": "Alex"]
+            h.fetcher.directory.value?[1] = h.room("202", opponent: "902", seq: 10, read: 4)
+            h.scheduler.advance(by: 54) { h.sync.flushForTesting() }
+            #expect(h.fetcher.requests.elements == (reconnect ? ["all", "all", "202", "all"] : ["all", "202", "all"]))
+            #expect(watcher.lookupChannelId(forTitle: "Alex") == nil)
+            #expect(watcher.candidateChannelIds(forTitle: "Alex", tenantHost: Self.host) == ["201", "202"])
+            #expect(h.identifiedDeliveries.elements == [delivery.id])
+            #expect(h.fetcher.logRequests.elements == ["202", "201", "202"])
+        }
     }
 
     @Test("A directory with opponent IDs retries when the member lookup resolves no names")
@@ -484,14 +564,18 @@ struct RoomReadSynchronizerTests {
 
         h.send(.connected)
         #expect(h.fetcher.requests.elements == ["all"])
-        #expect(h.completeLists.elements.isEmpty)
-        #expect(h.applied.elements.isEmpty)
+        #expect(h.completeLists.elements == [false])
+        #expect(h.applied.elements.map(\.receipt) == [
+            RoomReadReceipt(channelId: "101", through: 9, unsequencedThrough: h.clock.now()),
+            RoomReadReceipt(channelId: "102", through: 3, unsequencedThrough: nil),
+        ])
+        #expect(h.fetcher.logRequests.elements.isEmpty)
 
         h.fetcher.names.withLock { $0 = ["901": "홍길동"] }
         h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
         #expect(h.fetcher.requests.elements == ["all", "all"])
-        #expect(h.completeLists.elements == [true])
-        #expect(h.applied.elements.map(\.title) == ["배포 알림", "홍길동"])
+        #expect(h.completeLists.elements == [false, true])
+        #expect(h.applied.elements.suffix(2).map(\.title) == ["배포 알림", "홍길동"])
     }
 
     @Test("Connecting loads titles, direct-message names and read positions for every room")
@@ -768,7 +852,7 @@ struct RoomReadSynchronizerTests {
             #expect(watcher.candidateChannelIds(forTitle: "홍길동", tenantHost: Self.host) == ["201", "202", "203"])
             watcher.recordServerRooms(
                 many + [room("101", "배포 알림"), room("201", "홍길동"), room("203", "홍길동")],
-                tenantHost: Self.host, accountGeneration: 0, isCompleteList: true
+                tenantHost: Self.host, accountGeneration: 0, update: .complete
             )
             watcher.syncForTesting()
             #expect(watcher.candidateChannelIds(forTitle: "홍길동", tenantHost: Self.host) == ["201", "203"])
@@ -813,7 +897,7 @@ struct RoomReadSynchronizerTests {
                            receipt: RoomReadReceipt(channelId: id, through: 5, unsequencedThrough: readAt))
             }
             func publish(_ rooms: [ServerRoom], complete: Bool = false) {
-                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, isCompleteList: complete)
+                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, update: complete ? .complete : .read)
                 watcher.syncForTesting()
             }
             let unchanged = room("103", "Unchanged")
@@ -894,9 +978,9 @@ struct RoomReadSynchronizerTests {
             let fetcher = StubFetcher()
             let synchronizer = RoomReadSynchronizer(
                 fetcher: fetcher, clock: clock, callbackQueue: nil, accountGenerationProvider: { _ in generation.value }
-            ) { rooms, isCompleteList, host, owner, published in
+            ) { rooms, update, host, owner, published in
                 watcher.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner,
-                                          isCompleteList: isCompleteList, published: published)
+                                          update: update, published: published)
             }
             func enqueueDirectory(_ id: String, _ title: String) {
                 fetcher.directory.value = [

@@ -154,6 +154,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var channelIdToTitles: [String: Set<String>] = [:]
     private var titleLastSeenAt: [String: Date] = [:]
     private var serverRoomTitles: Set<String> = []
+    private var directoryHasMissingNames = false
     // Unique mappings with no independent log or legacy cache evidence.
     private var serverOnlyTitles: Set<String> = []
     // The rooms behind each ambiguous title. Saved titles name none until their rooms are seen again.
@@ -353,7 +354,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     /// Every room the title may refer to. A shared title names more than one.
     public func candidateChannelIds(forTitle title: String, tenantHost: String?) -> Set<String> {
         mapLock.withLock {
-            guard hasCurrentTenantLocked, tenantHost == nil || tenantHost == appliedHost else { return [] }
+            guard !directoryHasMissingNames, hasCurrentTenantLocked,
+                  tenantHost == nil || tenantHost == appliedHost else { return [] }
             var rooms: Set<String> = []
             for key in mappingKeysLocked(for: title) {
                 switch titleMappings[key] {
@@ -407,7 +409,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func titleMappingLocked(for title: String) -> TitleMapping? {
-        combinedMappingLocked(for: mappingKeysLocked(for: title))
+        directoryHasMissingNames ? nil : combinedMappingLocked(for: mappingKeysLocked(for: title))
     }
 
     /// The stored titles a notification title may stand for.
@@ -502,7 +504,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
     /// Adopts titles and read positions confirmed by the server, so read sync works without the Messenger log.
     public func recordServerRooms(
-        _ rooms: [ServerRoom], tenantHost: String?, accountGeneration: UInt64, isCompleteList: Bool = false,
+        _ rooms: [ServerRoom], tenantHost: String?, accountGeneration: UInt64, update: RoomDirectoryUpdate = .read,
         published: @escaping @Sendable (Bool) -> Void = { _ in }
     ) {
         let clockGeneration = mapLock.withLock { observeReadClockLocked(at: clock.now()) }
@@ -520,11 +522,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 self.logger?.log("dooray-log", "serverRoomsIgnored", level: .warning, fields: ["count": .number(rooms.count)])
                 return
             }
-            let titled = rooms.compactMap { room -> (title: String, room: ServerRoom)? in
+            let titled: [(title: String, room: ServerRoom)] = update == .incompleteNames ? [] : rooms.compactMap { room in
                 guard let title = room.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
                 return (title, room)
             }
             self.mapLock.withLock {
+                let isCompleteList = update == .complete
+                if update != .read { self.directoryHasMissingNames = !isCompleteList }
                 if isCompleteList {
                     // Remove obsolete server-only pairs before a different room can reuse their title.
                     let retained = Set(titled.lazy.filter { title, room in
@@ -539,7 +543,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                     }
                     self.serverRoomTitles.removeAll(keepingCapacity: true)
                 }
-                for (title, room) in titled {
+                for (title, room) in self.directoryHasMissingNames ? [] : titled {
                     self.recordMappingLocked(
                         title: title, channelId: room.receipt.channelId, persist: true,
                         seenAt: room.updatedAt, serverConfirmed: true
@@ -916,6 +920,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             channelIdToTitles.removeAll()
             titleLastSeenAt.removeAll()
             serverRoomTitles.removeAll()
+            directoryHasMissingNames = false
             serverOnlyTitles.removeAll()
             sharedTitleRooms.removeAll()
             lastReadAtByChannel.removeAll()
