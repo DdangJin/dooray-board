@@ -676,8 +676,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         if operation == .boardRelayoutFollowUp, let previous = sampledGeometry,
            previous.frame == frame, previous.scale == scale { return }
         interruptBoardSampling()
+        guard let interrupt = logger.beginMemoryMeasurement(operation) else { return }
         sampledGeometry = (frame, scale)
-        interruptBoardMeasurement = logger.beginMemoryMeasurement(operation)
+        interruptBoardMeasurement = interrupt
         let pixels = panel.convertToBacking(NSRect(origin: .zero, size: frame.size))
         logger.log("board", "placementGeometry", level: .debug, fields: [
             "placement": .code(panel.placement.rawValue), "widthPx": .number(Int(pixels.width.rounded())),

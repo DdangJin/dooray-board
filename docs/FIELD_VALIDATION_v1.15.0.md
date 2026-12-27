@@ -337,7 +337,8 @@ pid=$(pgrep -x DoorayBoard)
 awk -v pid="$pid" '$2=="[memory]" && $0 ~ (" pid=" pid "( |$)") && /operation=board(RelayoutFollowUp|OpenFollowUp|Render)( |$)/' "$LOG" | tail -30
 ```
 
-- **보류: 계측 한도 초과 시 재시도.** 동시 32건 제한으로 시작이 거절돼도 현재 코드는 배치를 저장해 같은 배치의 재시도를 건너뛴다. `placementGeometry`만으로 시작 성공을 판정하지 않는다.
+- **계측 한도 초과 시 재시도 수정본(설치 전)**: 시작이 거절되면 `placementGeometry`를 남기지 않는다. 다음 보드 갱신에서 같은 배치라도 다시 시도하고, 성공한 뒤에는 중복 측정하지 않는다.
+- 08:27 설치본은 동시 32건 한도로 시작이 거절돼도 배치를 기록한다. `placementGeometry`만으로 시작 성공을 판정하지 않는다.
 - [작업별 메모리 로그](USAGE.md#작업별-메모리-로그)와 [전체 화면 전환 검증](#s02-전체-화면-전환-추가-검증)을 함께 참고한다.
 
 #### 확장 계측 설치 결과

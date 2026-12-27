@@ -276,11 +276,24 @@ final class AppSessionCoordinatorTests: XCTestCase {
     private final class RecordingLogger: @unchecked Sendable, LoggerPort {
         private var started: [String] = []
         private var ended: [String] = []
+        private var rejectNextRelayout: Bool
+
+        init(rejectNextRelayout: Bool = false) {
+            self.rejectNextRelayout = rejectNextRelayout
+        }
         var measurements: [String] { lock.withLock { started } }
         var finished: [String] { lock.withLock { ended } }
 
         func beginMemoryMeasurement(_ operation: MemoryOperation) -> (@Sendable () -> Void)? {
-            lock.withLock { started.append(operation.rawValue) }
+            let accepted = lock.withLock {
+                if operation == .boardRelayoutFollowUp && rejectNextRelayout {
+                    rejectNextRelayout = false
+                    return false
+                }
+                started.append(operation.rawValue)
+                return true
+            }
+            guard accepted else { return nil }
             return { [weak self] in
                 guard let self else { return }
                 self.lock.withLock { self.ended.append(operation.rawValue) }
@@ -2338,6 +2351,30 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
         XCTAssertEqual(logger.measurements.filter { $0 == "boardOpenFollowUp" }.count, 4)
         XCTAssertEqual(logger.measurements.filter { $0 == "boardCloseFollowUp" }.count, 3)
+    }
+
+    func testRejectedRelayoutRetriesSameGeometryUntilAccepted() throws {
+        let logger = RecordingLogger(rejectNextRelayout: true)
+        let h = makeHarness(logger: logger)
+        defer { h.overlay.stop() }
+        h.coordinator.applyEffects(h.engine.show(DoorayNotification(
+            recId: 1, title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
+        ), bypassFilter: true))
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        func geometryCount() -> Int {
+            logger.messages.filter { $0.contains("event=placementGeometry") }.count
+        }
+        let initial = geometryCount()
+        panel.setFrameOrigin(NSPoint(x: -4800, y: -5000))
+        h.overlay.relayoutIfNeeded()
+        XCTAssertEqual(geometryCount(), initial)
+        XCTAssertFalse(logger.measurements.contains("boardRelayoutFollowUp"))
+
+        h.overlay.relayoutIfNeeded()
+        h.overlay.relayoutIfNeeded()
+        XCTAssertEqual(logger.measurements.filter { $0 == "boardRelayoutFollowUp" }.count, 1)
+        XCTAssertEqual(geometryCount(), initial + 1)
+        XCTAssertFalse(logger.finished.contains("boardRelayoutFollowUp"))
     }
 
     func testBoardRelayoutRestartsGraphicsAfterMoveAndResizeOnly() throws {
