@@ -3985,6 +3985,68 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.workspace.soundCount, 0)
     }
 
+    func testBannerSummaryPromptPreservesExplicitPhotoCaption() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: true))
+        defer { h.overlay.stop() }
+        h.summarizer.deferred = true
+        let captionText = "[사진] " + String(repeating: "배포 전 오류 화면을 확인해 주세요. ", count: 7)
+        let placeholder = bannerNote(1, "[사진] capture.png")
+        var caption = bannerNote(2, captionText)
+        caption.isCaptionedPhoto = true
+        h.overlay.apply([.showBanner(placeholder)])
+        XCTAssertTrue(h.summarizer.cards.isEmpty)
+        h.overlay.apply([.showBanner(caption)])
+
+        let input = try XCTUnwrap(h.summarizer.cards.last)
+        for compact in [false, true] {
+            let prompt = AppleIntelligenceSummarizer.buildPrompt(for: input, compact: compact)
+            XCTAssertTrue(prompt.contains("[사진] 배포 전 오류 화면을 확인해 주세요."))
+            XCTAssertFalse(prompt.contains("capture.png"))
+        }
+    }
+
+    func testBoardSummaryPromptAndRequestSurvivePausedReplay() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, isPaused: true, enableOnDeviceSummary: true
+        ))
+        defer { h.overlay.stop() }
+        h.summarizer.deferred = true
+        func note(_ id: Int64) -> DoorayNotification {
+            let time = (32...34).contains(id) ? 32 : id == 37 ? 36 : id
+            var message = DoorayNotification(
+                recId: id, title: "Release", subtitle: nil, body: "Review deployment stage \(id)",
+                sender: "Alex", deliveredDate: h.clock.now().addingTimeInterval(Double(time)),
+                isTest: false, channelId: "42"
+            )
+            if id == 34 { message.channelSeq = id }
+            return message
+        }
+
+        h.coordinator.handleWatcherEvent(.notifications((1...3).map(note)))
+        h.coordinator.resumePause()
+        h.coordinator.handleWatcherEvent(.notifications((31...38).map(note)))
+
+        let sent = try XCTUnwrap(h.summarizer.cards.last)
+        func promptRows(_ card: ChannelCard, compact: Bool) -> [Substring] {
+            AppleIntelligenceSummarizer.buildPrompt(for: card, compact: compact)
+                .split(separator: "\n").filter { $0.hasPrefix("- ") }
+        }
+        XCTAssertEqual(promptRows(sent, compact: false).map(String.init),
+                       [32, 34, 35, 37, 36, 38].map { "- Alex: Review deployment stage \($0)" })
+        XCTAssertEqual(promptRows(sent, compact: true).map(String.init),
+                       [37, 36, 38].map { "- Alex: Review deployment stage \($0)" })
+        let requestCount = h.summarizer.cards.count
+
+        h.coordinator.showPausedArrivals()
+        let replayed = try XCTUnwrap(h.engine.snapshot.cards.first)
+        XCTAssertEqual(replayed.messages.map(\.recId), [38, 36, 37, 35, 34, 3, 2, 1])
+        for compact in [false, true] {
+            XCTAssertEqual(promptRows(replayed, compact: compact), promptRows(sent, compact: compact))
+        }
+        XCTAssertEqual(h.summarizer.cards.count, requestCount)
+        XCTAssertTrue(h.summarizer.cancelled.isEmpty)
+    }
+
     func testBannerSummaryUsesActualInputAndRejectsOutOfOrderReplies() async throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 10, enableOnDeviceSummary: true))
         defer { h.overlay.stop() }

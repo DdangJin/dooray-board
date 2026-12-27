@@ -1137,17 +1137,16 @@ extension BoardEngine {
             func isRequested(_ row: DoorayNotification) -> Bool {
                 row.id == requestedRowID || replayRows.contains(row.id)
             }
-            var moved = false
             var displacementEnd = maxMessagesPerCard
             for index in maxMessagesPerCard..<card.retainedMessages.count where isRequested(card.retainedMessages[index]) {
                 guard let displaced = card.retainedMessages[..<displacementEnd].lastIndex(where: { !isRequested($0) }) else { break }
-                card.retainedMessages.swapAt(displaced, index)
+                // Append requested rows to the visible prefix and prepend displaced
+                // rows to overflow, preserving chronological ties in both portions.
+                let requestedRow = card.retainedMessages.remove(at: index)
+                let displacedRow = card.retainedMessages.remove(at: displaced)
+                card.retainedMessages.insert(requestedRow, at: maxMessagesPerCard - 1)
+                card.retainedMessages.insert(displacedRow, at: maxMessagesPerCard)
                 displacementEnd = displaced
-                moved = true
-            }
-            if moved {
-                card.retainedMessages[..<maxMessagesPerCard].sort { $0.precedesOnCard($1) }
-                card.retainedMessages[maxMessagesPerCard...].sort { $0.precedesOnCard($1) }
             }
         }
         card.messageDisplayLimit = maxMessagesPerCard

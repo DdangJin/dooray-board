@@ -4140,7 +4140,7 @@ struct BoardEngineTests {
         }
     }
 
-    @Test(arguments: [1, 2, 10], [false, true])
+    @Test(arguments: [1, 2, 3, 10], [false, true])
     func pausedBoardReplayReservesRowsPerEligibleRoom(pausedCount: Int, separateRoom: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, isPaused: true))
         func note(_ index: Int, room: String = "101") -> DoorayNotification {
@@ -4160,9 +4160,12 @@ struct BoardEngineTests {
         let newer = (31...38).map { note($0) }
         let otherNewer = separateRoom ? (41...48).map { note($0, room: "202") } : []
         h.engine.showBatch(newer + otherNewer)
+        let beforeReplay = try #require(h.engine.snapshot.cards.first { $0.channelId == "101" })
 
         let effects = h.engine.openPausedArrivals()
         let card = try #require(h.engine.snapshot.cards.first { $0.channelId == "101" })
+        #expect(CardSummaryPolicy.promptMessages(for: card).map(\.recId) == [38, 37, 36, 35, 34, 33])
+        #expect(CardSummaryPolicy.fingerprint(for: card) == CardSummaryPolicy.fingerprint(for: beforeReplay))
         let selected = paused.suffix(8)
         #expect(card.messages.map(\.id) == newer.suffix(8 - selected.count).reversed().map(\.id) + selected.reversed().map(\.id))
         #expect(card.messages.count == 8)

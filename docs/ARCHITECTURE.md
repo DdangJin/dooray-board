@@ -214,6 +214,7 @@ P1 알림음 간격과 서로 다른 대화방의 동일 본문을 봇으로 판
 
 - **온디바이스 AI 요약 (`AppleIntelligenceSummarizer`)**: `#if canImport(FoundationModels)` + `#available(macOS 26.0, *)`로 격리된 `P1 > P2 > P3` 단일 큐(`4.0s` 디바운스, 15s 비차단 타임아웃 `TimeoutRaceState`, 저전력/스로틀 시 shimmer 루프 억제, 콤팩트 재시도)로 1줄 요약과 행동 태그(`summaryActionTag`)를 생성합니다.
   - 같은 길이의 본문이나 첨부가 바뀌어도 새 요약을 요청합니다. 새 결과가 올 때까지 기존 요약은 유지하되, 이전 요청에서 늦게 도착한 결과는 반영하지 않습니다. 배너는 같은 대화의 같은 메시지를 요약할 때만 이전 결과를 유지하며, 요약에 쓰인 내용이 빠지거나 가려지면 바로 지웁니다.
+  - 보드는 일시정지 중 도착한 메시지를 다시 표시할 자리를 따로 확보해도, 요약에는 보관된 메시지 중 수신 시각이 가장 최근이고 요약할 내용이 있는 최대 6건을 사용합니다. 배너는 사진 자체를 제외하되 사진에 붙인 설명은 `[사진]`으로 시작해도 요약에 포함할 수 있습니다.
   - 보드의 멘션 재분류로 요약 입력이 달라져도, 같은 메시지가 남아 있으면 새 결과가 올 때까지 기존 요약과 행동 태그를 유지합니다. 필터 적용으로 메시지가 빠지면 기존 요약과 태그도 지웁니다. 비공개 모드에서는 요약과 태그를 표시하지 않습니다.
 - **필터·제외·VIP·프라이버시·캐치업 & CLI 원격 제어**: 3단 필터(`.priorityAll`/`.humanOnly`/`.dmAndMentionOnly`), 전 경로 `mutedKeywords` 필터(VIP 예외), 부모방 상속 VIP/숨김/일시숨김, 전 표면 프라이버시 마스킹, `QuietHoursOption.custom`(주말 `00:00` 경계 전환 포함), 일시정지 `pausedArrivals` 버퍼(최대 50건)와 캐치업 요약, `--pause`/`--resume`/`--hide`/`--show`/`--privacy`/`--subtitle`/`--dry-run` 및 확장 `--status --json` 진단을 지원합니다.
 - **집중 모드 · 단축키 · 보류/되돌리기**: `FocusModeWatcher`는 `Assertions.json`을 읽기 전용 `kqueue` 감시(`setSyncEnabled` 동기화)하고, `GlobalHotKeyManager`는 Carbon `RegisterEventHotKey`로 `⌃⌥⌘B/P/C/Z/O`를 등록합니다. 카드 보류(`snoozedCards`)·되돌리기 이력(최대 15건)은 표시 방식(`dedicatedBoard` ↔ `banner`) 전환 시에도 보존됩니다.

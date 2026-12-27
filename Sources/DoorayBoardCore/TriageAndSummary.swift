@@ -174,10 +174,16 @@ public enum CardSummaryPolicy {
 
     package static let compactPromptMessageLimit = 3
 
-    /// Select substantive messages from the bounded retention, not the rendered rows.
+    /// Select substantive messages from the bounded retention, independent of replay placement.
     package static func promptMessages(for card: ChannelCard) -> [DoorayNotification] {
-        let substantive = Array(card.retainedMessages.lazy.filter(isSubstantive).prefix(6))
-        return substantive.isEmpty ? Array(card.retainedMessages.prefix(6)) : substantive
+        var recent = card.retainedMessages
+        // Replay can put older rows ahead of newer ones. Keep the existing order for ties.
+        if card.messageDisplayLimit != nil,
+           zip(recent, recent.dropFirst()).contains(where: { $1.precedesOnCard($0) }) {
+            recent.sort { $0.precedesOnCard($1) }
+        }
+        let substantive = Array(recent.lazy.filter(isSubstantive).prefix(6))
+        return substantive.isEmpty ? Array(recent.prefix(6)) : substantive
     }
 
     public static func fingerprint(for card: ChannelCard) -> String {
