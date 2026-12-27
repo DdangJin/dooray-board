@@ -418,6 +418,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var titleToChannelId: [String: String] = [:]
         var recordedSimulatedReads: [String?] = []
         var ownsTitleMappingCache = false
+        var ambiguousTitles: Set<String> = []
         var routingAccountGeneration: UInt64?
         var simulatedReadObservation: SimulatedChannelRead?
         func start() {}
@@ -425,6 +426,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
         func setLowPowerMode(_ enabled: Bool) { _ = enabled }
         func lookupChannelId(forTitle title: String) -> String? { titleToChannelId[title] }
+        func isTitleMappingAmbiguous(_ title: String) -> Bool { ambiguousTitles.contains(title) }
         func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool {
             accountGeneration == routingAccountGeneration
         }
@@ -1145,6 +1147,84 @@ final class AppSessionCoordinatorTests: XCTestCase {
                     }
                 }
             }
+        }
+    }
+
+    func testUnverifiedOriginOmitsContextualRoomMute() throws {
+        for surface in [RoomMuteSurface.banner, .board, .botTicker, .boardVoiceOver] {
+            let mode: DisplayMode = surface == .banner ? .banner : .dedicatedBoard
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: mode, filterMode: .priorityAll, toastDuration: 0, enableOnDeviceSummary: false
+            ))
+            defer { h.overlay.stop() }
+            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+            let title = "Shared Room"
+            h.readSyncWatcher.ownsTitleMappingCache = true
+            h.readSyncWatcher.routingAccountGeneration = 2
+            h.readSyncWatcher.ambiguousTitles = [title]
+
+            func note(_ record: Int64, _ title: String, room: String? = nil, priority: PriorityTier = .group) -> DoorayNotification {
+                var item = DoorayNotification(
+                    recId: record, title: title, subtitle: nil, body: "Message \(record)", priority: priority,
+                    deliveredDate: h.clock.now().addingTimeInterval(Double(record) - 10),
+                    isTest: false, channelId: room
+                )
+                if room != nil {
+                    item.tenantHost = "example.dooray.com"
+                    item.roomReadAccountGeneration = 2
+                    item.tenantDiscriminator = String(repeating: "a", count: 64)
+                }
+                return item
+            }
+
+            func visible() -> Set<UUID> {
+                let notes = mode == .banner
+                    ? h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications)
+                    : h.engine.snapshot.cards.flatMap(\.messages)
+                return Set(notes.map(\.id))
+            }
+
+            var unknown = note(1, title, priority: surface == .botTicker ? .bot : .group)
+            unknown.hasUnverifiedTenantOrigin = true
+            let witness = note(2, "Other", room: "2203")
+            h.coordinator.handleWatcherEvent(.notifications([unknown, witness]))
+            XCTAssertEqual(visible(), [unknown.id, witness.id])
+
+            let titles: [String]
+            let dismissTitle: String
+            if surface == .banner {
+                let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == unknown.id })
+                titles = panel.contextMenuForTesting().items.map(\.title)
+                dismissTitle = "배너 닫기"
+            } else {
+                let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+                let index = try XCTUnwrap(h.engine.snapshot.cards.firstIndex { $0.messages.contains { $0.id == unknown.id } })
+                if surface == .botTicker {
+                    XCTAssertNotNil(panel.botTickerViewForTesting)
+                    let menu = panel.botTickerMenuForTesting(for: [h.engine.snapshot.cards[index]])
+                    let manage = try XCTUnwrap(menu.items.first { $0.title.hasPrefix("개별 관리") }?.submenu)
+                    titles = try XCTUnwrap(manage.items.first?.submenu).items.map(\.title)
+                    dismissTitle = "이 알림 닫기"
+                } else {
+                    let card = try XCTUnwrap(panel.cardViewsForTesting[index])
+                    if surface == .boardVoiceOver {
+                        titles = try XCTUnwrap(card.accessibilityCustomActions()).map(\.name)
+                        dismissTitle = "확인 처리"
+                    } else {
+                        titles = card.contextMenuForTesting().items.map(\.title)
+                        dismissTitle = "확인 처리 (닫기)"
+                    }
+                }
+            }
+            XCTAssertTrue(titles.contains(dismissTitle), "\(surface)")
+            XCTAssertFalse(titles.contains { $0.hasSuffix("숨기기") || $0.hasSuffix("일시 알림 끄기") }, "\(surface)")
+
+            let rooms = [note(3, title, room: "2201"), note(4, title, room: "2202")]
+            h.coordinator.handleWatcherEvent(.notifications(rooms))
+            XCTAssertEqual(visible(), Set(([unknown, witness] + rooms).map(\.id)), "\(surface)")
+            h.coordinator.buildSettingsWindowCallbacks().onMuteRoom(title)
+            XCTAssertEqual(h.settings.load().hiddenChannelTitles, [title])
+            XCTAssertEqual(visible(), [witness.id], "\(surface)")
         }
     }
 

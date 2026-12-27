@@ -1364,7 +1364,7 @@ struct UserNotedWatcherTests {
                 _ = engine.wakeAllSnoozedCards()
                 #expect(engine.snapshot.isNotificationVisible(unknown))
             }
-            #expect(engine.roomMuteTarget(for: unknown) == .title(title))
+            #expect(engine.roomMuteTarget(for: unknown) == nil)
             #expect(!engine.opensRoomOnActivation(cardId: visibleID))
             #expect(engine.activateNotification(notificationId: unknown.id).contains(messengerActivation))
 

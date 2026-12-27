@@ -340,6 +340,8 @@ extension BoardEngine {
     }
 
     package func roomMuteTarget(for item: DoorayNotification) -> RoomMuteTarget? {
+        // An unknown OS origin is not a local delivery and cannot authorize a title rule.
+        guard !item.hasUnverifiedTenantOrigin else { return nil }
         lock.lock()
         defer { lock.unlock() }
 
@@ -371,7 +373,7 @@ extension BoardEngine {
         let currentAccount = isCurrentRoutingAccount(tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration)
         // The current directory cannot prove that a name from a previous account is unique.
         let requiresScopedMute = !currentAccount || item.hasAmbiguousConversationTitle
-            || (!item.hasUnverifiedTenantOrigin && readSyncWatcher?.isTitleMappingAmbiguous(title) == true)
+            || readSyncWatcher?.isTitleMappingAmbiguous(title) == true
             || (readSyncWatcher?.ownsTitleMappingCache != true
                 && settings.cachedAmbiguousTitles.contains { ChannelTitleMatcher.completeTitlesMatch(title, $0) })
             || _snapshot.recentNotifications.contains(where: competingDelivery)
