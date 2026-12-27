@@ -1076,9 +1076,16 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             return
         }
         do {
-            if try readLiveSnapshot(pathStat, emitEvents: emitEvents, requireStableSnapshot: dueAllReadAt != nil) {
+            switch try readLiveSnapshot(pathStat, emitEvents: emitEvents, requireStableSnapshot: dueAllReadAt != nil) {
+            case .consumed:
                 confirmDueAllRead()
                 return
+            case .grew:
+                // Resume at the consumed offset on the next file event or poll before confirming.
+                lastLogStat = nil
+                return
+            case .unavailable:
+                break
             }
         } catch {
             if emitEvents {
@@ -1086,18 +1093,22 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             }
         }
         lastLogStat = nil
-        // A missing, unreadable or changing live file cannot corroborate the observed zero.
+        // A missing, unreadable or rewritten live file cannot corroborate the observed zero.
         if pendingAllReadToken != nil || dueAllReadAt != nil { cancelPendingAllRead() }
+    }
+
+    private enum LiveSnapshotResult {
+        case consumed, grew, unavailable
     }
 
     private func readLiveSnapshot(
         _ pathStat: StatSnapshot, emitEvents: Bool, requireStableSnapshot: Bool
-    ) throws -> Bool {
+    ) throws -> LiveSnapshotResult {
         guard pathStat.exists,
               let fh = (pathStat.inode == currentInode ? currentLog : nil) ?? openRegularLog(atPath: logFilePath)
-        else { return false }
+        else { return .unavailable }
         let fdStat = StatSnapshot.capture(fileDescriptor: fh.fileDescriptor)
-        guard fdStat.exists else { return false }
+        guard fdStat.exists else { return .unavailable }
         let fileSize = UInt64(fdStat.size)
 
         if let old = currentLog, fdStat.inode != currentInode {
@@ -1113,10 +1124,18 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             mapLock.withLock { isAwaitingPostReloadChannelSync = false }
             resetLiveEpoch(emitEvents: emitEvents)
         }
-        guard try ingestThrough(fileSize, from: fh, emitEvents: emitEvents) else { return false }
-        if requireStableSnapshot && StatSnapshot.capture(path: logFilePath) != fdStat { return false }
+        guard try ingestThrough(fileSize, from: fh, emitEvents: emitEvents) else { return .unavailable }
+        if requireStableSnapshot {
+            let latest = StatSnapshot.capture(path: logFilePath)
+            if latest != fdStat {
+                guard latest.exists, latest.inode == fdStat.inode, latest.size > fdStat.size else {
+                    return .unavailable
+                }
+                return .grew
+            }
+        }
         lastLogStat = fdStat
-        return true
+        return .consumed
     }
 
     private func drainPreviousLiveLog(_ fh: FileHandle, emitEvents: Bool) {
@@ -1343,10 +1362,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                             if awaitingHydration {
                                 logger?.log("dooray-log", "channelHydrated", level: .debug)
                             } else {
+                                let tenantHost = mapLock.withLock { appliedHost }
+                                // Entering a confirmed thread does not establish a reply read sequence.
+                                guard isConfirmedThread?(unquoted, tenantHost) != true else { return true }
                                 recordChannelReadTime(unquoted, at: observedAt)
                                 logger?.log("dooray-log", "channelOpened", level: .debug)
                                 emit(.channelRead(channelId: unquoted, knownTitles: toKnownTitles, observedAt: observedAt,
-                                                  tenantHost: mapLock.withLock { appliedHost }))
+                                                  tenantHost: tenantHost))
                             }
                         }
                     }

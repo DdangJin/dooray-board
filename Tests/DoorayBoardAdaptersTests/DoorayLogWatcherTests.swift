@@ -1154,6 +1154,55 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test("A write during deadline ingestion must be read before deciding whether zero still holds",
+          arguments: [false, true])
+    func appendDuringZeroConfirmation(rebounds: Bool) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let confirmations = LockedArray<Date>()
+            let restoredCounts = LockedArray<Int>()
+            watcher.onEvent = { event in
+                switch event {
+                case .channelTransition:
+                    let suffix = rebounds ? "[info] CountStore.data :: Set\n0 -> 107\n" : "[info] unrelated output\n"
+                    do {
+                        try append(suffix, to: log.path)
+                    } catch {
+                        Issue.record("Could not append the concurrent log record: \(error)")
+                    }
+                case .allReadBefore(let date, _): confirmations.append(date)
+                case .unreadCountIncreased(_, let count): restoredCounts.append(count)
+                default: break
+                }
+            }
+            watcher.seedForTesting()
+
+            let zeroTime = clock.now()
+            try append("[info] CountStore.data :: Set\n107 -> 0\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            try append("[info] TenantDataStore.data :: Set\n\"\" -> \"55501\"\n", to: log.path)
+
+            scheduler.advance(to: zeroTime.addingTimeInterval(1.2), drain: watcher.syncForTesting)
+            #expect(watcher.activeChannelId == "55501")
+            #expect(confirmations.elements.isEmpty)
+            #expect(restoredCounts.elements.isEmpty)
+
+            watcher.readIncrementalForTesting()
+            #expect(confirmations.elements == (rebounds ? [] : [zeroTime]))
+            #expect(restoredCounts.elements == (rebounds ? [107] : []))
+            #expect(watcher.isAlreadyRead(channelId: "55599", title: "Other room", deliveredDate: zeroTime) == !rebounds)
+            watcher.readIncrementalForTesting()
+            #expect(confirmations.elements == (rebounds ? [] : [zeroTime]))
+        }
+    }
+
     enum SplitCountRebound: Sendable {
         case marker, headerNewline, betweenLines, value, valueNewline
     }

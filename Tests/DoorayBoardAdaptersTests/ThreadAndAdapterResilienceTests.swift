@@ -1203,8 +1203,9 @@ struct ThreadAndAdapterResilienceTests {
         #expect(board.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted() == [6])
     }
 
-    @Test("An aggregate unread decrease in a confirmed thread is not a reply receipt")
-    func activeThreadCountDecreasePreservesUnreadReplies() throws {
+    @Test("Opening a confirmed thread and aggregate unread decreases are not reply receipts",
+          arguments: [true, false])
+    func activeThreadCountDecreasePreservesUnreadReplies(duringReload: Bool) throws {
         try withTempDirectory { dir in
             let path = dir.appendingPathComponent("log.log")
             try Data().write(to: path)
@@ -1281,10 +1282,12 @@ struct ThreadAndAdapterResilienceTests {
             try #require(visibleSequences() == [4, 5])
             try #require(board.snapshot.cards.first?.messages.allSatisfy { $0.thread?.channelId == threadID } == true)
 
-            // Hydrating the active channel after reload is not itself a read.
-            try appendLog("[info] ViewUrlStore.data :: Set\n[info] TenantDataStore.data :: Set\n\"\(roomID)\" -> \"\(threadID)\"\n")
-            try #require(logs.activeChannelId == threadID)
-            try #require(visibleSequences() == [4, 5])
+            if duringReload { try appendLog("[info] ViewUrlStore.data :: Set\n") }
+            try appendLog("[info] TenantDataStore.data :: Set\n\"\(roomID)\" -> \"\(threadID)\"\n")
+            #expect(logs.activeChannelId == threadID)
+            #expect(visibleSequences() == [4, 5])
+            #expect(readChannels.elements == [roomID, roomID])
+            #expect(!logs.isAlreadyRead(channelId: threadID, title: "개발팀 | 운영", deliveredDate: h.clock.now()))
 
             try appendLog("[info] CountStore.data :: Set\n3 -> 2\n")
             #expect(visibleSequences() == [4, 5])
