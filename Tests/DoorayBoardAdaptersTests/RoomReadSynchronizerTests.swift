@@ -2498,6 +2498,82 @@ struct RoomReadSynchronizerTests {
         }
     }
 
+    enum QueuedDisconnect: CaseIterable {
+        case beforeWindowEnd, beforeWindowEndSmallDirectory, afterWindowEnd, afterWindowEndWithQueuedMatch
+    }
+
+    @Test("Disconnect preserves only complete observation windows including queued activity",
+          arguments: QueuedDisconnect.allCases)
+    func disconnectUsesObservedWindowEnd(scenario: QueuedDisconnect) throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let entered = DispatchSemaphore(value: 0)
+            let resume = DispatchSemaphore(value: 0)
+            let shouldBlock = LockedBox(false)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, callbackQueue: nil, apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
+            )
+            watcher.seedForTesting()
+            let h = Harness(beforeAccountRead: {
+                guard shouldBlock.withLock({ armed in defer { armed = false }; return armed }) else { return }
+                entered.signal()
+                #expect(resume.wait(timeout: .now() + 5) == .success)
+            }, clock: clock, directoryWatcher: watcher,
+               readClockGeneration: { watcher.captureReadClockGeneration() },
+               candidates: { watcher.candidateChannelIds(forTitle: $0, tenantHost: Self.host) }
+            ) { rooms, update, generation, done in
+                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0,
+                                          update: update, originatingClockGeneration: generation, published: done)
+                watcher.syncForTesting()
+            }
+            let small = scenario == .beforeWindowEndSmallDirectory
+            h.fetcher.directory.value = (1...(small ? 2 : 6)).map {
+                h.room("\($0)", title: "Room \($0)", seq: 5, read: 0)
+            }
+            h.send(.connected)
+            clock.advance(by: 6)
+            let at = clock.now()
+            h.fetcher.pages.value = [
+                "1": page(entry(5, room: "1", at: at)),
+                "2": scenario == .afterWindowEnd ? page() : page(entry(5, room: "2", at: at.addingTimeInterval(4.5))),
+            ]
+            let delivery = h.delivery(1, "Room 1", "홍길동: 기록", at: at)
+            h.send(.message(channelId: "1", seq: 5))
+            h.resolve(delivery)
+            #expect(h.fetcher.logRequests.elements.isEmpty)
+
+            func enqueue(_ signal: RoomSyncSignal) {
+                h.sync.handle(signal, tenantHost: Self.host, connectedAccountGeneration: h.accountGeneration.value)
+            }
+
+            clock.advance(by: 4)
+            shouldBlock.value = true
+            enqueue(.read(channelId: "1", through: 5))
+            #expect(entered.wait(timeout: .now() + 5) == .success)
+            if scenario == .afterWindowEndWithQueuedMatch {
+                clock.advance(by: 0.5)
+                enqueue(.message(channelId: "2", seq: 5))
+            }
+            if scenario == .afterWindowEnd || scenario == .afterWindowEndWithQueuedMatch {
+                clock.advance(by: 1.5)
+            }
+            enqueue(.disconnected)
+            clock.advance(by: 2)
+            enqueue(.connected)
+            resume.signal()
+            h.sync.flushForTesting()
+
+            let expectedRequests: [String] = switch scenario {
+            case .beforeWindowEnd: []
+            case .afterWindowEnd: ["1"]
+            case .beforeWindowEndSmallDirectory, .afterWindowEndWithQueuedMatch: ["1", "2"]
+            }
+            #expect(h.fetcher.logRequests.elements == expectedRequests)
+            #expect(h.identifiedDeliveries.elements == (scenario == .afterWindowEnd ? [delivery.id] : []))
+        }
+    }
+
     @Test("Reconnecting after delivery-queue validation still invalidates the old proof")
     func reconnectDuringResolutionDelivery() {
         let callbacks = DispatchQueue(label: "test.room-validation-callback")

@@ -363,32 +363,32 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     public func handle(_ signal: RoomSyncSignal, tenantHost: String?, connectedAccountGeneration: UInt64? = nil) {
         switch signal {
         case .message(let id, let seq):
-            let receivedAt = clock.now()
+            let (connection, receivedAt) = connectionLock.withLock { (latestConnection, clock.now()) }
             let needsDirectoryRefresh = connectedAccountGeneration.map {
                 directoryWatcher?.observeServerRoomMessage(id, tenantHost: tenantHost, accountGeneration: $0) == true
             } ?? false
             queue.async { [weak self] in
-                guard let self, self.directoryWatcher == nil || self.accountGeneration == connectedAccountGeneration else { return }
-                if needsDirectoryRefresh, self.tenantHost == tenantHost, self.isCurrentConnection,
-                   !self.isLoadingDirectory, self.retry == nil,
+                guard let self, self.connection == connection, self.tenantHost == tenantHost,
+                      self.directoryWatcher == nil || self.accountGeneration == connectedAccountGeneration else { return }
+                if needsDirectoryRefresh, self.isCurrentConnection, !self.isLoadingDirectory, self.retry == nil,
                    self.directoryWatcher?.unlistedRoomRevision(after: self.membershipRetriedThrough) != nil {
                     self.directoryReloadDue = true
                     self.lookUpNextRead()
                 }
-                self.recordMessage(in: id, seq: seq, at: receivedAt, tenantHost: tenantHost)
+                self.recordMessage(in: id, seq: seq, at: receivedAt)
             }
         case .connected, .disconnected:
-            let connection = connectionLock.withLock {
+            let (connection, receivedAt) = connectionLock.withLock {
                 latestConnection &+= 1
-                return latestConnection
+                return (latestConnection, clock.now())
             }
             queue.async { [weak self] in
                 guard let self else { return }
                 if case .disconnected = signal {
-                    self.reset(connection: connection, tenantHost: nil, accountGeneration: nil)
+                    self.reset(connection: connection, at: receivedAt, tenantHost: nil, accountGeneration: nil)
                     return
                 }
-                self.reset(connection: connection, tenantHost: tenantHost, accountGeneration: connectedAccountGeneration)
+                self.reset(connection: connection, at: receivedAt, tenantHost: tenantHost, accountGeneration: connectedAccountGeneration)
                 guard let connectedAccountGeneration, self.isCurrentConnection else { return }
                 self.retainDeliveries(tenantHost: tenantHost, accountGeneration: connectedAccountGeneration)
                 self.loadDirectory()
@@ -408,13 +408,18 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         }
     }
 
-    private func recordMessage(in id: String, seq: Int64?, at receivedAt: Date, tenantHost: String?) {
-        guard isCurrentConnection, self.tenantHost == tenantHost,
-              verifiesAccountOwnedTitles || pendingPublications > 0 || !titledRooms.contains(id) else { return }
+    private func recordMessage(in id: String, seq: Int64?, at receivedAt: Date) {
+        // Signals from the watcher are queued in receive order. Invalidation already
+        // prevents publication, but evidence queued before the boundary still belongs
+        // to the closing connection and must be counted before reset certifies it.
+        guard let accountGeneration, accountGenerationProvider(tenantHost) == accountGeneration,
+              verifiesAccountOwnedTitles || (isLatestConnection(connection) && (pendingPublications > 0 || !titledRooms.contains(id)))
+        else { return }
         let window = receivedAt.addingTimeInterval(-Self.matchWindow)...receivedAt.addingTimeInterval(Self.matchWindow)
         retainMessageWindow(window, for: id, seq: seq, receivedAt: receivedAt)
         var evidenceChanged = false
-        for index in unidentified.indices where unidentified[index].delivery.tenantHost == tenantHost {
+        for index in unidentified.indices
+        where unidentified[index].delivery.tenantHost == tenantHost && unidentified[index].accountGeneration == accountGeneration {
             if unidentified[index].recordMessage(in: id, during: window, seq: seq) {
                 unidentified[index].isDue = true
                 evidenceChanged = true
@@ -464,19 +469,19 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         unidentified.removeAll { $0.accountGeneration != accountGeneration || $0.delivery.tenantHost != tenantHost }
     }
 
-    private func reset(connection: UInt64, tenantHost: String?, accountGeneration: UInt64?) {
-        if verifiesAccountOwnedTitles, let observingMessagesSince {
-            let now = clock.now()
-            for index in unidentified.indices {
+    private func reset(connection: UInt64, at receivedAt: Date, tenantHost: String?, accountGeneration: UInt64?) {
+        if verifiesAccountOwnedTitles, let observingMessagesSince, let previousAccount = self.accountGeneration {
+            for index in unidentified.indices
+            where unidentified[index].delivery.tenantHost == self.tenantHost && unidentified[index].accountGeneration == previousAccount {
                 let date = unidentified[index].delivery.deliveredDate
-                if now > date.addingTimeInterval(Self.matchWindow),
+                if receivedAt > date.addingTimeInterval(Self.matchWindow),
                    observingMessagesSince <= date.addingTimeInterval(-Self.matchWindow),
                    !unidentified[index].hasIncompleteMessageHistory {
                     unidentified[index].hasCompleteMessageWindow = true
                 }
             }
         }
-        observingMessagesSince = accountGeneration == nil ? nil : clock.now()
+        observingMessagesSince = accountGeneration == nil ? nil : receivedAt
         smallDirectory = nil
         directOpponents = nil
         self.connection = connection
