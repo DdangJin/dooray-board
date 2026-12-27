@@ -51,6 +51,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     private var snapshot: BoardSnapshot = BoardSnapshot()
+    private var headerRecallID: UUID?
     private var settings: SettingsSnapshot {
         didSet {
             if let menu = openUnmaskedBotTickerMenu, settings.masksNotificationContent {
@@ -177,6 +178,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onCycleFilterMode: (() -> Void)?
     public var onPauseStateTransition: (() -> Void)?
     public var onUndoDismissed: (() -> Void)?
+    var onRecallNotification: ((UUID) -> Void)?
     public var onRestoreDismissedCard: ((UUID) -> Void)?
     public var onClearAll: ((Bool) -> Void)?
     /// Fired once when a user drag or resize of the window-mode board ends, with the final frame.
@@ -707,11 +709,25 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
     }
 
+    func refreshRecallHistory(_ recentNotifications: [DoorayNotification]) {
+        let previous = snapshot.dismissedHistory.isEmpty ? snapshot.nextReplayableNotification : nil
+        snapshot.recentNotifications = recentNotifications
+        guard snapshot.dismissedHistory.isEmpty else { return }
+        let current = snapshot.nextReplayableNotification
+        if previous?.id != current?.id || previous?.title != current?.title || previous?.thread != current?.thread {
+            refreshHeaderControls()
+        }
+    }
+
     public func refreshHeaderControls() {
         let now = nowProvider()
         let title = Self.resolvedDisplayTitle(settings: settings, displays: displaysProvider())
         let undo = snapshot.dismissedHistory.first
         let recall = undo == nil ? snapshot.nextReplayableNotification : nil
+        if headerRecallID != recall?.id {
+            headerView.cancelUndoPress()
+            headerRecallID = recall?.id
+        }
         headerView.update(
             cards: snapshot.cards,
             snoozedCards: snapshot.snoozedCards,
@@ -1238,7 +1254,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         headerView.onTogglePrivacyMode = { [weak self] in self?.onTogglePrivacyMode?() }
         headerView.onResetFilterToAll = { [weak self] in self?.onResetFilterToAll?() }
         headerView.onCycleFilterMode = { [weak self] in self?.onCycleFilterMode?() }
-        headerView.onUndoDismissed = { [weak self] in self?.onUndoDismissed?() }
+        headerView.onUndoDismissed = { [weak self] in
+            guard let self else { return }
+            if let id = self.headerRecallID {
+                self.onRecallNotification?(id)
+            } else {
+                self.onUndoDismissed?()
+            }
+        }
         headerView.onClearAll = { [weak self] includePinned in
             guard let self else { return }
             let cards = self.snapshot.cards

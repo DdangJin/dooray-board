@@ -69,6 +69,10 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public var undoToolTipForTesting: String? { undoButton.toolTip }
     public var rightContainerTypeNameForTesting: String { String(describing: type(of: headerRightContainer!)) }
 
+    func cancelUndoPress() {
+        undoButton.cancelPress()
+    }
+
     public var onHideBoard: (() -> Void)?
     public var onDisplayButtonTapped: ((NSView) -> Void)?
     public var onOpenSettingsMenu: ((NSView) -> Void)?

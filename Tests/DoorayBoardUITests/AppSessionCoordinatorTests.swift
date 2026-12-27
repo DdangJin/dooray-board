@@ -533,6 +533,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var ambiguousTitles: Set<String> = []
         var routingAccountGeneration: UInt64?
         var simulatedReadObservation: SimulatedChannelRead?
+        var readCutoffs: [String: Date] = [:]
         func start() {}
         func stop() {}
         func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
@@ -543,8 +544,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
             accountGeneration == routingAccountGeneration
         }
         func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool {
-            _ = (channelId, title, deliveredDate)
-            return false
+            guard let cutoff = channelId.flatMap({ readCutoffs[$0] }) else { return false }
+            return deliveredDate <= cutoff
         }
         func recordSimulatedRead(channelId: String?) -> SimulatedChannelRead? {
             recordedSimulatedReads.append(channelId)
@@ -4612,6 +4613,77 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.handleReadSyncEvent(.allRead)
         h.coordinator.handleHotKeyAction(.undoDismissed)
         XCTAssertEqual(h.engine.visibleCount, 1)
+    }
+
+    func testBoardHeaderRecallsTheRoomNamedAfterAlreadyReadArrival() throws {
+        func recallButton(in view: NSView) -> PillActionButton? {
+            if let button = view as? PillActionButton,
+               button.toolTip?.contains("사라진 최근 알림 다시 보기") == true {
+                return button
+            }
+            return view.subviews.lazy.compactMap(recallButton(in:)).first
+        }
+
+        for (incomingID, paused, importFallback) in [
+            (nil as Int64?, false, false), (1, false, false), (3, false, false), (3, true, false),
+            (nil, false, true)
+        ] {
+            let h = makeHarness()
+            defer { h.overlay.stop() }
+            let first = bannerNote(2, "First disappeared alert", room: "42")
+            h.coordinator.handleWatcherEvent(.notifications([first]))
+            h.coordinator.handleReadSyncEvent(.allRead)
+            if paused { h.coordinator.toggleManualPause() }
+            let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
+            let content = try XCTUnwrap(board.contentView)
+            let button = try XCTUnwrap(recallButton(in: content))
+            XCTAssertTrue(button.toolTip?.contains("'Room 42'") == true)
+
+            func pointerEvent(_ type: NSEvent.EventType) throws -> NSEvent {
+                content.layoutSubtreeIfNeeded()
+                XCTAssertFalse(button.bounds.isEmpty)
+                let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+                return try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: center, modifierFlags: [], timestamp: 0, windowNumber: board.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 0
+                ))
+            }
+            let holdPress = incomingID != nil && !paused
+            if holdPress { button.mouseDown(with: try pointerEvent(.leftMouseDown)) }
+
+            var expected = first
+            if let incomingID {
+                let arriving = bannerNote(incomingID, "Already read before arrival", room: "43")
+                h.readSyncWatcher.readCutoffs["43"] = arriving.deliveredDate
+                h.coordinator.handleWatcherEvent(.notifications([arriving]))
+                XCTAssertTrue(h.engine.snapshot.recentNotifications.contains { $0.id == arriving.id })
+                if arriving.deliveredDate > first.deliveredDate { expected = arriving }
+            }
+            XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+            XCTAssertTrue(h.engine.snapshot.dismissedHistory.isEmpty)
+            XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 0)
+            XCTAssertTrue(button.toolTip?.contains("'\(expected.title)'") == true, button.toolTip ?? "")
+            if holdPress {
+                button.mouseUp(with: try pointerEvent(.leftMouseUp))
+                if expected.id == first.id {
+                    XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [first.id])
+                    continue
+                }
+                XCTAssertTrue(h.engine.snapshot.cards.isEmpty, "A held press must not recall a replacement target")
+            }
+            if importFallback {
+                let newer = bannerNote(4, "Newer alert found while reading history", room: "44")
+                h.watcher.recentNotifications = [newer]
+                XCTAssertEqual(h.coordinator.recentNotificationMenuItems().first?.id, newer.id)
+                XCTAssertTrue(button.toolTip?.contains("'Room 42'") == true)
+                XCTAssertTrue(button.accessibilityPerformPress())
+                XCTAssertTrue(h.engine.snapshot.cards.isEmpty, "A stale control must not restore either room")
+                XCTAssertTrue(button.toolTip?.contains("'Room 44'") == true)
+                expected = newer
+            }
+            XCTAssertTrue(button.accessibilityPerformPress())
+            XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [expected.id])
+        }
     }
 
     func testQueuedMentionDoesNotPulseBoardWhileDisplaySleeps() throws {

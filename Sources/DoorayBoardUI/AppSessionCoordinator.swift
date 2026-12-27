@@ -231,6 +231,10 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onUndoDismissed = { [weak self] in
             self?.undoOrRecallLastDisappeared()
         }
+        overlayCoordinator.onRecallBoardNotification = { [weak self] id in
+            guard let self else { return }
+            self.applyEffects(self.engine.replayBoardHeaderNotification(id: id))
+        }
         overlayCoordinator.onRestoreDismissedCard = { [weak self] id in
             self?.restoreDismissed(cardId: id)
         }
@@ -317,8 +321,16 @@ public final class AppSessionCoordinator {
     }
 
     private func applyNotificationEffects(_ update: () -> [BoardEffect]) {
+        let effects = update()
+        // Already-read and paused deliveries can change the recall control without changing any card.
+        if overlayCoordinator.isBoardPresented, !effects.contains(where: {
+            if case .renderBoard = $0 { return true }
+            return false
+        }) {
+            overlayCoordinator.refreshBoardRecall(from: engine.snapshot)
+        }
         // Recent history and paused arrivals can change without an active-count effect.
-        applyEffects(update(), refreshStatus: true)
+        applyEffects(effects, refreshStatus: true)
     }
 
     public func initializeFocusState() {

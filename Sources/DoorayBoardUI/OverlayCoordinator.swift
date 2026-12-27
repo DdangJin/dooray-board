@@ -110,6 +110,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onCycleFilterMode: (() -> Void)?
     public var onPauseStateTransition: (() -> Void)?
     public var onUndoDismissed: (() -> Void)?
+    var onRecallBoardNotification: ((UUID) -> Void)?
     public var onRestoreDismissedCard: ((UUID) -> Void)?
     public var onShowCatchUpArrivals: (() -> Void)?
     public var onClearAll: ((Bool) -> Void)?
@@ -408,6 +409,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         renderBoardIfEligible(latestSnapshot)
     }
 
+    func refreshBoardRecall(from snapshot: BoardSnapshot) {
+        guard snapshot.displayMode == .dedicatedBoard, !snapshot.isScreenLocked, !snapshot.isBoardHidden,
+              let boardPanel else { return }
+        latestSnapshot.recentNotifications = snapshot.recentNotifications
+        boardPanel.refreshRecallHistory(snapshot.recentNotifications)
+    }
+
     public func bringBannersToFrontIfNeeded() {
         guard !isScreenLocked, !latestSnapshot.isScreenLocked, !isDisplaySleeping,
               !activeBanners.isEmpty, navigationPanels.isEmpty else { return }
@@ -636,6 +644,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onCycleFilterMode = { [weak self] in self?.onCycleFilterMode?() }
         panel.onPauseStateTransition = { [weak self] in self?.onPauseStateTransition?() }
         panel.onUndoDismissed = { [weak self] in self?.onUndoDismissed?() }
+        panel.onRecallNotification = { [weak self] id in self?.onRecallBoardNotification?(id) }
         panel.onRestoreDismissedCard = { [weak self] id in self?.onRestoreDismissedCard?(id) }
         panel.onClearAll = { [weak self] includePinned in self?.onClearAll?(includePinned) }
         panel.onWindowFrameCommitted = { [weak self] frame, wasMove in
