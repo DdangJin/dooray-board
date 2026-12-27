@@ -17,6 +17,186 @@ struct DoorayLogWatcherTests {
         try fh.write(contentsOf: data)
     }
 
+    @Test(arguments: [false, true])
+    func clockRollbackDoesNotSuppressFreshArrivals(allRead: Bool) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let settings = InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard))
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock,
+                scheduler: scheduler, callbackQueue: nil
+            )
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: settings,
+                scheduler: scheduler, readSyncWatcher: watcher
+            )
+            watcher.seedForTesting()
+            try append("[info] 노티 :: {\"channelId\":\"201\",\"title\":\"Room\"}\n", to: log.path)
+            let readLine = allRead
+                ? "[info] CountStore.data :: Set\n1 -> 0\n"
+                : "[info] TenantDataStore.data :: Set\n\"\" -> \"201\"\n"
+            try append(readLine, to: log.path)
+            watcher.readIncrementalForTesting()
+            if allRead { scheduler.advance(by: 1.2, drain: watcher.syncForTesting) }
+
+            func arrival(_ recId: Int64, _ body: String) -> DoorayNotification {
+                DoorayNotification(recId: recId, title: "Room", subtitle: nil, body: body,
+                                   deliveredDate: clock.now(), isTest: false)
+            }
+
+            engine.show(arrival(1, "Already read, arrived late"))
+            #expect(engine.snapshot.cards.isEmpty)
+
+            clock.advance(by: -3_600)
+            let fresh = arrival(2, "Unread after rollback")
+            engine.show(fresh)
+            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [fresh.id])
+
+            // Current-clock receipts still suppress genuinely late deliveries, but
+            // do not inherit the upper bound from the previous clock.
+            clock.advance(by: 5)
+            let newReadLine = allRead ? readLine : "[info] CountStore.data :: Set\n2 -> 1\n"
+            try append(newReadLine, to: log.path)
+            watcher.readIncrementalForTesting()
+            if allRead { scheduler.advance(by: 1.2, drain: watcher.syncForTesting) }
+            engine.show(arrival(3, "Already read on the current clock"))
+            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [fresh.id])
+
+            clock.advance(by: 5)
+            let newer = arrival(4, "Unread after the new receipt")
+            engine.show(newer)
+            #expect(Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) == [fresh.id, newer.id])
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func preRollbackAllReadDoesNotRetireFreshArrival(confirmed: Bool) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let callbacks = DispatchQueue(label: "Clock rollback read receipts")
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock,
+                scheduler: scheduler, callbackQueue: callbacks
+            )
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(),
+                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+                scheduler: scheduler, readSyncWatcher: watcher
+            )
+            watcher.onEvent = { event in
+                if case .allReadBefore(let before, let tenantHost) = event {
+                    engine.markAllRead(includeTest: false, before: before, tenantHost: tenantHost)
+                }
+            }
+            watcher.seedForTesting()
+            let originalTime = clock.now()
+            func rollBackWithQueuedReceipt() throws -> DoorayNotification {
+                callbacks.suspend()
+                defer { callbacks.resume() }
+                try append("[info] CountStore.data :: Set\n1 -> 0\n", to: log.path)
+                watcher.readIncrementalForTesting()
+                if confirmed { scheduler.advance(by: 1.2, drain: watcher.syncForTesting) }
+                clock.set(originalTime.addingTimeInterval(-3_600))
+                // The discovery path can see the rollback before any receipt callbacks run.
+                watcher.readIncrementalForTesting()
+                let fresh = DoorayNotification(recId: 1, title: "Room", subtitle: nil, body: "Fresh unread",
+                                               deliveredDate: clock.now(), isTest: false)
+                engine.show(fresh, bypassFilter: true)
+                return fresh
+            }
+
+            let fresh = try rollBackWithQueuedReceipt()
+            if !confirmed { scheduler.advance(to: originalTime.addingTimeInterval(1.2), drain: watcher.syncForTesting) }
+            callbacks.sync {}
+            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [fresh.id])
+        }
+    }
+
+    @Test
+    func queuedServerReadAcrossClockRollbackKeepsSequenceEvidence() throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let callbacks = DispatchQueue(label: "Clock rollback server receipts")
+            let host = "clock-test.example.invalid"
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
+                callbackQueue: callbacks, apiHostProvider: { host }
+            )
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(),
+                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+                scheduler: scheduler, readSyncWatcher: watcher
+            )
+            watcher.onEvent = { event in
+                if case .roomsRead(let receipts, let tenantHost) = event {
+                    engine.markRoomsRead(receipts, tenantHost: tenantHost)
+                }
+            }
+            watcher.seedForTesting()
+            func queueReadBeforeRollback() -> (DoorayNotification, DoorayNotification) {
+                callbacks.suspend()
+                defer { callbacks.resume() }
+                let cutoff = clock.now()
+                let receipt = RoomReadReceipt(channelId: "201", through: 5, unsequencedThrough: cutoff)
+                watcher.recordServerRooms([ServerRoom(title: "Room", updatedAt: cutoff, receipt: receipt)],
+                                          tenantHost: host, accountGeneration: 0)
+                watcher.syncForTesting()
+                clock.advance(by: -3_600)
+
+                var fresh = DoorayNotification(recId: 1, title: "Room", subtitle: nil, body: "Fresh unread",
+                                               deliveredDate: clock.now(), isTest: false)
+                fresh.tenantHost = host
+                var sequenced = DoorayNotification(recId: 2, title: "Room", subtitle: nil, body: "Known read",
+                                                   deliveredDate: clock.now(), isTest: false)
+                sequenced.tenantHost = host
+                sequenced.channelId = "201"
+                sequenced.channelSeq = 5
+                engine.showBatch([fresh, sequenced], bypassFilter: true)
+                return (fresh, sequenced)
+            }
+
+            let (fresh, sequenced) = queueReadBeforeRollback()
+            callbacks.sync {}
+            let visibleIDs = engine.snapshot.cards.flatMap(\.messages).map(\.id)
+            #expect(visibleIDs.contains(fresh.id))
+            #expect(!visibleIDs.contains(sequenced.id))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func delayedLogReadFromBeforeRollbackDoesNotSuppressCurrentDelivery(allRead: Bool) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+            let before = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 10)))
+            let clock = FakeClock(initialDate: before)
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock,
+                calendar: LogCalendar(current: LockedBox(calendar)), scheduler: scheduler, callbackQueue: nil
+            )
+            watcher.seedForTesting()
+            watcher.readIncrementalForTesting()
+
+            let line = allRead ? "CountStore.data :: Set\n1 -> 0\n" : "TenantDataStore.data :: Set\n\"\" -> \"201\"\n"
+            try append("[2026-12-02 10:00:00.000] [info] \(line)", to: log.path)
+            clock.advance(by: -3_600)
+            watcher.readIncrementalForTesting()
+            if allRead { scheduler.advance(by: 1.2, drain: watcher.syncForTesting) }
+            #expect(!watcher.isAlreadyRead(channelId: "201", title: "Room", deliveredDate: clock.now()))
+        }
+    }
+
     @Test("Buffers split multi-byte UTF-8 line until newline and emits mapping")
     func splitUtf8LineAndMapping() throws {
         try withTempDirectory { dir in
@@ -864,12 +1044,18 @@ struct DoorayLogWatcherTests {
             let logPath = dir.appendingPathComponent("log.log").path
             FileManager.default.createFile(atPath: logPath, contents: Data())
 
-            let clock = FakeClock()
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+            let readMoment = try #require(calendar.date(from: DateComponents(
+                year: 2026, month: 12, day: 2, hour: 10, second: 1
+            )))
+            let clock = FakeClock(initialDate: readMoment)
             let scheduler = FakeScheduler(clock: clock)
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path,
                 logFilePath: logPath,
                 clock: clock,
+                calendar: LogCalendar(current: LockedBox(calendar)),
                 scheduler: scheduler,
                 callbackQueue: nil
             )
@@ -898,7 +1084,6 @@ struct DoorayLogWatcherTests {
             #expect(readChannels.count == readsAfterOpen)
 
             // PARITY_MATRIX §1.8 L692-693
-            let readMoment = clock.now()
             #expect(watcher.isAlreadyRead(channelId: "55501", title: "코어플랫폼", deliveredDate: readMoment.addingTimeInterval(1.0)))
             #expect(!watcher.isAlreadyRead(channelId: "55501", title: "코어플랫폼", deliveredDate: readMoment.addingTimeInterval(3.0)))
 

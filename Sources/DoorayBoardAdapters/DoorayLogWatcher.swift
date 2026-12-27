@@ -158,8 +158,10 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var sharedTitleRooms: [String: Set<String>] = [:]
     private var lastReadAtByChannel: [String: Date] = [:]
     private var lastAllReadAt: Date?
+    private var lastReadClockSample: Date?
+    private var readClockGeneration: UInt64 = 0
     private var allReadGeneration: UInt64 = 0
-    private var dueAllReadAt: Date?
+    private var dueAllRead: (observedAt: Date, clockGeneration: UInt64)?
     private var currentActiveChannelId: String?
     private var currentUnreadCount: Int?
     private var pendingAllReadToken: (any SchedulerToken)?
@@ -441,8 +443,22 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         return []
     }
 
+    // Called under mapLock. Use observation time, not a log or delivery timestamp:
+    // delayed records in the same clock generation may legitimately arrive out of order.
+    @discardableResult
+    private func observeReadClockLocked(at now: Date) -> UInt64 {
+        if let previous = lastReadClockSample, now < previous {
+            readClockGeneration &+= 1
+            lastReadAtByChannel.removeAll()
+            lastAllReadAt = nil
+        }
+        lastReadClockSample = now
+        return readClockGeneration
+    }
+
     public func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String? = nil) -> Bool {
         mapLock.lock()
+        observeReadClockLocked(at: clock.now())
         guard hasCurrentTenantLocked, tenantHost == nil || tenantHost == appliedHost else {
             mapLock.unlock()
             return false
@@ -462,10 +478,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     public func recordSimulatedRead(channelId: String?) {
-        let now = clock.now()
         mapLock.lock()
         defer { mapLock.unlock() }
         guard hasCurrentTenantLocked else { return }
+        let now = clock.now()
+        observeReadClockLocked(at: now)
         if let chId = channelId, !chId.isEmpty {
             lastReadAtByChannel[chId] = now
         } else {
@@ -478,6 +495,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         _ rooms: [ServerRoom], tenantHost: String?, accountGeneration: UInt64, isCompleteList: Bool = false,
         published: @escaping @Sendable (Bool) -> Void = { _ in }
     ) {
+        let clockGeneration = mapLock.withLock { observeReadClockLocked(at: clock.now()) }
         watchQueue.async { [weak self] in
             var accepted = false
             defer { published(accepted) }
@@ -509,6 +527,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                     self.sharedTitleRooms = listed
                 }
                 self.pruneMappingsLocked()
+                guard self.observeReadClockLocked(at: self.clock.now()) == clockGeneration else { return }
                 for receipt in rooms.lazy.map(\.receipt) {
                     // The lookup adds a grace period meant for log timestamps. A server cutoff is exact.
                     guard let cutoff = receipt.unsequencedThrough?
@@ -517,7 +536,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 }
             }
             self.scheduleMappingPersistLocked()
-            self.emit(.roomsRead(rooms.map(\.receipt), tenantHost: tenantHost))
+            self.emit(.roomsRead(rooms.map(\.receipt), tenantHost: tenantHost), clockGeneration: clockGeneration)
             accepted = true
         }
     }
@@ -529,9 +548,22 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         handler?(ids, host)
     }
 
-    private func emit(_ event: ReadSyncEvent) {
+    private func emit(_ event: ReadSyncEvent, clockGeneration: UInt64? = nil) {
         guard let handler = onEvent else { return }
-        deliver { handler(event) }
+        deliver { [weak self] in
+            guard let self else { return }
+            if let clockGeneration,
+               self.mapLock.withLock({ self.observeReadClockLocked(at: self.clock.now()) != clockGeneration }) {
+                if case .roomsRead(let receipts, let tenantHost) = event {
+                    // A clock rollback invalidates dates, not the server's read sequence.
+                    handler(.roomsRead(receipts.map {
+                        RoomReadReceipt(channelId: $0.channelId, through: $0.through, unsequencedThrough: nil)
+                    }, tenantHost: tenantHost))
+                }
+                return
+            }
+            handler(event)
+        }
     }
 
     private func deliver(_ action: @escaping @Sendable () -> Void) {
@@ -678,24 +710,30 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         allReadGeneration &+= 1
         pendingAllReadToken?.cancel()
         pendingAllReadToken = nil
-        dueAllReadAt = nil
+        dueAllRead = nil
     }
 
     private func scheduleAllReadConfirmation(observedAt: Date) {
         cancelPendingAllRead()
         let generation = allReadGeneration
-        let inReloadWindow = mapLock.withLock { isInReloadWindow(at: observedAt) }
+        let evidence = mapLock.withLock { () -> (UInt64, Bool)? in
+            let now = clock.now()
+            let generation = observeReadClockLocked(at: now)
+            guard observedAt <= now else { return nil }
+            return (generation, isInReloadWindow(at: observedAt))
+        }
+        guard let (clockGeneration, inReloadWindow) = evidence else { return }
         let delay = inReloadWindow ? max(allReadConfirmDelay, reloadAllReadConfirmDelay) : allReadConfirmDelay
 
         if delay <= 0 {
-            confirmAllRead(observedAt: observedAt)
+            confirmAllRead(observedAt: observedAt, clockGeneration: clockGeneration)
         } else {
             pendingAllReadToken = scheduler.scheduleOnce(after: delay) { [weak self] in
                 guard let self else { return }
                 let confirm = {
                     guard self.allReadGeneration == generation else { return }
                     self.pendingAllReadToken = nil
-                    self.dueAllReadAt = observedAt
+                    self.dueAllRead = (observedAt, clockGeneration)
                     // Catch a rebound already on disk but still inside the file-event debounce.
                     self.readNewBytes(emitEvents: true, allowDirWatch: false, atAllReadDeadline: true)
                 }
@@ -709,9 +747,9 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func confirmDueAllRead() {
-        guard let observedAt = dueAllReadAt, !hasUnfinishedCountStoreRecord() else { return }
-        dueAllReadAt = nil
-        confirmAllRead(observedAt: observedAt)
+        guard let due = dueAllRead, !hasUnfinishedCountStoreRecord() else { return }
+        dueAllRead = nil
+        confirmAllRead(observedAt: due.observedAt, clockGeneration: due.clockGeneration)
     }
 
     private func hasUnfinishedCountStoreRecord() -> Bool {
@@ -738,25 +776,31 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         return Self.markerCountStore.hasPrefix(message)
     }
 
-    private func confirmAllRead(observedAt: Date) {
+    private func confirmAllRead(observedAt: Date, clockGeneration: UInt64) {
         let isZero = mapLock.withLock {
-            guard hasCurrentTenantLocked, currentUnreadCount == 0 else { return false }
+            guard observeReadClockLocked(at: clock.now()) == clockGeneration,
+                  hasCurrentTenantLocked, currentUnreadCount == 0 else { return false }
             lastAllReadAt = observedAt
             return true
         }
         guard isZero else { return }
         logger?.log("dooray-log", "allReadConfirmed")
-        emit(.allReadBefore(observedAt, tenantHost: mapLock.withLock { appliedHost }))
+        emit(.allReadBefore(observedAt, tenantHost: mapLock.withLock { appliedHost }), clockGeneration: clockGeneration)
     }
 
-    private func recordChannelReadTime(_ channelId: String, at observedAt: Date) {
+    private func recordChannelReadTime(_ channelId: String, at observedAt: Date) -> UInt64? {
         mapLock.lock()
+        defer { mapLock.unlock() }
+        let now = clock.now()
+        let clockGeneration = observeReadClockLocked(at: now)
+        // A record first read after a rollback can still carry a previously higher local time.
+        guard observedAt <= now else { return nil }
         lastReadAtByChannel[channelId] = max(lastReadAtByChannel[channelId] ?? observedAt, observedAt)
         if lastReadAtByChannel.count > 200 {
-            let staleCutoff = clock.now().addingTimeInterval(-43200)
+            let staleCutoff = now.addingTimeInterval(-43200)
             lastReadAtByChannel = lastReadAtByChannel.filter { $0.value >= staleCutoff }
         }
-        mapLock.unlock()
+        return clockGeneration
     }
 
     private func resetPendingBlock() {
@@ -1064,8 +1108,9 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let accountGeneration = currentAccountGeneration
         let account = accountDiscriminator(for: host)
         let (scopeChanged, waitsForAccount) = mapLock.withLock {
-            (appliedHost != host || appliedAccountGeneration != accountGeneration || appliedAccountDiscriminator != account,
-             awaitingAccountConfirmation)
+            observeReadClockLocked(at: clock.now())
+            return (appliedHost != host || appliedAccountGeneration != accountGeneration || appliedAccountDiscriminator != account,
+                    awaitingAccountConfirmation)
         }
         if needsTenantLogBaseline || scopeChanged {
             seedFromExistingLog()
@@ -1086,7 +1131,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             return
         }
         do {
-            switch try readLiveSnapshot(pathStat, emitEvents: emitEvents, requireStableSnapshot: dueAllReadAt != nil) {
+            switch try readLiveSnapshot(pathStat, emitEvents: emitEvents, requireStableSnapshot: dueAllRead != nil) {
             case .consumed:
                 confirmDueAllRead()
                 return
@@ -1103,8 +1148,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             }
         }
         lastLogStat = nil
-        // A missing, unreadable or rewritten live file cannot corroborate the observed zero.
-        if pendingAllReadToken != nil || dueAllReadAt != nil { cancelPendingAllRead() }
+        // A missing, unreadable or changing live file cannot corroborate the observed zero.
+        if pendingAllReadToken != nil || dueAllRead != nil { cancelPendingAllRead() }
     }
 
     private enum LiveSnapshotResult {
@@ -1375,10 +1420,10 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                                 let tenantHost = mapLock.withLock { appliedHost }
                                 // Entering a confirmed thread does not establish a reply read sequence.
                                 guard isConfirmedThread?(unquoted, tenantHost) != true else { return true }
-                                recordChannelReadTime(unquoted, at: observedAt)
+                                guard let clockGeneration = recordChannelReadTime(unquoted, at: observedAt) else { return true }
                                 logger?.log("dooray-log", "channelOpened", level: .debug)
                                 emit(.channelRead(channelId: unquoted, knownTitles: toKnownTitles, observedAt: observedAt,
-                                                  tenantHost: tenantHost))
+                                                  tenantHost: tenantHost), clockGeneration: clockGeneration)
                             }
                         }
                     }
@@ -1416,13 +1461,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                         // The aggregate count cannot establish which reply was read.
                         guard isConfirmedThread?(active, tenantHost) != true else { return true }
                         let observedAt = timestamp ?? clock.now()
-                        recordChannelReadTime(active, at: observedAt)
+                        guard let clockGeneration = recordChannelReadTime(active, at: observedAt) else { return true }
                         let titles = titlesForChannel(active)
                         logger?.log("dooray-log", "unreadDecreased", level: .debug, fields: [
                             "previousCount": .number(oldCount), "count": .number(newCount), "view": "channel",
                         ])
                         emit(.channelRead(channelId: active, knownTitles: titles, observedAt: observedAt,
-                                          tenantHost: tenantHost))
+                                          tenantHost: tenantHost), clockGeneration: clockGeneration)
                     }
                 } else if emitEvents && newCount > oldCount {
                     emit(.unreadCountIncreased(oldCount: oldCount, newCount: newCount))
