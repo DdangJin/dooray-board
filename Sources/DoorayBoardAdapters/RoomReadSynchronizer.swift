@@ -381,6 +381,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         case .connected, .disconnected:
             let (connection, receivedAt) = connectionLock.withLock {
                 latestConnection &+= 1
+                logger?.log(ReadSyncReadiness.server.record(false))
                 return (latestConnection, clock.now())
             }
             queue.async { [weak self] in
@@ -567,6 +568,16 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         }
     }
 
+    private func setDirectoryReady(_ ready: Bool) {
+        guard hasDirectory != ready else { return }
+        hasDirectory = ready
+        // Serialize the record with connection invalidation, not just the fetch callback.
+        connectionLock.withLock {
+            guard latestConnection == connection else { return }
+            logger?.log(ReadSyncReadiness.server.record(ready))
+        }
+    }
+
     private func loadDirectory() {
         directoryReloadDue = false
         remainingCutoffBudget = Self.directoryCutoffBatchSize
@@ -634,14 +645,14 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             sync.publish(served, update: update, clockGeneration: clockGeneration) { [positions, pendingFailures] sync, published in
                 sync.isLoadingDirectory = false
                 guard published else {
-                    sync.hasDirectory = false
+                    sync.setDirectoryReady(false)
                     sync.hasCompleteTitles = false
                     sync.scheduleDirectoryReload()
                     return
                 }
                 sync.directoryReadPositions = positions
                 sync.failedReads = pendingFailures
-                sync.hasDirectory = true
+                sync.setDirectoryReady(true)
                 sync.hasCompleteTitles = update == .complete
                 if let revision = sync.directoryWatcher?.unlistedRoomRevision(after: sync.membershipRetriedThrough) {
                     // Coalesce still-missing observations into one delayed retry. An older

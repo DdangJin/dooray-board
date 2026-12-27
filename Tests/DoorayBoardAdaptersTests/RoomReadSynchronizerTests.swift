@@ -3174,6 +3174,135 @@ struct RoomReadSynchronizerTests {
         }
     }
 
+    @Test("Status follows the current directory, not the socket heartbeat", arguments: [false, true])
+    func statusWaitsForCurrentDirectory(reconnect: Bool) throws {
+        try withTempDirectory { dir in
+            let holdPublish = LockedBox(false)
+            let heldPublish = LockedBox<(@Sendable (Bool) -> Void)?>(nil)
+            let h = Harness(publish: { _, _, _, done in
+                if holdPublish.value { heldPublish.withLock { $0 = done } }
+                else { done(true) }
+            })
+            let file = dir.appendingPathComponent("history.log")
+            let room = h.room("101", title: "Updates", seq: 5, read: 5)
+            h.fetcher.directory.withLock { $0 = [room] }
+            h.fetcher.details.withLock { $0[room.channelId] = room }
+            h.logger.log("app", "started", fields: ["pid": .number(123)])
+            if reconnect {
+                h.logger.log("thread-socket", "connected")
+                h.send(.connected)
+                #expect(try readSyncStatus(h.logger, at: file) == .server)
+                h.logger.log("thread-socket", "disconnected")
+                h.send(.disconnected)
+                #expect(try readSyncStatus(h.logger, at: file) == .stopped)
+            }
+
+            h.fetcher.holdsDirectory.withLock { $0 = true }
+            h.logger.log("thread-socket", "connected")
+            h.send(.connected)
+            let complete = try #require(h.fetcher.heldDirectory.value)
+            let requestsBeforeRead = h.fetcher.requests.elements
+            h.send(.read(channelId: room.channelId, through: 5))
+            #expect(h.fetcher.requests.elements == requestsBeforeRead)
+            #expect(try readSyncStatus(h.logger, at: file) == .stopped)
+            h.logger.log("thread-socket", "pong")
+            #expect(try readSyncStatus(h.logger, at: file) == .stopped)
+
+            holdPublish.withLock { $0 = true }
+            complete()
+            h.sync.flushForTesting()
+            let publish = try #require(heldPublish.value)
+            #expect(h.fetcher.requests.elements == requestsBeforeRead)
+            #expect(try readSyncStatus(h.logger, at: file) == .stopped)
+
+            holdPublish.withLock { $0 = false }
+            publish(true)
+            h.sync.flushForTesting()
+            #expect(h.fetcher.requests.elements == requestsBeforeRead + [room.channelId])
+            #expect(try readSyncStatus(h.logger, at: file) == .server)
+        }
+    }
+
+    @Test("Status distinguishes a failed refresh from a failed initial load", arguments: [false, true])
+    func statusAfterDirectoryFailure(previouslyLoaded: Bool) throws {
+        try withTempDirectory { dir in
+            let h = Harness()
+            let file = dir.appendingPathComponent("history.log")
+            let initial = h.room("101", title: "Test room", seq: 5, read: 4)
+            h.fetcher.directory.withLock { $0 = previouslyLoaded ? [initial] : nil }
+            h.logger.log("app", "started", fields: ["pid": .number(123)])
+            h.logger.log("thread-socket", "pong")
+            h.send(.connected)
+            if previouslyLoaded {
+                try #require(h.completeLists.elements == [true])
+                h.send(.read(channelId: "101", through: 5))
+                h.fetcher.directory.withLock { $0 = nil }
+                h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
+            }
+            let before = previouslyLoaded ? ["all", "101", "all"] : ["all"]
+            try #require(h.fetcher.requests.elements == before)
+            try #require(h.logger.messages.last?.contains("event=directoryFailed") == true)
+            let count = h.applied.elements.count
+            h.fetcher.details.withLock { $0 = ["101": h.room("101", title: "Test room", seq: 6, read: 6)] }
+            h.send(.read(channelId: "101", through: 6))
+            let receipts = h.applied.elements.dropFirst(count).map(\.receipt)
+            #expect(h.fetcher.requests.elements == before + (previouslyLoaded ? ["101"] : []))
+            #expect(receipts == (previouslyLoaded ? [RoomReadReceipt(channelId: "101", through: 6, unsequencedThrough: h.clock.now())] : []))
+            #expect(try readSyncStatus(h.logger, at: file) == (previouslyLoaded ? .server : .stopped))
+        }
+    }
+
+    private func readSyncStatus(_ logger: StubLogger, at file: URL) throws -> ReadSyncSource {
+        let lines = logger.messages.map { "[2026-01-01T00:00:00.000Z] \($0)\n" }.joined()
+        try Data(lines.utf8).write(to: file)
+        let run = ConsoleLogger.currentRun(at: file.path, runningPIDs: [123], launchedAt: Date(timeIntervalSince1970: 0))
+        return run.readSyncSource(isRunning: true, messengerLogPath: file.deletingLastPathComponent().appendingPathComponent("missing.log").path)
+    }
+
+    @Test("Read-sync readiness survives diagnostics rotation without trusting a heartbeat")
+    func statusAfterDiagnosticsRotation() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("history.log")
+            let messengerLog = dir.appendingPathComponent("messenger.log")
+            try Data().write(to: messengerLog)
+            let logger = ConsoleLogger(filePath: file.path, maxBytes: 1_024, keepBytes: 128)
+            let launch = Date()
+            let pid: Int32 = 123
+
+            func run() -> ConsoleLogger.RunRecords {
+                logger.flush()
+                return ConsoleLogger.currentRun(at: file.path, runningPIDs: [pid], launchedAt: launch)
+            }
+            func source() -> ReadSyncSource {
+                run().readSyncSource(isRunning: true, messengerLogPath: messengerLog.path)
+            }
+            func rotate() {
+                for index in 0..<30 {
+                    logger.log("board", "renderRequested", fields: ["cardCount": .number(index)])
+                }
+            }
+
+            logger.log("app", "started", fields: ["pid": .number(Int(pid))])
+            logger.log("thread-socket", "pong")
+            #expect(run().latestEvents["thread-socket"]?.hasSuffix("event=pong") == true)
+            #expect(source() == .stopped)
+
+            logger.log(ReadSyncReadiness.server.record(true))
+            logger.log(ReadSyncReadiness.messengerLog.record(true))
+            rotate()
+            #expect(run().latestEvents["thread-socket"] == nil)
+            #expect(source() == .serverAndMessengerLog)
+            #expect(run().readSyncSource(isRunning: false, messengerLogPath: messengerLog.path) == .notRunning)
+
+            logger.log(ReadSyncReadiness.server.record(false))
+            rotate()
+            #expect(source() == .messengerLog)
+            let next = Date().addingTimeInterval(1)
+            let old = ConsoleLogger.currentRun(at: file.path, runningPIDs: [pid + 1], launchedAt: next)
+            #expect(old.readSyncSource(isRunning: true, messengerLogPath: messengerLog.path) == .stopped)
+        }
+    }
+
     @Test("Status finds the room directory result behind frequent diagnostics")
     func statusKeepsDirectoryResult() throws {
         try withTempDirectory { dir in

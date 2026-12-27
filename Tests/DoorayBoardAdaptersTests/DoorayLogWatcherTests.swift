@@ -17,6 +17,67 @@ struct DoorayLogWatcherTests {
         try fh.write(contentsOf: data)
     }
 
+    @Test("The current watcher proves the legacy log works, independently of the server")
+    func legacyReadSyncStatus() throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("messenger.log")
+            let diagnostics = dir.appendingPathComponent("board.log")
+            let fixture = "[info] TenantDataStore.data :: Set\n\"\" -> \"201\"\n"
+            try Data(fixture.utf8).write(to: log)
+            let logger = StubLogger()
+            logger.log("app", "started", fields: ["pid": .number(123)])
+            let clock = FakeClock()
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: FakeScheduler(clock: clock),
+                logger: logger, callbackQueue: nil
+            )
+            defer { watcher.stop() }
+            watcher.setLowPowerMode(true)
+            watcher.start()
+            watcher.syncForTesting()
+
+            func status() throws -> ReadSyncSource {
+                try Data(logger.messages.map { "[2026-01-01T00:00:00.000Z] \($0)\n" }.joined().utf8).write(to: diagnostics)
+                let run = ConsoleLogger.currentRun(at: diagnostics.path, runningPIDs: [123], launchedAt: Date(timeIntervalSince1970: 0))
+                return run.readSyncSource(isRunning: true, messengerLogPath: log.path)
+            }
+
+            #expect(try status() == .stopped)
+            try append("[info] TenantDataStore.data :: Set\n\"201\" -> \"202\"\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            try #require(logger.messages.contains { $0.contains("event=channelOpened") })
+            #expect(try status() == .messengerLog)
+
+            // A replacement can use the same pathname but carry no live evidence yet.
+            try FileManager.default.moveItem(at: log, to: dir.appendingPathComponent("rotated.log"))
+            try Data().write(to: log)
+            watcher.readIncrementalForTesting()
+            #expect(try status() == .stopped)
+            try append(fixture, to: log.path)
+            watcher.readIncrementalForTesting()
+            #expect(try status() == .messengerLog)
+
+            if geteuid() != 0 {
+                try #require(chmod(log.path, 0) == 0)
+                #expect(try status() == .stopped)
+                try #require(chmod(log.path, 0o600) == 0)
+                #expect(try status() == .messengerLog)
+            }
+            try FileManager.default.removeItem(at: log)
+            try #require(mkfifo(log.path, 0o600) == 0)
+            #expect(try status() == .stopped)
+            watcher.stop()
+            watcher.start()
+            watcher.syncForTesting()
+            #expect(!watcher.isUsingKqueueModeForTesting)
+            try FileManager.default.removeItem(at: log)
+            try FileManager.default.createDirectory(at: log, withIntermediateDirectories: false)
+            #expect(try status() == .stopped)
+            try FileManager.default.removeItem(at: log)
+            #expect(try status() == .stopped)
+        }
+    }
+
     @Test(arguments: [false, true])
     func clockRollbackDoesNotSuppressFreshArrivals(allRead: Bool) throws {
         try withTempDirectory { dir in

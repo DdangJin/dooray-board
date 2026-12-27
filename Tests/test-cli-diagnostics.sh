@@ -16,6 +16,9 @@ trap 'rm -rf -- "$work"' EXIT
         /^private func printStatus\(/ { print actor; emit = 1 }
         emit && /^@main$/ { exit }
         emit { sub(/ConsoleLogger.LaunchContext.capture/, "fixtureLaunch"); print }' Sources/DoorayBoard/DoorayBoardMain.swift
+    printf '%s\n' 'enum DoorayLogWatcher {'
+    sed -n '/^    static func openRegularLog(/,/^    }$/p' Sources/DoorayBoardAdapters/DoorayLogWatcher.swift
+    printf '%s\n' '}'
     printf '%s\n' '@MainActor func handleRemoteOptions(_ cli: CLIOptions) {'
     awk '/^        var remoteCommands:/ { emit = 1 }
         /^        if let probeChannel/ { exit }
@@ -62,7 +65,7 @@ private let fixtureBoot = UUID()
 }
 struct ProcessInfo {
     static let processInfo = Self()
-    let isLowPowerModeEnabled = false
+    let isLowPowerModeEnabled = true
 }
 @MainActor enum ScreenBridge {
     static var connected: [DisplayDescriptor] = []
@@ -332,6 +335,31 @@ for mode in [DisplayMode.dedicatedBoard, .banner] {
         }
     }, expected: 1)
 }
+
+let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let messengerLog = home.appendingPathComponent(AppConstants.doorayLogFileRelativePath)
+try FileManager.default.createDirectory(at: messengerLog.deletingLastPathComponent(), withIntermediateDirectories: true)
+try Data("synthetic old record".utf8).write(to: messengerLog)
+Probe.profile = home.path
+let readinessLog = home.appendingPathComponent(AppConstants.appLogFileRelativePath)
+try FileManager.default.createDirectory(at: readinessLog.deletingLastPathComponent(), withIntermediateDirectories: true)
+let readinessLogger = ConsoleLogger(filePath: readinessLog.path, launchContext: fixtureLaunch(pid: 55))
+readinessLogger.log("thread-socket", "pong", fields: [:])
+
+for source in [ReadSyncSource.stopped, .messengerLog] {
+    readinessLogger.log(ReadSyncReadiness.messengerLog.record(source == .messengerLog))
+    readinessLogger.flush()
+    Probe.lines.removeAll()
+    printStatus(settingsStore: store, jsonOutput: false)
+    expect(Probe.lines.contains { $0.hasPrefix("readSync: \(source.rawValue) (messengerLog=present)") },
+           "text reports file presence separately from an active source in low-power mode")
+    Probe.lines.removeAll()
+    printStatus(settingsStore: store, jsonOutput: true)
+    let readStatus = try JSONSerialization.jsonObject(with: Data(Probe.lines.joined().utf8)) as? [String: Any]
+    expect(readStatus?["readSync"] as? String == source.rawValue && readStatus?["messengerLog"] as? String == "present",
+           "JSON reports file presence separately from an active source in low-power mode")
+}
+
 exit(Probe.failures == 0 ? 0 : 1)
 SWIFT
 } > "$work/main.swift"

@@ -125,6 +125,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var cursorHead = Data()
     private var cursorTail = Data()
     private var lastLogStat: StatSnapshot?
+    private var legacyReadSyncReady = false
     private var isRunning = false
     private var isDisplaySleeping = false
     private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
@@ -1036,7 +1037,14 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         resetPendingBlock()
     }
 
+    private func setLegacyReadSyncReady(_ ready: Bool) {
+        guard legacyReadSyncReady != ready else { return }
+        legacyReadSyncReady = ready
+        logger?.log(ReadSyncReadiness.messengerLog.record(ready))
+    }
+
     private func closeCurrentLog() {
+        setLegacyReadSyncReady(false)
         try? currentLog?.close()
         currentLog = nil
         currentInode = 0
@@ -1188,7 +1196,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         ])
     }
 
-    private func openRegularLog(atPath path: String) -> FileHandle? {
+    static func openRegularLog(atPath path: String) -> FileHandle? {
         let fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         var info = stat()
@@ -1200,7 +1208,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func seedCurrentLogStreaming() {
-        guard let fh = openRegularLog(atPath: logFilePath) else {
+        guard let fh = Self.openRegularLog(atPath: logFilePath) else {
             if needsTenantLogBaseline {
                 // Only a verified absence establishes an empty baseline.
                 // An unreadable file or a dangling link may still hide history.
@@ -1249,7 +1257,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func seedStaticFile(atPath path: String) {
-        guard let fh = openRegularLog(atPath: path) else { return }
+        guard let fh = Self.openRegularLog(atPath: path) else { return }
         defer { try? fh.close() }
         let fdStat = StatSnapshot.capture(fileDescriptor: fh.fileDescriptor)
         guard fdStat.exists else { return }
@@ -1381,6 +1389,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             }
         }
         lastLogStat = nil
+        setLegacyReadSyncReady(false)
         // A missing, unreadable or changing live file cannot corroborate the observed zero.
         if pendingAllReadToken != nil || dueAllRead != nil { cancelPendingAllRead() }
     }
@@ -1393,7 +1402,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         _ pathStat: StatSnapshot, emitEvents: Bool, requireStableSnapshot: Bool
     ) throws -> LiveSnapshotResult {
         guard pathStat.exists,
-              let fh = (pathStat.inode == currentInode ? currentLog : nil) ?? openRegularLog(atPath: logFilePath)
+              let fh = (pathStat.inode == currentInode ? currentLog : nil) ?? Self.openRegularLog(atPath: logFilePath)
         else { return .unavailable }
         let fdStat = StatSnapshot.capture(fileDescriptor: fh.fileDescriptor)
         guard fdStat.exists else { return .unavailable }
@@ -1435,6 +1444,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func resetLiveEpoch(emitEvents: Bool) {
+        setLegacyReadSyncReady(false)
         resetLogCursor()
         cancelPendingAllRead()
         if emitEvents {
@@ -1542,6 +1552,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             if line.drop(while: { $0 == " " || $0 == "\t" }).first == "[" {
                 resetPendingBlock()
             } else if handlePendingBlock(block, line: line, emitEvents: emitEvents) {
+                // Seeded history does not prove that Messenger is still writing supported records.
+                if emitEvents && isRunning { setLegacyReadSyncReady(true) }
                 resetPendingBlock()
                 return
             } else {

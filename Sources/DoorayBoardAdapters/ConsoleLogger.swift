@@ -3,6 +3,29 @@ import DoorayBoardCore
 import Foundation
 import os
 
+enum ReadSyncReadiness: CaseIterable {
+    case server, messengerLog
+
+    var category: StaticString {
+        switch self {
+        case .server: "read-sync-server"
+        case .messengerLog: "read-sync-log"
+        }
+    }
+
+    static func source(for category: String) -> Self? {
+        switch category {
+        case Self.server.category.description: .server
+        case Self.messengerLog.category.description: .messengerLog
+        default: nil
+        }
+    }
+
+    func record(_ ready: Bool) -> LogEvent {
+        LogEvent(category, ready ? "ready" : "unavailable")
+    }
+}
+
 public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     private let queue = DispatchQueue(label: "io.github.ddangjin.dooray-board.logger", qos: .utility)
     private let memory = OperationMemoryMeter()
@@ -25,6 +48,7 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     private static let retrySeconds = 30
     private var retryAfter: DispatchTime?
     private var pendingLaunch: (LogEvent, Date)?
+    private var readSyncReadiness: [ReadSyncReadiness: (LogEvent, Date)] = [:]
 
     public convenience init(filePath: String? = nil, maxBytes: UInt64 = 5 * 1024 * 1024, keepBytes: Int = 256 * 1024) {
         self.init(filePath: filePath, maxBytes: maxBytes, keepBytes: keepBytes, retryClock: { .now() })
@@ -63,7 +87,12 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
                 self.openFile(path)
             }
             let isLaunch = event.category == "app" && event.name == "started"
-            if isLaunch { self.pendingLaunch = (event, timestamp) }
+            if isLaunch {
+                self.pendingLaunch = (event, timestamp)
+                self.readSyncReadiness.removeAll()
+            }
+            let readiness = ReadSyncReadiness.source(for: event.category)
+            if let readiness { self.readSyncReadiness[readiness] = (event, timestamp) }
             guard let file = self.file else { return }
             do {
                 // Keep the launch boundary across failed writes, not an unbounded event backlog.
@@ -75,6 +104,7 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
                 if self.retryAfter != nil {
                     // Opening can succeed while the disk is still full. Confirm an actual write first.
                     let recovered = LogEvent("logging", "recovered")
+                    try self.appendReadSyncReadiness(to: file, excluding: readiness)
                     try self.append(recovered, at: Date(), to: file)
                     self.retryAfter = nil
                     self.publish(recovered)
@@ -177,6 +207,17 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         let event = LogEvent("logging", "rotated", fields: ["previousBytes": .number(previous), "keptBytes": .number(size)])
         publish(event)
         try append(event, at: Date(), to: file)
+        try appendReadSyncReadiness(to: file)
+    }
+
+    // Quiet sources can stay ready longer than the bounded diagnostics retain their last
+    // transition. Keep the state, with its original timestamp, not old delivery records.
+    private func appendReadSyncReadiness(to file: FileHandle, excluding: ReadSyncReadiness? = nil) throws {
+        for source in ReadSyncReadiness.allCases where source != excluding {
+            if let (event, timestamp) = readSyncReadiness[source] {
+                try append(event, at: timestamp, to: file)
+            }
+        }
     }
 
     /// Local file metadata: a PID alone can be reused, and wall-clock time can move backwards.
@@ -226,13 +267,24 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
             return result
         }
 
+        /// Uses readiness recorded in this run; a regular, readable log is also required.
+        public func readSyncSource(isRunning: Bool, messengerLogPath: String) -> ReadSyncSource {
+            guard isRunning else { return .notRunning }
+            func isReady(_ source: ReadSyncReadiness) -> Bool {
+                let category = source.category.description
+                return records.first { $0.category == category }?.event == "ready"
+            }
+            let messengerLogReady = isReady(.messengerLog) && DoorayLogWatcher.openRegularLog(atPath: messengerLogPath) != nil
+            return .resolve(isRunning: true, serverReady: isReady(.server), messengerLogReady: messengerLogReady)
+        }
+
         /// Counts the records of one event across the given categories by the value of one field.
         public func fieldCounts(category categories: String..., event: String, field: String) -> [String: Int] {
             let prefix = field + "="
             var counts: [String: Int] = [:]
             for record in records where record.event == event && categories.contains(where: { $0 == record.category }) {
-                guard let launchID = record.line.split(separator: " ").first(where: { $0.hasPrefix(prefix) }) else { continue }
-                counts[String(launchID.dropFirst(prefix.count)), default: 0] += 1
+                guard let fieldValue = record.line.split(separator: " ").first(where: { $0.hasPrefix(prefix) }) else { continue }
+                counts[String(fieldValue.dropFirst(prefix.count)), default: 0] += 1
             }
             return counts
         }

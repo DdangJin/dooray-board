@@ -151,8 +151,13 @@ final class FileEventMonitor {
 
     func ensureWatching() {
         guard isActive, source == nil else { return }
-        let openedFD = open(path, O_EVTONLY)
+        let openedFD = open(path, O_EVTONLY | O_CLOEXEC | O_NONBLOCK)
         guard openedFD >= 0 else { return }
+        var info = stat()
+        guard fstat(openedFD, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            close(openedFD)
+            return
+        }
         fd = openedFD
         let newSource = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: openedFD,

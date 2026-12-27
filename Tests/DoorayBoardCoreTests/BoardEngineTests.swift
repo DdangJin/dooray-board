@@ -610,19 +610,14 @@ struct BoardEngineTests {
     }
 
     @Test("Read-sync status names the source that is actually working", arguments: [
-        (false, true, "event=pong", nil, ReadSyncSource.notRunning),
-        (true, false, "event=pong count=3", nil, .server),
-        (true, false, "event=connected", "event=directoryLoaded roomCount=3", .server),
-        (true, false, "event=pong count=3", "event=directoryFailed", .stopped),
-        (true, false, "event=disconnected reason=receive", "event=directoryLoaded roomCount=3", .stopped),
-        (true, false, nil, nil, .stopped),
-        (true, true, nil, nil, .messengerLog),
-        (true, true, "event=pong count=3", nil, .serverAndMessengerLog),
-    ] as [(Bool, Bool, String?, String?, ReadSyncSource)])
-    func readSyncSource(running: Bool, log: Bool, socket: String?, directory: String?, expected: ReadSyncSource) {
-        #expect(ReadSyncSource.resolve(
-            isRunning: running, messengerLogExists: log, latestSocketEvent: socket, latestDirectoryEvent: directory
-        ) == expected)
+        (false, true, true, ReadSyncSource.notRunning),
+        (true, true, false, .server),
+        (true, false, false, .stopped),
+        (true, false, true, .messengerLog),
+        (true, true, true, .serverAndMessengerLog),
+    ] as [(Bool, Bool, Bool, ReadSyncSource)])
+    func readSyncSource(running: Bool, server: Bool, log: Bool, expected: ReadSyncSource) {
+        #expect(ReadSyncSource.resolve(isRunning: running, serverReady: server, messengerLogReady: log) == expected)
     }
 
     @Test(arguments: ["board", "banner", "history"], ["selected", "switched", "resolver changed", "missing title mapping"])

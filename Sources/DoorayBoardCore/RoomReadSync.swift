@@ -91,17 +91,9 @@ public struct RoomDirectoryCounts: Equatable, Sendable {
 public enum ReadSyncSource: String, Sendable {
     case notRunning, server, messengerLog, serverAndMessengerLog, stopped
 
-    public static func resolve(
-        isRunning: Bool, messengerLogExists: Bool, latestSocketEvent: String?, latestDirectoryEvent: String?
-    ) -> ReadSyncSource {
+    public static func resolve(isRunning: Bool, serverReady: Bool, messengerLogReady: Bool) -> ReadSyncSource {
         guard isRunning else { return .notRunning }
-        func isEvent(_ line: String?, _ names: String...) -> Bool {
-            guard let line else { return false }
-            return names.contains { name in line.split(separator: " ").contains("event=\(name)") }
-        }
-        // The heartbeat outlives a directory result in the log, so only a recorded failure disproves it.
-        let server = isEvent(latestSocketEvent, "connected", "pong") && !isEvent(latestDirectoryEvent, "directoryFailed")
-        switch (server, messengerLogExists) {
+        switch (serverReady, messengerLogReady) {
         case (true, true): return .serverAndMessengerLog
         case (true, false): return .server
         case (false, true): return .messengerLog

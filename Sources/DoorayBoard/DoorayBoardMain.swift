@@ -64,10 +64,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
 
     let messengerLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.doorayLogFileRelativePath)
     let messengerLogExists = FileManager.default.fileExists(atPath: messengerLogPath)
-    let readSync = ReadSyncSource.resolve(
-        isRunning: !running.isEmpty, messengerLogExists: messengerLogExists,
-        latestSocketEvent: latest["thread-socket"], latestDirectoryEvent: latest["read-sync"]
-    )
+    let readSync = run.readSyncSource(isRunning: !running.isEmpty, messengerLogPath: messengerLogPath)
     let roomDirectory = RoomDirectoryCounts(latestDirectoryEvent: latest["read-sync"])
     let roomless = run.fieldCounts(category: "board", "toast", event: "accepted", field: "room")
     let unknownTitleCount = roomless["unknownTitle", default: 0]
