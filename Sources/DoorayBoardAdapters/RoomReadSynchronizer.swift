@@ -552,11 +552,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         scheduleDirectoryReload()
     }
 
-    private func finishCutoffWork(_ id: String, through: Int64, failure: ReadFailure? = nil) {
-        failedReads[id] = failure
-        if let previous = directoryReadPositions[id], through > previous {
-            directoryReadPositions[id] = through
-        }
+    private func advanceReadPosition(_ id: String, through: Int64) {
+        directoryReadPositions[id] = max(directoryReadPositions[id] ?? through, through)
     }
 
     private func pauseDirectoryCutoffs() {
@@ -790,12 +787,10 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                     if page == nil, retryOnFailure {
                         sync.recordFailedRead(channelId)
                     } else {
-                        sync.finishCutoffWork(
-                            channelId, through: through,
-                            failure: page == nil ? .exhausted(connection: connection) : nil
-                        )
+                        sync.failedReads[channelId] = page == nil ? .exhausted(connection: connection) : nil
+                        // The directory already applied the sequence without a time cutoff.
+                        if fromDirectory { sync.advanceReadPosition(channelId, through: through) }
                     }
-                    // The directory already applied the sequence without a time cutoff.
                     sync.finishLookup(fromDirectory ? nil : room, clockGeneration: clockGeneration)
                     return
                 }
@@ -829,12 +824,19 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             fields["readSeq"] = room.receipt.through.map { .number($0) }
             logger?.log("read-sync", "roomRead", level: .debug, fields: fields)
             publish([room], update: .read, clockGeneration: clockGeneration) { sync, publication in
-                if publication != .rejected, let cutoffReadPosition {
-                    sync.finishCutoffWork(room.receipt.channelId, through: cutoffReadPosition,
-                                          failure: publication == .sequencesOnly ? .pending : nil)
+                defer {
+                    sync.isLookingUp = false
+                    sync.lookUpNextRead()
                 }
-                if publication != .rejected, sync.hasCompleteTitles {
-                    let id = room.receipt.channelId
+                guard publication != .rejected else { return }
+                let id = room.receipt.channelId
+                if let through = cutoffReadPosition ?? room.receipt.through {
+                    sync.advanceReadPosition(id, through: through)
+                }
+                if cutoffReadPosition != nil {
+                    sync.failedReads[id] = publication == .sequencesOnly ? .pending : nil
+                }
+                if sync.hasCompleteTitles {
                     if room.hasTitle { sync.titledRooms.insert(id) } else { sync.titledRooms.remove(id) }
                     let title = room.title?.trimmingCharacters(in: .whitespacesAndNewlines)
                     for index in sync.unidentified.indices {
@@ -844,8 +846,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                         }
                     }
                 }
-                sync.isLookingUp = false
-                sync.lookUpNextRead()
             }
             return
         }

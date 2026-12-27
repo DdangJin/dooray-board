@@ -1030,6 +1030,75 @@ struct RoomReadSynchronizerTests {
         #expect(h.completeLists.elements == [true, true, false])
     }
 
+    enum MissingDirectoryCursor: CaseIterable {
+        case advanced, advancedAfterSequenceOnlyDetail, advancedWithIncompleteLog
+        case unchanged, unchangedWithUnappliedCutoff, rejectedSequenceOnlyDetail, noDetail
+    }
+
+    @Test("Only published detail read sequences establish a missing list baseline for later cutoff recovery",
+          arguments: MissingDirectoryCursor.allCases)
+    func reconnectUsesPublishedDetailReadPosition(scenario: MissingDirectoryCursor) {
+        let h = Harness(publish: { _, update, _, done in
+            switch (update, scenario) {
+            case (.read, .rejectedSequenceOnlyDetail): done(.rejected)
+            case (.read, .unchangedWithUnappliedCutoff): done(.sequencesOnly)
+            default: done(.accepted)
+            }
+        })
+        let detailReadAt = h.clock.now()
+        let firstUnreadAt = detailReadAt.addingTimeInterval(10)
+        h.fetcher.directory.value = [DoorayRoomSummary(
+            channelId: "101", isDirect: false, title: nil, opponentId: nil,
+            seq: 6, readSeq: nil, unreadCount: 2, updatedAt: detailReadAt
+        )]
+        h.send(.connected)
+        #expect(h.applied.elements.map(\.receipt) == [
+            RoomReadReceipt(channelId: "101", through: nil, unsequencedThrough: nil),
+        ])
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+
+        if scenario != .noDetail {
+            let hasDetailCutoff = scenario != .advancedAfterSequenceOnlyDetail && scenario != .rejectedSequenceOnlyDetail
+            h.fetcher.details.value["101"] = h.room("101", seq: 6, read: 5)
+            let unread = entry(6, room: "101", at: firstUnreadAt)
+            h.fetcher.pages.value["101"] = hasDetailCutoff
+                ? page(hasPrev: true, entry(5, room: "101", at: detailReadAt), unread)
+                : page(hasPrev: true, unread)
+            h.applied.removeAll()
+            h.send(.read(channelId: "101", through: 5))
+            #expect(h.applied.elements.map(\.receipt) == [
+                RoomReadReceipt(channelId: "101", through: 5,
+                                unsequencedThrough: hasDetailCutoff ? firstUnreadAt.addingTimeInterval(-1) : nil),
+            ])
+            #expect(h.fetcher.logRequests.elements == ["101"])
+        }
+
+        h.send(.disconnected)
+        h.clock.advance(by: 30)
+        let unchanged = scenario == .unchanged || scenario == .unchangedWithUnappliedCutoff
+        let read: Int64 = unchanged ? 5 : 6
+        let unreadAt = unchanged ? firstUnreadAt : h.clock.now()
+        h.fetcher.directory.value = [h.room("101", seq: read + 1, read: read)]
+        let unread = entry(read + 1, room: "101", at: unreadAt)
+        h.fetcher.pages.value["101"] = scenario == .advancedWithIncompleteLog
+            ? page(hasPrev: true, unread)
+            : page(hasPrev: true, entry(read, room: "101", at: detailReadAt), unread)
+        h.applied.removeAll()
+        h.fetcher.logRequests.removeAll()
+        h.send(.connected)
+
+        let looksUpCutoff = scenario == .advanced || scenario == .advancedAfterSequenceOnlyDetail
+            || scenario == .advancedWithIncompleteLog || scenario == .unchangedWithUnappliedCutoff
+        let recoversCutoff = looksUpCutoff && scenario != .advancedWithIncompleteLog
+        #expect(h.fetcher.logRequests.elements == (looksUpCutoff ? ["101"] : []))
+        var receipts = [RoomReadReceipt(channelId: "101", through: read, unsequencedThrough: nil)]
+        if recoversCutoff {
+            receipts.append(RoomReadReceipt(channelId: "101", through: read,
+                                            unsequencedThrough: unreadAt.addingTimeInterval(-1)))
+        }
+        #expect(h.applied.elements.map(\.receipt) == receipts)
+    }
+
     enum FullReadDelivery: CaseIterable {
         case accepted, interrupted, interruptedWithIncompleteLog
     }
