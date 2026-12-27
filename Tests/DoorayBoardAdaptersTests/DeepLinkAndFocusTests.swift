@@ -152,6 +152,70 @@ struct DeepLinkAndFocusTests {
         }
     }
 
+    @Test("A partial tenant switch opens Messenger without routing to the previous tenant", arguments: [
+        nil, "null", "{}", #"[{"id":"t1","domain":"alpha.dooray.com"},null]"#
+    ] as [String?])
+    func partialTenantSwitchDoesNotActivatePreviousRoom(domains: String?) throws {
+        try withTempDirectory { dir in
+            let config = dir.appendingPathComponent("config.json")
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            func replaceConfig(_ json: String) throws {
+                try json.write(to: config, atomically: true, encoding: .utf8)
+            }
+            try replaceConfig(#"{"currentTenantId":"t1","tenantDomains":[{"id":"t1","domain":"alpha.dooray.com"}]}"#)
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            let host = "alpha.dooray.com"
+            let generation: UInt64 = 7
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let settings = InMemorySettingsStore(initial: SettingsSnapshot(
+                displayMode: .dedicatedBoard, filterMode: .priorityAll,
+                doorayMemberId: "998877", useDeepLinkOnCardClick: true
+            ))
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
+                settingsStore: settings, callbackQueue: nil, apiHostProvider: { resolver.apiHost },
+                accountScopeProvider: { _ in .init(generation: generation) }
+            )
+            watcher.seedForTesting()
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
+                deepLinkResolver: resolver, readSyncWatcher: watcher,
+                activationAccountGeneration: { $0 == host ? generation : nil }
+            )
+            var item = DoorayNotification(
+                recId: 1, title: "Room", subtitle: nil, body: "Message",
+                deliveredDate: clock.now(), isTest: false, channelId: "55501"
+            )
+            item.tenantHost = host
+            item.roomReadAccountGeneration = generation
+            _ = engine.show(item)
+
+            let url = try #require(URL(string: "dooray-messenger-pubo://alpha.dooray.com/messenger/channel/55501?memberId=998877"))
+            let openRoom: [BoardEffect] = [.executeActivation(.openDeepLink(url))]
+            let openMessenger: [BoardEffect] = [.executeActivation(.activateMessenger)]
+            let domainField = domains.map { #","tenantDomains":\#($0)"# } ?? ""
+            try #require(engine.activateNotification(notificationId: item.id) == openRoom)
+
+            try replaceConfig(#"{"currentTenantId":" t1 "\#(domainField)}"#)
+            #expect(engine.activateNotification(notificationId: item.id) == openRoom)
+            try replaceConfig("{bad")
+            #expect(engine.activateNotification(notificationId: item.id) == openRoom)
+
+            try replaceConfig(#"{"currentTenantId":"t2"\#(domainField)}"#)
+            #expect(engine.activateNotification(notificationId: item.id) == openMessenger)
+            #expect(resolver.apiHost == nil)
+            try replaceConfig("{bad")
+            #expect(engine.activateNotification(notificationId: item.id) == openMessenger)
+            #expect(resolver.apiHost == nil)
+
+            try replaceConfig(#"{"currentTenantId":"t2","tenantDomains":[{"id":"t2","domain":"beta.dooray.com"}]}"#)
+            #expect(resolver.apiHost == "beta.dooray.com")
+            #expect(engine.activateNotification(notificationId: item.id) == openMessenger)
+        }
+    }
+
     @Test("Host retention follows the selected tenant, not the way it was selected",
           arguments: ["explicit", "default", "first"], ["explicit", "default", "first"])
     func effectiveTenantSelectionPreservesOnlyItsOwnHost(from: String, to: String) throws {

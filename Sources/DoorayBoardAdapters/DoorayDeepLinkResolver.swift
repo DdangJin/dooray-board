@@ -56,7 +56,14 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
 
         let entry = Self.preferredEntry(in: config)
         let resolved = entry.flatMap(Self.domain(in:))
-        let identity = entry.flatMap { Self.identity(of: $0, tenantCount: config.domains.count) }
+        let identity: TenantIdentity?
+        if let domains = config.domains {
+            identity = entry.flatMap { Self.identity(of: $0, tenantCount: domains.count) }
+        } else {
+            // A partial config can report a tenant switch before its domain list is usable.
+            guard let currentId = config.currentId else { return cachedDomain }
+            identity = .id(currentId)
+        }
         // A transient domain failure can only reuse a host from the same selection.
         if resolved == nil, let identity, identity == cachedTenantIdentity {
             return cachedDomain
@@ -75,7 +82,7 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
         tenantConfig(data).flatMap(preferredEntry(in:)).flatMap(domain(in:))
     }
 
-    private typealias TenantConfig = (currentId: String?, domains: [[String: Any]])
+    private typealias TenantConfig = (currentId: String?, domains: [[String: Any]]?)
 
     private enum TenantIdentity: Equatable {
         case id(String)
@@ -91,15 +98,14 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     }
 
     private static func tenantConfig(_ data: Data) -> TenantConfig? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let domains = obj["tenantDomains"] as? [[String: Any]] else { return nil }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let currentId = (obj["currentTenantId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (currentId?.isEmpty == false ? currentId : nil, domains)
+        return (currentId?.isEmpty == false ? currentId : nil, obj["tenantDomains"] as? [[String: Any]])
     }
 
     private static func preferredEntry(in config: TenantConfig) -> [String: Any]? {
-        let (currentId, domains) = config
-        if let currentId {
+        guard let domains = config.domains else { return nil }
+        if let currentId = config.currentId {
             return domains.first(where: { ($0["id"] as? String) == currentId })
         }
         return domains.first(where: { ($0["default"] as? Bool) == true }) ?? domains.first
