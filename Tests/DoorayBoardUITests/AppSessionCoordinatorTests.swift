@@ -4099,6 +4099,61 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testQuickControlRecentRowOpensPresentedBannerAndReplaysDisappearedBanner() async throws {
+        for deliveredWhileSleeping in [false, true] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .banner, toastDuration: 0, useDeepLinkOnCardClick: true
+            ))
+            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+            let panel = QuickControlPanel(
+                callbacks: h.coordinator.buildQuickControlCallbacks(),
+                motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+            )
+            defer {
+                panel.dismiss()
+                h.overlay.stop()
+            }
+
+            func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: []) }
+            let anchor = NSRect(x: -4000, y: -4240, width: 48, height: 24)
+            let frame = NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+            h.coordinator.onStatusIconNeedsUpdate = {
+                if panel.isVisible { panel.update(state: state()) }
+            }
+            defer { h.coordinator.onStatusIconNeedsUpdate = nil }
+            panel.show(anchoredTo: anchor, state: state(), visibleFrameOverride: frame)
+
+            let note = bannerNote(1, "Review the draft")
+            if deliveredWhileSleeping {
+                try await deliverQueuedNotificationAfterDisplaySleep(note, in: h)
+                panel.simulateRecentDrawerToggleForTesting()
+                XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
+                XCTAssertEqual(panel.recentRowToolTipsForTesting, ["클릭하여 배너로 다시 표시"])
+                h.coordinator.handleDisplayOrSystemWake()
+            } else {
+                h.coordinator.handleWatcherEvent(.notifications([note]))
+                panel.simulateRecentDrawerToggleForTesting()
+            }
+
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [note.id])
+            panel.simulateRecentRowTapForTesting(index: 0)
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/42"],
+                           "A currently presented banner must open its room (slept: \(deliveredWhileSleeping))")
+            XCTAssertFalse(panel.isPanelVisibleForTesting)
+
+            h.coordinator.dismissVisible()
+            XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
+            panel.show(anchoredTo: anchor, state: state(), visibleFrameOverride: frame)
+            if !panel.isRecentDrawerExpandedForTesting { panel.simulateRecentDrawerToggleForTesting() }
+            XCTAssertEqual(panel.recentRowToolTipsForTesting, ["클릭하여 배너로 다시 표시"])
+            let previousOpens = h.workspace.openedURLs.count
+            panel.simulateRecentRowTapForTesting(index: 0)
+            XCTAssertEqual(h.workspace.openedURLs.count, previousOpens, "Explicit replay must not open Messenger")
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [note.id])
+            XCTAssertTrue(panel.isPanelVisibleForTesting)
+        }
+    }
+
     func testQueuedBannerDoesNotExpireBeforeDisplayWake() async throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .banner, toastDuration: 0.05, playSoundOnHighPriority: true
@@ -4198,6 +4253,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
             XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty, transition)
             switch transition {
             case "lock":
+                XCTAssertTrue(h.engine.snapshot.isScreenLocked)
+                let recent = try XCTUnwrap(h.coordinator.buildQuickControlState(displays: []).recentItems.first)
+                XCTAssertEqual(recent.id, note.id)
+                XCTAssertFalse(recent.isCurrentlyVisible)
+                h.coordinator.buildQuickControlCallbacks().onReplayNotification(recent.id)
+                XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
+                XCTAssertTrue(h.workspace.openedURLs.isEmpty)
                 h.coordinator.handleScreenUnlocked()
                 XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
             case "hide":

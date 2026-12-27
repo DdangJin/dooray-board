@@ -613,10 +613,12 @@ public final class AppSessionCoordinator {
         let wasDisplaySleeping = engine.snapshot.isDisplaySleeping
         overlayCoordinator.setDisplaySleeping(false)
         applyEffects(engine.setDisplaySleeping(false))
-        handlePauseStateTransition()
+        handlePauseStateTransition(refreshStatus: false)
         pruneExpiredNotifications()
         overlayCoordinator.relayoutIfNeeded()
         overlayCoordinator.refreshClock()
+        // Recent rows distinguish visible banners from replay candidates after layout.
+        onStatusIconNeedsUpdate?()
         if !wasDisplaySleeping {
             // A system wake may arrive without a preceding display-sleep event.
             rescheduleMaintenanceIfAwake()
@@ -749,6 +751,10 @@ public final class AppSessionCoordinator {
     }
 
     public func handlePauseStateTransition() {
+        handlePauseStateTransition(refreshStatus: true)
+    }
+
+    private func handlePauseStateTransition(refreshStatus: Bool) {
         let now = clock.now()
         let cal = calendar.calendar
         var expiredAny = false
@@ -779,7 +785,7 @@ public final class AppSessionCoordinator {
             }
         }
         onRescheduleSnoozeTimer?()
-        onStatusIconNeedsUpdate?()
+        if refreshStatus { onStatusIconNeedsUpdate?() }
         overlayCoordinator.refreshPauseState()
         overlayCoordinator.refreshBannerSummaries()
         if expiredAny {
