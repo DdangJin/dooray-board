@@ -285,6 +285,85 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(panel.frame.maxY, beforeShrink.maxY)
     }
 
+    func testDraggingEmptyScrollableGridMovesWindowWithoutTakingCardClicks() throws {
+        DedicatedBoardPanel.setBackgroundCursorEnablerForTesting { true }
+        defer { DedicatedBoardPanel.setBackgroundCursorEnablerForTesting(nil) }
+        let displays = [displayA]
+        var settings = windowSettings(target: displayA)
+        settings.boardWindowAlwaysOnTop = true
+        let panel = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 920, height: 640),
+            settings: settings,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            displaysProvider: { displays }
+        )
+        defer { panel.close() }
+
+        let snapshot = boardSnapshot(cardCount: 7)
+        panel.applyPlacement(settings.boardPlacement, alwaysOnTop: settings.boardWindowAlwaysOnTop)
+        panel.update(snapshot: snapshot, settings: settings)
+        // AppKit dispatches the button click only after the panel is ordered, at the synthetic offscreen frame.
+        panel.orderFrontRegardless()
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let cards = panel.cardViewsForTesting
+        XCTAssertEqual(cards.count, 7)
+        let lastCard = try XCTUnwrap(cards.last)
+        let document = try XCTUnwrap(lastCard.superview)
+        let scroll = try XCTUnwrap(document.enclosingScrollView)
+        let clip = scroll.contentView
+        XCTAssertGreaterThan(document.bounds.height, clip.bounds.height)
+        clip.scroll(to: NSPoint(x: 0, y: document.bounds.height - clip.bounds.height))
+        scroll.reflectScrolledClipView(clip)
+        let empty = document.convert(NSPoint(x: cards[1].frame.midX, y: lastCard.frame.midY), to: nil)
+        let close = try XCTUnwrap(lastCard.actionButtonsForTesting.last)
+        let closePoint = close.convert(NSPoint(x: close.bounds.midX, y: close.bounds.midY), to: nil)
+        let clipRect = clip.convert(clip.bounds, to: nil)
+        XCTAssertTrue(clipRect.contains(empty))
+        XCTAssertTrue(clipRect.contains(closePoint))
+        let scrollOrigin = clip.bounds.origin
+
+        var mouse = NSPoint.zero
+        panel.windowMouseLocationForTesting = { mouse }
+        var dismissed: [UUID] = []
+        panel.onCardDismiss = { dismissed.append($0) }
+        var commits: [NSRect] = []
+        panel.onWindowFrameCommitted = { frame, wasMove in
+            XCTAssertTrue(wasMove)
+            commits.append(frame)
+        }
+
+        func send(_ type: NSEvent.EventType, at point: NSPoint) throws {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [], timestamp: 0,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+            panel.sendEvent(event)
+        }
+
+        let start = panel.frame
+        try send(.leftMouseDown, at: empty)
+        XCTAssertTrue(panel.isWindowInteractionActive)
+        mouse = NSPoint(x: 40, y: 16)
+        try send(.leftMouseDragged, at: NSPoint(x: empty.x + mouse.x, y: empty.y + mouse.y))
+        let moved = start.offsetBy(dx: mouse.x, dy: mouse.y)
+        XCTAssertEqual(panel.frame, moved)
+        XCTAssertTrue(commits.isEmpty, "Persist only when the drag ends")
+        try send(.leftMouseUp, at: empty)
+        XCTAssertFalse(panel.isWindowInteractionActive)
+        XCTAssertEqual(commits, [moved])
+        XCTAssertEqual(clip.bounds.origin, scrollOrigin)
+        XCTAssertTrue(dismissed.isEmpty, "The grid drag must not trigger the card's close action")
+
+        try send(.leftMouseDown, at: closePoint)
+        XCTAssertFalse(panel.isWindowInteractionActive)
+        let frameBeforeClick = panel.frame
+        let commitsBeforeClick = commits
+        try send(.leftMouseUp, at: closePoint)
+        XCTAssertEqual(dismissed, [try XCTUnwrap(snapshot.cards.last?.id)])
+        XCTAssertEqual(panel.frame, frameBeforeClick)
+        XCTAssertEqual(commits, commitsBeforeClick)
+    }
+
     func testOutwardDragFitsSmallDisplay() throws {
         let visible = DisplayRect(x: -5000, y: -5000, width: 600, height: 400)
         let small = DisplayDescriptor(

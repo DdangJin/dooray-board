@@ -89,6 +89,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public private(set) var isAlwaysOnTop = false
     private var resizeHandles: [BoardWindowResizeHandleView] = []
     private var windowInteraction: WindowInteraction?
+    var windowMouseLocationForTesting: (() -> NSPoint)?
+    private var windowMouseLocation: NSPoint { windowMouseLocationForTesting?() ?? NSEvent.mouseLocation }
 
     public var undoToastToolTipForTesting: String? { undoToastButton.toolTip }
     public var isAmbientP1EdgeHiddenForTesting: Bool { ambientP1EdgeView.isHidden }
@@ -468,16 +470,16 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             }
             let hit = hitTestContent(atWindowPoint: event.locationInWindow)
             if let handle = hit as? BoardWindowResizeHandleView {
-                beginWindowInteraction(.resize(handle.edges), mouse: NSEvent.mouseLocation)
+                beginWindowInteraction(.resize(handle.edges), mouse: windowMouseLocation)
             } else if isWindowDragSurface(hit) {
-                beginWindowInteraction(.move, mouse: NSEvent.mouseLocation)
+                beginWindowInteraction(.move, mouse: windowMouseLocation)
             }
         case .leftMouseDragged:
             if case .resize(let edges)? = windowInteraction?.kind {
                 // The pointer can outrun the handle; keep the resize cursor for the whole drag.
                 BoardWindowResizeHandleView.cursor(for: edges).set()
             }
-            continueWindowInteraction(mouse: NSEvent.mouseLocation)
+            continueWindowInteraction(mouse: windowMouseLocation)
         case .leftMouseUp:
             let wasResizing: Bool
             if case .resize? = windowInteraction?.kind { wasResizing = true } else { wasResizing = false }
@@ -496,13 +498,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         return root.hitTest(root.superview?.convert(point, from: nil) ?? point)
     }
 
-    /// Only non-interactive backdrop/header/standby surfaces start a window drag, so card clicks, swipes,
-    /// hover, context menus and every control keep their own mouse handling.
+    /// Only passive surfaces start a window drag, so cards and controls keep their own mouse handling.
     private func isWindowDragSurface(_ view: NSView?) -> Bool {
         guard placement == .window, let root = contentView else { return false }
         var current = view
         while let candidate = current {
-            if candidate === root { return true }
+            // The grid document is board background; its enclosing clip and scroll views are not.
+            // The traversal still rejects a card or control before it can reach the document.
+            if candidate === root || candidate === gridDocView { return true }
             guard Self.isPassiveSurface(candidate) else { return false }
             current = candidate.superview
         }
