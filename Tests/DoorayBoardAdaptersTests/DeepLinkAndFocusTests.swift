@@ -578,16 +578,18 @@ struct DeepLinkAndFocusTests {
         }
     }
 
-    @Test("Malformed Focus reads retain known activity only until it expires", arguments: [[10.0], [6, 10], [6, nil]] as [[Double?]])
-    func focusExpiryWithMalformedAssertions(expirations: [Double?]) throws {
+    @Test("Malformed Focus reads retain known activity only until it expires",
+          arguments: [[10.0], [6, 10], [6, nil]] as [[Double?]], [false, true])
+    func focusExpiryWithMalformedAssertions(expirations: [Double?], moveWallClockBack: Bool) throws {
         try withTempDirectory { dir in
             let fixtures = dir.appendingPathComponent("DB")
             try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: false)
             let valid = fixtures.appendingPathComponent("Valid.json")
             let malformed = fixtures.appendingPathComponent("Malformed.json")
             let assertions = dir.appendingPathComponent("Assertions.json")
-            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
-            let scheduler = FakeScheduler(clock: clock)
+            let start = Date(timeIntervalSince1970: 1_800_000_000)
+            let clock = FakeClock(initialDate: start)
+            let scheduler = FakeScheduler(clock: moveWallClockBack ? FakeClock(initialDate: start) : clock)
             let records = expirations.map { duration in
                 guard let duration else { return "{}" }
                 let end = clock.now().timeIntervalSinceReferenceDate + duration
@@ -611,14 +613,90 @@ struct DeepLinkAndFocusTests {
             try FileManager.default.removeItem(at: assertions)
             try FileManager.default.createSymbolicLink(at: assertions, withDestinationURL: malformed)
             watcher.checkNowForTesting()
-            scheduler.advance(by: 7, drain: watcher.syncForTesting)
+            let remainsActive = expirations.contains(nil)
+            func advance(to elapsed: TimeInterval) {
+                if moveWallClockBack { clock.set(start.addingTimeInterval(elapsed - 5)) }
+                scheduler.advance(to: start.addingTimeInterval(elapsed), drain: watcher.syncForTesting)
+            }
+
+            if moveWallClockBack {
+                advance(to: 0.25) // Initial malformed-read retry.
+                advance(to: 10.5) // The elapsed timer fires, but wall time is only +5.5s.
+                advance(to: 10.75) // Its retry has also finished before the deadline.
+                #expect(scheduler.pendingCount == (remainsActive ? 0 : 1))
+                advance(to: 14.75)
+            } else {
+                advance(to: 7)
+            }
             #expect(states.elements == [true])
             #expect(watcher.isFocusActive)
 
-            scheduler.advance(by: 4, drain: watcher.syncForTesting)
-            let remainsActive = expirations.contains(nil)
+            if moveWallClockBack {
+                advance(to: 15.5)
+                advance(to: 15.75)
+            } else {
+                advance(to: 11)
+            }
             #expect(watcher.isFocusActive == remainsActive)
             #expect(states.elements == (remainsActive ? [true] : [true, false]))
+            #expect(scheduler.pendingCount == 0)
+            advance(to: 25)
+            #expect(states.elements == (remainsActive ? [true] : [true, false]))
+            #expect(scheduler.pendingCount == 0)
+        }
+    }
+
+    @Test("A cancelled Focus callback cannot consume its replacement", arguments: [false, true])
+    func focusIgnoresCancelledCallbacks(parseRetry: Bool) throws {
+        try withTempDirectory { dir in
+            let fixtures = dir.appendingPathComponent("DB")
+            try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: false)
+            let valid = fixtures.appendingPathComponent("Valid.json")
+            let malformed = fixtures.appendingPathComponent("Malformed.json")
+            let inactive = fixtures.appendingPathComponent("Inactive.json")
+            let assertions = dir.appendingPathComponent("Assertions.json")
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let end = clock.now().timeIntervalSinceReferenceDate + 10
+            let record = parseRetry ? "{}" :
+                #"{"assertionDetails":{"assertionDetailsUserVisibleEndDate":\#(end)}}"#
+            try Data(#"{"data":[{"storeAssertionRecords":[\#(record)]}]}"#.utf8).write(to: valid)
+            try Data("{malformed".utf8).write(to: malformed)
+            try Data(#"{"data":[]}"#.utf8).write(to: inactive)
+            try FileManager.default.createSymbolicLink(at: assertions, withDestinationURL: valid)
+
+            func pointAssertions(to fixture: URL) throws {
+                try FileManager.default.removeItem(at: assertions)
+                try FileManager.default.createSymbolicLink(at: assertions, withDestinationURL: fixture)
+            }
+
+            let states = LockedArray<Bool>()
+            let watcher = FocusModeWatcher(
+                dndDirPath: fixtures.path, assertionsPath: assertions.path, clock: clock,
+                scheduler: scheduler, callbackQueue: nil
+            )
+            watcher.onFocusStateChanged = { states.append($0) }
+            watcher.start()
+            defer { watcher.stop() }
+            try #require(states.elements == [true])
+            if parseRetry {
+                try pointAssertions(to: malformed)
+                watcher.checkNowForTesting()
+            }
+            let staleAction = try #require(scheduler.nextOneShotAction())
+            watcher.setSyncEnabled(false)
+            watcher.setSyncEnabled(true)
+            watcher.syncForTesting()
+            try #require(scheduler.pendingCount == 1)
+
+            try pointAssertions(to: inactive)
+            staleAction()
+            watcher.syncForTesting()
+            #expect(states.elements == [true])
+            #expect(scheduler.pendingCount == 1)
+
+            scheduler.advance(by: parseRetry ? 0.25 : 10.5, drain: watcher.syncForTesting)
+            #expect(states.elements == [true, false])
             #expect(scheduler.pendingCount == 0)
         }
     }

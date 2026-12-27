@@ -28,8 +28,27 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
         }
     )
 
-    private var expiryToken: (any SchedulerToken)?
-    private var parseRetryToken: (any SchedulerToken)?
+    // A callback handed off to focusQueue can arrive after its token was cancelled.
+    private struct ReadTimer {
+        var token: (any SchedulerToken)?
+        private(set) var generation: UInt64 = 0
+
+        mutating func cancel() {
+            token?.cancel()
+            token = nil
+            generation &+= 1
+        }
+
+        mutating func consume(generation expected: UInt64) -> Bool {
+            guard generation == expected, token != nil else { return false }
+            token = nil
+            generation &+= 1
+            return true
+        }
+    }
+
+    private var expiryTimer = ReadTimer()
+    private var parseRetryTimer = ReadTimer()
     private var fallbackPollToken: (any SchedulerToken)?
     private var lastAssertionsStat: StatSnapshot?
     private var activeEndDate: Date?
@@ -160,10 +179,8 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
 
     private func stopLocked() {
         isRunning = false
-        parseRetryToken?.cancel()
-        parseRetryToken = nil
-        expiryToken?.cancel()
-        expiryToken = nil
+        parseRetryTimer.cancel()
+        expiryTimer.cancel()
         fallbackPollToken?.cancel()
         fallbackPollToken = nil
         fileMonitor.stop()
@@ -204,10 +221,8 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
             if !enabled {
                 self.fallbackPollToken?.cancel()
                 self.fallbackPollToken = nil
-                self.expiryToken?.cancel()
-                self.expiryToken = nil
-                self.parseRetryToken?.cancel()
-                self.parseRetryToken = nil
+                self.expiryTimer.cancel()
+                self.parseRetryTimer.cancel()
             } else if self.isRunning {
                 self.checkNowLocked(forceRead: true)
                 self.scheduleFallbackTimerIfNeededLocked()
@@ -254,21 +269,31 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
         focusQueue.sync {}
     }
 
+    private func scheduleReadTimerLocked(
+        after delay: TimeInterval, action: @escaping @Sendable (FocusModeWatcher) -> Void
+    ) -> any SchedulerToken {
+        scheduler.scheduleOnce(after: delay) { [weak self] in
+            guard let self else { return }
+            if DispatchQueue.getSpecific(key: self.focusQueueKey) == true {
+                action(self)
+            } else {
+                self.focusQueue.async { [weak self] in
+                    guard let self else { return }
+                    action(self)
+                }
+            }
+        }
+    }
+
     private func scheduleExpiryTimerLocked(for endDate: Date?) {
-        expiryToken?.cancel()
-        expiryToken = nil
+        expiryTimer.cancel()
         activeEndDate = endDate
         guard isRunning, let endDate else { return }
         let delay = max(0.2, endDate.timeIntervalSince(clock.now()) + 0.5)
-        expiryToken = scheduler.scheduleOnce(after: delay) { [weak self] in
-            guard let self else { return }
-            if DispatchQueue.getSpecific(key: self.focusQueueKey) == true {
-                self.checkNowLocked(forceRead: true)
-            } else {
-                self.focusQueue.async { [weak self] in
-                    self?.checkNowLocked(forceRead: true)
-                }
-            }
+        let generation = expiryTimer.generation
+        expiryTimer.token = scheduleReadTimerLocked(after: delay) { watcher in
+            guard watcher.expiryTimer.consume(generation: generation) else { return }
+            watcher.checkNowLocked(forceRead: true)
         }
     }
 
@@ -292,7 +317,7 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
            hasConfirmedInitialState,
            let lastAssertionsStat,
            lastAssertionsStat == currentStat,
-           parseRetryToken == nil,
+           parseRetryTimer.token == nil,
            // The content signature does not include permission changes.
            (!currentStat.exists || access(assertionsPath, R_OK) == 0) {
             return
@@ -303,44 +328,33 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
         switch state {
         case .active(let endDate):
             lastAssertionsStat = currentStat
-            parseRetryToken?.cancel()
-            parseRetryToken = nil
+            parseRetryTimer.cancel()
             scheduleExpiryTimerLocked(for: endDate)
             active = true
             confirmedRead = true
         case .inactive:
             lastAssertionsStat = currentStat
-            parseRetryToken?.cancel()
-            parseRetryToken = nil
+            parseRetryTimer.cancel()
             scheduleExpiryTimerLocked(for: nil)
             active = false
             confirmedRead = true
         case .noAccess:
             lastAssertionsStat = nil
-            parseRetryToken?.cancel()
-            parseRetryToken = nil
+            parseRetryTimer.cancel()
             scheduleExpiryTimerLocked(for: nil)
             active = false
         case .transientParseError:
             lastAssertionsStat = nil
-            // Disabling sync cancels the timer without invalidating the last confirmed deadline.
-            if expiryToken == nil, !endDateExpired, let activeEndDate {
+            // The timer can fire early after a wall-clock rollback, or be cancelled while sync is off.
+            // Neither invalidates a still-future deadline from the last confirmed assertions.
+            if expiryTimer.token == nil, !endDateExpired, let activeEndDate {
                 scheduleExpiryTimerLocked(for: activeEndDate)
             }
-            if allowRetry && parseRetryToken == nil {
-                parseRetryToken = scheduler.scheduleOnce(after: 0.25) { [weak self] in
-                    guard let self else { return }
-                    if DispatchQueue.getSpecific(key: self.focusQueueKey) == true {
-                        guard self.isRunning else { return }
-                        self.parseRetryToken = nil
-                        self.checkNowLocked(allowRetry: false, forceRead: true)
-                    } else {
-                        self.focusQueue.async { [weak self] in
-                            guard let self, self.isRunning else { return }
-                            self.parseRetryToken = nil
-                            self.checkNowLocked(allowRetry: false, forceRead: true)
-                        }
-                    }
+            if allowRetry && parseRetryTimer.token == nil {
+                let generation = parseRetryTimer.generation
+                parseRetryTimer.token = scheduleReadTimerLocked(after: 0.25) { watcher in
+                    guard watcher.parseRetryTimer.consume(generation: generation) else { return }
+                    watcher.checkNowLocked(allowRetry: false, forceRead: true)
                 }
             }
             // Keep a still-valid assertion through a failed read. After the retry,

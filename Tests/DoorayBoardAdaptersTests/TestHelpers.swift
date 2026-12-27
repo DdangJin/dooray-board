@@ -201,6 +201,14 @@ final class FakeScheduler: @unchecked Sendable, SchedulerPort {
         return entries.filter { !$0.isCancelled }.count
     }
 
+    /// Captures delivery before cancellation, modeling an action already handed to another queue.
+    func nextOneShotAction() -> (@Sendable () -> Void)? {
+        lock.withLock {
+            entries.lazy.filter { !$0.isCancelled && $0.interval == nil }
+                .min(by: { $0.fireAt < $1.fireAt })?.action
+        }
+    }
+
     /// `drain` runs after every fired action; pass the subject's queue flush when actions hop to another
     /// queue, otherwise later firings race the hopped work.
     func advance(by seconds: TimeInterval, drain: (() -> Void)? = nil) {
