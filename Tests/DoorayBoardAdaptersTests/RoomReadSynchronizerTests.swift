@@ -20,6 +20,7 @@ struct RoomReadSynchronizerTests {
         let names = LockedBox<[String: String]>([:])
         let requests = LockedArray<String>()
         let logRequests = LockedArray<String>()
+        let logLimits = LockedArray<Int>()
         let heldDetail = LockedBox<(@Sendable () -> Void)?>(nil)
         let holdsDetails = LockedBox(false)
         let heldLog = LockedBox<(@Sendable () -> Void)?>(nil)
@@ -43,6 +44,7 @@ struct RoomReadSynchronizerTests {
             completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
         ) {
             logRequests.append(channelId)
+            logLimits.append(limit)
             let page = pages.value[channelId]
             if heldLogRoom.value == channelId {
                 heldLog.withLock { $0 = { completion(page) } }
@@ -127,8 +129,8 @@ struct RoomReadSynchronizerTests {
         )
     }
 
-    private func page(_ entries: DoorayChannelLogEntry...) -> DoorayChannelLogsPage {
-        DoorayChannelLogsPage(entries: entries, hasPrev: true)
+    private func page(hasPrev: Bool = false, _ entries: DoorayChannelLogEntry...) -> DoorayChannelLogsPage {
+        DoorayChannelLogsPage(entries: entries, hasPrev: hasPrev)
     }
 
     @Test("A delivery under a shared title is identified by the one room whose log holds it")
@@ -138,11 +140,11 @@ struct RoomReadSynchronizerTests {
         let at = h.clock.now()
         h.fetcher.pages.withLock {
             $0 = [
-                "201": page(entry(4, room: "201", at: at.addingTimeInterval(-60), text: "네"),
+                "201": page(hasPrev: true, entry(4, room: "201", at: at.addingTimeInterval(-60), text: "네"),
                             entry(5, room: "201", at: at, text: "확인했습니다"),
                             entry(6, room: "201", at: at.addingTimeInterval(30), text: "수고하셨습니다")),
                 // The same words long before do not count.
-                "202": page(entry(9, room: "202", at: at.addingTimeInterval(-60), text: "확인했습니다"),
+                "202": page(hasPrev: true, entry(9, room: "202", at: at.addingTimeInterval(-60), text: "확인했습니다"),
                             entry(10, room: "202", at: at.addingTimeInterval(1), text: "네"),
                             entry(11, room: "202", at: at.addingTimeInterval(31), text: "수고하셨습니다")),
             ]
@@ -162,6 +164,44 @@ struct RoomReadSynchronizerTests {
         h.send(.connected)
         #expect(h.identified.elements.count == 2)
         #expect(h.fetcher.logRequests.elements.count == requests)
+    }
+
+    @Test("A truncated room log cannot establish uniqueness until it covers the matching window",
+          arguments: [false, true])
+    func truncatedCandidateLogDoesNotProveUniqueness(hiddenMatch: Bool) {
+        let h = Harness(sharedTitles: ["홍길동": ["201", "202"]])
+        h.send(.connected)
+        let at = h.clock.now()
+        let delivery = h.delivery(1, "홍길동", "확인했습니다", at: at)
+        let matchingPage = page(hasPrev: true, entry(5, room: "201", at: at.addingTimeInterval(-6)),
+                                entry(6, room: "201", at: at, text: "확인했습니다"))
+        let newer = (11...30).map { entry(Int64($0), room: "202", at: at.addingTimeInterval(Double($0))) }
+        let boundaryEntry = entry(10, room: "202", at: at.addingTimeInterval(-5))
+        h.fetcher.pages.withLock {
+            $0 = ["201": matchingPage, "202": DoorayChannelLogsPage(entries: newer, hasPrev: true)]
+        }
+        h.resolve(delivery)
+        #expect(h.identifiedDeliveries.elements.isEmpty)
+        #expect(h.fetcher.logRequests.elements == ["201", "202"])
+        #expect(h.fetcher.logLimits.elements == [20, 20])
+
+        // At the inclusive lower bound, an omitted entry could still share its timestamp.
+        h.fetcher.pages.withLock {
+            $0["202"] = DoorayChannelLogsPage(entries: [boundaryEntry] + newer, hasPrev: true)
+        }
+        h.send(.connected)
+        #expect(h.identifiedDeliveries.elements.isEmpty)
+        #expect(h.fetcher.logLimits.elements == [20, 20, 100, 100])
+
+        let earlier = entry(8, room: "202", at: at.addingTimeInterval(-6))
+        let hidden = entry(9, room: "202", at: at.addingTimeInterval(-5), text: hiddenMatch ? "확인했습니다" : "다른 말")
+        h.fetcher.pages.withLock {
+            $0["202"] = DoorayChannelLogsPage(entries: [earlier, hidden, boundaryEntry] + newer, hasPrev: true)
+        }
+        h.send(.connected)
+        #expect(h.identifiedDeliveries.elements == (hiddenMatch ? [] : [delivery.id]))
+        #expect(h.identified.elements.compactMap(\.channelId) == (hiddenMatch ? [] : ["201"]))
+        #expect(h.fetcher.logLimits.elements == [20, 20, 100, 100, 100, 100])
     }
 
     @Test("A delivery under an unknown title is identified among the rooms that received a message at that moment")
@@ -362,7 +402,7 @@ struct RoomReadSynchronizerTests {
         h.fetcher.pages.withLock {
             $0["201"] = DoorayChannelLogsPage(entries: (0..<200).map {
                 entry(Int64(100 + $0), room: "201", at: at, text: "기록 \($0)")
-            }, hasPrev: true)
+            }, hasPrev: false)
         }
         h.send(.connected)
         let kept = h.identified.elements.compactMap(\.channelSeq)
@@ -525,8 +565,8 @@ struct RoomReadSynchronizerTests {
             h.room("101", seq: 6, read: 5), h.room("102", seq: 7, read: 5),
         ] + unchanged }
         h.fetcher.pages.withLock { $0 = [
-            "101": page(entry(5, room: "101", at: unreadAt.addingTimeInterval(-20)), entry(6, room: "101", at: unreadAt)),
-            "102": page(entry(7, room: "102", at: unreadAt)),
+            "101": page(hasPrev: true, entry(5, room: "101", at: unreadAt.addingTimeInterval(-20)), entry(6, room: "101", at: unreadAt)),
+            "102": page(hasPrev: true, entry(7, room: "102", at: unreadAt)),
         ] }
         h.applied.removeAll()
         h.send(.connected)
@@ -550,7 +590,7 @@ struct RoomReadSynchronizerTests {
         let unreadAt = h.clock.now()
         h.fetcher.pages.withLock {
             $0 = Dictionary(uniqueKeysWithValues: ids.map { id in
-                (id, page(entry(5, room: id, at: unreadAt.addingTimeInterval(-20)), entry(6, room: id, at: unreadAt)))
+                (id, page(hasPrev: true, entry(5, room: id, at: unreadAt.addingTimeInterval(-20)), entry(6, room: id, at: unreadAt)))
             })
         }
         h.applied.removeAll()
@@ -599,7 +639,7 @@ struct RoomReadSynchronizerTests {
 
         let unreadAt = h.clock.now()
         h.fetcher.pages.withLock {
-            $0 = ["101": page(entry(5, room: "101", at: unreadAt.addingTimeInterval(-20)), entry(6, room: "101", at: unreadAt))]
+            $0 = ["101": page(hasPrev: true, entry(5, room: "101", at: unreadAt.addingTimeInterval(-20)), entry(6, room: "101", at: unreadAt))]
         }
         h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
         #expect(h.fetcher.requests.elements == ["all", "101", "all"])
@@ -622,6 +662,26 @@ struct RoomReadSynchronizerTests {
         #expect(h.fetcher.requests.elements == ["all", "101", "all"])
         #expect(h.fetcher.logRequests.elements == ["101", "101"])
         #expect(h.applied.elements.allSatisfy { $0.receipt.unsequencedThrough == nil })
+
+        // A directory reload for a different room must not reset the exhausted retry.
+        h.send(.read(channelId: "102", through: 5))
+        h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
+        #expect(h.fetcher.requests.elements == ["all", "101", "all", "102", "all"])
+        #expect(h.fetcher.logRequests.elements == ["101", "101"])
+
+        h.send(.disconnected)
+        let unreadAt = h.clock.now()
+        h.fetcher.pages.withLock {
+            $0 = ["101": page(hasPrev: true, entry(5, room: "101", at: unreadAt.addingTimeInterval(-20)), entry(6, room: "101", at: unreadAt))]
+        }
+        h.send(.connected)
+        #expect(h.fetcher.requests.elements == ["all", "101", "all", "102", "all", "all"])
+        #expect(h.fetcher.logRequests.elements == ["101", "101", "101"])
+        #expect(h.applied.elements.last?.receipt ==
+            RoomReadReceipt(channelId: "101", through: 5, unsequencedThrough: unreadAt.addingTimeInterval(-1)))
+
+        h.send(.connected)
+        #expect(h.fetcher.logRequests.elements == ["101", "101", "101"])
     }
 
     @Test("A read arriving during its own lookup is looked up again")
