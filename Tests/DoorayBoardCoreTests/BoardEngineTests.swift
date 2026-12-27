@@ -2149,6 +2149,101 @@ struct BoardEngineTests {
         #expect(visible().first?.attachment?.previewData == preview)
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], ["unread", "read", "blocked"])
+    func correlatedPendingAttachmentWakesSameThreadSnooze(mode: DisplayMode, outcome: String) throws {
+        let rule = MentionRule(keywords: ["@담당"])
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .dmAndMentionOnly,
+                                                       mentionKeywords: rule.keywords))
+        let engine = h.engine
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let first = NotificationClassifier.makeNotification(
+            recId: 46, title: "Example | Topic", subtitle: nil, body: "@담당 이전 답글",
+            deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId,
+            rule: rule, explicitSender: "Sender", inferSenderFromBody: false, thread: thread
+        )
+        engine.show(first)
+        let cardID = mode == .banner ? first.id : try #require(engine.snapshot.cards.first?.id)
+        engine.snoozeCard(cardId: cardID, duration: 60)
+        let original = try #require(engine.snapshot.snoozedCards.first)
+
+        h.clock.advance(by: 1)
+        let os = makeNotif(recId: 47, title: first.title, body: "Sender: 사진을 보냈습니다.",
+                           deliveredDate: h.clock.now(), channelId: thread.channelId, rule: rule)
+        let attachment = NotificationAttachment(title: "검토.png", text: "@담당 확인",
+                                                titleLink: nil, colorHex: nil)
+        let reply = NotificationClassifier.makeNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "[사진] 검토.png",
+            deliveredDate: os.deliveredDate.addingTimeInterval(-0.2), isTest: false, channelId: thread.channelId,
+            attachment: attachment, rule: rule, explicitSender: "Sender", inferSenderFromBody: false, thread: thread,
+            channelLogId: "900", channelSeq: 3
+        )
+        func visible() -> [DoorayNotification] {
+            (mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages))
+                .filter { $0.thread == thread }
+        }
+        try #require(os.priority == .group && reply.priority == .mention)
+        try #require(reply.deliverySelection(in: [os], batch: [reply], within: 5, diagnose: true).index == 0)
+        try #require(engine.show(os).contains(.requestAttachmentEnrichment(notification: os, channelId: thread.channelId)))
+        try #require(visible().isEmpty)
+
+        var blocker: UUID?
+        if outcome == "read" {
+            engine.markThreadRead(channelId: thread.channelId, through: 3)
+        } else if outcome == "blocked" {
+            if mode == .banner {
+                engine.setScreenLocked(true)
+            } else {
+                for i in 1...30 {
+                    let filler = makeNotif(recId: Int64(100 + i), title: "Room \(i)", body: "@담당 알림",
+                                           deliveredDate: h.clock.now(), channelId: String(1000 + i), rule: rule)
+                    engine.show(filler)
+                    let card = try #require(engine.snapshot.cards.first { $0.channelId == filler.channelId })
+                    engine.togglePin(cardId: card.id)
+                    blocker = card.id
+                }
+                try #require(engine.snapshot.cards.count == 30 && engine.snapshot.cards.allSatisfy(\.isPinned))
+            }
+        }
+
+        let effects = engine.correlateReply(reply, with: os.id)
+        let wakesNow = outcome == "unread"
+        #expect(effects.filter { $0 == .notifyPromotedToMention }.count == (wakesNow ? 1 : 0))
+        #expect(Set(presented(effects)) == (mode == .banner && wakesNow ? [first.id, os.id] : []))
+        if !wakesNow {
+            #expect(visible().isEmpty)
+            let retained = try #require(engine.snapshot.snoozedCards.first)
+            #expect(retained.id == original.id)
+            #expect(retained.wakeAt == original.wakeAt)
+            if outcome == "read" {
+                #expect(retained.card.messages.map(\.id) == [first.id])
+            } else {
+                #expect(retained.card.messages.map(\.id) == [os.id, first.id])
+                if let blocker { engine.dismissCard(cardId: blocker) }
+                else { engine.setScreenLocked(false) }
+            }
+        }
+        let repeated = engine.correlateReply(reply, with: os.id)
+        #expect(!repeated.contains(.notifyPromotedToMention))
+        #expect(presented(repeated).isEmpty)
+        if !wakesNow {
+            #expect(visible().isEmpty)
+            #expect(engine.snapshot.snoozedCards.first?.wakeAt == original.wakeAt)
+            h.clock.advance(by: 59)
+            engine.wakeDueSnoozedCards()
+        }
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        let rows = visible()
+        #expect(rows.count == (outcome == "read" ? 1 : 2))
+        #expect(Set(rows.map(\.id)) == (outcome == "read" ? [first.id] : [first.id, os.id]))
+        if outcome != "read" {
+            let promoted = try #require(rows.first { $0.id == os.id })
+            #expect(promoted.deliveredDate == os.deliveredDate)
+            #expect(promoted.recId == os.recId)
+            #expect(promoted.channelSeq == 3)
+            #expect(promoted.attachment == attachment && promoted.priority == .mention)
+        }
+    }
+
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
     func textualAttachmentRevisionReplacesTitleAndText(mode: DisplayMode) {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))

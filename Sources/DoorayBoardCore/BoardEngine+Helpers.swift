@@ -491,6 +491,13 @@ extension BoardEngine {
 
         var snoozeRemoved = false
         var snoozedMentions: [DoorayNotification] = []
+        func recordSnoozedPromotion(_ message: DoorayNotification, from previousPriority: PriorityTier) {
+            if item.recId == 0, item.isThread, item.attachment != nil,
+               previousPriority != .mention, message.priority == .mention,
+               NotificationClassifier.attachmentMentionsUser(message.attachment, rule: settings.mentionRule) {
+                snoozedMentions.append(message)
+            }
+        }
         for index in _snapshot.snoozedCards.indices.reversed() {
             if wasFolded(in: _snapshot.snoozedCards[index].card) { matched = true; continue }
             guard let (messageIndex, changed, previousRoom, split, previousPriority) = merge(&_snapshot.snoozedCards[index].card.retainedMessages),
@@ -511,11 +518,7 @@ extension BoardEngine {
                 }
             } else {
                 queueCorrectedAttachment(message, previousRoom: previousRoom)
-                if item.recId == 0, item.isThread, item.attachment != nil,
-                   previousPriority != .mention, message.priority == .mention,
-                   NotificationClassifier.attachmentMentionsUser(message.attachment, rule: settings.mentionRule) {
-                    snoozedMentions.append(message)
-                }
+                recordSnoozedPromotion(message, from: previousPriority)
             }
             clearCardSummary(&_snapshot.snoozedCards[index].card)
             if split != nil {
@@ -604,23 +607,6 @@ extension BoardEngine {
         }
         if countChanged || boardChanged { effects.append(.notifyActiveCountChanged(visibleCountLocked)) }
 
-        // Restore the partition that still contains the promoted receipt, after retiring reads and updating live copies.
-        if !snoozedMentions.isEmpty, !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
-            for message in snoozedMentions where !isResolvedRead(message) {
-                guard let index = _snapshot.snoozedCards.firstIndex(where: {
-                    $0.card.retainedMessages.contains { $0.id == message.id }
-                }) else { continue }
-                wakeSnoozedMentionLocked(at: index, message: message, settings: settings, now: now, to: &effects)
-            }
-        }
-
-        // Retry only after retiring all copies and updating the live banner's grouping.
-        if bannerNotifications.count < bannerCountBeforeMerge || _snapshot.cards.count < boardCountBeforeMerge
-            || (bannerRoomChanged && _snapshot.snoozedCards.first.map { $0.wakeAt <= now } == true
-                && bannerGroupsLocked.count < maxVisibleBanners) {
-            retryDueBannerSnoozesLocked(to: &effects)
-        }
-
         func hasVerifiedKeywordException() -> Bool {
             guard item.recId == 0, let thread = item.thread else { return false }
             return item.hasDirectMemberMention || settings.isVIPChannel(title: item.title, thread: thread)
@@ -662,6 +648,7 @@ extension BoardEngine {
                     recordRecentNotificationLocked(merged, batch: [merged])
                     let copy = ChannelCard(channelId: merged.channelId, title: merged.title, messages: [merged])
                     mergeCardData(into: &_snapshot.snoozedCards[snoozed].card, from: copy, updateTitleFromLatest: true)
+                    recordSnoozedPromotion(merged, from: pending.priority)
                 } else {
                     effects += showBatchLocked([merged], bypassFilter: false, origin: .correlation)
                 }
@@ -677,6 +664,24 @@ extension BoardEngine {
             }
             matched = true
         }
+
+        // Restore the group after retiring reads and admitting newly eligible receipts.
+        if !snoozedMentions.isEmpty, !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
+            for message in snoozedMentions where !isResolvedRead(message) {
+                guard let index = _snapshot.snoozedCards.firstIndex(where: {
+                    $0.card.retainedMessages.contains { $0.id == message.id }
+                }) else { continue }
+                wakeSnoozedMentionLocked(at: index, message: message, settings: settings, now: now, to: &effects)
+            }
+        }
+
+        // Retry only after retiring all copies and updating the live banner's grouping.
+        if bannerNotifications.count < bannerCountBeforeMerge || _snapshot.cards.count < boardCountBeforeMerge
+            || (bannerRoomChanged && _snapshot.snoozedCards.first.map { $0.wakeAt <= now } == true
+                && bannerGroupsLocked.count < maxVisibleBanners) {
+            retryDueBannerSnoozesLocked(to: &effects)
+        }
+
         if let request = correctedAttachmentRequest, let channelId = request.channelId,
            !isResolvedRead(request) {
             effects.append(.requestAttachmentEnrichment(notification: request, channelId: channelId))
