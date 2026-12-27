@@ -2552,6 +2552,85 @@ struct BoardEngineTests {
         #expect(engine.bannerNotifications.map(\.id) == expected)
     }
 
+    @Test(arguments: ["attachment", "explicit reply", "automatic reply"], ["unlocked", "early unlock", "late unlock"])
+    func boardAttachmentPromotionRespectsScreenLock(source: String, timing: String) throws {
+        let rule = MentionRule(keywords: ["@Demo"])
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, mentionKeywords: rule.keywords,
+                                                       playSoundOnHighPriority: true))
+        let engine = h.engine
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let item = makeNotif(recId: 1, title: "Example | Topic", body: "Sender: 사진을 보냈습니다.",
+                             deliveredDate: h.clock.now(), channelId: thread.channelId, rule: rule)
+        try #require(engine.show(item).contains(.requestAttachmentEnrichment(notification: item, channelId: thread.channelId)))
+        let cardID = try #require(engine.snapshot.cards.first?.id)
+        engine.snoozeCard(cardId: cardID, duration: 60)
+        let original = try #require(engine.snapshot.snoozedCards.first)
+        let attachment = NotificationAttachment(title: "example.png", text: "@Demo Review", titleLink: nil, colorHex: nil)
+        let reply = NotificationClassifier.makeNotification(
+            recId: 0, title: item.title, subtitle: nil, body: "[사진] example.png",
+            deliveredDate: item.deliveredDate, isTest: false, channelId: thread.channelId,
+            attachment: attachment, rule: rule, explicitSender: "Sender", thread: thread, channelLogId: "900", channelSeq: 3
+        )
+        func completeEnrichment() throws -> [BoardEffect] {
+            switch source {
+            case "attachment":
+                let result = engine.applyAttachment(notificationId: item.id, channelId: thread.channelId, attachment: attachment)
+                try #require(result.applied)
+                return result.effects
+            case "explicit reply":
+                return engine.correlateReply(reply, with: item.id)
+            default:
+                return engine.show(reply)
+            }
+        }
+
+        let locked = timing != "unlocked"
+        if locked {
+            #expect(engine.setScreenLocked(true).contains { if case .renderBoard(let snapshot) = $0 { return snapshot.isScreenLocked }; return false })
+        }
+        h.scheduler.advance(by: 1)
+        let effects = try completeEnrichment()
+        #expect(effects.filter { $0 == .playHighPrioritySound }.count == (locked ? 0 : 1))
+        #expect(effects.filter { $0 == .notifyPromotedToMention }.count == (locked ? 0 : 1))
+        #expect(presented(effects).isEmpty)
+
+        if locked {
+            #expect(!effects.contains { if case .renderBoard = $0 { return true }; return false })
+            #expect(engine.snapshot.cards.isEmpty)
+            let retained = try #require(engine.snapshot.snoozedCards.first)
+            #expect(retained.id == original.id && retained.wakeAt == original.wakeAt)
+            #expect(retained.card.messages.map(\.id) == [item.id])
+            #expect(retained.card.messages.first?.attachment == attachment)
+            #expect(retained.card.messages.first?.priority == .mention)
+            #expect(h.scheduler.pendingCount == 1)
+
+            if timing == "late unlock" {
+                h.scheduler.advance(by: 59)
+                #expect(engine.snapshot.cards.isEmpty)
+                #expect(engine.snapshot.snoozedCards == [retained])
+            }
+            let unlock = engine.setScreenLocked(false)
+            #expect(!unlock.contains(.playHighPrioritySound))
+            #expect(!unlock.contains(.notifyPromotedToMention))
+            if timing == "early unlock" {
+                #expect(engine.snapshot.cards.isEmpty)
+                #expect(engine.snapshot.snoozedCards == [retained])
+                h.scheduler.advance(by: 58)
+                #expect(engine.snapshot.cards.isEmpty)
+                h.scheduler.advance(by: 1)
+            }
+        }
+
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        #expect(h.scheduler.pendingCount == 0)
+        let active = engine.snapshot.cards.flatMap(\.messages)
+        #expect(active.map(\.id) == [item.id])
+        #expect(active.first?.deliveredDate == item.deliveredDate)
+        #expect(active.first?.attachment == attachment)
+        #expect(active.first?.priority == .mention)
+        #expect(active.first?.channelSeq == (source == "attachment" ? nil : 3))
+    }
+
     @Test(arguments: [false, true])
     func lockedAttachmentPromotionPreservesBannerSnooze(unlockAfterDeadline: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@Demo"]))

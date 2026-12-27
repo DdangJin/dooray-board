@@ -254,9 +254,10 @@ extension BoardEngine {
     func wakeSnoozedMentionLocked(
         at index: Int, message: DoorayNotification, settings: SettingsSnapshot, now: Date, to effects: inout [BoardEffect]
     ) -> Bool {
-        guard let wokenID = restoreSnoozedCardLocked(_snapshot.snoozedCards[index].card,
-                                                     mode: settings.displayMode, preferredID: message.id,
-                                                     to: &effects) else { return false }
+        guard !_snapshot.isScreenLocked,
+              let wokenID = restoreSnoozedCardLocked(_snapshot.snoozedCards[index].card,
+                                                      mode: settings.displayMode, preferredID: message.id,
+                                                      to: &effects) else { return false }
 
         let entry = _snapshot.snoozedCards.remove(at: index)
         logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "mentionPromotion")
@@ -266,7 +267,7 @@ extension BoardEngine {
         if settings.displayMode == .dedicatedBoard {
             _snapshot.highlightedCardId = wokenID
             _snapshot.pulseHighPriority = true
-            if !_snapshot.isScreenLocked && !settings.isBoardHidden {
+            if !settings.isBoardHidden {
                 syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
                 effects.append(.renderBoard(_snapshot))
             }
