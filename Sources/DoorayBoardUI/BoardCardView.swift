@@ -2177,12 +2177,14 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
+        let opening = roomOpening
         let openItem = NSMenuItem(
-            title: openActionTitle(for: roomOpening),
+            title: openActionTitle(for: opening),
             action: #selector(contextOpenCard(_:)),
             keyEquivalent: ""
         )
         openItem.target = self
+        openItem.representedObject = opening
         menu.addItem(openItem)
 
         let canCopy = canCopyContent
@@ -2279,6 +2281,8 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     @objc private func contextOpenCard(_ sender: NSMenuItem) {
         let optionPressed = NSApp.currentEvent?.modifierFlags.contains(.option) == true
+        guard let opening = sender.representedObject as? CardRoomOpening,
+              opening.matches(roomOpening, optionPressed: optionPressed) else { return }
         onActivate(optionPressed)
     }
 

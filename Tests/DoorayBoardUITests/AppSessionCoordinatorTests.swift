@@ -90,6 +90,134 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testOpenContextMenuKeepsItsOfferedDestination() throws {
+        for mode: DisplayMode in [.banner, .dedicatedBoard] {
+            for movesMessenger in [false, true] {
+                let h = makeHarness(initialSettings: SettingsSnapshot(
+                    displayMode: mode, toastDuration: 0, useDeepLinkOnCardClick: true
+                ))
+                defer { h.overlay.stop() }
+                h.readSyncWatcher.activeChannelId = "42"
+                h.coordinator.handleWatcherEvent(.notifications([bannerNote(1, "Review")]))
+
+                let makeMenu: () -> NSMenu
+                if mode == .banner {
+                    makeMenu = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first).contextMenuForTesting
+                } else {
+                    makeMenu = try XCTUnwrap(h.overlay.boardPanelForTesting?.cardViewsForTesting.first).contextMenuForTesting
+                }
+                let offered = makeMenu()
+                XCTAssertTrue(try XCTUnwrap(offered.items.first?.title).hasSuffix("메신저 열기"))
+                if movesMessenger { h.readSyncWatcher.activeChannelId = "99" }
+                offered.performActionForItem(at: 0)
+                XCTAssertEqual(h.workspace.openedURLs.map(\.path), [], "\(mode), moved: \(movesMessenger)")
+                XCTAssertEqual(h.workspace.activateCount, movesMessenger ? 0 : 1)
+
+                if movesMessenger, h.workspace.openedURLs.isEmpty {
+                    let fresh = makeMenu()
+                    XCTAssertEqual(fresh.items.first?.title, "대화방 열기")
+                    fresh.performActionForItem(at: 0)
+                    XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/42"])
+                    XCTAssertEqual(h.workspace.activateCount, 0)
+                }
+            }
+        }
+    }
+
+    func testHeldExpandedBannerFooterOpenKeepsItsDestination() throws {
+        for (verifiedRoom, optionAtRelease) in [("42", false), ("43", false), ("43", true)] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .banner, toastDuration: 0, useDeepLinkOnCardClick: true
+            ))
+            defer { h.overlay.stop() }
+            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+            h.readSyncWatcher.routingAccountGeneration = 0
+            var first = bannerNote(1, "First reply")
+            first.channelId = nil
+            first.roomReadAccountGeneration = 0
+            var latest = bannerNote(2, "Second reply")
+            latest.channelIdInferredFromTitle = true
+            latest.roomReadAccountGeneration = 0
+            h.coordinator.handleWatcherEvent(.notifications([first, latest]))
+            let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+            try XCTUnwrap(panel.onToggleExpansionRequested)(panel)
+            XCTAssertTrue(panel.isExpanded)
+            let view = try XCTUnwrap(panel.contentView as? BannerCardView)
+            func openButton() throws -> PillActionButton {
+                try XCTUnwrap(view.actionButtons.compactMap { $0 as? PillActionButton }
+                    .first { $0.title == "대화방 열기" })
+            }
+
+            let open = try openButton()
+            view.layoutSubtreeIfNeeded()
+            let point = open.convert(NSPoint(x: open.bounds.midX, y: open.bounds.midY), to: nil)
+            func mouse(_ type: NSEvent.EventType, flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: point, modifierFlags: flags, timestamp: 0,
+                    windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                ))
+            }
+            open.mouseDown(with: try mouse(.leftMouseDown))
+            var verified = DoorayNotification(
+                recId: 0, title: latest.title, subtitle: nil, body: latest.body,
+                deliveredDate: latest.deliveredDate, isTest: false, channelId: verifiedRoom
+            )
+            verified.roomReadAccountGeneration = 0
+            verified.channelSeq = 101
+            h.coordinator.applyEffects(h.engine.correlateReply(verified, with: latest.id))
+
+            XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.first === panel)
+            XCTAssertTrue(panel.isExpanded)
+            XCTAssertEqual(panel.notification.channelId, verifiedRoom)
+            XCTAssertFalse(panel.notification.channelIdInferredFromTitle)
+            XCTAssertTrue(try openButton() === open)
+            view.layoutSubtreeIfNeeded()
+            XCTAssertTrue(open.bounds.contains(open.convert(point, from: nil)))
+            open.mouseUp(with: try mouse(.leftMouseUp, flags: optionAtRelease ? .option : []))
+            let wantedPaths = verifiedRoom == "42" ? ["/messenger/channel/42"] : []
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), wantedPaths, "Room: \(verifiedRoom); Option: \(optionAtRelease)")
+            XCTAssertEqual(h.workspace.activateCount, optionAtRelease ? 1 : 0)
+            if verifiedRoom == "43", !optionAtRelease, h.workspace.openedURLs.isEmpty {
+                open.mouseDown(with: try mouse(.leftMouseDown))
+                open.mouseUp(with: try mouse(.leftMouseUp))
+                XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/43"])
+            }
+        }
+    }
+
+    func testHeldExpandedBoardBodyDoesNotSwitchFromMessengerToRoom() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, toastDuration: 0, useDeepLinkOnCardClick: true
+        ))
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+        h.readSyncWatcher.activeChannelId = "42"
+        h.coordinator.handleWatcherEvent(.notifications((1...7).map { bannerNote($0, "Reply \($0)") }))
+        let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let view = try XCTUnwrap(board.cardViewsForTesting.first)
+        let expand = try XCTUnwrap(view.expandButtonForTesting)
+        XCTAssertTrue(expand.accessibilityPerformPress())
+        XCTAssertTrue(view.isExpandedForTesting)
+        board.contentView?.layoutSubtreeIfNeeded()
+        let point = view.convert(NSPoint(x: 2, y: view.bounds.midY), to: nil)
+        func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [], timestamp: 0,
+                windowNumber: board.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+        }
+        view.mouseDown(with: try mouse(.leftMouseDown))
+        h.readSyncWatcher.activeChannelId = "99"
+        view.mouseUp(with: try mouse(.leftMouseUp))
+        XCTAssertTrue(h.workspace.openedURLs.isEmpty)
+        XCTAssertEqual(h.workspace.activateCount, 0)
+
+        view.mouseDown(with: try mouse(.leftMouseDown))
+        view.mouseUp(with: try mouse(.leftMouseUp))
+        XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/42"])
+        XCTAssertEqual(h.workspace.activateCount, 0)
+    }
+
     func testHeldBannerOpenTracksVerifiedRoomAcrossRepaint() throws {
         for changesRoom in [false, true] {
             let h = makeHarness(initialSettings: SettingsSnapshot(

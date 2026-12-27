@@ -246,6 +246,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         listHeight?.isActive = false
         messageList?.clear()
         messageList?.removeFromSuperview()
+        openButton?.cancelPress()
         footer?.removeFromSuperview()
         expansionColumn = nil
         persistentCardView?.messageList = nil
@@ -1594,13 +1595,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             ?? CardRoomOpening(click: settings.useDeepLinkOnCardClick, optionClick: !settings.useDeepLinkOnCardClick)
     }
 
-    private var openActionTitle: String {
-        BannerCardView.openActionTitle(for: roomOpening)
-    }
-
     func refreshOpenActionTitle() {
         guard isExpanded, let openButton else { return }
-        let title = openActionTitle
+        let title = BannerCardView.openActionTitle(for: roomOpening)
         guard openButton.title != title else { return }
         openButton.setTitle(title, toolTip: title)
         messageList?.toolTip = "클릭하여 \(title)"
@@ -1629,8 +1626,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         let open = PillActionButton(trailingSymbol: "arrow.up.right") { [weak card] in
             card?.onActivate?(false)
         }
-        open.onPointerTap = { [weak card] flags in
-            card?.onActivate?(flags.contains(.option))
+        open.makePointerTap = { [weak self, weak card] in
+            let opening = self?.roomOpening
+            return { [weak self, weak card] flags in
+                let optionPressed = flags.contains(.option)
+                guard let self, self.isExpanded,
+                      opening?.matches(self.roomOpening, optionPressed: optionPressed) == true else { return }
+                card?.onActivate?(optionPressed)
+            }
         }
         openButton = open
         let link = PillActionButton(leadingSymbol: "link", toolTip: "첨부 링크 열기") { [weak self] in
@@ -1834,8 +1837,12 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
 
-        let openItem = NSMenuItem(title: openActionTitle, action: #selector(contextOpenBanner(_:)), keyEquivalent: "")
+        let opening = roomOpening
+        let openItem = NSMenuItem(
+            title: BannerCardView.openActionTitle(for: opening), action: #selector(contextOpenBanner(_:)), keyEquivalent: ""
+        )
         openItem.target = self
+        openItem.representedObject = opening
         menu.addItem(openItem)
 
         func addCopyItem(_ title: String, action: Selector) {
@@ -1953,9 +1960,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     @objc private func contextOpenBanner(_ sender: NSMenuItem) {
-        guard !isClosing else { return }
-        logger?.log("activate", "bannerOpenRequested", fields: ["input": "contextMenu"])
         let optionPressed = NSApp.currentEvent?.modifierFlags.contains(.option) == true
+        guard !isClosing, let opening = sender.representedObject as? CardRoomOpening,
+              opening.matches(roomOpening, optionPressed: optionPressed) else { return }
+        logger?.log("activate", "bannerOpenRequested", fields: ["input": "contextMenu"])
         onActivateRequested?(self, optionPressed)
     }
 

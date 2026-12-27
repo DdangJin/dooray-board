@@ -60,7 +60,10 @@ public final class PillActionButton: NSView {
         didSet { updateColors() }
     }
     private var isPressed = false {
-        didSet { updateColors() }
+        didSet {
+            if !isPressed { pendingPointerTap = nil }
+            updateColors()
+        }
     }
     private var accentTintColor: NSColor?
     private var heightConstraint: NSLayoutConstraint?
@@ -80,7 +83,8 @@ public final class PillActionButton: NSView {
     }
 
     public var onTap: (() -> Void)?
-    var onPointerTap: ((NSEvent.ModifierFlags) -> Void)?
+    var makePointerTap: (() -> (NSEvent.ModifierFlags) -> Void)?
+    private var pendingPointerTap: ((NSEvent.ModifierFlags) -> Void)?
     var canPerformAction: (() -> Bool)?
     private var canPress: Bool { isEnabled && (canPerformAction?() ?? true) }
 
@@ -329,17 +333,19 @@ public final class PillActionButton: NSView {
 
     override public func mouseDown(with event: NSEvent) {
         guard canPress else { return }
+        pendingPointerTap = makePointerTap?()
         isPressed = true
     }
 
     override public func mouseUp(with event: NSEvent) {
         let wasPressed = isPressed
+        let pointerTap = pendingPointerTap
         isPressed = false
         guard canPress, wasPressed else { return }
         let pt = convert(event.locationInWindow, from: nil)
         guard bounds.contains(pt) else { return }
-        if let onPointerTap {
-            onPointerTap(event.modifierFlags)
+        if let pointerTap {
+            pointerTap(event.modifierFlags)
         } else {
             onTap?()
         }
