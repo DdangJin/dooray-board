@@ -2005,6 +2005,65 @@ struct RoomReadSynchronizerTests {
         }
     }
 
+    @Test("Queued identification still requires activity in the winning room after the directory grows",
+          arguments: ["small", "grownWithoutWinnerActivity", "grownWithWinnerActivity"])
+    func queuedResolutionRequiresCurrentSocketProof(state: String) throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let callbacks = DispatchQueue(label: "test.room-socket-proof-callbacks")
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, callbackQueue: nil, apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
+            )
+            watcher.seedForTesting()
+            let h = Harness(
+                callbackQueue: callbacks, clock: clock, directoryWatcher: watcher,
+                candidates: { watcher.candidateChannelIds(forTitle: $0, tenantHost: Self.host) }
+            ) { rooms, update, generation, done in
+                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0,
+                                          update: update, originatingClockGeneration: generation, published: done)
+                watcher.syncForTesting()
+            }
+            let otherRooms = ["202", "203", "204", "205"]
+            let candidates = ["201"] + otherRooms
+            h.fetcher.directory.value = [h.room("201", title: "Shared", seq: 5, read: 0)]
+                + otherRooms.map { h.room($0, title: "Other \($0)", seq: 5, read: 0) }
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: h.sync.flushForTesting)
+            let at = clock.now()
+            h.fetcher.pages.value = Dictionary(uniqueKeysWithValues: candidates.map { ($0, page()) })
+            h.fetcher.pages.value["201"] = page(entry(5, room: "201", at: at, text: "Same message"))
+
+            let delivery = h.delivery(1, "Shared", "홍길동: Same message", at: at)
+            callbacks.suspend()
+            h.resolve(delivery)
+            for room in otherRooms { h.send(.message(channelId: room)) }
+            if state == "grownWithWinnerActivity" { h.send(.message(channelId: "201", seq: 5)) }
+            h.scheduler.advance(by: 5.01, drain: h.sync.flushForTesting)
+            #expect(h.fetcher.logRequests.elements == candidates)
+
+            if state != "small" {
+                // This message falls outside the matching window so the candidate set is unchanged.
+                let addedRoom = h.room("206", title: "Unrelated", seq: 5, read: 0)
+                h.fetcher.directory.withLock { $0?.append(addedRoom) }
+                h.send(.message(channelId: "206"))
+                #expect(h.completeLists.elements == [true, true])
+            }
+            callbacks.resume()
+            callbacks.sync {}
+            h.sync.flushForTesting()
+            callbacks.sync {}
+
+            if state == "grownWithoutWinnerActivity" {
+                #expect(h.identifiedDeliveries.elements.isEmpty)
+            } else {
+                #expect(h.identifiedDeliveries.elements == [delivery.id])
+                #expect(h.identified.elements.map(\.channelId) == ["201"])
+                #expect(h.fetcher.logRequests.elements == candidates)
+            }
+        }
+    }
+
     @Test("The socket watcher forwards room reads and connection changes")
     func threadWatcherForwardsRoomSignals() {
         final class Stream: ThreadEventStreaming, @unchecked Sendable {

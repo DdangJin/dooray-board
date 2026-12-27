@@ -877,8 +877,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 : matches.isEmpty ? "noMatch"
                 : verifiesAccountOwnedTitles && matches[0].sender.map({ ChannelTitleMatcher.normalize($0).isEmpty }) != false
                     ? "unverifiedSender"
-                : verifiesAccountOwnedTitles && smallDirectory == nil && !item.messageRooms.contains(matches[0].channelId ?? "")
-                    ? "unobservedRoom" : nil
+                : !hasRequiredRoomActivity(matches[0].channelId, for: item) ? "unobservedRoom" : nil
             guard let reason else {
                 let message = matches[0]
                 let id = item.delivery.id
@@ -896,7 +895,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                     remaining.append(item)
                     callbackQueue.async { [weak self] in
                         guard let self, self.queue.sync(execute: {
-                            self.adoptResolution(resolution, for: id, pageSequences: pageSequences)
+                            self.adoptResolution(resolution, for: id, in: message.channelId, pageSequences: pageSequences)
                         }) else { return }
                         deliver()
                     }
@@ -921,7 +920,13 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         return rooms == item.rooms && closesAt.map { clock.now() > $0 } != false && canIdentifyByTitle
     }
 
-    private func adoptResolution(_ resolution: UUID, for id: UUID, pageSequences: [String: Int64]) -> Bool {
+    private func hasRequiredRoomActivity(_ room: String?, for item: Unidentified) -> Bool {
+        !verifiesAccountOwnedTitles || smallDirectory != nil || room.map { item.messageRooms.contains($0) } == true
+    }
+
+    private func adoptResolution(
+        _ resolution: UUID, for id: UUID, in room: String?, pageSequences: [String: Int64]
+    ) -> Bool {
         guard let index = unidentified.firstIndex(where: { $0.delivery.id == id && $0.queuedResolution == resolution }) else {
             return false
         }
@@ -931,7 +936,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             return false
         }
         if tenantHost == item.delivery.tenantHost, accountGeneration == item.accountGeneration,
-           !isLoadingDirectory, pendingPublications == 0, candidatesStillMatch(item), item.logsAreCaughtUp(pageSequences) {
+           !isLoadingDirectory, pendingPublications == 0, candidatesStillMatch(item),
+           hasRequiredRoomActivity(room, for: item), item.logsAreCaughtUp(pageSequences) {
             unidentified.remove(at: index)
             return true
         }
