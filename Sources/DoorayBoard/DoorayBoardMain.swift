@@ -30,9 +30,15 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
 
     var settings = settingsStore.load()
     settings.isMacOSFocusActive = focusActive
+    let ownPID = getpid()
     let running = NSRunningApplication.runningApplications(withBundleIdentifier: AppConstants.bundleID)
-        .filter { $0.processIdentifier != getpid() }
-    let pidsText = running.isEmpty ? "none" : running.map { "\($0.processIdentifier)" }.joined(separator: ", ")
+        .filter { $0.processIdentifier != ownPID }
+    let pidValues = running.map(\.processIdentifier)
+    let applicationsInstallationPIDs = running.compactMap { app -> pid_t? in
+        guard let bundleURL = app.bundleURL, bundleURL.isFileURL,
+              bundleURL.path == "/Applications/DoorayBoard.app" else { return nil }
+        return app.processIdentifier
+    }
 
     let displays = ScreenBridge.descriptors()
     // A separate CLI invocation cannot see the running app's in-memory --display override.
@@ -55,7 +61,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     ).map { diagnosticDisplayName($0.name) }
 
     let appLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
-    let run = ConsoleLogger.currentRun(at: appLogPath, runningPIDs: running.map(\.processIdentifier),
+    let run = ConsoleLogger.currentRun(at: appLogPath, runningPIDs: pidValues,
                                        launchedAt: running.compactMap { $0.launchDate ?? processStartDate($0.processIdentifier) }.min())
     let latest = run.latestEvents
     let lastWatcherLine = latest["watcher"] ?? "(no watcher status logged yet)"
@@ -99,12 +105,12 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     let activeTempMuteCount = settings.activeTemporaryMuteCount(at: now)
 
     let loginManager = ServiceManagementLoginItemManager()
-    let pidValues = running.map { Int($0.processIdentifier) }
 
     if jsonOutput {
         let payload: [String: Any] = [
             "version": AppConstants.appVersion,
             "runningPids": pidValues,
+            "applicationsInstallationPids": applicationsInstallationPIDs,
             "isRunning": !pidValues.isEmpty,
             "displayStyle": settings.displayMode.rawValue,
             "boardHidden": settings.isBoardHidden,
@@ -177,8 +183,12 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
         return
     }
 
+    func pidList(_ pids: [pid_t]) -> String {
+        pids.isEmpty ? "none" : pids.map(String.init).joined(separator: ", ")
+    }
     print("DoorayBoard \(AppConstants.appVersion)")
-    print("runningPids: \(pidsText)")
+    print("runningPids: \(pidList(pidValues))")
+    print("applicationsInstallationPids: \(pidList(applicationsInstallationPIDs))")
     print("displayStyle: \(settings.displayMode.rawValue)")
     print("boardHidden: \(settings.isBoardHidden)")
     print("targetDisplay: \(targetName) -> \(resolvedName ?? "disconnected")")

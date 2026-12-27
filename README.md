@@ -108,6 +108,8 @@ cd dooray-board
 ./install-launchagent.sh  # LaunchAgent 등록 및 백그라운드 실행
 ```
 
+등록 뒤 [LaunchAgent 실행 확인](docs/USAGE.md#launchagent-실행-확인) 절차로 `/Applications`의 설치본이 실제로 실행 중인지 확인하세요.
+
 > [!IMPORTANT]
 > **설치 직후 필수 설정 2가지**
 > 1. **전체 디스크 접근 권한 허용**: 보드 상단 **`⚠️ 권한 필요`** 배지(또는 중앙 버튼)를 눌러 `DoorayBoard`를 허용합니다.

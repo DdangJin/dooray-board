@@ -35,10 +35,13 @@ struct FocusModeWatcher {
     enum State { case active, inactive }
     static func parseAssertionsData(_ data: Data, now: Date) -> State { .inactive }
 }
-struct NSRunningApplication {
-    let processIdentifier = pid_t(-1)
+func getpid() -> pid_t { 99 }
+@MainActor struct NSRunningApplication {
+    let processIdentifier: pid_t
+    let bundleURL: URL?
     let launchDate: Date? = nil
-    static func runningApplications(withBundleIdentifier _: String) -> [Self] { [Self()] }
+    static var running = [Self(processIdentifier: -1, bundleURL: nil)]
+    static func runningApplications(withBundleIdentifier _: String) -> [Self] { running }
 }
 func processStartDate(_ pid: pid_t) -> Date? { nil }
 struct ProcessInfo {
@@ -162,6 +165,52 @@ for (connected, resolution) in [([saved, temporary], saved.name), ([temporary], 
 }
 expect(store.load().cliDisplayOverride == temporary.name && store.load().targetDisplayName == saved.name,
        "status does not write or clear the temporary override")
+
+let installationPath = "/Applications/DoorayBoard.app"
+let installationURL = URL(fileURLWithPath: installationPath, isDirectory: true)
+let otherPath = "/Users/synthetic/Applications/DoorayBoard.app"
+let otherURL = URL(fileURLWithPath: otherPath, isDirectory: true)
+let backupPath = "/Applications/DoorayBoard.app.backup"
+let backupURL = URL(fileURLWithPath: backupPath, isDirectory: true)
+let nonFileURL = URL(string: "https://example.com\(installationPath)")!
+for (otherApps, matchingPIDs, allPIDs) in [
+    ([], [], []),
+    ([NSRunningApplication(processIdentifier: 10, bundleURL: otherURL)], [], [10]),
+    ([
+        NSRunningApplication(processIdentifier: 10, bundleURL: otherURL),
+        NSRunningApplication(processIdentifier: 11, bundleURL: installationURL),
+        NSRunningApplication(processIdentifier: 12, bundleURL: nil),
+        NSRunningApplication(processIdentifier: 13, bundleURL: backupURL),
+        NSRunningApplication(processIdentifier: 14, bundleURL: nonFileURL),
+        NSRunningApplication(processIdentifier: 15, bundleURL: installationURL),
+    ], [11, 15], [10, 11, 12, 13, 14, 15]),
+] {
+    // The diagnostic executable is itself from the installed bundle; it must not count.
+    NSRunningApplication.running = otherApps + [NSRunningApplication(processIdentifier: getpid(), bundleURL: installationURL)]
+    for json in [false, true] {
+        Probe.lines.removeAll()
+        printStatus(settingsStore: store, jsonOutput: json)
+        let output = Probe.lines.joined(separator: "\n")
+        for path in [installationPath, otherPath, backupPath] {
+            expect(!output.contains(path) && !output.contains(path.replacingOccurrences(of: "/", with: "\\/")),
+                   "process diagnostics must not disclose a bundle path")
+        }
+        if json {
+            let payload = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any]
+            expect(payload?["runningPids"] as? [Int] == allPIDs && payload?["isRunning"] as? Bool == !allPIDs.isEmpty,
+                   "JSON keeps aggregate process diagnostics for \(allPIDs)")
+            expect(payload?["applicationsInstallationPids"] as? [Int] == matchingPIDs,
+                   "JSON identifies only processes from /Applications/DoorayBoard.app for \(allPIDs)")
+        } else {
+            func pidList(_ pids: [Int]) -> String {
+                pids.isEmpty ? "none" : pids.map(String.init).joined(separator: ", ")
+            }
+            expect(Probe.lines.contains("runningPids: \(pidList(allPIDs))"), "text keeps aggregate PID list")
+            expect(Probe.lines.contains("applicationsInstallationPids: \(pidList(matchingPIDs))"),
+                   "text identifies only processes from /Applications/DoorayBoard.app for \(allPIDs)")
+        }
+    }
+}
 
 for (name, host, connected) in [
     ("monitor.private.example", "monitor.private.example", false),

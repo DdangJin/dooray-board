@@ -86,6 +86,20 @@ DMG를 연결하지 못해 임시 폴더 경로가 표시되면 기존 앱은 �
 재시작 전에 설치한 앱이 옮겨졌거나 같은 위치에 다른 앱이 들어오거나 앱 안의 실행 파일이 바뀌면 자동으로 열지 않습니다. 설치 상태를 확인한 뒤 다시 시도하세요.
 자동으로 다시 열리지 않으면 기존 앱을 종료한 뒤 설치한 DoorayBoard를 확인하고 다시 여세요.
 
+#### LaunchAgent 실행 확인
+
+`Installed and registered`는 등록에 성공했다는 뜻이며 앱이 실제로 실행 중이라는 뜻은 아닙니다.
+
+```bash
+launchctl print "gui/$(id -u)/io.github.ddangjin.dooray-board"
+/Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard --status
+```
+
+`launchctl print`에서 `program`(없으면 `arguments`의 첫 항목)이 `/Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard`인지 확인하세요.
+작업의 `pid`가 `--status`의 `applicationsInstallationPids`에도 있어야 LaunchAgent가 해당 설치본을 실행 중임을 확인할 수 있습니다.
+작업에 `pid`가 없거나 목록에 일치하는 PID가 없으면 다시 확인하세요.
+같은 설치본을 수동으로 열었거나 `~/Applications`의 다른 설치본이 실행 중인 것만으로는 LaunchAgent의 실행을 확인할 수 없습니다.
+
 ---
 
 ## 2. 초기 필수 설정 2가지
@@ -331,6 +345,13 @@ macOS 집중 모드 연동을 켠 경우, 화면 잠금을 풀 때 집중 모드
 > [!NOTE]
 > `--status` 및 `--status --json` 출력은 `vipRoomsCount`, `privacyMode`, `temporaryMutedRooms`, `hotKeysEnabled`, `summarizerDetail`, `wapiHost`, `sessionCookie` 등의 상태만 보고하며 **쿠키 값·메시지 본문·내부 도메인은 절대 출력하지 않습니다.**
 
+- `runningPids`: 같은 번들 식별자로 실행 중인 앱의 전체 PID 목록입니다. JSON의 `isRunning`도 이 목록을 기준으로 합니다.
+- `applicationsInstallationPids`: 전체 목록 중 번들 위치가 `/Applications/DoorayBoard.app`과 일치하는 PID입니다. 위치를 확인할 수 없거나 다른 설치본인 PID는 전체 목록에만 남습니다.
+
+두 목록 모두 진단 명령 자체를 제외하며 번들 경로를 출력하지 않습니다.
+빈 목록은 텍스트에서 `none`, JSON에서 `[]`로 표시합니다.
+`--status`만으로는 앱을 어떤 방식으로 실행했는지 알 수 없습니다.
+
 ```bash
 # 버전 · 상태 진단(텍스트 / JSON) · 도움말
 /Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard --version
@@ -535,7 +556,7 @@ grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Lib
 설치 경로의 항목이 빌드나 제거 도중 바뀌면 작업을 중단합니다. 옮긴 파일은 새 항목을 덮어쓰지 않고 이전 위치로 되돌리며, 되돌릴 수 없으면 보존한 위치를 알립니다. 기존 등록이 해제된 경우에는 앱이 종료됐고 기존 앱과 plist로 같은 등록을 복구할 수 있음이 확인될 때만 다시 등록합니다. 앱 종료나 프로세스 조회가 실패하면 자동으로 다시 등록하지 않습니다.
 설치 경로에서 제거한 뒤 임시 파일을 지우지 못하면 남은 경로를 알립니다.
 빌드·업데이트·설치·제거는 한 번에 하나씩 실행하세요. 같은 Label이라도 실행 파일 경로가 다른 작업은 바꾸지 않습니다.
-`Installed and registered`는 등록 성공을 뜻합니다. `--status`의 `runningPids`로 실제 실행 여부를 확인하세요.
+재등록한 뒤에는 [LaunchAgent 실행 확인](#launchagent-실행-확인) 절차를 따르세요.
 등록 해제 후 프로세스 조회나 종료에 실패하면 자동으로 다시 등록하지 않습니다. 실행 상태를 확인하고 문제가 해결된 뒤 설치를 다시 실행하세요.
 이미 등록된 작업을 교체할 때 이전 설정을 복원할 수 없으면 등록을 해제하지 않습니다. 작업 디렉터리처럼 직접 추가한 설정이나 디스크의 plist와 현재 등록 내용 사이의 차이가 있다면 먼저 이전 설정을 확인하세요.
 
