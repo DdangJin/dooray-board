@@ -1947,6 +1947,42 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testUnlockKeepsDueSnoozeQueuedWhenFocusActivationIsPending() {
+        for (focusActive, syncEnabled) in [(true, true), (false, true), (true, false)] {
+            let scenario = "unlock focus=\(focusActive), sync=\(syncEnabled)"
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .banner, toastDuration: 0, syncWithMacOSFocus: syncEnabled
+            ))
+            defer { h.overlay.stop() }
+            h.coordinator.initializeFocusState()
+            let checksBeforeUnlock = h.focusWatcher.checkNowCount
+            let note = bannerNote(1, "Review after unlocking", room: "101")
+            h.coordinator.handleWatcherEvent(.notifications([note]))
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [note.id], scenario)
+            h.coordinator.applyEffects(h.engine.snoozeCard(cardId: note.id, duration: 60))
+            h.coordinator.handleScreenLocked()
+            h.clock.current = h.clock.now().addingTimeInterval(61)
+            XCTAssertEqual(h.engine.snapshot.snoozedCards.count, 1, scenario)
+            XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty, scenario)
+            h.focusWatcher.focusOnNextCheck = focusActive
+
+            h.coordinator.handleScreenUnlocked()
+
+            let paused = focusActive && syncEnabled
+            XCTAssertFalse(h.engine.snapshot.isScreenLocked, scenario)
+            XCTAssertEqual(h.focusWatcher.checkNowCount - checksBeforeUnlock, syncEnabled ? 1 : 0, scenario)
+            XCTAssertEqual(h.engine.snapshot.snoozedCards.count, paused ? 1 : 0, scenario)
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), paused ? [] : [note.id], scenario)
+            if paused {
+                h.focusWatcher.publishFocusState(true)
+                XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty, scenario)
+            }
+            h.focusWatcher.publishFocusState(false)
+            XCTAssertTrue(h.engine.snapshot.snoozedCards.isEmpty, scenario)
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [note.id], scenario)
+        }
+    }
+
     func testInitiallyLockedBoardStaysHiddenUntilUnlock() {
         let h = makeHarness()
         defer { h.overlay.stop() }

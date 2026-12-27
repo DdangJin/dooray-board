@@ -578,6 +578,8 @@ public final class AppSessionCoordinator {
     }
 
     public func handleScreenUnlocked() {
+        // Unlock may restore due snoozes before a queued Focus callback arrives.
+        refreshSyncedFocusState()
         let effects = engine.setScreenLocked(false)
         let hasRenderBoard = effects.contains {
             if case .renderBoard = $0 { return true }
@@ -585,9 +587,6 @@ public final class AppSessionCoordinator {
         }
         overlayCoordinator.setScreenLocked(false, renderIfEligible: !hasRenderBoard)
         applyEffects(effects)
-        if settingsStore.load().syncWithMacOSFocus {
-            focusWatcher.checkNow()
-        }
         handlePauseStateTransition()
         overlayCoordinator.refreshClock()
     }
