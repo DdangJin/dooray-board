@@ -467,16 +467,32 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         return mapLock.withLock {
             guard hasUsableTitleDirectoryLocked, hasCurrentTenantLocked(host: host),
                   tenantHost == nil || tenantHost == appliedHost else { return [] }
-            var rooms: Set<String> = []
-            for key in mappingKeysLocked(for: title) {
-                switch titleMappings[key] {
-                case .unique(let channelId): rooms.insert(channelId)
-                case .ambiguous: rooms.formUnion(sharedTitleRooms[key] ?? [])
-                case nil: break
-                }
-            }
-            return rooms
+            return candidateChannelIdsLocked(forTitle: title)
         }
+    }
+
+    // Hold the title and membership proof through the claim, not through delivery.
+    func claimWithCurrentRoomCandidates(
+        forTitle title: String, tenantHost: String?, accountGeneration: UInt64, claim: (Set<String>) -> Bool
+    ) -> Bool {
+        let host = currentHost
+        return mapLock.withLock {
+            guard tenantHost == appliedHost, accountGeneration == appliedAccount.generation,
+                  hasUsableTitleDirectoryLocked, hasCurrentTenantLocked(host: host) else { return false }
+            return claim(candidateChannelIdsLocked(forTitle: title))
+        }
+    }
+
+    private func candidateChannelIdsLocked(forTitle title: String) -> Set<String> {
+        var rooms: Set<String> = []
+        for key in mappingKeysLocked(for: title) {
+            switch titleMappings[key] {
+            case .unique(let channelId): rooms.insert(channelId)
+            case .ambiguous: rooms.formUnion(sharedTitleRooms[key] ?? [])
+            case nil: break
+            }
+        }
+        return rooms
     }
 
     private func indexTitleKeyLocked(_ title: String) {
@@ -649,12 +665,12 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     public func recordServerRooms(
         _ rooms: [ServerRoom], tenantHost: String?, accountGeneration: UInt64, update: RoomDirectoryUpdate = .read,
         isCurrent: @escaping @Sendable () -> Bool = { true },
-        originatingClockGeneration: UInt64? = nil, published: @escaping @Sendable (Bool) -> Void = { _ in }
+        originatingClockGeneration: UInt64? = nil, published: @escaping @Sendable (RoomReadPublication) -> Void = { _ in }
     ) {
         let clockGeneration = originatingClockGeneration ?? captureReadClockGeneration()
         watchQueue.async { [weak self] in
             var enqueued = false
-            defer { if !enqueued { published(false) } }
+            defer { if !enqueued { published(.rejected) } }
             guard let self, isCurrent() else { return }
             // Adopt only the account that produced the result, not whichever account is current now.
             if self.currentHost == tenantHost, self.accountScope(for: tenantHost).generation == accountGeneration {
@@ -728,35 +744,36 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private func publishRoomReads(
         _ receipts: [RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64,
         replacesDirectory: Bool, clockGeneration: UInt64,
-        isCurrent: @escaping @Sendable () -> Bool, published: @escaping @Sendable (Bool) -> Void
+        isCurrent: @escaping @Sendable () -> Bool, published: @escaping @Sendable (RoomReadPublication) -> Void
     ) {
         let generation = mapLock.withLock { tenantGeneration }
         let handler = onEvent
         let callback: @Sendable () -> Void = { [weak self] in
             // Checking the connection may observe credentials; don't do it under mapLock.
-            guard let self, isCurrent() else { published(false); return }
+            guard let self, isCurrent() else { published(.rejected); return }
             let host = self.currentHost
-            let clockChanged: Bool? = self.mapLock.withLock {
+            let publication: RoomReadPublication = self.mapLock.withLock {
                 guard self.tenantGeneration == generation, self.appliedHost == tenantHost,
                       self.appliedAccount.generation == accountGeneration,
-                      self.hasCurrentTenantLocked(host: host) else { return nil }
+                      self.hasCurrentTenantLocked(host: host) else { return .rejected }
                 let currentClock = self.observeReadClockLocked().generation
                 if replacesDirectory { self.serverReadCutoffsByChannel.replaceDirectory(with: receipts) }
-                guard currentClock == clockGeneration else { return true }
+                guard currentClock == clockGeneration else { return .sequencesOnly }
                 // The same acceptance publishes both the cutoff used for future deliveries and the receipt for the board.
                 for receipt in receipts {
                     guard let cutoff = receipt.unsequencedThrough,
                           self.serverReadCutoffsByChannel[receipt.channelId].map({ cutoff > $0 }) ?? true else { continue }
                     self.serverReadCutoffsByChannel.record(cutoff, for: receipt.channelId)
                 }
-                return false
+                return .accepted
             }
-            guard let clockChanged else { published(false); return }
-            // A clock rollback invalidates dates, not the server's read sequence.
-            handler?(.roomsRead(clockChanged ? receipts.map {
-                RoomReadReceipt(channelId: $0.channelId, through: $0.through, unsequencedThrough: nil)
-            } : receipts, tenantHost: tenantHost, accountGeneration: accountGeneration, replacesDirectory: replacesDirectory))
-            published(true)
+            if publication != .rejected {
+                // A clock rollback invalidates dates, not the server's read sequence.
+                handler?(.roomsRead(publication == .sequencesOnly ? receipts.map {
+                    RoomReadReceipt(channelId: $0.channelId, through: $0.through, unsequencedThrough: nil)
+                } : receipts, tenantHost: tenantHost, accountGeneration: accountGeneration, replacesDirectory: replacesDirectory))
+            }
+            published(publication)
         }
         if handler == nil { callback() } else { dispatchCallback(callback) }
     }
