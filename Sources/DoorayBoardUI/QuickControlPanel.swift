@@ -138,7 +138,7 @@ public struct QuickControlCallbacks {
     public var onSelectFontScalePercent: (Int) -> Void = { _ in }
     public var onSelectDuration: (Double) -> Void = { _ in }
     public var onSelectBannerPosition: (BannerPosition) -> Void = { _ in }
-    public var onSelectDisplay: (String, UInt32?) -> Void = { _, _ in }
+    public var onSelectDisplay: (String, UInt32?, String?) -> Void = { _, _, _ in }
     public var onPromptCustomDisplay: () -> Void = {}
     public var onOpenFullDiskAccess: () -> Void = {}
     public var onOpenSettingsWindow: () -> Void = {}
@@ -975,7 +975,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     private func buildDisplayHeading(state: QuickControlState, increaseContrast: Bool) -> NSView {
         let title = sectionHeading("화면 설정", increaseContrast: increaseContrast)
-        let monitorName = state.resolvedDisplay?.name ?? state.targetDisplayName
+        let monitorName = state.resolvedDisplay.map { ScreenBridge.selectionName(for: $0, among: state.displays) }
+            ?? state.targetDisplayName
         let monitorBtn = PillActionButton(
             title: monitorName,
             leadingSymbol: "display",
@@ -1038,7 +1039,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             toolTip: "연결된 모니터로 바로 전환합니다",
             onTap: { [weak self] in
                 guard let recoveryDisplay else { return }
-                self?.callbacks.onSelectDisplay(recoveryDisplay.name, recoveryDisplay.displayId)
+                self?.callbacks.onSelectDisplay(recoveryDisplay.name, recoveryDisplay.displayId, recoveryDisplay.uuid)
             }
         )
         self.switchToCurrentDisplayButton = switchBtn
@@ -1996,18 +1997,17 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     private func showDisplayMenu(state: QuickControlState) {
         let menu = NSMenu()
-        let resolvedId = state.resolvedDisplay?.displayId
         for display in state.displays {
+            let name = ScreenBridge.selectionName(for: display, among: state.displays)
             let mainTag = display.isPrimary ? " · 주 모니터" : ""
             let item = NSMenuItem(
-                title: "\(display.name) (\(Int(display.frame.width))×\(Int(display.frame.height))\(mainTag))",
+                title: "\(name) (\(Int(display.frame.width))×\(Int(display.frame.height))\(mainTag))",
                 action: #selector(displayMenuItemSelected(_:)),
                 keyEquivalent: ""
             )
             item.target = self
-            item.representedObject = ["name": display.name, "id": display.displayId] as [String: Any]
-            let isMatched = resolvedId.map { $0 == display.displayId } ?? (display.name == state.resolvedDisplay?.name)
-            item.state = isMatched ? .on : .off
+            item.representedObject = display
+            item.state = (state.resolvedDisplay == display) ? .on : .off
             menu.addItem(item)
         }
         menu.addItem(.separator())
@@ -2065,9 +2065,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     }
 
     @objc private func displayMenuItemSelected(_ sender: NSMenuItem) {
-        guard let info = sender.representedObject as? [String: Any],
-              let name = info["name"] as? String else { return }
-        callbacks.onSelectDisplay(name, info["id"] as? UInt32)
+        guard let display = sender.representedObject as? DisplayDescriptor else { return }
+        callbacks.onSelectDisplay(display.name, display.displayId, display.uuid)
     }
 
     @objc private func customDisplaySelected() {

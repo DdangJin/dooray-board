@@ -179,8 +179,8 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onHideBoard = { [weak self] in
             self?.toggleHideBoard()
         }
-        overlayCoordinator.onSelectDisplay = { [weak self] name, dispId in
-            self?.applyDisplaySelection(name, displayId: dispId)
+        overlayCoordinator.onSelectDisplay = { [weak self] display in
+            self?.applyDisplaySelection(display.name, displayId: display.displayId, displayUUID: display.uuid)
         }
         overlayCoordinator.onSelectBoardPlacement = { [weak self] placement in
             self?.selectBoardPlacement(placement)
@@ -1460,14 +1460,15 @@ public final class AppSessionCoordinator {
     public func applyDisplaySelection(
         _ name: String,
         displayId: UInt32? = nil,
-        displays: [DisplayDescriptor] = ScreenBridge.descriptors()
+        displayUUID: String? = nil
     ) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         settingsStore.update { settings in
             settings.targetDisplayName = trimmed
             settings.targetDisplayId = displayId
-            settings.targetDisplayUUID = displays.first { $0.displayId == displayId }?.uuid
+            // Save the menu's physical identity; the numeric ID may have been reassigned while it was open.
+            settings.targetDisplayUUID = displayUUID
             settings.cliDisplayOverride = nil
         }
         overlayCoordinator.relayoutIfNeeded()

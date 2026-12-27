@@ -163,7 +163,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onCardOpenLink: ((UUID, URL) -> Void)?
     public var onDismissBotCards: (() -> Void)?
     public var onHideBoard: (() -> Void)?
-    public var onSelectDisplay: ((String, UInt32?) -> Void)?
+    public var onSelectDisplay: ((DisplayDescriptor) -> Void)?
     public var onSelectBoardPlacement: ((BoardPlacement) -> Void)?
     public var onToggleBoardWindowAlwaysOnTop: (() -> Void)?
     public var onPromptCustomDisplay: (() -> Void)?
@@ -1258,26 +1258,20 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private func buildDisplayMenu() -> NSMenu {
         let menu = NSMenu()
         let displays = displaysProvider()
-        let activeName = Self.resolvedDisplayTitle(settings: settings, displays: displays)
         let activeDisplay = ScreenMatcher.resolveTargetDisplay(for: settings, in: displays)
         for display in displays {
+            let name = ScreenBridge.selectionName(for: display, among: displays)
             let w = Int(display.frame.width)
             let h = Int(display.frame.height)
             let mainTag = display.isPrimary ? " · 주 모니터" : ""
             let item = NSMenuItem(
-                title: "\(display.name) (\(w)×\(h)\(mainTag))",
+                title: "\(name) (\(w)×\(h)\(mainTag))",
                 action: #selector(boardDisplaySelected(_:)),
                 keyEquivalent: ""
             )
             item.target = self
-            item.representedObject = ["name": display.name, "id": display.displayId] as [String: Any]
-            let isSelected: Bool
-            if let activeDisplay {
-                isSelected = (display.displayId == activeDisplay.displayId && display.name == activeDisplay.name)
-            } else {
-                isSelected = (display.name == activeName)
-            }
-            item.state = isSelected ? .on : .off
+            item.representedObject = display
+            item.state = (activeDisplay == display) ? .on : .off
             menu.addItem(item)
         }
         menu.addItem(.separator())
@@ -1347,10 +1341,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     @objc private func boardDisplaySelected(_ sender: NSMenuItem) {
-        if let payload = sender.representedObject as? [String: Any],
-           let name = payload["name"] as? String {
-            onSelectDisplay?(name, payload["id"] as? UInt32)
-        }
+        guard let display = sender.representedObject as? DisplayDescriptor else { return }
+        onSelectDisplay?(display)
     }
 
     @objc private func boardCustomDisplayTapped() {

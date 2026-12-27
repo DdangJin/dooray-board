@@ -165,8 +165,8 @@ extension AppSessionCoordinator {
         callbacks.onSelectBannerPosition = { [weak self] position in
             performAction { self?.selectPosition(position) }
         }
-        callbacks.onSelectDisplay = { [weak self] name, displayId in
-            performAction { self?.applyDisplaySelection(name, displayId: displayId) }
+        callbacks.onSelectDisplay = { [weak self] name, displayId, displayUUID in
+            performAction { self?.applyDisplaySelection(name, displayId: displayId, displayUUID: displayUUID) }
         }
         callbacks.onPromptCustomDisplay = { [weak self] in
             performAction {
@@ -235,8 +235,8 @@ extension AppSessionCoordinator {
         callbacks.onSelectDisplayMode = { [weak self] mode in
             performAction { self?.selectDisplayMode(mode) }
         }
-        callbacks.onSelectDisplay = { [weak self] name, displayId in
-            performAction { self?.applyDisplaySelection(name, displayId: displayId) }
+        callbacks.onSelectDisplay = { [weak self] name, displayId, displayUUID in
+            performAction { self?.applyDisplaySelection(name, displayId: displayId, displayUUID: displayUUID) }
         }
         callbacks.onPromptCustomDisplay = { [weak self] in
             performAction {

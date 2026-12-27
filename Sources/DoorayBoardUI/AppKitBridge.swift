@@ -93,6 +93,17 @@ public enum ScreenBridge {
             )
         }
     }
+
+    static func selectionName(for display: DisplayDescriptor, among displays: [DisplayDescriptor]) -> String {
+        let sameName = displays.lazy.filter { $0.displayId != display.displayId && $0.name == display.name }
+        guard !sameName.isEmpty else { return display.name }
+        let x = Int(display.frame.x)
+        let y = Int(display.frame.y)
+        if sameName.contains(where: { Int($0.frame.x) == x && Int($0.frame.y) == y }) {
+            return "\(display.name) [화면 ID \(display.displayId)]"
+        }
+        return "\(display.name) [위치 \(x), \(y)]"
+    }
 }
 
 // MARK: - Non-Focus-Stealing Overlay Panel & Accessibility Primitives

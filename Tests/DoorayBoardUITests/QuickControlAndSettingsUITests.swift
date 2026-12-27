@@ -464,12 +464,13 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             name: "Main Display",
             frame: DisplayRect(x: 0, y: 0, width: 1440, height: 900),
             visibleFrame: DisplayRect(x: 0, y: 0, width: 1440, height: 875),
-            isPrimary: true
+            isPrimary: true,
+            uuid: "monitor-22"
         )
 
-        var selectedDisplays: [(String, UInt32?)] = []
+        var selectedDisplays: [(String, UInt32?, String?)] = []
         var callbacks = QuickControlCallbacks()
-        callbacks.onSelectDisplay = { selectedDisplays.append(($0, $1)) }
+        callbacks.onSelectDisplay = { selectedDisplays.append(($0, $1, $2)) }
 
         let shortVisibleFrame = NSRect(x: -5000, y: -5000, width: 1280, height: 340)
         let anchor = NSRect(x: -4000, y: -4700, width: 48, height: 24)
@@ -514,6 +515,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         panel.triggerSwitchToCurrentDisplayForTesting()
         XCTAssertEqual(selectedDisplays.first?.0, "Main Display")
         XCTAssertEqual(selectedDisplays.first?.1, 22)
+        XCTAssertEqual(selectedDisplays.first?.2, "monitor-22")
 
         _ = panel.closeButtonForTesting?.accessibilityPerformPress()
         XCTAssertFalse(panel.isPanelVisibleForTesting)

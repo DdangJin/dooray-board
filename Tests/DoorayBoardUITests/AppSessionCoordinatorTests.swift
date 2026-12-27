@@ -2584,7 +2584,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             if mode == .dedicatedBoard {
                 let menu = try XCTUnwrap(h.overlay.boardPanelForTesting).displayMenuForTesting()
                 let selected = menu.items.filter { $0.state == .on }.compactMap {
-                    ($0.representedObject as? [String: Any])?["id"] as? UInt32
+                    ($0.representedObject as? DisplayDescriptor)?.displayId
                 }
                 XCTAssertEqual(selected, [secondary.displayId], "Automatic target in the board display menu")
             }
@@ -2621,6 +2621,47 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertNil(updated.cliDisplayOverride)
     }
 
+    func testStaleMonitorSelectionDoesNotAdoptIdenticalReplacement() throws {
+        let frame = DisplayRect(x: -5000, y: -5000, width: 960, height: 540)
+        func monitor(_ id: UInt32, _ uuid: String) -> DisplayDescriptor {
+            DisplayDescriptor(displayId: id, name: "DELL", frame: frame, visibleFrame: frame, isPrimary: false, uuid: uuid)
+        }
+        let selected = monitor(20, "original")
+        let replacement = monitor(20, "replacement")
+        let reconnected = monitor(30, "original")
+        var displays = [selected]
+        let h = makeHarness(
+            initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard, toastDuration: 0),
+            displaysProvider: { displays }
+        )
+        defer { h.overlay.stop() }
+        h.coordinator.handleWatcherEvent(.notifications([bannerNote(1, "Display test", room: "101")]))
+        let boardPanel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let menu = boardPanel.displayMenuForTesting()
+        let monitorIndex = try XCTUnwrap(menu.items.firstIndex { $0.title.hasPrefix("DELL") })
+
+        let quickSelect = h.coordinator.buildQuickControlCallbacks().onSelectDisplay
+        let settingsSelect = h.coordinator.buildSettingsWindowCallbacks().onSelectDisplay
+        for select in [
+            { menu.performActionForItem(at: monitorIndex) },
+            { quickSelect(selected.name, selected.displayId, selected.uuid) },
+            { settingsSelect(selected.name, selected.displayId, selected.uuid) },
+        ] {
+            h.coordinator.applyDisplaySelection("Another monitor")
+            displays = [replacement]
+            select()
+            XCTAssertEqual(h.settings.load().targetDisplayUUID, selected.uuid)
+            XCTAssertNil(h.coordinator.buildQuickControlState(displays: displays).resolvedDisplay)
+            XCTAssertFalse(boardPanel.isVisible, "A recycled numeric ID must not receive the board.")
+
+            displays = [replacement, reconnected]
+            XCTAssertEqual(h.coordinator.buildQuickControlState(displays: displays).resolvedDisplay, reconnected)
+            h.coordinator.syncTargetDisplayIdentity(with: displays)
+            XCTAssertEqual(h.settings.load().targetDisplayId, 30)
+            XCTAssertEqual(h.settings.load().targetDisplayUUID, selected.uuid)
+        }
+    }
+
     func testDisplaySelectionRemembersMonitorAcrossReconnect() {
         let frame = DisplayRect(x: -5000, y: -5000, width: 960, height: 540)
         func monitor(id: UInt32, uuid: String?) -> DisplayDescriptor {
@@ -2645,14 +2686,14 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.syncTargetDisplayIdentity(with: [monitor(id: 3, uuid: "b"), monitor(id: 4, uuid: "a")])
         XCTAssertEqual(saved(), ["TYPE-C", "4", "a"], "The saved ID follows the physical monitor")
 
-        h.coordinator.applyDisplaySelection("TYPE-C", displayId: 3, displays: [monitor(id: 3, uuid: "b")])
+        h.coordinator.applyDisplaySelection("TYPE-C", displayId: 3, displayUUID: "b")
         XCTAssertEqual(saved(), ["TYPE-C", "3", "b"])
 
         h.settings.update { $0.cliDisplayOverride = "TYPE-C" }
         h.coordinator.syncTargetDisplayIdentity(with: [monitor(id: 9, uuid: "b")])
         XCTAssertEqual(saved(), ["TYPE-C", "3", "b"], "A temporary override leaves the saved monitor alone")
 
-        h.coordinator.applyDisplaySelection("type", displays: [monitor(id: 3, uuid: "b")])
+        h.coordinator.applyDisplaySelection("type")
         XCTAssertEqual(saved(), ["type", nil, nil], "A typed name stays a name-only selection")
         h.coordinator.syncTargetDisplayIdentity(with: [monitor(id: 3, uuid: "b")])
         XCTAssertEqual(saved(), ["type", nil, nil])

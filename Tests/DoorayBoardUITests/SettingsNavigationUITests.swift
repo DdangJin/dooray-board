@@ -1,6 +1,7 @@
 import AppKit
 import DoorayBoardCore
 @testable import DoorayBoardUI
+import ObjectiveC
 import XCTest
 
 @MainActor
@@ -26,20 +27,24 @@ final class SettingsNavigationUITests: XCTestCase {
         XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["주간 회의"])
     }
 
-    func testDisplayPopupSelectsEachMonitorWithTheSameLabelAndKeepsCustomInput() throws {
-        func display(_ id: UInt32, name: String, primary: Bool = false) -> DisplayDescriptor {
+    func testDisplayPopupDistinguishesIdenticalMonitorsAndKeepsCustomInput() throws {
+        func display(_ id: UInt32, name: String, uuid: String, primary: Bool = false) -> DisplayDescriptor {
             let frame = DisplayRect(x: Double(id) * 1920, y: 0, width: 1920, height: 1080)
-            return DisplayDescriptor(displayId: id, name: name, frame: frame, visibleFrame: frame, isPrimary: primary)
+            return DisplayDescriptor(displayId: id, name: name, frame: frame, visibleFrame: frame, isPrimary: primary, uuid: uuid)
         }
-        var state = makeState(settings: SettingsSnapshot(targetDisplayName: "DELL", targetDisplayId: 3))
-        state.displays = [display(1, name: "Built-in", primary: true), display(2, name: "DELL"), display(3, name: "DELL")]
-        state.resolvedDisplay = state.displays[2]
+        var state = makeState(settings: SettingsSnapshot(targetDisplayName: "DELL", targetDisplayId: 3, targetDisplayUUID: "second"))
+        state.displays = [
+            display(1, name: "Built-in", uuid: "built-in", primary: true),
+            display(2, name: "DELL", uuid: "first"),
+            display(3, name: "DELL", uuid: "second"),
+        ]
+        state.resolvedDisplay = ScreenMatcher.resolveTargetDisplay(for: state.settings, in: state.displays)
         state.targetDisplayName = "DELL"
 
-        var selections: [(String, UInt32?)] = []
+        var selections: [(String, UInt32?, String?)] = []
         var customPrompts = 0
         var callbacks = SettingsWindowCallbacks()
-        callbacks.onSelectDisplay = { selections.append(($0, $1)) }
+        callbacks.onSelectDisplay = { selections.append(($0, $1, $2)) }
         callbacks.onPromptCustomDisplay = { customPrompts += 1 }
         let controller = SettingsWindowController(state: state, callbacks: callbacks)
         defer { controller.close() }
@@ -52,17 +57,104 @@ final class SettingsNavigationUITests: XCTestCase {
         let menu = try XCTUnwrap(popup.menu)
         let secondaryIndices = popup.itemTitles.indices.filter { popup.itemTitles[$0].hasPrefix("DELL") }
         XCTAssertEqual(secondaryIndices.count, 2)
+        XCTAssertEqual(Set(secondaryIndices.map { popup.itemTitles[$0] }).count, 2, "Identical monitor choices must have distinct visible labels.")
         XCTAssertEqual(popup.indexOfSelectedItem, secondaryIndices.last, "The saved display ID selects the second DELL monitor.")
         for index in secondaryIndices {
             menu.performActionForItem(at: index)
         }
         XCTAssertEqual(selections.map(\.0), ["DELL", "DELL"])
         XCTAssertEqual(selections.map(\.1), [2, 3])
+        XCTAssertEqual(selections.map(\.2), ["first", "second"])
 
         let customIndex = try XCTUnwrap(popup.itemTitles.firstIndex(of: customTitle))
         menu.performActionForItem(at: customIndex)
         XCTAssertEqual(customPrompts, 1)
         XCTAssertEqual(selections.count, 2, "Custom entry must not select a monitor.")
+
+        state.displays[2] = display(3, name: "DELL", uuid: "replacement")
+        state.resolvedDisplay = ScreenMatcher.resolveTargetDisplay(for: state.settings, in: state.displays)
+        controller.refresh(state: state)
+        XCTAssertEqual(popup.titleOfSelectedItem, "모니터 연결 끊김 (DELL)")
+        menu.performActionForItem(at: popup.indexOfSelectedItem)
+        XCTAssertEqual(selections.count, 2, "The disconnected row must not downgrade the selection to a name match.")
+    }
+
+    func testQuickControlMonitorMenuDistinguishesIdenticalMonitorsAndChecksOnlyResolvedTarget() throws {
+        func display(_ id: UInt32, x: Double, uuid: String) -> DisplayDescriptor {
+            let frame = DisplayRect(x: x, y: -5000, width: 1920, height: 1080)
+            return DisplayDescriptor(displayId: id, name: "DELL", frame: frame, visibleFrame: frame, isPrimary: false, uuid: uuid)
+        }
+        let first = display(2, x: -6920, uuid: "first")
+        let second = display(3, x: -5000, uuid: "second")
+        var state = makeState(settings: SettingsSnapshot(targetDisplayName: "DELL", targetDisplayId: 3, targetDisplayUUID: "second"))
+        state.displays = [first, second]
+        state.targetDisplayName = "DELL"
+        state.resolvedDisplay = ScreenMatcher.resolveTargetDisplay(for: state.settings, in: state.displays)
+
+        var selectedIds: [UInt32?] = []
+        var selectedUUIDs: [String?] = []
+        var customPrompts = 0
+        var callbacks = QuickControlCallbacks()
+        callbacks.onSelectDisplay = { _, id, uuid in
+            selectedIds.append(id)
+            selectedUUIDs.append(uuid)
+        }
+        callbacks.onPromptCustomDisplay = { customPrompts += 1 }
+        let panel = QuickControlPanel(callbacks: callbacks, motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) })
+        panel.show(
+            anchoredTo: NSRect(x: -4100, y: -4420, width: 40, height: 24), state: state,
+            visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 960, height: 640)
+        )
+        defer { panel.dismiss() }
+
+        // Exercise the real monitor button without entering AppKit's event-tracking loop.
+        let method = try XCTUnwrap(class_getInstanceMethod(NSMenu.self, #selector(NSMenu.popUp(positioning:at:in:))))
+        var capturedMenu: NSMenu?
+        let capture: @convention(block) (NSMenu, NSMenuItem?, NSPoint, NSView?) -> Bool = { menu, _, _, _ in
+            capturedMenu = menu
+            return false
+        }
+        let replacement = imp_implementationWithBlock(capture)
+        let original = method_setImplementation(method, replacement)
+        defer {
+            method_setImplementation(method, original)
+            imp_removeBlock(replacement)
+        }
+
+        func openMonitorMenu() throws -> NSMenu {
+            capturedMenu = nil
+            let content = try XCTUnwrap(panel.contentView)
+            let button = try XCTUnwrap(descendants(of: PillActionButton.self, in: content).first {
+                $0.toolTip?.hasPrefix("알림을 표시할 모니터 변경") == true
+            })
+            XCTAssertTrue(button.accessibilityPerformPress())
+            return try XCTUnwrap(capturedMenu)
+        }
+
+        let menu = try openMonitorMenu()
+        let displayItems = menu.items.filter { $0.title.hasPrefix("DELL") }
+        XCTAssertEqual(displayItems.count, 2)
+        XCTAssertEqual(Set(displayItems.map(\.title)).count, 2)
+        XCTAssertEqual(displayItems.map(\.state), [.off, .on])
+        for item in displayItems {
+            menu.performActionForItem(at: menu.index(of: item))
+        }
+        XCTAssertEqual(selectedIds, [2, 3])
+        XCTAssertEqual(selectedUUIDs, ["first", "second"])
+
+        state.displays = [first, display(3, x: -6920, uuid: "replacement")]
+        state.resolvedDisplay = ScreenMatcher.resolveTargetDisplay(for: state.settings, in: state.displays)
+        panel.update(state: state)
+        XCTAssertNil(state.resolvedDisplay)
+        XCTAssertTrue(panel.hasDisconnectedDisplayNoticeForTesting)
+        let disconnectedMenu = try openMonitorMenu()
+        XCTAssertFalse(disconnectedMenu.items.contains { $0.state == .on })
+        XCTAssertEqual(Set(disconnectedMenu.items.filter { $0.title.hasPrefix("DELL") }.map(\.title)).count, 2,
+                       "Choices with the same arrangement coordinates also need distinct labels.")
+
+        disconnectedMenu.performActionForItem(at: disconnectedMenu.indexOfItem(withTitle: "모니터 이름 직접 입력…"))
+        XCTAssertEqual(customPrompts, 1)
+        XCTAssertEqual(selectedIds, [2, 3], "Custom entry does not select a display.")
     }
 
     func testRoomSearchRefreshUpdatesSectionTotalsForNonmatchingRooms() throws {

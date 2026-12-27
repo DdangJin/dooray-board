@@ -1131,9 +1131,7 @@ public enum ScreenMatcher {
             // It cannot stand in for a saved UUID when the display reports a different one: macOS reuses IDs.
             guard let preferred = displays.first(where: { $0.displayId == preferredDisplayId }),
                   preferredDisplayUUID == nil || preferred.uuid == nil,
-                  preferred.name == targetName
-                    || hasDuplicateNumber(preferred.name, base: targetName)
-                    || hasDuplicateNumber(targetName, base: preferred.name) else { return nil }
+                  areCompatibleDisplayNames(preferred.name, targetName) else { return nil }
             return preferred
         }
         if let exact = displays.first(where: { $0.name == targetName }) {
@@ -1160,9 +1158,16 @@ public enum ScreenMatcher {
         )
     }
 
-    private static func hasDuplicateNumber(_ name: String, base: String) -> Bool {
-        guard !base.isEmpty, name.hasPrefix(base) else { return false }
-        return name.dropFirst(base.count).wholeMatch(of: #/ \([1-9][0-9]*\)/#) != nil
+    private static func areCompatibleDisplayNames(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        func baseName(_ name: String) -> Substring {
+            guard let suffix = name.firstMatch(of: #/ \([1-9][0-9]*\)\z/#),
+                  suffix.range.lowerBound != name.startIndex else { return name[...] }
+            return name[..<suffix.range.lowerBound]
+        }
+        let lhsBase = baseName(lhs)
+        let rhsBase = baseName(rhs)
+        return lhsBase == rhsBase || lhsBase == rhs[...] || rhsBase == lhs[...]
     }
 }
 

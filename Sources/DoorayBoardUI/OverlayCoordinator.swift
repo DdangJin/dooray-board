@@ -83,7 +83,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onWakeAllSnoozed: (() -> Void)?
     public var onDismissBotCards: (() -> Void)?
     public var onHideBoard: (() -> Void)?
-    public var onSelectDisplay: ((String, UInt32?) -> Void)?
+    public var onSelectDisplay: ((DisplayDescriptor) -> Void)?
     public var onSelectBoardPlacement: ((BoardPlacement) -> Void)?
     public var onToggleBoardWindowAlwaysOnTop: (() -> Void)?
     public var onPromptCustomDisplay: (() -> Void)?
@@ -582,7 +582,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onCardOpenLink = { [weak self] _, url in self?.apply([.executeActivation(.openExternalURL(url))]) }
         panel.onDismissBotCards = { [weak self] in self?.onDismissBotCards?() }
         panel.onHideBoard = { [weak self] in self?.onHideBoard?() }
-        panel.onSelectDisplay = { [weak self] name, dispId in self?.onSelectDisplay?(name, dispId) }
+        panel.onSelectDisplay = { [weak self] display in self?.onSelectDisplay?(display) }
         panel.onSelectBoardPlacement = { [weak self] placement in self?.onSelectBoardPlacement?(placement) }
         panel.onToggleBoardWindowAlwaysOnTop = { [weak self] in self?.onToggleBoardWindowAlwaysOnTop?() }
         panel.onPromptCustomDisplay = { [weak self] in self?.onPromptCustomDisplay?() }

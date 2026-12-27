@@ -18,7 +18,7 @@ public struct SettingsWindowCallbacks {
     public var onToggleFocusSync: () -> Void = {}
 
     public var onSelectDisplayMode: (DisplayMode) -> Void = { _ in }
-    public var onSelectDisplay: (String, UInt32?) -> Void = { _, _ in }
+    public var onSelectDisplay: (String, UInt32?, String?) -> Void = { _, _, _ in }
     public var onPromptCustomDisplay: () -> Void = {}
     public var onSelectBoardPlacement: (BoardPlacement) -> Void = { _ in }
     public var onToggleBoardWindowAlwaysOnTop: () -> Void = {}
@@ -257,7 +257,8 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let footerStatusLabel = NSTextField(labelWithString: "")
 
     private enum DisplayPopupAction {
-        case display(name: String, id: UInt32?)
+        case display(DisplayDescriptor)
+        case customName(String)
         case customPrompt
     }
 
@@ -1344,23 +1345,26 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
         var selectedItem: NSMenuItem?
         for display in state.displays {
+            let name = ScreenBridge.selectionName(for: display, among: state.displays)
             let roleTag = display.isPrimary ? " [주 모니터]" : ""
             let sizeTag = "\(Int(display.frame.width))×\(Int(display.frame.height))"
             let item = addItem(
-                "\(display.name)\(roleTag) (\(sizeTag))",
-                action: .display(name: display.name, id: display.displayId)
+                "\(name)\(roleTag) (\(sizeTag))",
+                action: .display(display)
             )
-            if matchedDisplay?.displayId == display.displayId {
+            if matchedDisplay == display {
                 selectedItem = item
             }
         }
 
         if state.displays.isEmpty {
             selectedItem = addItem("연결된 모니터 없음 (\(state.targetDisplayName))")
+        } else if matchedDisplay == nil, state.settings.targetDisplayId != nil, state.settings.cliDisplayOverride == nil {
+            selectedItem = addItem("모니터 연결 끊김 (\(state.targetDisplayName))")
         } else if matchedDisplay == nil || (state.settings.targetDisplayId == nil && !state.targetDisplayName.isEmpty && !state.displays.contains(where: { $0.name == state.targetDisplayName })) {
             selectedItem = addItem(
                 "사용자 지정: \(state.targetDisplayName)",
-                action: .display(name: state.targetDisplayName, id: nil)
+                action: .customName(state.targetDisplayName)
             )
         }
 
@@ -1762,8 +1766,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     @objc private func targetDisplayChanged(_ sender: NSPopUpButton) {
         guard let action = sender.selectedItem?.representedObject as? DisplayPopupAction else { return }
         switch action {
-        case .display(let name, let id):
-            callbacks.onSelectDisplay(name, id)
+        case .display(let display):
+            callbacks.onSelectDisplay(display.name, display.displayId, display.uuid)
+        case .customName(let name):
+            callbacks.onSelectDisplay(name, nil, nil)
         case .customPrompt:
             callbacks.onPromptCustomDisplay()
         }

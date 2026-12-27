@@ -325,6 +325,11 @@ struct CoreBaselineTests {
         ("External", "External (1) Pro", false),
         ("External", "", false),
         ("External (12)", "External", true),
+        ("DELL (2)", "DELL (3)", true),
+        ("DELL (2)", "DELL Pro (3)", false),
+        ("DELL (2)", "DELL (03)", false),
+        ("DELL (2)", "DELL (3) Pro", false),
+        ("DELL (2)", "DELL (3)\n", false),
     ])
     func screenMatcherRequiresExactNameOrNumberedSuffix(saved: String, current: String, matches: Bool) {
         let rect = DisplayRect(x: 0, y: 0, width: 1920, height: 1080)
@@ -345,14 +350,14 @@ struct CoreBaselineTests {
     func screenMatcherFollowsSavedMonitorAcrossReconnect(id: UInt32, uuid: String?, matches: Bool) {
         let rect = DisplayRect(x: 0, y: 0, width: 960, height: 540)
         let primary = DisplayDescriptor(
-            displayId: 1, name: "TYPE-C", frame: rect, visibleFrame: rect, isPrimary: true, uuid: "monitor-primary"
+            displayId: 1, name: "DELL (2)", frame: rect, visibleFrame: rect, isPrimary: true, uuid: "monitor-primary"
         )
         let connected = DisplayDescriptor(
-            displayId: id, name: "TYPE-C", frame: rect, visibleFrame: rect, isPrimary: false, uuid: uuid
+            displayId: id, name: "DELL (3)", frame: rect, visibleFrame: rect, isPrimary: false, uuid: uuid
         )
 
         #expect(ScreenMatcher.resolveTargetDisplay(
-            named: "TYPE-C", preferredDisplayId: 3, preferredDisplayUUID: "monitor-a", in: [primary, connected]
+            named: "DELL (2)", preferredDisplayId: 3, preferredDisplayUUID: "monitor-a", in: [primary, connected]
         ) == (matches ? connected : nil))
     }
 
