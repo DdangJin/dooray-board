@@ -2588,7 +2588,48 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
-    @Test("Offline transport bounds detail fan-out and successful authorization reopens it", .timeLimit(.minutes(1)))
+    @Test("Cookie lookup lifetimes follow elapsed time despite a wall-clock rollback", arguments: [false, true])
+    func cookieLookupCacheLifetimes(hasSession: Bool) throws {
+        try withTempDirectory { dir in
+            let database = dir.appendingPathComponent("Cookies").path
+            let host = "cache-lifetime.example.invalid"
+            withTempSQLiteDB(at: database) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                if hasSession {
+                    execSQLite(db, "INSERT INTO cookies VALUES ('\(host)', 'SESSION', 'fixture', 100, 100);")
+                }
+            }
+            let wall = FakeClock()
+            let elapsed = FakeClock()
+            let logger = StubLogger()
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: database, clock: wall,
+                logCacheUptime: { elapsed.now().timeIntervalSinceReferenceDate },
+                logger: logger
+            )
+            let ttl: TimeInterval = hasSession ? 900 : 30
+            func hasCachedSession() -> Bool { enricher.readSessionCookieForTesting(host: host) != nil }
+
+            #expect(hasCachedSession() == hasSession)
+            #expect(enricher.cookieSQLiteReadCountForTesting == 1)
+            wall.set(wall.now().addingTimeInterval(-3_600))
+            elapsed.advance(by: ttl - 1)
+            #expect(hasCachedSession() == hasSession)
+            #expect(enricher.cookieSQLiteReadCountForTesting == 1)
+            elapsed.advance(by: 1)
+            #expect(hasCachedSession() == hasSession)
+            #expect(enricher.cookieSQLiteReadCountForTesting == 2)
+
+            if !hasSession {
+                #expect(logger.messages.filter { $0.contains("event=sessionCookieNotFound ") }.count == 1)
+                elapsed.advance(by: 570)
+                #expect(!hasCachedSession())
+                #expect(logger.messages.filter { $0.contains("event=sessionCookieNotFound ") }.count == 2)
+            }
+        }
+    }
+
+    @Test("Offline transport bounds detail fan-out and reopens it by elapsed time or authorization", .timeLimit(.minutes(1)))
     func offlineThreadDetails() async throws {
         try await withTempDirectoryAsync { dir in
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -2598,6 +2639,7 @@ struct DoorayAttachmentEnricherTests {
             }
             let host = DeferredWAPIResponse.offlineHost
             let clock = FakeClock()
+            let elapsed = FakeClock()
             let config = URLSessionConfiguration.ephemeral
             config.protocolClasses = [DeferredWAPIResponse.self, StubURLProtocol.self]
             let session = URLSession(configuration: config)
@@ -2616,7 +2658,8 @@ struct DoorayAttachmentEnricherTests {
             defer { session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
-                session: session, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+                session: session, clock: clock, logCacheUptime: { elapsed.now().timeIntervalSinceReferenceDate },
+                scheduler: FakeScheduler(clock: elapsed), callbackQueue: nil
             )
             func fetch(_ ids: [String]) async -> DoorayThreadChannelsSnapshot? {
                 await withCheckedContinuation { continuation in
@@ -2628,9 +2671,18 @@ struct DoorayAttachmentEnricherTests {
             #expect((1...4).contains(count))
             #expect(await fetch(["25"]) == nil)
             #expect(requests.count == count)
-            clock.advance(by: 61)
+            clock.set(clock.now().addingTimeInterval(-3_600))
+            online.value = true
+            elapsed.advance(by: 59)
             #expect(await fetch(["25"]) == nil)
+            #expect(requests.count == count)
+            elapsed.advance(by: 2)
+            #expect(await fetch(["25"])?.threads.first?.channelId == "25")
             #expect(requests.count == count + 1)
+
+            online.value = false
+            #expect(await fetch(["25"]) == nil)
+            #expect(requests.count == count + 2)
             online.value = true
             #expect(await enricher.authorizeThreadSocket() != nil)
             #expect(await fetch(["25"])?.threads.first?.channelId == "25")

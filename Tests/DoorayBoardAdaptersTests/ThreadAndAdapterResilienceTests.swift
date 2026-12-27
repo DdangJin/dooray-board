@@ -4256,6 +4256,7 @@ struct ThreadAndAdapterResilienceTests {
             deepLinkResolver: StubResolver(apiHost: host),
             session: Self.makeMockSession(),
             clock: clock,
+            logCacheUptime: { clock.now().timeIntervalSinceReferenceDate },
             scheduler: scheduler,
             callbackQueue: nil
         )
@@ -4334,12 +4335,14 @@ struct ThreadAndAdapterResilienceTests {
             defer { StubURLProtocol.unregister(host: host) }
 
             let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let elapsed = FakeClock()
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: database.path,
                 deepLinkResolver: StubResolver(apiHost: host),
                 session: Self.makeMockSession(),
                 clock: clock,
-                scheduler: FakeScheduler(clock: clock),
+                logCacheUptime: { elapsed.now().timeIntervalSinceReferenceDate },
+                scheduler: FakeScheduler(clock: elapsed),
                 callbackQueue: nil
             )
             func fetch() async -> DoorayChannelLogsPage? {
@@ -4363,7 +4366,11 @@ struct ThreadAndAdapterResilienceTests {
             } else {
                 #expect(immediate == nil)
                 #expect(requests.elements.count == 2)
-                clock.advance(by: 61)
+                clock.set(clock.now().addingTimeInterval(-3_600))
+                elapsed.advance(by: 59)
+                #expect(await fetch() == nil)
+                #expect(requests.elements.count == 2)
+                elapsed.advance(by: 1)
                 let recovered = await fetch()
                 #expect(recovered != nil)
                 #expect(requests.elements.map(\.inode) == [original.inode, retry.inode, retry.inode])

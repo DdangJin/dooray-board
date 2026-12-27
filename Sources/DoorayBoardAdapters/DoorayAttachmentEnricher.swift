@@ -246,7 +246,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private let cookieDBPath: String
     private let deepLinkResolver: any DeepLinkResolverPort
     private let clock: any ClockPort
-    private let cacheUptime: @Sendable () -> TimeInterval
+    private let uptime: @Sendable () -> TimeInterval
     private let scheduler: any SchedulerPort
     private let logger: (any LoggerPort)?
     private var envelopeAnomalies = AnomalyCounter()
@@ -279,11 +279,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let sig: CookieFileSignature
     }
 
-    private var cachedCookie: (session: SessionCookie, fetchedAt: Date)?
-    private var cachedCookieMiss: (host: String, sig: CookieFileSignature, fetchedAt: Date)?
-    private var rejectedCookieCache: [String: (cookie: String, sig: CookieFileSignature, failedAt: Date)] = [:]
+    private var cachedCookie: (session: SessionCookie, fetchedAtUptime: TimeInterval)?
+    private var cachedCookieMiss: (host: String, sig: CookieFileSignature, fetchedAtUptime: TimeInterval)?
+    private var rejectedCookieCache: [String: (cookie: String, sig: CookieFileSignature, failedAtUptime: TimeInterval)] = [:]
     private var _cookieSQLiteReadCount: Int = 0
-    private var lastCookieMissLogDate: Date = .distantPast
+    private var lastCookieMissLogUptime: TimeInterval?
     private let cookieCacheTTL: TimeInterval = 900.0
     private let cookieMissCacheTTL: TimeInterval = 30.0
     private let rejectedCookieCooldown: TimeInterval = 60.0
@@ -358,7 +358,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var threadDetailWaiters: [String: [(String, ThreadDetail) -> Void]] = [:]
     private var pendingThreadDetails: Set<String> = []
     private var activeThreadDetails: [String: WAPIRequestCancellation] = [:]
-    private var detailOfflineUntil: Date = .distantPast
+    private var detailOfflineUntilUptime: TimeInterval?
     private var recoveryGeneration: UInt64 = 0
     // Like thread details, member-name batches and their waiters are owned by enrichQueue until deinit.
     private final class MemberNameBatch {
@@ -487,7 +487,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         self.cookieDBPath = cookieDBPath
         self.deepLinkResolver = deepLinkResolver
         self.clock = clock
-        self.cacheUptime = logCacheUptime
+        self.uptime = logCacheUptime
         self.logger = logger
         self.callbackQueue = callbackQueue
         self.mentionNormalizer = mentionNormalizer
@@ -965,7 +965,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             retiredAttachmentSentAt.removeAll()
             retiredAttachmentChannels.removeAll()
         }
-        detailOfflineUntil = .distantPast
+        detailOfflineUntilUptime = nil
         let oldDetails = threadDetailWaiters
         let oldRequests = activeThreadDetails
         threadDetailWaiters.removeAll()
@@ -1373,19 +1373,19 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let hosts = Self.candidateCookieHosts(for: normalizedHost)
         guard !hosts.isEmpty else { return nil }
 
-        let now = clock.now()
+        let now = uptime()
         cookieLock.lock()
         if let cached = cachedCookie,
            cached.session.host == normalizedHost,
            cached.session.sig == currentSig,
-           now.timeIntervalSince(cached.fetchedAt) < cookieCacheTTL {
+           now - cached.fetchedAtUptime < cookieCacheTTL {
             cookieLock.unlock()
             return cached.session
         }
         if let miss = cachedCookieMiss,
            miss.host == normalizedHost,
            miss.sig == currentSig,
-           now.timeIntervalSince(miss.fetchedAt) < cookieMissCacheTTL {
+           now - miss.fetchedAtUptime < cookieMissCacheTTL {
             cookieLock.unlock()
             return nil
         }
@@ -1393,7 +1393,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
         guard currentSig.db.exists else {
             cookieLock.lock()
-            cachedCookieMiss = (host: normalizedHost, sig: currentSig, fetchedAt: now)
+            cachedCookieMiss = (host: normalizedHost, sig: currentSig, fetchedAtUptime: now)
             cookieLock.unlock()
             return nil
         }
@@ -1463,12 +1463,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
 
         guard sqlite3_step(stmt) == SQLITE_ROW, let cStr = sqlite3_column_text(stmt, 0) else {
-            let missNow = clock.now()
+            let missNow = uptime()
             cookieLock.lock()
-            cachedCookieMiss = (host: normalizedHost, sig: currentSig, fetchedAt: missNow)
-            let shouldLog = missNow.timeIntervalSince(lastCookieMissLogDate) >= 600.0
+            cachedCookieMiss = (host: normalizedHost, sig: currentSig, fetchedAtUptime: missNow)
+            let shouldLog = lastCookieMissLogUptime.map { missNow - $0 >= 600.0 } ?? true
             if shouldLog {
-                lastCookieMissLogDate = missNow
+                lastCookieMissLogUptime = missNow
             }
             cookieLock.unlock()
             if shouldLog {
@@ -1483,7 +1483,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             guard CookieFileSignature.capture(dbPath: cookieDBPath) == currentSig else { return nil }
             let session = SessionCookie(host: normalizedHost, value: value, sig: currentSig)
             cachedCookieMiss = nil
-            cachedCookie = (session: session, fetchedAt: clock.now())
+            cachedCookie = (session: session, fetchedAtUptime: uptime())
             if let rejected = rejectedCookieCache[normalizedHost],
                rejected.cookie != value || rejected.sig != currentSig {
                 rejectedCookieCache.removeValue(forKey: normalizedHost)
@@ -1496,7 +1496,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         cookieLock.withLock {
             guard let rejected = rejectedCookieCache[host] else { return false }
             return rejected.sig == sig
-                && clock.now().timeIntervalSince(rejected.failedAt) < rejectedCookieCooldown
+                && uptime() - rejected.failedAtUptime < rejectedCookieCooldown
         }
     }
 
@@ -1507,7 +1507,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             }
             // A late rejection must not replace a cooldown for the current file.
             guard CookieFileSignature.capture(dbPath: cookieDBPath) == session.sig else { return }
-            rejectedCookieCache[session.host] = (cookie: session.value, sig: session.sig, failedAt: clock.now())
+            rejectedCookieCache[session.host] = (cookie: session.value, sig: session.sig, failedAtUptime: uptime())
         }
     }
 
@@ -1679,7 +1679,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let tenant = currentTenant()
         guard !pendingThreadDetails.isEmpty else { return }
         // Fail queued waiters together; socket authorization can still probe for recovery.
-        if clock.now() < detailOfflineUntil {
+        if let detailOfflineUntilUptime, uptime() < detailOfflineUntilUptime {
             while let id = pendingThreadDetails.popFirst() {
                 threadDetailWaiters.removeValue(forKey: id)?.forEach { $0(id, .failed) }
             }
@@ -1746,7 +1746,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                                 return
                             }
                             self.recoveryGeneration &+= 1
-                            self.detailOfflineUntil = .distantPast
+                            self.detailOfflineUntilUptime = nil
                             continuation.resume(returning: authorization)
                         }
                     }
@@ -1808,7 +1808,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return
             }
             let tenant = self.currentTenant()
-            let now = self.cacheUptime()
+            let now = self.uptime()
             var cachedNames: [String: String] = [:]
             var missingIds: [String] = []
             for id in validIds {
@@ -1868,7 +1868,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                             decodedNames = nil
                         }
                         if let decodedNames {
-                            let storeNow = self.cacheUptime()
+                            let storeNow = self.uptime()
                             for id in chunk {
                                 self.memberNameCache[id] = (name: decodedNames[id], fetchedAtUptime: storeNow)
                             }
@@ -2145,7 +2145,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     private func cachedLogs(channelId: String, limit: Int) -> (logs: [[String: Any]], hasPrev: Bool)? {
         guard let entry = channelLogsCache.last(where: { $0.channelId == channelId }),
-              entry.limit >= limit, entry.expiryUptime > cacheUptime() else { return nil }
+              entry.limit >= limit, entry.expiryUptime > uptime() else { return nil }
         guard let page = Self.decodeLogsPayload(from: entry.data) else { return nil }
         guard limit > 0, page.logs.count > limit else { return page }
         return (Array(page.logs.suffix(limit)), true)
@@ -2158,7 +2158,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
         guard data.count <= budget else { return }
         // Use uptime like the short scheduler deadline, not the adjustable wall clock.
-        let now = cacheUptime()
+        let now = uptime()
         while let oldest = channelLogsCache.first,
               oldest.expiryUptime <= now || channelLogsCache.count >= 40 || cachedLogBytes + data.count > budget {
             cachedLogBytes -= channelLogsCache.removeFirst().data.count
@@ -2176,7 +2176,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             self?.enrichQueue.async { [weak self] in
                 guard let self, self.purgeGeneration == generation else { return }
                 self.logExpiryToken = nil
-                let now = self.cacheUptime()
+                let now = self.uptime()
                 while let first = self.channelLogsCache.first, first.expiryUptime <= now {
                     self.cachedLogBytes -= self.channelLogsCache.removeFirst().data.count
                 }
@@ -2488,7 +2488,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         guard let self, self.currentTenant() == tenant,
                               self.recoveryGeneration == recoveryAtStart,
                               cancellation?.isCancelled != true else { return }
-                        self.detailOfflineUntil = self.clock.now().addingTimeInterval(60)
+                        self.detailOfflineUntilUptime = self.uptime() + 60
                     }
                 }
                 completion(nil, statusCode, false)
