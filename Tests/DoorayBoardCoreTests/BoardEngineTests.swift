@@ -4603,7 +4603,9 @@ struct BoardEngineTests {
         h.engine.showBatch(items)
         h.engine.snoozeCard(cardId: items[0].id, duration: 60)
         let snoozed = try #require(h.engine.snapshot.snoozedCards.first)
-        try #require(snoozed.card.messages.map(\.id) == items.reversed().map(\.id))
+        try #require(snoozed.card.retainedMessages.map(\.id) == items.reversed().map(\.id))
+        #expect(snoozed.card.messages.map(\.id) == items.reversed().prefix(8).map(\.id))
+        #expect(snoozed.card.overflowMessageCount == 1)
         h.engine.setDisplayMode(.dedicatedBoard)
         try #require(h.engine.snapshot.cards.isEmpty)
 
@@ -6790,6 +6792,58 @@ struct BoardEngineTests {
         #expect(h.engine.visibleCount == 4)
         #expect(dismissedBannerIds(h.engine.dismissBanner(notificationId: room.id)).count == 1)
         #expect(h.engine.visibleCount == 3)
+    }
+
+    @Test("Snoozing a banner bounds stored rows without losing the visible prefix or independent replay",
+          arguments: [false, true])
+    func bannerSnoozeRetentionLimits(useLargeAttachments: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, filterMode: .priorityAll))
+        let engine = h.engine
+        let now = h.clock.now()
+        let count = useLargeAttachments ? 13 : 257
+        let text = useLargeAttachments ? String(repeating: "x", count: 128 * 1024) : "Review"
+        let preview = Data([1, 2, 3])
+        let items = (1...count).map { index -> DoorayNotification in
+            var item = makeNotif(
+                recId: Int64(index), title: "Review room", body: "Sender: Message \(index)",
+                deliveredDate: now.addingTimeInterval(Double(index - count)), channelId: "101",
+                attachment: NotificationAttachment(title: nil, text: text, titleLink: nil, colorHex: nil, previewData: preview)
+            )
+            item.channelSeq = Int64(index)
+            return item
+        }
+        let unrelated = makeNotif(recId: 500, title: "Review room", body: "Sender: Other room",
+                                  deliveredDate: now, channelId: "102")
+        let arrivals = engine.showBatch(items + [unrelated], bypassFilter: false)
+        try #require(Set(presented(arrivals)) == Set((items + [unrelated]).map(\.id)))
+        try #require(engine.visibleCount == 2)
+
+        let snoozeEffects = engine.snoozeCard(cardId: items[count - 1].id, duration: 600)
+        #expect(dismissedBannerIds(snoozeEffects) == Set(items.map(\.id)))
+        #expect(engine.visibleCount == 1)
+        let entry = try #require(engine.snapshot.snoozedCards.first)
+        let expected = Array(items.suffix(useLargeAttachments ? 11 : 256))
+        #expect(entry.card.totalMessageCount == expected.count)
+        #expect(entry.card.overflowMessageCount == expected.count - 8)
+        #expect(entry.card.messages.map(\.id) == items.suffix(8).reversed().map(\.id))
+
+        let wake = engine.wakeSnoozedCard(cardId: entry.id)
+        let woken = wake.compactMap { effect -> DoorayNotification? in
+            if case .showBanner(let item) = effect { return item }
+            return nil
+        }
+        #expect(woken.map(\.id) == expected.map(\.id))
+        #expect(woken.dropLast(8).allSatisfy { $0.attachment?.previewData == nil && $0.attachment?.text == text })
+        #expect(woken.suffix(8).map { $0.attachment?.previewData } == Array(repeating: preview, count: 8))
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        #expect(engine.visibleCount == 2)
+
+        if useLargeAttachments {
+            // A separate recent-history entry remains explicitly replayable.
+            let oldest = try #require(items.first)
+            #expect(presented(engine.replayNotification(id: oldest.id)) == [oldest.id])
+            #expect(engine.visibleCount == 2)
+        }
     }
 
     @Test("dismissing, opening, reading or snoozing a coalesced banner clears every merged notification")

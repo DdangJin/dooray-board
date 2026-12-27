@@ -65,8 +65,9 @@ extension BoardEngine {
             logMessagesLocked(group, category: "toast", event: "snoozed", reason: "user")
             var effects: [BoardEffect] = []
             let isVIP = settingsStore.load().isVIPChannel(title: banner.title, thread: banner.thread)
-            // Card messages are newest-first; the snoozed card keeps every message coalesced into the banner.
-            var card = ChannelCard(channelId: banner.channelId, title: banner.title, messages: group.reversed(), isPinned: false, isVIP: isVIP)
+            // Match the banner's date order, with the last arrival first on ties.
+            let messages = group.reversed().sorted { $0.deliveredDate > $1.deliveredDate }
+            var card = ChannelCard(channelId: banner.channelId, title: banner.title, messages: messages, isPinned: false, isVIP: isVIP)
             if let index = findCardIndexLocked(banner), _snapshot.cards[index].isPinned,
                _snapshot.cards[index].retainedMessages.contains(where: { row in
                    group.contains { row.hasSameLocalDelivery(as: $0) || row.sharesFoldedDelivery(with: $0) }
@@ -120,6 +121,10 @@ extension BoardEngine {
         }) {
             let existing = _snapshot.snoozedCards.remove(at: existingIdx).card
             mergeCardData(into: &card, from: existing, updateTitleFromLatest: false)
+        } else if card.messageDisplayLimit == nil {
+            // Fresh banner conversions have not passed through board insertion or a card merge.
+            card.messageDisplayLimit = maxMessagesPerCard
+            boundCardRetentionLocked(&card)
         }
 
         _snapshot.snoozedCards.append(SnoozedCard(card: card, wakeAt: wakeAt))
