@@ -356,8 +356,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             return true
         }
 
-        // Merge only overlapping windows, so a gap in activity cannot produce a candidate.
-        if let index = recentMessageWindows.lastIndex(where: { $0.room == room && $0.window.overlaps(window) }) {
+        // Activity without sequences can share overlapping windows. Sequence evidence can
+        // share only an identical window, or it would apply outside its message's time range.
+        if let index = recentMessageWindows.lastIndex(where: {
+            $0.room == room && ($0.window == window || ($0.seq == nil && seq == nil && $0.window.overlaps(window)))
+        }) {
             let existing = recentMessageWindows[index].window
             recentMessageWindows[index].window = min(existing.lowerBound, window.lowerBound)...max(existing.upperBound, window.upperBound)
             if let seq, seq > (recentMessageWindows[index].seq ?? 0) { recentMessageWindows[index].seq = seq }

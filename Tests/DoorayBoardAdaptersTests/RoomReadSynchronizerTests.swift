@@ -464,6 +464,61 @@ struct RoomReadSynchronizerTests {
         #expect(h.identified.elements.compactMap(\.channelId) == (catchUp == "different" ? ["301"] : []))
     }
 
+    @Test("A delayed notification requires only socket sequences within its own matching window",
+          arguments: [0.0, 5, 9, 11], [true, false])
+    func delayedNotificationUsesOnlyInWindowSequences(laterOffset: TimeInterval, caughtUpToFirst: Bool) {
+        let h = Harness()
+        h.send(.connected)
+        let at = h.clock.now()
+        let matchedSeq: Int64 = caughtUpToFirst ? 7 : 6
+        h.fetcher.pages.value = ["301": page(entry(matchedSeq, room: "301", at: at))]
+        h.send(.message(channelId: "301", seq: 7))
+        h.clock.advance(by: laterOffset)
+        h.send(.message(channelId: "301", seq: 8))
+        h.clock.advance(by: 1 + max(0, 5 - laterOffset))
+
+        let delivery = h.delivery(1, "이름 없는 방", "기록", at: at)
+        h.resolve(delivery)
+
+        let shouldIdentify = caughtUpToFirst && laterOffset > 5
+        #expect(h.fetcher.logRequests.elements == ["301"])
+        #expect(h.identifiedDeliveries.elements == (shouldIdentify ? [delivery.id] : []))
+        #expect(h.identified.elements.compactMap(\.channelSeq) == (shouldIdentify ? [7] : []))
+    }
+
+    @Test("Evicting sequence evidence within the matching window prevents delayed identification")
+    func unknownTitleSequencedSocketBurst() {
+        let h = Harness()
+        h.send(.connected)
+        let at = h.clock.now()
+        h.fetcher.pages.value = [
+            "301": page(entry(1, room: "301", at: at)),
+            "302": page(entry(256, room: "302", at: at.addingTimeInterval(2.56), text: "다른 말")),
+        ]
+        h.send(.message(channelId: "301", seq: 1))
+        for seq in 1...256 {
+            h.clock.advance(by: 0.01)
+            h.sync.handle(.message(channelId: "302", seq: Int64(seq)), tenantHost: Self.host,
+                          connectedAccountGeneration: h.accountGeneration.value)
+        }
+        h.clock.advance(by: 6)
+        h.resolve(h.delivery(1, "이름 없는 방", "기록", at: at))
+
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+        #expect(h.identifiedDeliveries.elements.isEmpty)
+
+        let later = h.clock.now()
+        h.fetcher.pages.value = ["301": page(entry(2, room: "301", at: later))]
+        h.send(.message(channelId: "301", seq: 2))
+        let delivery = h.delivery(2, "이름 없는 방", "기록", at: later)
+        h.resolve(delivery)
+        h.scheduler.advance(by: 6) { h.sync.flushForTesting() }
+
+        #expect(h.fetcher.logRequests.elements == ["301"])
+        #expect(h.identifiedDeliveries.elements == [delivery.id])
+        #expect(h.identified.elements.compactMap(\.channelSeq) == [2])
+    }
+
     @Test("Repeated messages do not crowd out another room's pre-delivery evidence", arguments: [true, false])
     func unknownTitleRepeatedSocketBurst(sameBody: Bool) {
         let h = Harness()
