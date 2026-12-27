@@ -164,6 +164,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             activationAccountGeneration: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: $0) },
             logger: logger
         )
+        threadReplyWatcher.needsInitialThreadRead = { id, seq, host, generation in
+            engine.needsInitialThreadRead(channelId: id, through: seq, tenantHost: host, accountGeneration: generation)
+        }
         let hotKeyManager = GlobalHotKeyManager(
             settingsStore: settingsStore,
             logger: logger,

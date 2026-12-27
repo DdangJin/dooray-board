@@ -88,6 +88,29 @@ extension BoardEngine {
         }
     }
 
+    /// True when a verified first detail can reconcile a retained sequenced delivery.
+    public func needsInitialThreadRead(
+        channelId: String, through seq: Int64, tenantHost: String?, accountGeneration: UInt64?
+    ) -> Bool {
+        lock.withLock {
+            let key = ThreadAccountChannelKey(tenantHost: tenantHost, channelId: channelId, accountGeneration: accountGeneration)
+            guard seq > (threadReadThrough[key]?.through ?? 0) else { return false }
+            func covered(_ message: DoorayNotification) -> Bool {
+                guard !message.isTest, let messageSeq = message.channelSeq, messageSeq <= seq,
+                      (message.thread?.channelId ?? message.channelId) == channelId,
+                      message.tenantHost == tenantHost, message.roomReadAccountGeneration == accountGeneration else { return false }
+                return !requiresVerifiedRoomIdentity || !message.channelIdInferredFromTitle
+            }
+            return _snapshot.cards.contains { $0.retainedMessages.contains(where: covered) }
+                || _snapshot.snoozedCards.contains { $0.card.retainedMessages.contains(where: covered) }
+                || bannerNotifications.contains(where: covered)
+                || mutedCardRestoreBuffer.contains { $0.card.retainedMessages.contains(where: covered) }
+                || pausedArrivals.contains(where: covered)
+                || pendingFilteredForEnrichment.values.contains { covered($0.item) }
+                || _snapshot.recentNotifications.contains(where: covered)
+        }
+    }
+
     @discardableResult
     public func markThreadRead(
         channelId: String, through seq: Int64, knownTitles: Set<String> = [], unsequencedThrough cutoff: Date? = nil,

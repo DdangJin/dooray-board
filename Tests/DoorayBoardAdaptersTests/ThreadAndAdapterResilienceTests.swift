@@ -3275,9 +3275,10 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.fetcher.requestedLogChannels.isEmpty)
     }
 
-    @Test("Rediscovered partial read retires the prior sequenced reply but leaves it available for replay")
-    func rediscoveredReadPrefix() throws {
-        let h = WatcherHarness()
+    @Test("Rediscovered reads retire the prior sequenced reply without assuming an OS cutoff", arguments: [Int64(5), 6])
+    func rediscoveredReadPrefix(readSeq: Int64) throws {
+        let account = LockedBox(UInt64(1))
+        let h = WatcherHarness(accountGenerationProvider: { account.value })
         defer { h.watcher.stop() }
         let replayBoard = BoardEngine(
             clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: FakeScheduler(clock: h.clock)
@@ -3286,14 +3287,26 @@ struct ThreadAndAdapterResilienceTests {
             h.emitted.append(contentsOf: items)
             replayBoard.showBatch(items)
         }
-        h.watcher.onThreadReadThrough = { id, seq, host, _ in
+        h.watcher.onThreadReadThrough = { id, seq, host, generation in
             h.partialReads.append(seq)
-            replayBoard.markThreadRead(channelId: id, through: seq, tenantHost: host)
+            replayBoard.markThreadRead(channelId: id, through: seq, tenantHost: host, accountGeneration: generation)
+        }
+        h.watcher.needsInitialThreadRead = { id, seq, host, generation in
+            replayBoard.needsInitialThreadRead(channelId: id, through: seq, tenantHost: host, accountGeneration: generation)
+        }
+        h.watcher.onThreadRead = { id, seq, titles, cutoff, host, generation in
+            h.reads.append(id)
+            replayBoard.markThreadRead(
+                channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff,
+                tenantHost: host, accountGeneration: generation
+            )
         }
 
-        h.setFeed(4, read: 4)
+        h.setFeed(4, read: 4, viewerId: "42")
         h.start()
-        h.setFeed(5, read: 4, entries: [h.entry(5)])
+        #expect(h.partialReads.isEmpty)
+        #expect(h.reads.isEmpty)
+        h.setFeed(5, read: 4, entries: [h.entry(5)], viewerId: "42")
         h.poll()
         let prior = try #require(h.emitted.elements.first)
         try #require(prior.channelSeq == 5)
@@ -3303,16 +3316,57 @@ struct ThreadAndAdapterResilienceTests {
         try #require(h.watcher.trackedThreadCountForTesting == 0)
         try #require(replayBoard.snapshot.cards.flatMap(\.messages).map(\.id) == [prior.id])
 
-        h.setFeed(6, read: 5, entries: [h.entry(6)])
+        // Core can have an OS delivery that is no longer in the watcher's matching history.
+        var os = threadWatcherOSNotification("9101", title: prior.title, body: "Unmatched OS delivery", at: h.clock.now())
+        os.roomReadAccountGeneration = account.value
+        replayBoard.showBatch([os], bypassFilter: false)
+        try #require(replayBoard.snapshot.cards.flatMap(\.messages).contains { $0.id == os.id && $0.channelSeq == nil })
+
+        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9102", seq: 6, readSeq: 6, at: h.clock.now(), viewerId: "42"))
+        h.watcher.seedThreadCandidates(["9102"])
+        h.watcher.flushForTesting()
+        try #require(h.watcher.trackedThreadIdsForTesting == ["9102"])
+        #expect(h.partialReads.isEmpty)
+        #expect(h.reads.isEmpty)
+
+        h.setFeed(6, read: readSeq, entries: [h.entry(6)], viewerId: "42")
         h.watcher.seedThreadCandidates(["9101"])
         h.watcher.flushForTesting()
-        #expect(h.emitted.elements.compactMap(\.channelSeq) == [5, 6])
-        #expect(h.partialReads.elements == [5])
+        let unread: [Int64] = readSeq == 5 ? [6] : []
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [5] + unread)
+        #expect(h.partialReads.elements == [readSeq])
         #expect(h.reads.isEmpty)
-        #expect(replayBoard.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq) == [6])
+        #expect(replayBoard.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq) == unread)
+        #expect(replayBoard.snapshot.cards.flatMap(\.messages).contains { $0.id == os.id })
         replayBoard.replayNotification(id: prior.id)
         h.poll()
-        #expect(replayBoard.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted() == [5, 6])
+        #expect(h.partialReads.elements == [readSeq])
+        #expect(replayBoard.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted() == [5] + unread)
+
+        // A second rediscovery of the same read must not retire an explicitly replayed reply.
+        h.clock.advance(by: 14405)
+        h.watcher.purgeCachesOnMemoryPressure(critical: false)
+        h.watcher.flushForTesting()
+        try #require(h.watcher.trackedThreadCountForTesting == 0)
+        h.setFeed(6, read: readSeq, viewerId: "42")
+        h.watcher.seedThreadCandidates(["9101"])
+        h.watcher.flushForTesting()
+        let published = readSeq == 5 ? [readSeq, readSeq] : [readSeq]
+        #expect(h.partialReads.elements == published)
+        #expect(h.reads.isEmpty)
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [5] + unread)
+        #expect(replayBoard.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted() == [5] + unread)
+
+        let pollsBeforeReplacement = h.fetcher.feedPollCount()
+        account.value = 2
+        h.setFeed(7, read: 7, viewerId: "43")
+        h.watcher.seedThreadCandidates(["9101"])
+        h.watcher.flushForTesting()
+        try #require(h.fetcher.feedPollCount() == pollsBeforeReplacement + 1)
+        try #require(h.watcher.trackedThreadIdsForTesting == ["9101"])
+        #expect(h.partialReads.elements == published)
+        #expect(h.reads.isEmpty)
+        #expect(replayBoard.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted() == [5] + unread)
     }
 
     @Test("Critical pressure publishes bounded thread history before the caller can rebuild controls")

@@ -163,6 +163,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var _onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
     private var _onThreadRead: (@Sendable (String, Int64, Set<String>, Date, String?, UInt64?) -> Void)?
     private var _onThreadReadThrough: (@Sendable (String, Int64, String?, UInt64?) -> Void)?
+    private var _needsInitialThreadRead: (@Sendable (String, Int64, String?, UInt64?) -> Bool)?
     private var _onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?, UInt64?) -> Void)?
     private var _onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
     private var _onRoomSyncSignal: (@Sendable (RoomSyncSignal, String?, String?) -> Void)?
@@ -231,6 +232,12 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     public var onThreadReadThrough: (@Sendable (String, Int64, String?, UInt64?) -> Void)? {
         get { stateLock.withLock { _onThreadReadThrough } }
         set { stateLock.withLock { _onThreadReadThrough = newValue } }
+    }
+
+    /// Checks for sequenced deliveries still owned by the consumer, in callback order.
+    public var needsInitialThreadRead: (@Sendable (String, Int64, String?, UInt64?) -> Bool)? {
+        get { stateLock.withLock { _needsInitialThreadRead } }
+        set { stateLock.withLock { _needsInitialThreadRead = newValue } }
     }
 
     public var onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?, UInt64?) -> Void)? {
@@ -1123,7 +1130,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var seeded = 0
         var confirmed: [ThreadIdentity] = []
         var replies: [PendingReplyCandidate] = []
-        var readEvents: [(id: String, seq: Int64, title: String?)] = []
+        var readEvents: [(id: String, seq: Int64, title: String?, requiresDemand: Bool)] = []
         var socketReads: [(id: String, seq: Int64)] = []
         if !targeted { listedThreadIds.removeAll(keepingCapacity: true) }
         var received = Set<String>()
@@ -1196,15 +1203,18 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 && summary.readSeq >= thread.targetSeq
             let awaiting = thread.needsReadConfirmation || pendingRead != nil
             let title = Self.title(for: thread.identity)
-            let reconcileFirstRead = previous == nil && fullyRead && readSeq > 0 && recentOSNotifications.contains {
+            let reconcileFirstOSRead = previous == nil && fullyRead && recentOSNotifications.contains {
                 $0.deliveredDate <= requestedAt && ($0.channelId.map { $0 == id } ?? ChannelTitleMatcher.titlesMatch($0.title, title))
             }
-            // A newly tracked thread may still have sequenced replies on the board after TTL expiry.
             let reconcileFirstPrefix = previous == nil && !seed && !fullyRead && readSeq > 0
+            let applyOSCutoff = fullyRead && (advanced || awaiting || reconcileFirstOSRead)
             thread.needsReadConfirmation = !fullyRead && thread.lastReadSeq >= thread.targetSeq
                 && (awaiting || advanced || reconcileFirstPrefix)
-            if advanced || reconcileFirstPrefix || (fullyRead && (awaiting || reconcileFirstRead)) {
-                readEvents.append((id, thread.lastReadSeq, fullyRead ? title : nil))
+            if advanced || reconcileFirstPrefix || applyOSCutoff {
+                readEvents.append((id, thread.lastReadSeq, applyOSCutoff ? title : nil, false))
+            } else if previous == nil && fullyRead {
+                // Accepted replies can outlive both tracking and the bounded recall cache.
+                readEvents.append((id, readSeq, nil, true))
             }
             thread.advanceCursor()
 
@@ -1222,11 +1232,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
         pruneThreadsLocked(now: now, keepActiveId: activeChannel)
         for event in readEvents {
-            logger?.log("thread-watcher", "read", fields: [
-                "threadId": .id(event.id), "readSeq": .number(event.seq), "source": "detail",
-                "complete": .bool(event.title != nil),
-            ])
             if let title = event.title {
+                logDetailRead(channelId: event.id, through: event.seq, complete: true)
                 // A targeted detail may omit a tracked sibling with the same title.
                 // Keep the full receipt for ID-resolved deliveries, but omit the ambiguous title.
                 let ambiguousTitle = feedThreads.values.contains { thread in
@@ -1237,7 +1244,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                                knownTitles: ambiguousTitle ? [] : [title], unsequencedThrough: requestedAt,
                                readClockGeneration: readClockGeneration)
             } else {
-                emitThreadReadThrough(channelId: event.id, through: event.seq)
+                emitThreadReadThrough(channelId: event.id, through: event.seq, requiresDemand: event.requiresDemand)
             }
         }
         for (id, seq) in socketReads {
@@ -1754,12 +1761,22 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         stateLock.withLock { _onRoomSyncSignal }?(signal, tenantHost, currentViewerId)
     }
 
-    private func emitThreadReadThrough(channelId: String, through seq: Int64) {
-        if let handler = stateLock.withLock({ _onThreadReadThrough }) {
-            let host = tenantHost
-            let account = accountGeneration
-            dispatchCallback { handler(channelId, seq, host, account) }
+    private func emitThreadReadThrough(channelId: String, through seq: Int64, requiresDemand: Bool) {
+        let (handler, demand) = stateLock.withLock { (_onThreadReadThrough, _needsInitialThreadRead) }
+        guard let handler, !requiresDemand || demand != nil else { return }
+        let host = tenantHost
+        let account = accountGeneration
+        dispatchCallback { watcher, _, _ in
+            guard !requiresDemand || demand?(channelId, seq, host, account) == true else { return }
+            watcher.logDetailRead(channelId: channelId, through: seq, complete: false)
+            handler(channelId, seq, host, account)
         }
+    }
+
+    private func logDetailRead(channelId: String, through seq: Int64, complete: Bool) {
+        logger?.log("thread-watcher", "read", fields: [
+            "threadId": .id(channelId), "readSeq": .number(seq), "source": "detail", "complete": .bool(complete),
+        ])
     }
 
     private func emitThreadsConfirmed(_ threads: [ThreadIdentity]) {
