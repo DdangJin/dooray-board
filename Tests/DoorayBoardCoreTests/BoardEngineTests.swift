@@ -2793,6 +2793,85 @@ struct BoardEngineTests {
         #expect(h.scheduler.pendingCount == (action == "bulk" ? 1 : 0))
     }
 
+    @Test(arguments: ["available", "future", "locked", "paused", "full", "eviction", "pinned", "muted"])
+    func modeSwitchRetriesDueSnoozeOnlyWhenAdmitted(state: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let item = makeNotif(recId: 1, title: "Grafana Alerts",
+                             body: "Grafana: [FIRING:1] Alert", deliveredDate: h.clock.now(), channelId: "1")
+        let future = makeNotif(recId: 2, title: "Later", body: "Direct message",
+                               deliveredDate: h.clock.now(), channelId: "2")
+        try #require(item.priority == .bot)
+        engine.show(item)
+        let original = try #require(engine.snapshot.cards.first)
+        if state == "pinned" { engine.togglePin(cardId: original.id) }
+        engine.snoozeCard(cardId: original.id, duration: 60)
+        let snooze = try #require(engine.snapshot.snoozedCards.first)
+        engine.show(future)
+        engine.snoozeCard(cardId: try #require(engine.snapshot.cards.first?.id), duration: 180)
+        let later = try #require(engine.snapshot.snoozedCards.last)
+        let pins = try fillPinnedBoard(engine, now: h.clock.now())
+
+        let fillsBannerStack = state == "full" || state == "eviction"
+        let residents: [DoorayNotification]
+        if fillsBannerStack {
+            residents = (3...6).map { index in
+                let isBot = state == "eviction" && index == 3
+                return makeNotif(recId: Int64(index), title: isBot ? "Grafana Other" : "Person \(index)",
+                                 body: isBot ? "Grafana: [FIRING:2] Other" : "Direct message \(index)",
+                                 deliveredDate: h.clock.now(), channelId: String(index))
+            }
+            engine.setDisplayMode(.banner)
+            engine.showBatch(residents)
+            engine.setDisplayMode(.dedicatedBoard)
+            try #require(engine.bannerNotifications.map(\.id) == residents.map(\.id))
+        } else {
+            residents = []
+        }
+
+        h.scheduler.advance(by: state == "future" ? 59 : 60)
+        try #require(engine.snapshot.snoozedCards == [snooze, later])
+        try #require(h.scheduler.pendingCount == 1)
+        if state == "locked" { engine.setScreenLocked(true) }
+        if state == "paused" { h.store.update { $0.isPaused = true } }
+        if state == "muted" { _ = engine.muteRoom(try #require(engine.roomMuteTarget(for: item)), duration: nil) }
+
+        let effects = engine.switchDisplayMode()
+        let wokeOnSwitch = state == "available" || state == "eviction"
+        let visibleOnSwitch = (state == "eviction" ? Array(residents.dropFirst()) : residents).map(\.id)
+            + (wokeOnSwitch ? [item.id] : [])
+        #expect(presented(effects) == visibleOnSwitch)
+        #expect(engine.bannerNotifications.map(\.id) == visibleOnSwitch)
+        #expect(engine.snapshot.snoozedCards == (wokeOnSwitch || state == "muted" ? [later] : [snooze, later]))
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pins)
+        #expect(engine.snapshot.cards.allSatisfy { $0.isPinned })
+        #expect(h.scheduler.pendingCount == 1)
+
+        switch state {
+        case "future":
+            h.scheduler.advance(by: 1)
+        case "locked":
+            #expect(presented(engine.setScreenLocked(false)) == [item.id])
+        case "paused":
+            h.store.update { $0.isPaused = false }
+            #expect(presented(engine.wakeDueSnoozedCards()) == [item.id])
+        case "full":
+            #expect(presented(engine.dismissBanner(notificationId: try #require(residents.first?.id))) == [item.id])
+        case "pinned":
+            let opening = try #require(engine.snapshot.cards.first?.channelId)
+            #expect(presented(engine.markChannelRead(channelId: opening, knownTitles: [])) == [item.id])
+            #expect(engine.snapshot.cards.first { $0.id == original.id }?.isPinned == true)
+        default: break
+        }
+        #expect(engine.snapshot.snoozedCards == [later])
+        #expect(engine.bannerNotifications.filter { $0.id == item.id }.count == (state == "muted" ? 0 : 1))
+        #expect(h.scheduler.pendingCount == 1)
+        h.scheduler.advance(by: 120)
+        #expect(engine.bannerNotifications.filter { $0.id == future.id }.count == 1)
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        #expect(h.scheduler.pendingCount == 0)
+    }
+
     @Test(arguments: BannerWake.allCases)
     func pinnedBannerWakeProtectsFullBoard(wake: BannerWake) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))

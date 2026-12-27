@@ -388,6 +388,8 @@ extension BoardEngine {
         _snapshot.isBoardHidden = updatedSettings.isBoardHidden
 
         var effects: [BoardEffect] = []
+        var restoredBanners: [BoardEffect] = []
+        var wakeReportedCount = false
         if updatedSettings.displayMode == .dedicatedBoard {
             _snapshot.isBannerStackHidden = false
             let transferred = transferBannersToBoardLocked(
@@ -402,12 +404,16 @@ extension BoardEngine {
             if !_snapshot.isScreenLocked && !updatedSettings.isBoardHidden {
                 syncSummaryAndAppendRequestsLocked(settings: updatedSettings, to: &effects)
             }
+        } else if previousMode == .dedicatedBoard && !_snapshot.isScreenLocked {
+            // Settle admission before revealing the stack; a wake can evict a waiting banner.
+            _snapshot.isBannerStackHidden = true
+            retryDueBannerSnoozesLocked(to: &effects)
+            wakeReportedCount = !effects.isEmpty
+            restoredBanners = revealBannerStackLocked()
         }
-        effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        if !wakeReportedCount { effects.append(.notifyActiveCountChanged(visibleCountLocked)) }
         effects.append(.renderBoard(_snapshot))
-        if previousMode == .dedicatedBoard && mode == .banner && !_snapshot.isScreenLocked {
-            effects.append(contentsOf: revealBannerStackLocked())
-        }
+        effects.append(contentsOf: restoredBanners)
         return effects
     }
 
