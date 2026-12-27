@@ -172,8 +172,10 @@ read_service_registration() {
     local properties= property_rows=0 conditional_startup=0 in_event_triggers=0
     local runtime= runtime_rows=0 base_runtime= base_runtime_rows=0
     local spawn_type= spawn_type_rows=0 custom_configuration=0 in_job_environment=0
+    local pid= pid_rows=0
     local -a arguments=()
     registered=0
+    registered_pid=
     info=$(launchctl print "$SERVICE" 2>/dev/null) || status=$?
     if [[ $status == 0 ]]; then
         # Only job-level fields identify the job. Nested entries are arguments or other settings.
@@ -200,6 +202,9 @@ read_service_registration() {
             case $line in
                 $'\tpath = '*) path=${line#$'\tpath = '} ;;
                 $'\tprogram = '*) program=${line#$'\tprogram = '}; has_program=1 ;;
+                $'\tpid = '*)
+                    pid_rows=$((pid_rows + 1))
+                    pid=${line#$'\tpid = '} ;;
                 $'\targuments = {')
                     if (( has_arguments )); then malformed_arguments=1; fi
                     has_arguments=1
@@ -275,6 +280,7 @@ read_service_registration() {
             fi
         fi
         registered=1
+        if (( pid_rows == 1 )) && [[ $pid =~ ^[1-9][0-9]*$ ]]; then registered_pid=$pid; fi
         return 0
     fi
     # launchd reports 113 for an unknown service. A missing GUI domain is not success.
@@ -301,23 +307,30 @@ unregister_dooray_board() {
 }
 
 app_pid_matches_executable() {
-    local pid=$1 files line device= inode= found_identity=0
+    local pid=$1 managed_pid=${2-} files line device= inode= name= found_identity=0 same_site=0
     [[ -n $app_bin_identity ]] || return 1
-    # Compare the mapped text file with the validated inode, not the pathname
-    # lsof reports. That name can now lead to a different executable.
-    if files=$(lsof -nP -a -p "$pid" -d txt -FfDi 2>/dev/null); then
+    # Only the validated mapped inode authorizes a direct signal. A different
+    # inode reported at our path could be the previous installation after an update.
+    if files=$(lsof -nP -a -p "$pid" -d txt -FfDin 2>/dev/null); then
         while IFS= read -r line; do
             case $line in
-                f*) device= inode= ;;
+                f*)
+                    if [[ $device =~ ^0x[[:xdigit:]]+$ && $inode =~ ^[0-9]+$ ]]; then
+                        found_identity=1
+                        if [[ "$((device)):$inode" == "$app_bin_identity" ]]; then return 0; fi
+                        if [[ $name == "$APP_BIN" ]]; then same_site=1; fi
+                    fi
+                    device= inode= name= ;;
                 D*) device=${line:1} ;;
                 i*) inode=${line:1} ;;
+                n*) name=${line:1} ;;
             esac
-            if [[ $device =~ ^0x[[:xdigit:]]+$ && $inode =~ ^[0-9]+$ ]]; then
-                found_identity=1
-                if [[ "$((device)):$inode" == "$app_bin_identity" ]]; then return 0; fi
-                device= inode=
-            fi
-        done <<< "$files"
+        done <<< "$files"$'\nf'
+        if (( same_site )) && [[ $pid != "$managed_pid" ]]; then
+            require_stop_target || return 2
+            echo "Error: PID $pid maps a different executable at $APP_BIN. Quit the previous DoorayBoard instance before retrying." >&2
+            return 2
+        fi
         if (( found_identity )); then return 1; fi
     fi
     if kill -0 "$pid" 2>/dev/null; then echo "Error: Cannot resolve PID $pid." >&2; return 2; fi
@@ -325,13 +338,13 @@ app_pid_matches_executable() {
 }
 
 collect_app_pids() {
-    local candidates pid status=0
+    local managed_pid=${1-} candidates pid status=0
     app_pids=()
     candidates=$(pgrep -u "$UID_NUM" -x DoorayBoard) || status=$?
     if [[ $status == 1 ]]; then require_stop_target; return; fi
     if [[ $status != 0 ]]; then echo 'Error: Process lookup failed.' >&2; return 1; fi
     for pid in $candidates; do
-        if app_pid_matches_executable "$pid"; then
+        if app_pid_matches_executable "$pid" "$managed_pid"; then
             app_pids+=("$pid")
         elif [[ $? == 2 ]]; then
             return 1
@@ -364,7 +377,9 @@ stop_dooray_board() {
     read_service_registration "${1-}" || exit 1
     # Installation rollback needs the registration observed during this stop's preflight.
     if [[ -n ${1-} ]]; then previously_registered=$registered; fi
-    collect_app_pids || { report_stop_failure 0; exit 1; }
+    # Only the verified job's own PID can be left for launchd to stop.
+    # After bootout, the same PID must pass the ordinary, unexempted check.
+    collect_app_pids "$registered_pid" || { report_stop_failure 0; exit 1; }
     if (( registered )); then
         unregister_dooray_board || exit 1
         registration_removed=1

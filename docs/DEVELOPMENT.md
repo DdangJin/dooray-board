@@ -200,7 +200,7 @@ Otherwise, GitHub selects the latest release by creation date and version instea
 - Run `/bin/bash Tests/Fixtures/test-updater-bundle-version.sh` to verify that an older Universal DMG does not hide a matching native DMG and that incompatible minimum macOS requirements leave the existing app in place. The fixture inspects synthetic thin and universal executables without signing or launching them.
 
 Run `./test-lifecycle.sh` on macOS to test installation and removal in an isolated home with simulated launchd and process control.
-The stop fixtures replace the bundle, its metadata, or its executable during process lookup. Installation and removal must reject those changes before unregistering the job or signaling the new occupant. A process reporting the old path without mapping the validated executable is not a stop target.
+The stop fixtures replace the bundle, its metadata, or its executable during process lookup. Installation and removal must reject those changes before unregistering the job or signaling the new occupant. A mapped text file at the installation path with a different inode blocks the operation without authorizing a signal. If launchd identifies that PID as the verified job's own process, let launchd stop it and repeat the process check after unregistering the job.
 The build, registration, and removal scripts require an exact string bundle identifier before replacing or acting on an existing bundle; linked bundle metadata is rejected. The build also checks that both staged plist version strings match the source version before publication.
 Keep the lock file across removals: unlinking a locked inode would let another process acquire a different lock at the same path.
 ```bash

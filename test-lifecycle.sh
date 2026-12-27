@@ -99,6 +99,7 @@ case ${0##*/} in
                         if [[ -f registered-properties ]]; then
                             printf '\tproperties = %s\n' "$(<registered-properties)"
                         fi
+                        if [[ -f registered-pid ]]; then printf '\tpid = %s\n' "$(<registered-pid)"; fi
                     else
                         printf '\targuments = {\n\t\t%s\n\t}\n\tproperties = keepalive | runatload | inferred program\n\tminimum runtime = 5\n\tspawn type = interactive (4)\n' "$applications/DoorayBoard.app/Contents/MacOS/DoorayBoard"
                     fi
@@ -233,7 +234,8 @@ case ${0##*/} in
         case $SCENARIO in
             reuse-during-TERM|reuse-during-KILL)
                 if [[ ! -e pid-reused ]]; then printf '%s\n' 99999998 99999999; else echo 99999999; fi ;;
-            stuck|relative|alias|unrelated|spoofed|stop-app-before-TERM|stop-binary-before-TERM|stop-binary-before-KILL|stop-stale-mapping)
+            stop-managed-old-mapping) [[ -e registered ]] || exit 1; echo 99999999 ;;
+            stuck|relative|alias|unrelated|spoofed|stop-app-before-TERM|stop-binary-before-TERM|stop-binary-before-KILL|stop-*-mapping*)
                 echo 99999999 ;;
             *) exit 1 ;;
         esac ;;
@@ -251,11 +253,11 @@ case ${0##*/} in
                 trigger=2
                 if [[ $SCENARIO == stop-binary-before-KILL ]]; then trigger=13; fi
                 if [[ $(grep -c '^lsof ' events) == "$trigger" ]]; then exchange_stop_target; fi ;;
-            stop-stale-mapping) mapped=other-agent ;;
+            stop-*-mapping*) mapped=previous-executable ;;
         esac
         printf 'p%s\nftxt\n' "$4"
         stat -f $'D0x%Xd\ni%i' "$mapped"
-        printf 'n%s\n' "$name" ;;
+        if [[ ${!#} == -F*n* ]]; then printf 'n%s\n' "$name"; fi ;;
     ps) case $SCENARIO in
         unrelated) echo /other/DoorayBoard; exit ;;
         relative) echo ./DoorayBoard; exit ;;
@@ -344,7 +346,7 @@ seed_launch_case() {
     # A prior fault injection must neither suppress this exchange nor supply its recovery copy.
     /bin/rm -f install-exchanged "${plist%/*}/displaced.plist" "${plist%/*}/displaced-replacement.plist"
     /bin/rm -rf foreign-stop.app displaced-stop.app
-    /bin/rm -f stop-exchanged replacement-stop-executable displaced-stop-executable
+    /bin/rm -f stop-exchanged replacement-stop-executable displaced-stop-executable previous-executable registered-pid
     /bin/rm -rf "$app" "$plist".??????
     mkdir -p "$app/Contents/MacOS"
     printf 'synthetic executable\n' > "$app/Contents/MacOS/DoorayBoard"
@@ -501,7 +503,16 @@ run_case() {
         stop-binary-before-*)
             cp -p "$app/Contents/MacOS/DoorayBoard" replacement-stop-executable
             /bin/rm -f registered ;;
-        stop-stale-mapping) /bin/rm -f registered ;;
+        stop-*-mapping*)
+            # The process keeps the original inode mapped while the pathname names the replacement.
+            /bin/mv "$app/Contents/MacOS/DoorayBoard" previous-executable
+            printf 'replacement executable\n' > "$app/Contents/MacOS/DoorayBoard"
+            chmod +x "$app/Contents/MacOS/DoorayBoard"
+            case $SCENARIO in
+                stop-stale-mapping) /bin/rm -f registered ;;
+                stop-managed-old-mapping*) echo 99999999 > registered-pid ;;
+                stop-other-job-mapping) echo 99999998 > registered-pid ;;
+            esac ;;
         uninstall-app-exchange|uninstall-app-reappears)
             foreign_app="$applications/foreign.app"
             cp -R "$app" "$foreign_app"
@@ -783,6 +794,25 @@ run_case() {
                     cat output events >&2
                     exit 1
                 fi ;;
+            stop-*-mapping*)
+                if ! cmp -s "$plist" original.plist ||
+                   [[ $(<"$app/Contents/MacOS/DoorayBoard") != 'replacement executable' ]] ||
+                   ! grep -Fq 'Quit the previous DoorayBoard instance' output ||
+                   ! grep -Fq "rerun $command.sh" output ||
+                   grep -Eq '^(launchctl (bootstrap|enable|disable) |p?kill )' events; then
+                    echo "$command $SCENARIO: expected preservation and quit guidance without sending a signal" >&2
+                    cat output events >&2
+                    exit 1
+                fi
+                case $SCENARIO in
+                    stop-managed-old-mapping-lingers)
+                        [[ ! -e registered ]] && grep -q '^launchctl bootout ' events || exit 1 ;;
+                    *)
+                        ! grep -q '^launchctl bootout ' events || exit 1
+                        if [[ $SCENARIO == stop-other-job-mapping ]]; then
+                            [[ $(<registered) == original ]] || exit 1
+                        fi ;;
+                esac ;;
             stop-*-before-*)
                 local expected_signals=
                 if [[ $SCENARIO == stop-binary-before-KILL ]]; then expected_signals='kill -TERM 99999999'; fi
@@ -810,7 +840,9 @@ run_case() {
         ! grep -q 'started LaunchAgent' output || exit 1
     fi
     case $SCENARIO in
-        unrelated|spoofed|stop-stale-mapping) ! grep -Eq '^(p?kill) ' events || exit 1 ;;
+        unrelated|spoofed) ! grep -Eq '^(p?kill) ' events || exit 1 ;;
+        stop-managed-old-mapping)
+            grep -q '^launchctl bootout ' events && ! grep -Eq '^(p?kill) ' events || exit 1 ;;
         reuse-during-TERM|reuse-during-KILL)
             local expected_signals='kill -TERM 99999998'
             if [[ $SCENARIO == reuse-during-KILL ]]; then
@@ -868,7 +900,10 @@ for command in install-launchagent uninstall; do
     for scenario in stop-app-before-bootout stop-metadata-before-bootout stop-app-before-TERM stop-binary-before-TERM stop-binary-before-KILL; do
         run_case "$command" "$scenario" 1
     done
-    run_case "$command" stop-stale-mapping 0
+    run_case "$command" stop-stale-mapping 1
+    run_case "$command" stop-other-job-mapping 1
+    run_case "$command" stop-managed-old-mapping 0
+    run_case "$command" stop-managed-old-mapping-lingers 1
     for scenario in absent raced slow-bootout unrelated normal spoofed reuse-during-TERM reuse-during-KILL checkout-newline owned-arguments owned-program-precedence owned-registered-arguments owned-registered-program; do run_case "$command" "$scenario" 0; done
 done
 run_case install-launchagent stageCleanup 0
