@@ -49,6 +49,7 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
   - Use validated same-thread detail rows as sequence evidence even when the reported latest sequence is missing. A row bounds recovery but cannot establish the end of the thread for unsequenced OS deliveries.
   - For a newly discovered thread with a sequenced socket reply, use elapsed time to recover the startup history boundary if the system clock was set back. Other discoveries keep their original boundary.
   - Use only the authenticated member’s read events and channel `readSeq`, not `threadStatusUpdate`. Preserve sender resolution, attachment classification and one-to-one OS delivery matching within five seconds.
+  - Apply a queued socket read only while its connection is current. A discarded receipt does not advance the reply recovery cursor. Channel detail reads still follow the account and session, independently of the socket connection.
   - Recheck following before delivering queued replies or OS matches. Leaving and rejoining does not revive old queued replies; exact direct mentions remain eligible within the same account.
   - Let Core's `MessageEnvelope` inspect only the original transport text. Outer log types 0 and 10 can carry a numeric type-0 wrapper. Preserve the original separately; never decode a display body again or use raw text as a UI fallback.
   - Extract mention IDs before replacing links. Keep files, bots, code samples and unknown formats outside wrapper decoding.

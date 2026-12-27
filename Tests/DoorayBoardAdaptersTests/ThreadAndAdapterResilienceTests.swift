@@ -2500,6 +2500,113 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
+    enum QueuedReadTransition: CaseIterable {
+        case connected, disconnected, lowPower, reconnected
+    }
+
+    @Test("Only live socket reads and independently verified detail reads retire queued replies",
+          arguments: QueuedReadTransition.allCases)
+    func queuedSocketReadRequiresCurrentConnection(transition: QueuedReadTransition) {
+        let stream = Events()
+        let callbacks = DispatchQueue(label: "queued-thread-read")
+        let h = WatcherHarness(stream: stream, callbackQueue: callbacks)
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
+        let thread = ThreadIdentity(channelId: "9101", parentRoom: "개발팀", topic: "첫 댓글")
+        board.showBatch((Int64(4)...6).map { seq in
+            DoorayNotification(recId: 0, title: "개발팀 | 첫 댓글", subtitle: nil, body: "Reply \(seq)",
+                               deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId,
+                               thread: thread, channelSeq: seq)
+        })
+        let reads = h.partialReads
+        h.watcher.onThreadReadThrough = { id, seq, host, _ in
+            reads.append(seq)
+            board.markThreadRead(channelId: id, through: seq, tenantHost: host)
+        }
+        func visibleSequences() -> [Int64] {
+            board.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted()
+        }
+
+        h.setFeed(6, read: 3)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        callbacks.sync {}
+        #expect(visibleSequences() == [4, 5, 6])
+
+        callbacks.suspend()
+        stream.send(.read(channelId: thread.channelId, through: 5))
+        h.watcher.flushForTesting()
+        switch transition {
+        case .connected:
+            break
+        case .lowPower:
+            h.watcher.setLowPowerMode(true)
+        case .disconnected, .reconnected:
+            stream.send(.disconnected)
+        }
+        h.watcher.flushForTesting()
+        if transition != .connected {
+            // The server independently confirms only reply 4 while the socket receipt is queued.
+            h.setFeed(6, read: 4)
+            h.poll()
+            if transition == .reconnected {
+                stream.send(.connected(memberId: "42"))
+                h.watcher.flushForTesting()
+            }
+        }
+        callbacks.resume()
+        callbacks.sync {}
+        h.watcher.flushForTesting()
+
+        if transition == .connected {
+            #expect(reads.elements == [5])
+            #expect(visibleSequences() == [6])
+        } else {
+            #expect(reads.elements == [4])
+            #expect(visibleSequences() == [5, 6])
+
+            h.setFeed(6, read: 5)
+            if transition == .lowPower {
+                h.watcher.setLowPowerMode(false)
+                h.watcher.flushForTesting()
+            }
+            if transition != .reconnected {
+                stream.send(.connected(memberId: "42"))
+                h.watcher.flushForTesting()
+            } else {
+                h.poll()
+            }
+            callbacks.sync {}
+            #expect(reads.elements == [4, 5])
+            #expect(visibleSequences() == [6])
+        }
+    }
+
+    @Test("A read for an unconfirmed thread does not override detail progress after disconnect")
+    func pendingSocketReadDoesNotSurviveDisconnect() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        h.fetcher.deferFeed(true)
+        stream.send(.changed(channelId: "9101", seq: 6))
+        stream.send(.read(channelId: "9101", through: 5))
+        h.watcher.flushForTesting()
+        stream.send(.disconnected)
+        h.watcher.flushForTesting()
+        h.setFeed(6, read: 4, entries: [h.entry(5), h.entry(6)])
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+
+        #expect(h.partialReads.elements == [4])
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [5, 6])
+    }
+
     @Test("Reconnection reconciles known threads; sleeping and stopped sockets cannot deliver stale events")
     func socketResume() throws {
         let stream = Events()

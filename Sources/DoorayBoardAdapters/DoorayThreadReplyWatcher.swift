@@ -125,6 +125,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var socketGeneration: UInt64 = 0
     private var socketStarted = false
     private var socketConnected = false
+    private var socketReadGeneration: UInt64 = 0
     private var currentViewerId: String?
     private var pendingDetails: Set<String> = []
     private var fetchingDetails: Set<String> = []
@@ -450,8 +451,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             stopSocketLocked()
         } else if socketConnected {
             // The in-progress authorization already observed the change. Do not restart it.
-            emitRoomSyncSignal(.disconnected)
-            socketConnected = false
+            disconnectSocketLocked()
         }
         tenantHost = host
         sessionGeneration = session
@@ -473,11 +473,18 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private func stopSocketLocked() {
         guard socketStarted else { return }
-        if socketConnected { emitRoomSyncSignal(.disconnected) }
+        disconnectSocketLocked()
         socketStarted = false
-        socketConnected = false
         socketGeneration &+= 1
         eventStream?.stop()
+    }
+
+    private func disconnectSocketLocked() {
+        guard socketConnected else { return }
+        socketConnected = false
+        socketReadGeneration &+= 1
+        pendingReads.removeAll()
+        emitRoomSyncSignal(.disconnected)
     }
 
     private func updateSocketLocked() {
@@ -528,8 +535,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             if changedMember { scheduleSafetyTimerLocked() }
         case .disconnected:
-            if socketConnected { emitRoomSyncSignal(.disconnected) }
-            socketConnected = false
+            disconnectSocketLocked()
         case .changed(let id, let seq):
             guard socketConnected else { return }
             if let seq {
@@ -564,7 +570,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         case .read(let id, let seq):
             // A socket read confirms only this prefix; a newer reply may still be in transit.
             guard socketConnected else { return }
-            guard var thread = feedThreads[id] else {
+            guard let thread = feedThreads[id] else {
                 guard id != AppConstants.doorayThreadsOverviewChannelId,
                       DoorayDeepLinkResolver.isStrictAsciiDigits(id) else { return }
                 emitRoomSyncSignal(.read(channelId: id, through: seq))
@@ -577,18 +583,48 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 pendingReads[id] = (seq, monotonicClock.elapsed())
                 return
             }
-            guard seq > thread.lastReadSeq else { return }
-            logger?.log("thread-watcher", "read", fields: [
-                "threadId": .id(id), "readSeq": .number(seq), "source": "socket",
-            ])
-            thread.lastReadSeq = seq
-            thread.needsReadConfirmation = seq >= thread.targetSeq
-            thread.advanceCursor()
-            feedThreads[id] = thread
-            emitThreadReadThrough(channelId: id, through: seq)
-            if thread.needsReadConfirmation {
-                enqueueDetailLocked(id)
-                refreshPendingLocked()
+            publishSocketReadLocked(channelId: id, through: seq, thread: thread, refreshDetail: true)
+        }
+    }
+
+    private func publishSocketReadLocked(
+        channelId: String, through seq: Int64, thread: TrackedFeedThread, refreshDetail: Bool
+    ) {
+        guard seq > thread.lastReadSeq else { return }
+        let connection = socketReadGeneration
+        let incarnation = thread.incarnation
+        let handler = stateLock.withLock { _onThreadReadThrough }
+        let host = tenantHost
+        let account = accountGeneration
+        dispatchCallback { [weak self] in
+            guard let self else { return }
+            let apply: @Sendable () -> Bool = {
+                // Do not let an invalidated receipt advance the recovery cursor
+                // or mask an independently confirmed detail read.
+                guard self.socketReadGeneration == connection, self.socketConnected,
+                      var current = self.feedThreads[channelId], current.incarnation == incarnation,
+                      seq > current.lastReadSeq else { return false }
+                self.logger?.log("thread-watcher", "read", fields: [
+                    "threadId": .id(channelId), "readSeq": .number(seq), "source": "socket",
+                ])
+                current.lastReadSeq = seq
+                current.needsReadConfirmation = seq >= current.targetSeq
+                current.advanceCursor()
+                self.feedThreads[channelId] = current
+                return true
+            }
+            let applied = DispatchQueue.getSpecific(key: self.watchQueueKey) == true
+                ? apply() : self.watchQueue.sync(execute: apply)
+            guard applied else { return }
+            handler?(channelId, seq, host, account)
+            if refreshDetail {
+                self.runOnWatchQueue { [weak self] in
+                    guard let self, self.socketReadGeneration == connection,
+                          let current = self.feedThreads[channelId], current.incarnation == incarnation,
+                          current.needsReadConfirmation else { return }
+                    self.enqueueDetailLocked(channelId)
+                    self.refreshPendingLocked()
+                }
             }
         }
     }
@@ -1085,6 +1121,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var confirmed: [ThreadIdentity] = []
         var replies: [PendingReplyCandidate] = []
         var readEvents: [(id: String, seq: Int64, title: String?)] = []
+        var socketReads: [(id: String, seq: Int64)] = []
         if !targeted { listedThreadIds.removeAll(keepingCapacity: true) }
         var received = Set<String>()
         for summary in snapshot.threads {
@@ -1138,20 +1175,21 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     "following": .bool(thread.isFollowing), "initial": .bool(seed),
                 ])
             }
-            var pendingRead: Int64 = 0
-            if let receipt = pendingReads.removeValue(forKey: id),
-               now - receipt.observedAt <= threadTTL,
-               summary.viewerId == nil || summary.viewerId == currentViewerId {
-                pendingRead = receipt.seq
+            let pendingRead = pendingReads.removeValue(forKey: id).flatMap { receipt in
+                now - receipt.observedAt <= threadTTL && (summary.viewerId == nil || summary.viewerId == currentViewerId)
+                    ? receipt.seq : nil
             }
-            let readSeq = max(summary.readSeq, pendingRead)
+            if let pendingRead, pendingRead > summary.readSeq {
+                socketReads.append((id, pendingRead))
+            }
+            let readSeq = summary.readSeq
             let advanced = readSeq > thread.lastReadSeq
             thread.lastReadSeq = max(thread.lastReadSeq, readSeq)
             // Only a reported end that covers all known replies can retire OS deliveries without a sequence.
             // Zero is also the decoder's fallback when the top-level sequence is unavailable.
             let fullyRead = summary.seq > 0 && summary.seq == thread.targetSeq && summary.readSeq >= thread.lastReadSeq
                 && summary.readSeq >= thread.targetSeq
-            let awaiting = thread.needsReadConfirmation || pendingRead > 0
+            let awaiting = thread.needsReadConfirmation || pendingRead != nil
             let title = Self.title(for: thread.identity)
             let reconcileFirstRead = previous == nil && fullyRead && readSeq > 0 && recentOSNotifications.contains {
                 $0.deliveredDate <= requestedAt && ($0.channelId.map { $0 == id } ?? ChannelTitleMatcher.titlesMatch($0.title, title))
@@ -1196,6 +1234,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             } else {
                 emitThreadReadThrough(channelId: event.id, through: event.seq)
             }
+        }
+        for (id, seq) in socketReads {
+            guard let thread = feedThreads[id] else { continue }
+            publishSocketReadLocked(channelId: id, through: seq, thread: thread, refreshDetail: false)
         }
         // Apply the detail's receipts before its identity can admit a pending VIP reply.
         emitThreadsConfirmed(confirmed)
