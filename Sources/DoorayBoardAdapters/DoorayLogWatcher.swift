@@ -154,6 +154,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var channelIdToTitles: [String: Set<String>] = [:]
     private var titleLastSeenAt: [String: Date] = [:]
     private var serverRoomTitles: Set<String> = []
+    private var serverDirectoryRoomIDs: Set<String> = []
+    private var unlistedServerRooms: Set<String> = []
     private var directoryHasMissingNames = false
     // Unique mappings with no independent log or legacy cache evidence.
     private var serverOnlyTitles: Set<String> = []
@@ -357,10 +359,26 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         mapLock.withLock { hasCurrentTenantLocked && titleMappingLocked(for: title) == .ambiguous }
     }
 
+    // A message gives us a room ID, not its title. Suspend name-based attribution before
+    // the asynchronous directory refresh so an arriving notification cannot use the stale title.
+    func observeServerRoomMessage(_ id: String, tenantHost: String?, accountGeneration: UInt64) -> Bool {
+        mapLock.withLock {
+            guard !serverDirectoryRoomIDs.contains(id), appliedHost == tenantHost,
+                  appliedAccountGeneration == accountGeneration, hasCurrentTenantLocked else { return false }
+            let wasCurrent = unlistedServerRooms.isEmpty
+            unlistedServerRooms.insert(id)
+            return wasCurrent
+        }
+    }
+
+    var hasUnlistedServerRooms: Bool {
+        mapLock.withLock { !unlistedServerRooms.isEmpty }
+    }
+
     /// Every room the title may refer to. A shared title names more than one.
     public func candidateChannelIds(forTitle title: String, tenantHost: String?) -> Set<String> {
         mapLock.withLock {
-            guard !directoryHasMissingNames, hasCurrentTenantLocked,
+            guard unlistedServerRooms.isEmpty, !directoryHasMissingNames, hasCurrentTenantLocked,
                   tenantHost == nil || tenantHost == appliedHost else { return [] }
             var rooms: Set<String> = []
             for key in mappingKeysLocked(for: title) {
@@ -415,7 +433,10 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func titleMappingLocked(for title: String) -> TitleMapping? {
-        directoryHasMissingNames ? nil : combinedMappingLocked(for: mappingKeysLocked(for: title))
+        // An unlisted room could have any title. Do not group its unidentified notification
+        // into a card that would open another room, even when that card's ID is verified.
+        if !unlistedServerRooms.isEmpty { return .ambiguous }
+        return directoryHasMissingNames ? nil : combinedMappingLocked(for: mappingKeysLocked(for: title))
     }
 
     /// The stored titles a notification title may stand for.
@@ -542,7 +563,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             }
             self.mapLock.withLock {
                 let isCompleteList = update == .complete
-                if update != .read { self.directoryHasMissingNames = !isCompleteList }
+                if update != .read {
+                    self.directoryHasMissingNames = !isCompleteList
+                    self.serverDirectoryRoomIDs = Set(rooms.lazy.map(\.receipt.channelId))
+                    self.unlistedServerRooms.subtract(self.serverDirectoryRoomIDs)
+                }
                 if isCompleteList {
                     // Remove obsolete server-only pairs before a different room can reuse their title.
                     let retained = Set(titled.lazy.filter { title, room in
@@ -937,6 +962,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             channelIdToTitles.removeAll()
             titleLastSeenAt.removeAll()
             serverRoomTitles.removeAll()
+            serverDirectoryRoomIDs.removeAll()
+            unlistedServerRooms.removeAll()
             directoryHasMissingNames = false
             serverOnlyTitles.removeAll()
             sharedTitleRooms.removeAll()

@@ -182,6 +182,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 ### 카드와 배너 조작 비교
 
 수신할 때 소속 조직을 확인할 수 없었던 알림은 표시·닫기·다시 보기가 가능하지만, 원본 열기는 대화방 대신 메신저만 엽니다. 나중에 같은 이름의 대화방을 찾더라도 연결하지 않으며, 현재 조직의 읽음 상태로 숨기지 않습니다.
+목록에 없는 대화방의 새 메시지를 감지하면 목록을 다시 확인합니다. 그동안 방 ID를 확인하지 못한 알림은 제목이 같은 카드나 배너에 묶지 않으며, 원본 열기는 메신저만 엽니다.
 
 배너 모드에서 `미확인 N건`은 메시지 수입니다. `중요 알림 바로 이동`에는 해당 메시지가 있는 대화방 수를 표시합니다.
 
@@ -337,13 +338,13 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 | `readSync` | 읽은 대화방의 카드를 정리하는 데 쓰는 경로. `server`(서버), `messengerLog`(메신저 로그), `serverAndMessengerLog`(둘 다). `stopped`이면 자동으로 정리되지 않음 |
 | `messengerLog` | 메신저 로그 파일 유무. Dooray Messenger 4.1.1부터는 `missing`이 정상 |
 | `roomDirectory` | 서버 대화방 목록의 방 수(`rooms`), 제목 없는 단체 대화방 수(`untitledRooms`), 상대 이름을 얻지 못한 1:1 대화방 수(`unnamedDirect`) |
-| `deliveriesWithoutRoom` | 이번 실행에서 방을 정하지 못하고 받은 알림 수. 목록에 없는 제목(`unknownTitle`)과 여러 방이 함께 쓰는 제목(`sharedTitle`) |
+| `deliveriesWithoutRoom` | 이번 실행에서 방을 정하지 못하고 받은 알림 수. 목록에 없는 제목(`unknownTitle`)과 여러 방이 함께 쓰거나 목록 재확인으로 사용을 보류한 제목(`sharedTitle`) |
 | `lastWatcherStatus` / `lastDoorayLogStatus` | macOS 알림 감시 상태 / 메신저 로그에서 관찰한 최근 동작 |
 
 **한 답글 추적:** `threadId`와 `seq`가 같은 줄을 비교합니다. `detected`는 보드에 전달, `matchedOS`는 macOS 알림과 일치, `accepted`는 보드 또는 배너에서 수락했다는 뜻입니다.
 일반 대화도 포함하는 읽음 이벤트에는 `channelId`와 `readSeq`를 씁니다.
 
-**방 ID가 없는 알림:** `[board] event=accepted`의 `room=sharedTitle`은 같은 제목의 대화방이 여럿이라는 뜻이고, `room=unknownTitle`은 대화방 목록에 없는 제목이라는 뜻입니다.
+**방 ID가 없는 알림:** `[board] event=accepted`의 `room=sharedTitle`은 같은 제목의 대화방이 여럿이거나 목록을 다시 확인하는 중이라 제목을 믿을 수 없다는 뜻이고, `room=unknownTitle`은 대화방 목록에 없는 제목이라는 뜻입니다.
 `unknownTitle`이 많으면 `[read-sync] event=directoryLoaded`에서 제목 없는 단체 대화방(`untitledRooms`)과 상대 이름을 얻지 못한 1:1 대화방(`unnamedDirect`)의 수를 확인하세요. 그런 방을 읽으면 `event=roomRead`에 `hasTitle=false`가 남습니다.
  상대 ID가 있지만 이름을 얻지 못한 방이 있으면 이름을 다시 확인할 때까지 제목만으로는 대화방을 열거나 읽음 처리하지 않습니다. 방 ID를 확인한 읽음은 계속 반영됩니다.
 두 경우 모두 방을 찾으면 `[read-sync] event=roomIdentified`가 남습니다. 찾지 못하면 `roomUnidentified`와 이유가 남습니다: 같은 내용이 여러 방에 있음(`sharedBody`), 일치하는 메시지 없음(`noMatch`), 조회 실패(`fetchFailed`).

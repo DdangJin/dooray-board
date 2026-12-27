@@ -102,7 +102,8 @@ public enum RoomDirectoryUpdate: Sendable {
 
 /// Supplies the room IDs and reads that Messenger 4.1.1 stopped writing to its log.
 ///
-/// Each socket connection loads the room list once, which also covers reads missed while disconnected.
+/// Each socket connection loads the room list, which also covers reads missed while disconnected.
+/// Activity from an unlisted room prompts a refresh before titles can identify deliveries again.
 /// After that, a read event only prompts a lookup: it cannot show whether a newer message is still unread.
 ///
 /// A delivery whose title cannot name its room is identified by the one room whose log holds the same message.
@@ -157,6 +158,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private let clock: any ClockPort
     private let scheduler: any SchedulerPort
     private let logger: (any LoggerPort)?
+    private let directoryWatcher: DoorayLogWatcher?
     private let candidates: @Sendable (_ title: String, _ tenantHost: String?) -> Set<String>
     private let accountGenerationProvider: @Sendable (String?) -> UInt64?
     private let readClockGeneration: @Sendable () -> UInt64
@@ -177,6 +179,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var isLoadingDirectory = false
     private var hasDirectory = false
     private var hasCompleteTitles = false
+    private var canIdentifyByTitle: Bool { hasCompleteTitles && directoryWatcher?.hasUnlistedServerRooms != true }
+    private var didScheduleMembershipRetry = false
     private var pendingPublications = 0
     private var waitingReads: [(id: String, through: Int64)] = []
     private var waitingCutoffs: ArraySlice<DirectoryCutoff> = []
@@ -207,6 +211,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         scheduler: (any SchedulerPort)? = nil,
         logger: (any LoggerPort)? = nil,
         callbackQueue: DispatchQueue? = .main,
+        directoryWatcher: DoorayLogWatcher? = nil,
         accountGenerationProvider: @escaping @Sendable (String?) -> UInt64?,
         readClockGeneration: @escaping @Sendable () -> UInt64,
         candidates: @escaping @Sendable (_ title: String, _ tenantHost: String?) -> Set<String> = { _, _ in [] },
@@ -220,6 +225,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         self.scheduler = scheduler ?? DispatchScheduler(queue: queue)
         self.logger = logger
         self.callbackQueue = callbackQueue
+        self.directoryWatcher = directoryWatcher
         self.accountGenerationProvider = accountGenerationProvider
         self.readClockGeneration = readClockGeneration
         self.candidates = candidates
@@ -257,7 +263,17 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     public func handle(_ signal: RoomSyncSignal, tenantHost: String?, connectedAccountGeneration: UInt64? = nil) {
         if case .message(let id) = signal {
             let receivedAt = clock.now()
-            queue.async { [weak self] in self?.recordMessage(in: id, at: receivedAt, tenantHost: tenantHost) }
+            let needsDirectoryRefresh = connectedAccountGeneration.map {
+                directoryWatcher?.observeServerRoomMessage(id, tenantHost: tenantHost, accountGeneration: $0) == true
+            } ?? false
+            queue.async { [weak self] in
+                guard let self, self.directoryWatcher == nil || self.accountGeneration == connectedAccountGeneration else { return }
+                if needsDirectoryRefresh, self.tenantHost == tenantHost, self.isCurrentConnection {
+                    self.directoryReloadDue = true
+                    self.lookUpNextRead()
+                }
+                self.recordMessage(in: id, at: receivedAt, tenantHost: tenantHost)
+            }
             return
         }
         queue.async { [weak self] in
@@ -317,6 +333,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         isLoadingDirectory = false
         hasDirectory = false
         hasCompleteTitles = false
+        didScheduleMembershipRetry = false
         pendingPublications = 0
         waitingReads.removeAll()
         waitingCutoffs = []
@@ -458,6 +475,16 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 sync.failedReads = pendingFailures
                 sync.hasDirectory = true
                 sync.hasCompleteTitles = update == .complete
+                if sync.directoryWatcher?.hasUnlistedServerRooms == true {
+                    // A response may have been built before the observed activity. Coalesce the retry,
+                    // and do not keep reloading a successful directory that still lacks the room.
+                    if !sync.didScheduleMembershipRetry {
+                        sync.didScheduleMembershipRetry = true
+                        sync.scheduleDirectoryReload()
+                    }
+                } else {
+                    sync.didScheduleMembershipRetry = false
+                }
                 if sync.hasCompleteTitles {
                     sync.titledRooms = Set(served.lazy.filter(\.hasTitle).map(\.receipt.channelId))
                 } else {
@@ -613,7 +640,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
 
     // One round at a time, so that deliveries arriving together share one request per room.
     private func identifyNext() {
-        guard hasCompleteTitles, !isLoadingDirectory, pendingPublications == 0, !isIdentifying,
+        guard canIdentifyByTitle, !isLoadingDirectory, pendingPublications == 0, !isIdentifying,
               isCurrentConnection, let accountGeneration else { return }
         retainDeliveries(tenantHost: tenantHost, accountGeneration: accountGeneration)
         unidentified.removeAll { $0.attempts >= Self.maxIdentifyAttempts }
@@ -679,7 +706,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         of rooms: [String], limit: Int, into pages: [String: DoorayChannelLogsPage],
         completion: @escaping @Sendable (RoomReadSynchronizer, [String: DoorayChannelLogsPage]) -> Void
     ) {
-        guard hasCompleteTitles, let room = rooms.first else { return completion(self, pages) }
+        guard canIdentifyByTitle, let room = rooms.first else { return completion(self, pages) }
         let connection = connection
         fetcher.fetchRecentChannelLogs(channelId: room, limit: limit, bypassLogCache: true) { [weak self] page in
             self?.onQueue(for: connection) { sync in
@@ -695,7 +722,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             deferredIdentification = { $0.finishIdentifying(round, pages: pages) }
             return
         }
-        guard hasCompleteTitles else { isIdentifying = false; return }
+        guard canIdentifyByTitle else { isIdentifying = false; return }
         let handler = onResolved
         var remaining: [Unidentified] = []
         for var item in unidentified {

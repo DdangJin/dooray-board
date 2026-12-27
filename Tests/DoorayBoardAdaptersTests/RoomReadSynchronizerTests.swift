@@ -1119,6 +1119,123 @@ struct RoomReadSynchronizerTests {
         }
     }
 
+    @Test("A live message from an unlisted room blocks the stale link until its shared title is verified",
+          arguments: [false, true])
+    func liveUnlistedRoomCannotOpenPreviouslyUniqueRoom(retryFindsRoom: Bool) throws {
+        final class LinkResolver: DeepLinkResolverPort, @unchecked Sendable {
+            var apiHost: String? { RoomReadSynchronizerTests.host }
+            func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
+                channelId.flatMap { URL(string: "dooray-messenger-pubo://\(RoomReadSynchronizerTests.host)/messenger/channel/\($0)") }
+            }
+        }
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let at = clock.now()
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil,
+                apiHostProvider: { Self.host }, accountGenerationProvider: { 0 }
+            )
+            watcher.seedForTesting()
+            let board = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(
+                    displayMode: .dedicatedBoard, useDeepLinkOnCardClick: true
+                )), scheduler: scheduler, deepLinkResolver: LinkResolver(), readSyncWatcher: watcher
+            )
+            let fetcher = StubFetcher()
+            func room(_ id: String) -> DoorayRoomSummary {
+                DoorayRoomSummary(channelId: id, title: "Ops", seq: 5, readSeq: 0, unreadCount: 5, updatedAt: at)
+            }
+
+            fetcher.directory.value = [room("101")]
+            fetcher.pages.value = ["101": page(), "202": page(entry(5, room: "202", at: at, text: "New room message"))]
+            let sync = RoomReadSynchronizer(
+                fetcher: fetcher, clock: clock, scheduler: scheduler, callbackQueue: nil,
+                directoryWatcher: watcher, accountGenerationProvider: { _ in 0 },
+                readClockGeneration: { watcher.captureReadClockGeneration() },
+                candidates: { title, host in watcher.candidateChannelIds(forTitle: title, tenantHost: host) }
+            ) { rooms, update, host, owner, generation, published in
+                watcher.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner, update: update,
+                                          originatingClockGeneration: generation, published: published)
+            }
+            sync.onResolved = { reply, id in _ = board.correlateReply(reply, with: id) }
+            func flush() {
+                sync.flushForTesting()
+                watcher.syncForTesting()
+                sync.flushForTesting()
+            }
+            func receive(_ id: String) throws {
+                let frame = #"{"type":"channelLogCreate","content":{"channelId":"\#(id)","seq":5}}"#
+                let events = ThreadSocket.decode(Data(frame.utf8), memberId: "7").events
+                let event = try #require(events.first)
+                guard case .message(let channelId) = event else {
+                    Issue.record("Expected ordinary-room activity, got \(event)")
+                    return
+                }
+                sync.handle(.message(channelId: channelId), tenantHost: Self.host, connectedAccountGeneration: 0)
+            }
+            sync.handle(.connected, tenantHost: Self.host, connectedAccountGeneration: 0)
+            flush()
+            try receive("101")
+            flush()
+            #expect(fetcher.requests.elements == ["all"])
+            #expect(watcher.lookupChannelId(forTitle: "Ops") == "101")
+            var old = NotificationClassifier.makeNotification(
+                recId: 0, title: "Ops", subtitle: nil, body: "Previously confirmed room",
+                deliveredDate: at, isTest: false, rule: MentionRule()
+            )
+            old.tenantHost = Self.host
+            old.channelId = "101"
+            board.showBatch([old], bypassFilter: false)
+            let oldCard = try #require(board.snapshot.cards.first)
+
+            // The first refresh still sees the old list. Repeated traffic must neither unmask the
+            // old title nor trigger more requests while the directory is catching up.
+            try receive("202")
+            #expect(watcher.lookupChannelId(forTitle: "Ops") == nil)
+            flush()
+            try receive("202")
+            flush()
+            #expect(fetcher.requests.elements == ["all", "all"])
+            var delivery = NotificationClassifier.makeNotification(
+                recId: 1, title: "Ops", subtitle: nil, body: "홍길동: New room message",
+                deliveredDate: at, isTest: false, rule: MentionRule()
+            )
+            delivery.tenantHost = Self.host
+            delivery.roomReadAccountGeneration = 0
+            board.showBatch([delivery], bypassFilter: false)
+            if watcher.lookupChannelId(forTitle: delivery.title) == nil { sync.resolve(delivery) }
+            flush()
+            let card = try #require(board.snapshot.cards.first { $0.messages.contains { $0.id == delivery.id } })
+            #expect(card.id != oldCard.id)
+            #expect(board.activateCard(cardId: card.id).contains(.executeActivation(.activateMessenger)))
+            let oldLink = try #require(URL(string: "dooray-messenger-pubo://\(Self.host)/messenger/channel/101"))
+            #expect(board.activateCard(cardId: oldCard.id).contains(.executeActivation(.openDeepLink(oldLink))))
+            #expect(fetcher.logRequests.elements.isEmpty)
+
+            if retryFindsRoom { fetcher.directory.value = [room("101"), room("202")] }
+            scheduler.advance(by: 60) { flush() }
+            #expect(fetcher.requests.elements == ["all", "all", "all"])
+            if !retryFindsRoom {
+                try receive("202")
+                try receive("202")
+                scheduler.advance(by: 60) { flush() }
+                #expect(fetcher.requests.elements == ["all", "all", "all"])
+                #expect(board.activateCard(cardId: card.id).contains(.executeActivation(.activateMessenger)))
+                fetcher.directory.value = [room("101"), room("202")]
+                sync.handle(.connected, tenantHost: Self.host, connectedAccountGeneration: 0)
+                flush()
+                #expect(fetcher.requests.elements == ["all", "all", "all", "all"])
+            }
+            #expect(watcher.isTitleMappingAmbiguous("Ops"))
+            #expect(fetcher.logRequests.elements == ["101", "202"])
+            let resolved = try #require(board.snapshot.cards.first { $0.channelId == "202" })
+            let link = try #require(URL(string: "dooray-messenger-pubo://\(Self.host)/messenger/channel/202"))
+            #expect(board.activateCard(cardId: resolved.id).contains(.executeActivation(.openDeepLink(link))))
+        }
+    }
+
     @Test("A queued room result cannot adopt a different confirmed account on the same host")
     func queuedRoomResultKeepsItsAccount() throws {
         try withTempDirectory { dir in

@@ -117,7 +117,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             threadReplyWatcher?.seedRecentTransitions(transitions, activeChannelId: activeChannelId)
         }
         let roomReadSynchronizer = RoomReadSynchronizer(
-            fetcher: attachmentEnricher, clock: clock, logger: logger,
+            fetcher: attachmentEnricher, clock: clock, logger: logger, directoryWatcher: doorayLogWatcher,
             accountGenerationProvider: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: $0) },
             readClockGeneration: { doorayLogWatcher.captureReadClockGeneration() },
             candidates: { [weak doorayLogWatcher] title, tenantHost in
@@ -133,9 +133,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         threadReplyWatcher.onRoomSyncSignal = { signal, tenantHost, socketMemberId in
             let generation: UInt64?
-            if case .connected = signal, let socketMemberId {
-                generation = attachmentEnricher.confirmedRoomAccountGeneration(forHost: tenantHost, memberId: socketMemberId)
-            } else {
+            switch signal {
+            case .connected, .message:
+                generation = socketMemberId.flatMap {
+                    attachmentEnricher.confirmedRoomAccountGeneration(forHost: tenantHost, memberId: $0)
+                }
+            case .disconnected, .read:
                 generation = nil
             }
             roomReadSynchronizer.handle(signal, tenantHost: tenantHost, connectedAccountGeneration: generation)
