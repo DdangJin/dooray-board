@@ -2149,9 +2149,11 @@ struct DoorayAttachmentEnricherTests {
         static let saturated = AsyncStream<Response>.makeStream()
         static let sameAccountHost = AsyncStream<Response>.makeStream()
         static let sameAccountLogsAndNames = AsyncStream<Response>.makeStream()
+        static let held = LockedBox<[String: @Sendable (Response) -> Void]>([:])
 
         override class func canInit(with request: URLRequest) -> Bool {
-            request.url?.host == enrichmentHost || request.url?.host == formerTenantHost
+            held.withLock { $0[request.url?.host ?? ""] != nil }
+                || request.url?.host == enrichmentHost || request.url?.host == formerTenantHost
                 || request.url?.host == saturatedTenantHost || request.url?.host == sameHostDetails
                 || request.url?.host == sameHostLogsAndNames
                 || (request.url?.host == offlineHost && request.url?.lastPathComponent == "30")
@@ -2161,6 +2163,10 @@ struct DoorayAttachmentEnricherTests {
 
         override func startLoading() {
             let response = Response(transport: self)
+            if let handler = Self.held.withLock({ $0[request.url?.host ?? ""] }) {
+                handler(response)
+                return
+            }
             switch request.url?.host {
             case Self.enrichmentHost: Self.enrichment.continuation.yield(response)
             case Self.formerTenantHost: Self.formerTenant.continuation.yield(response)
@@ -2852,7 +2858,7 @@ struct DoorayAttachmentEnricherTests {
     private func withHeldFirstWAPIResponse(
         path: String,
         responseBody: @escaping @Sendable (Int) -> String,
-        run: (DoorayAttachmentEnricher, AsyncStream<Void>, DispatchSemaphore, LockedBox<[String]>) async throws -> Void
+        run: (DoorayAttachmentEnricher, AsyncStream<@Sendable () -> Void>, LockedBox<[String]>) async throws -> Void
     ) async throws {
         try await withTempDirectoryAsync { dir in
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -2861,11 +2867,11 @@ struct DoorayAttachmentEnricherTests {
                 execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'test', 100, 100);")
             }
             let host = "held-\(UUID().uuidString.lowercased()).dooray.com"
-            let (started, start) = AsyncStream<Void>.makeStream()
-            let release = DispatchSemaphore(value: 0)
+            let (started, start) = AsyncStream<@Sendable () -> Void>.makeStream()
             let requests = LockedBox<[String]>([])
-            StubURLProtocol.register(host: host) { request in
-                let url = try #require(request.url)
+            // Holding startLoading blocks unrelated sessions on the URL loading queue.
+            let handler: @Sendable (DeferredWAPIResponse.Response) -> Void = { response in
+                let url = response.transport.request.url!
                 let pathAndQuery = url.path + (url.query.map { "?\($0)" } ?? "")
                 let number = requests.withLock {
                     $0.append(pathAndQuery)
@@ -2873,30 +2879,26 @@ struct DoorayAttachmentEnricherTests {
                 }
                 #expect(pathAndQuery == path)
                 if number == 1 {
-                    start.yield(())
+                    start.yield { response.send(responseBody(number)) }
                     start.finish()
-                    guard release.wait(timeout: .now() + 4) == .success else {
-                        Issue.record("The test did not release the first WAPI response")
-                        throw URLError(.timedOut)
-                    }
+                } else {
+                    response.send(responseBody(number))
                 }
-                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
-                        Data(responseBody(number).utf8))
             }
+            DeferredWAPIResponse.held.withLock { $0[host] = handler }
             let config = URLSessionConfiguration.ephemeral
-            config.protocolClasses = [StubURLProtocol.self]
+            config.protocolClasses = [DeferredWAPIResponse.self, StubURLProtocol.self]
             let session = URLSession(configuration: config)
             defer {
-                release.signal()
                 session.invalidateAndCancel()
-                StubURLProtocol.unregister(host: host)
+                DeferredWAPIResponse.held.withLock { $0[host] = nil }
             }
             let clock = FakeClock()
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
                 session: session, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
             )
-            try await run(enricher, started, release, requests)
+            try await run(enricher, started, requests)
         }
     }
 
@@ -2906,7 +2908,7 @@ struct DoorayAttachmentEnricherTests {
         let path = "/v2/wapi/members?ids=901"
         try await withHeldFirstWAPIResponse(path: path, responseBody: { number in
             #"{"result":{"contents":[{"id":"901","name":"\#(number == 1 ? "Original" : "Fresh")"}]}}"#
-        }) { enricher, started, release, requests in
+        }) { enricher, started, requests in
             func lookup() -> AsyncStream<[String: String]> {
                 let (results, result) = AsyncStream<[String: String]>.makeStream()
                 enricher.resolveMemberNames(memberIds: ["901"]) {
@@ -2917,12 +2919,12 @@ struct DoorayAttachmentEnricherTests {
             }
             var original = lookup().makeAsyncIterator()
             var transport = started.makeAsyncIterator()
-            try #require(await transport.next() != nil)
+            let first = try #require(await transport.next())
 
             if let critical { enricher.purgeCachesOnMemoryPressure(critical: critical) }
             var concurrent = lookup().makeAsyncIterator()
             _ = enricher.attemptedCountForTesting
-            release.signal()
+            first()
 
             let expected = ["901": critical == nil ? "Original" : "Fresh"]
             let concurrentNames = await concurrent.next()
@@ -2948,7 +2950,7 @@ struct DoorayAttachmentEnricherTests {
         let path = "/messenger/v1/api/channel/25"
         try await withHeldFirstWAPIResponse(path: path, responseBody: { number in
             #"{"result":{"content":{"type":"thread","channelId":"25","parentChannelId":"\#(number == 1 ? "90" : "91")"}}}"#
-        }) { enricher, started, release, requests in
+        }) { enricher, started, requests in
             func fetchParent() -> AsyncStream<String?> {
                 let (results, result) = AsyncStream<String?>.makeStream()
                 enricher.fetchThreadChannels(channelIds: ["25"]) {
@@ -2959,12 +2961,12 @@ struct DoorayAttachmentEnricherTests {
             }
             var original = fetchParent().makeAsyncIterator()
             var transport = started.makeAsyncIterator()
-            try #require(await transport.next() != nil)
+            let first = try #require(await transport.next())
 
             enricher.purgeCachesOnMemoryPressure(critical: critical)
             var concurrent = fetchParent().makeAsyncIterator()
             _ = enricher.attemptedCountForTesting
-            release.signal()
+            first()
 
             #expect(await original.next().flatMap { $0 } == "90")
             #expect(await concurrent.next().flatMap { $0 } == "90")
