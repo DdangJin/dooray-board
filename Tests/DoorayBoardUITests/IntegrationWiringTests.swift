@@ -156,7 +156,7 @@ final class IntegrationWiringTests: XCTestCase {
             snoozeOptionsProvider: { [] }
         )
         var committedFrames: [DisplayRect] = []
-        coordinator.onBoardWindowFrameCommitted = { frame, _ in committedFrames.append(frame) }
+        coordinator.onBoardWindowFrameCommitted = { frame, _, _ in committedFrames.append(frame) }
         defer { coordinator.stop() }
 
         func notification(_ recId: Int64, body: String, channelId: String = "1001") -> DoorayNotification {

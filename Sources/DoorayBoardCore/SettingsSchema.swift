@@ -376,6 +376,7 @@ public enum SettingsKey: String, CaseIterable, Sendable {
     case boardPlacement
     case boardWindowAlwaysOnTop
     case boardWindowFrame
+    case boardWindowReferenceVisibleFrame
 }
 
 // MARK: - Alert Pause State & Settings Snapshot
@@ -452,6 +453,8 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var boardWindowAlwaysOnTop: Bool
     /// Last user-committed window-mode frame in global screen coordinates (AppKit, bottom-left origin).
     public var boardWindowFrame: DisplayRect?
+    /// Display area at commit time, to distinguish display changes from intentional overhang.
+    package var boardWindowReferenceVisibleFrame: DisplayRect?
 
     // Transient runtime overrides (never persisted to UserDefaults).
     public var cliDisplayOverride: String?

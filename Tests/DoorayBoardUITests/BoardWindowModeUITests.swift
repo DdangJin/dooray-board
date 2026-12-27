@@ -217,7 +217,7 @@ final class BoardWindowModeUITests: XCTestCase {
             motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
             snoozeOptionsProvider: { [] }
         )
-        coordinator.onBoardWindowFrameCommitted = { commits.append(($0, $1)) }
+        coordinator.onBoardWindowFrameCommitted = { frame, _, movedToDisplay in commits.append((frame, movedToDisplay)) }
         defer { coordinator.stop() }
 
         coordinator.apply([.renderBoard(boardSnapshot())])
@@ -377,7 +377,7 @@ final class BoardWindowModeUITests: XCTestCase {
             snoozeOptionsProvider: { [] }
         )
         var committedFrames: [DisplayRect] = []
-        coordinator.onBoardWindowFrameCommitted = { frame, _ in committedFrames.append(frame) }
+        coordinator.onBoardWindowFrameCommitted = { frame, _, _ in committedFrames.append(frame) }
         defer { coordinator.stop() }
 
         coordinator.apply([.renderBoard(boardSnapshot())])
@@ -416,7 +416,7 @@ final class BoardWindowModeUITests: XCTestCase {
             snoozeOptionsProvider: { [] }
         )
         var committedFrames: [DisplayRect] = []
-        coordinator.onBoardWindowFrameCommitted = { frame, _ in committedFrames.append(frame) }
+        coordinator.onBoardWindowFrameCommitted = { frame, _, _ in committedFrames.append(frame) }
         defer { coordinator.stop() }
 
         coordinator.apply([.renderBoard(boardSnapshot())])
@@ -496,7 +496,7 @@ final class BoardWindowModeUITests: XCTestCase {
             motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
             snoozeOptionsProvider: { [] }
         )
-        coordinator.onBoardWindowFrameCommitted = { _, _ in commits += 1 }
+        coordinator.onBoardWindowFrameCommitted = { _, _, _ in commits += 1 }
         defer { coordinator.stop() }
 
         coordinator.apply([.renderBoard(boardSnapshot())])
@@ -539,7 +539,7 @@ final class BoardWindowModeUITests: XCTestCase {
         defer { coordinator.stop() }
 
         var committedFrames: [DisplayRect] = []
-        coordinator.onBoardWindowFrameCommitted = { frame, _ in committedFrames.append(frame) }
+        coordinator.onBoardWindowFrameCommitted = { frame, _, _ in committedFrames.append(frame) }
         coordinator.apply([.renderBoard(boardSnapshot())])
         let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
         XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "The deliberate left overhang is allowed")
@@ -599,7 +599,7 @@ final class BoardWindowModeUITests: XCTestCase {
         defer { coordinator.stop() }
 
         var committedFrames: [DisplayRect] = []
-        coordinator.onBoardWindowFrameCommitted = { frame, _ in
+        coordinator.onBoardWindowFrameCommitted = { frame, _, _ in
             committedFrames.append(frame)
             settings.boardWindowFrame = frame
         }
@@ -663,7 +663,7 @@ final class BoardWindowModeUITests: XCTestCase {
         defer { coordinator.stop() }
 
         var committedFrames: [DisplayRect] = []
-        coordinator.onBoardWindowFrameCommitted = { frame, _ in
+        coordinator.onBoardWindowFrameCommitted = { frame, _, _ in
             committedFrames.append(frame)
             settings.boardWindowFrame = frame
         }
@@ -819,7 +819,7 @@ final class BoardWindowModeUITests: XCTestCase {
             motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
             snoozeOptionsProvider: { [] }
         )
-        coordinator.onBoardWindowFrameCommitted = { commits.append(($0, $1)) }
+        coordinator.onBoardWindowFrameCommitted = { frame, _, movedToDisplay in commits.append((frame, movedToDisplay)) }
         coordinator.onResetBoardWindowFrame = { resetRequests += 1 }
         coordinator.onStepResizeBoardWindow = { stepRequests.append($0) }
         defer { coordinator.stop() }
@@ -893,7 +893,7 @@ final class BoardWindowModeUITests: XCTestCase {
             motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
             snoozeOptionsProvider: { [] }
         )
-        coordinator.onBoardWindowFrameCommitted = { commits.append(($0, $1)) }
+        coordinator.onBoardWindowFrameCommitted = { frame, _, movedToDisplay in commits.append((frame, movedToDisplay)) }
         defer { coordinator.stop() }
 
         coordinator.apply([.renderBoard(boardSnapshot())])

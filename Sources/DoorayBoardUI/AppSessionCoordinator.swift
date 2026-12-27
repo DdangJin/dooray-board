@@ -191,8 +191,8 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onPromptCustomDisplay = { [weak self] in
             self?.onPromptCustomDisplay?()
         }
-        overlayCoordinator.onBoardWindowFrameCommitted = { [weak self] frame, movedToDisplay in
-            self?.commitBoardWindowFrame(frame, movedToDisplay: movedToDisplay)
+        overlayCoordinator.onBoardWindowFrameCommitted = { [weak self] frame, referenceVisibleFrame, movedToDisplay in
+            self?.commitBoardWindowFrame(frame, referenceVisibleFrame: referenceVisibleFrame, movedToDisplay: movedToDisplay)
         }
         overlayCoordinator.onResetBoardWindowFrame = { [weak self] in
             self?.resetBoardWindowFrame()
@@ -1429,9 +1429,12 @@ public final class AppSessionCoordinator {
 
     /// Saves the window-mode frame; when the user dragged the board onto another monitor, that monitor
     /// becomes the target display so banners and display menus follow the window.
-    public func commitBoardWindowFrame(_ frame: DisplayRect, movedToDisplay: DisplayDescriptor?) {
+    public func commitBoardWindowFrame(
+        _ frame: DisplayRect, referenceVisibleFrame: DisplayRect?, movedToDisplay: DisplayDescriptor?
+    ) {
         settingsStore.update { settings in
             settings.boardWindowFrame = frame
+            settings.boardWindowReferenceVisibleFrame = referenceVisibleFrame
             if let movedToDisplay {
                 settings.targetDisplayName = movedToDisplay.name
                 settings.targetDisplayId = movedToDisplay.displayId
@@ -1468,11 +1471,17 @@ public final class AppSessionCoordinator {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         settingsStore.update { settings in
+            let oldSelection = settings.boardWindowReferenceVisibleFrame != nil
+                && (settings.targetDisplayName != trimmed || settings.targetDisplayId != displayId
+                    || settings.targetDisplayUUID != displayUUID) ? settings : nil
             settings.targetDisplayName = trimmed
             settings.targetDisplayId = displayId
             // Save the menu's physical identity; the numeric ID may have been reassigned while it was open.
             settings.targetDisplayUUID = displayUUID
             settings.cliDisplayOverride = nil
+            if let oldSelection, !overlayCoordinator.resolvesToSameSavedDisplay(oldSelection, settings) {
+                settings.boardWindowReferenceVisibleFrame = nil
+            }
         }
         overlayCoordinator.relayoutIfNeeded()
         onStatusIconNeedsUpdate?()

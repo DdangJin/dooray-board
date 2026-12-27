@@ -2942,6 +2942,64 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.settings.load().boardWindowFrame, centeredOnSecond)
     }
 
+    func testColdLaunchAfterDisplayShrinkKeepsBoardUsableAndRestoresCommit() throws {
+        func display(height: Double) -> DisplayDescriptor {
+            let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: height)
+            return DisplayDescriptor(
+                displayId: 1, name: "Offscreen Display", frame: frame, visibleFrame: frame, isPrimary: true
+            )
+        }
+
+        let original = display(height: 1440)
+        let initial = DisplayRect(x: -5000, y: -4100, width: 900, height: 500)
+        let before = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, targetDisplayName: original.name, targetDisplayId: original.displayId,
+            boardPlacement: .window, boardWindowFrame: initial
+        ), displaysProvider: { [original] })
+        defer { before.overlay.stop() }
+        before.overlay.apply([.renderBoard(before.engine.snapshot)])
+        let originalPanel = try XCTUnwrap(before.overlay.boardPanelForTesting)
+        originalPanel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: -100, y: 0))
+        let saved = DisplayRect(x: -5100, y: -4100, width: 900, height: 500)
+        let persisted = before.settings.load()
+        XCTAssertEqual(persisted.boardWindowFrame, saved)
+        before.overlay.stop()
+
+        // A different display size alone does not justify clipping deliberate overhang.
+        let unchanged = makeHarness(initialSettings: persisted, displaysProvider: { [display(height: 1410)] })
+        defer { unchanged.overlay.stop() }
+        unchanged.overlay.apply([.renderBoard(unchanged.engine.snapshot)])
+        XCTAssertEqual(try XCTUnwrap(unchanged.overlay.boardPanelForTesting).frame, NSRect(displayRect: saved))
+        unchanged.overlay.stop()
+
+        // A cold launch has no previous panel. Only four points (the bottom resize strip) are left onscreen.
+        var current = display(height: 904)
+        let restarted = makeHarness(initialSettings: persisted, displaysProvider: { [current] })
+        defer { restarted.overlay.stop() }
+        restarted.overlay.apply([.renderBoard(restarted.engine.snapshot)])
+        let panel = try XCTUnwrap(restarted.overlay.boardPanelForTesting)
+        let fitted = DisplayRect(x: -5000, y: -4596, width: 900, height: 500)
+        XCTAssertEqual(panel.frame, NSRect(displayRect: fitted), "Cold launch must not leave the board header offscreen")
+        restarted.overlay.refreshBoardIfEligible()
+        XCTAssertEqual(panel.frame, NSRect(displayRect: fitted))
+        XCTAssertEqual(restarted.settings.load(), persisted, "A temporary fit must not replace the saved placement")
+
+        restarted.coordinator.applyDisplaySelection(original.name) // Same monitor selected by name rather than ID.
+        let reselected = restarted.settings.load()
+        XCTAssertEqual(reselected.boardWindowFrame, saved)
+        let reopened = makeHarness(initialSettings: reselected, displaysProvider: { [current] })
+        defer { reopened.overlay.stop() }
+        reopened.overlay.apply([.renderBoard(reopened.engine.snapshot)])
+        let reopenedPanel = try XCTUnwrap(reopened.overlay.boardPanelForTesting)
+        XCTAssertEqual(reopenedPanel.frame, NSRect(displayRect: fitted))
+        restarted.overlay.stop()
+
+        current = original
+        reopened.overlay.relayoutIfNeeded()
+        XCTAssertEqual(reopenedPanel.frame, NSRect(displayRect: saved), "Restore the exact deliberate overhang")
+        XCTAssertEqual(reopened.settings.load(), reselected)
+    }
+
     func testTinyBoardWindowClampingAndResetSurviveRefreshAndRecreation() throws {
         let visible = DisplayRect(x: -5000, y: -5000, width: 800, height: 460)
         let original = DisplayRect(x: -9000, y: -9000, width: 900, height: 560)

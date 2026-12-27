@@ -238,6 +238,9 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             cliDisplayOverride: cliDisplayOverride,
             isMacOSFocusActive: isMacOSFocusActive
         )
+        if boardWindowFrame != nil {
+            snapshot.boardWindowReferenceVisibleFrame = readOptionalRect(forKey: SettingsKey.boardWindowReferenceVisibleFrame.rawValue)
+        }
         snapshot.cachedServerOnlyTitles = Set(defaults.stringArray(forKey: Self.serverOnlyTitlesKey) ?? [])
         if let encoded = defaults.dictionary(forKey: Self.titleMappingScopeKey),
            let discriminator = encoded["discriminator"] as? String {
@@ -405,6 +408,10 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         }
         if previous == nil || previous?.boardWindowFrame != snapshot.boardWindowFrame {
             writeOptionalRect(snapshot.boardWindowFrame, forKey: SettingsKey.boardWindowFrame.rawValue)
+        }
+        let reference = snapshot.boardWindowFrame == nil ? nil : snapshot.boardWindowReferenceVisibleFrame
+        if previous == nil || previous?.boardWindowReferenceVisibleFrame != reference {
+            writeOptionalRect(reference, forKey: SettingsKey.boardWindowReferenceVisibleFrame.rawValue)
         }
 
         cliDisplayOverride = snapshot.cliDisplayOverride
