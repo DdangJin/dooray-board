@@ -694,6 +694,78 @@ final class IntegrationWiringTests: XCTestCase {
         }
     }
 
+    func testReversedBannerDeliveryTargetsDisplayedMessageAndDismissesGroup() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let settings = MemorySettings(SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        let engine = BoardEngine(clock: FixedClock(now), calendar: FixedCalendar(),
+                                 settingsStore: settings, scheduler: InlineScheduler())
+        let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(displayId: 1, name: "Test", frame: frame, visibleFrame: frame, isPrimary: true)
+        let overlay = OverlayCoordinator(displaysProvider: { [display] }, settingsProvider: { settings.load() },
+                                         motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) })
+        defer { overlay.stop() }
+
+        let link = try XCTUnwrap(URL(string: "https://example.com/newer"))
+        let newer = DoorayNotification(recId: 2, title: "Review Room", subtitle: nil, body: "Latest draft",
+                                      deliveredDate: now, isTest: false, channelId: "1001",
+                                      attachment: NotificationAttachment(title: "Latest file", text: nil,
+                                                                         titleLink: link.absoluteString, colorHex: nil))
+        let older = DoorayNotification(recId: 1, title: newer.title, subtitle: nil, body: "Earlier draft",
+                                      deliveredDate: now.addingTimeInterval(-60), isTest: false, channelId: "1001",
+                                      attachment: NotificationAttachment(title: "Earlier file", text: nil,
+                                                                         titleLink: "https://example.com/older", colorHex: nil))
+        let other = DoorayNotification(recId: 3, title: "Another Room", subtitle: nil, body: "Keep this",
+                                      deliveredDate: now, isTest: false, channelId: "1002")
+        for note in [newer, older, other] { overlay.apply(engine.show(note, bypassFilter: true)) }
+
+        let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first { $0.containsNotification(id: newer.id) })
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+        XCTAssertEqual(panel.bodyTextForTesting, "Latest draft")
+        XCTAssertEqual(panel.notification.id, newer.id)
+        XCTAssertEqual(panel.coalescedMessageCount, 2)
+
+        func performVoiceOver(_ name: String) throws {
+            let action = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name == name })
+            XCTAssertEqual(action.handler?(), true)
+        }
+        var activatedID: UUID?
+        overlay.onBannerActivated = { note, _ in activatedID = note.id }
+        try performVoiceOver(try XCTUnwrap(panel.contextMenuForTesting().items.first?.title))
+        XCTAssertEqual(activatedID, newer.id)
+
+        var openedURLs: [URL] = []
+        var successfulIDs: [UUID] = []
+        overlay.onActivationAction = { action in
+            guard case let .openExternalURL(url) = action else { return false }
+            openedURLs.append(url)
+            return true
+        }
+        overlay.onBannerActivationSucceeded = { successfulIDs.append($0) }
+        let box = try XCTUnwrap(card.attachmentBoxes.first)
+        XCTAssertTrue(box.accessibilityLabel()?.contains("Latest file") == true)
+        XCTAssertTrue(box.accessibilityPerformPress())
+
+        try performVoiceOver("메시지 2건 펼치기")
+        XCTAssertTrue(panel.isExpanded)
+        let linkButton = try XCTUnwrap(card.actionButtons.compactMap { $0 as? PillActionButton }
+            .first { $0.toolTip == "첨부 링크 열기" })
+        XCTAssertTrue(linkButton.accessibilityPerformPress())
+        XCTAssertEqual(openedURLs, [link, link])
+        XCTAssertEqual(successfulIDs, [newer.id, newer.id])
+
+        var dismissedID: UUID?
+        overlay.onBannerDismissed = { [weak overlay] note in
+            dismissedID = note.id
+            overlay?.apply(engine.dismissBanner(notificationId: note.id))
+        }
+        try performVoiceOver("닫기")
+        XCTAssertEqual(dismissedID, newer.id)
+        XCTAssertEqual(overlay.activeBannerPanelsForTesting.map(\.notification.id), [other.id])
+        XCTAssertTrue(engine.dismissBanner(notificationId: older.id).isEmpty,
+                      "Closing the grouped banner also removes the older receipt from Core")
+        XCTAssertEqual(engine.visibleCount, 1)
+    }
+
     func testExplicitBannerActionsDoNotLeaveReadNoticeBehind() throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
@@ -911,7 +983,8 @@ final class IntegrationWiringTests: XCTestCase {
             let banner = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first)
             XCTAssertEqual(banner.coalescedMessageCount, 2)
             XCTAssertTrue(notes.allSatisfy { banner.containsNotification(id: $0.id) })
-            XCTAssertEqual(banner.notification.id, notes[wakeMode == .mention ? 0 : 1].id)
+            XCTAssertEqual(banner.notification.id, notes[1].id,
+                           "A mention in an older restored receipt does not change the message on display.")
             if wakeMode == .all {
                 coordinator.apply(engine.dismissVisible())
             } else {

@@ -42,8 +42,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     /// Every notification coalesced into this banner, in arrival order.
     public private(set) var groupedNotifications: [DoorayNotification]
     private(set) var displayMessages: [DoorayNotification]
-    // Actions on visible content follow delivery time; group actions keep the last received ID.
-    private var latestDisplayed: DoorayNotification { displayMessages.last ?? notification }
     public private(set) var cardSize: NSSize
 
     private var settings: SettingsSnapshot
@@ -498,7 +496,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     func refreshClock() {
-        updateHeaderTimestamp(for: latestDisplayed)
+        updateHeaderTimestamp(for: notification)
         if isExpanded {
             messageList?.refreshTimestamps(messages: displayMessages, calendar: calendar)
         }
@@ -576,7 +574,12 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             for key in keys { candidates[key, default: []].append(displayMessages.count) }
             displayMessages.append(message)
         }
+        // Swift's stable sort preserves arrival order for identical delivery dates.
         displayMessages.sort { $0.deliveredDate < $1.deliveredDate }
+        if var latest = displayMessages.last {
+            latest.priority = groupedNotifications.lazy.map(\.priority).min() ?? latest.priority
+            notification = latest
+        }
         summaryNeedsRefresh = true
         if summaryResult != nil && (summaryLatestID != displayMessages.last?.id || summaryInput != makeSummaryInput()) {
             summaryResult = nil
@@ -632,9 +635,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             clearExpansion()
             syncPauseState()
         }
-        var displayed = groupedNotifications[groupedNotifications.count - 1]
-        displayed.priority = groupedNotifications.map(\.priority).min() ?? displayed.priority
-        self.notification = displayed
         let oldFrame = self.frame
         buildUI()
         let newHeight = cardSize.height
@@ -828,8 +828,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     private func buildUI() {
         if !canExpand { summaryResult = nil }
-        var notification = latestDisplayed
-        notification.priority = self.notification.priority
         let rootRect = NSRect(origin: .zero, size: cardSize)
         let viewState = presenter.buildViewState(notification: notification, settings: settings)
         let motionInput = motionInputProvider()
@@ -1699,7 +1697,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         if contentHeight > limit, let preview {
             let height = ceil(preview.intrinsicContentSize.height)
             let reduced = max(1, height - (contentHeight - limit))
-            preview.update(data: displayMessages.last?.attachment?.previewData,
+            preview.update(data: notification.attachment?.previewData,
                            maxSize: NSSize(width: textColumnWidth, height: reduced))
             contentHeight -= height - ceil(preview.intrinsicContentSize.height)
         }
@@ -1710,9 +1708,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     private func copyNotificationPayload(preferAttachmentLink: Bool = true) {
         guard canCopyContent else { return }
-        let item = latestDisplayed
-        let link = preferAttachmentLink ? item.attachment?.validLinkURL : nil
-        let payload = link?.absoluteString ?? MessageCopy.text(for: item, conversationTitle: item.title)
+        let link = preferAttachmentLink ? notification.attachment?.validLinkURL : nil
+        let payload = link?.absoluteString ?? MessageCopy.text(for: notification, conversationTitle: notification.title)
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(payload, forType: .string)
@@ -1815,7 +1812,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         if mergedCount > 1 {
             addCopyItem("묶인 메시지 모두 복사 (\(mergedCount)건)", action: #selector(contextCopyCoalescedConversation))
         }
-        if latestDisplayed.attachment?.validLinkURL != nil {
+        if notification.attachment?.validLinkURL != nil {
             addCopyItem("첨부 링크 복사", action: #selector(contextCopyAttachmentLink))
         }
 
@@ -1936,7 +1933,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     @objc private func contextCopyAttachmentLink() {
-        guard canCopyContent, let url = latestDisplayed.attachment?.validLinkURL else { return }
+        guard canCopyContent, let url = notification.attachment?.validLinkURL else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(url.absoluteString, forType: .string)

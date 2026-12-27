@@ -343,6 +343,61 @@ final class MessageCopyMenuTests: XCTestCase {
                        "An in-place enrichment must not leave copy feedback on the reused button.")
     }
 
+    func testReversedBannerDeliveryKeepsCopyAndVoiceOverInDisplayOrder() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let newest = notification(link: link)
+        let tied = DoorayNotification(
+            recId: 78, title: newest.title, subtitle: nil, body: "Ready for review.", sender: "Jordan",
+            cleanBody: "Ready for review.", deliveredDate: newest.deliveredDate, isTest: true, channelId: newest.channelId
+        )
+        let earlier = DoorayNotification(
+            recId: 79, title: newest.title, subtitle: nil, body: "First draft.", sender: "Avery",
+            cleanBody: "First draft.", deliveredDate: newest.deliveredDate.addingTimeInterval(-60), isTest: true,
+            channelId: newest.channelId,
+            attachment: NotificationAttachment(title: "First file", text: nil, titleLink: "https://example.com/old", colorHex: nil)
+        )
+        let panel = BannerPanel(notification: newest, motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) })
+        defer { panel.close() }
+        panel.coalesce(earlier)
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+
+        XCTAssertEqual(panel.bodyTextForTesting, "Taylor: Please review the draft.")
+        XCTAssertTrue(card.accessibilityLabel()?.contains("Taylor") == true)
+        XCTAssertTrue(panel.attachmentTitleForTesting?.hasPrefix("Draft") == true)
+        try Self.withPasteboardDouble { pasteboard in
+            let menu = panel.contextMenuForTesting()
+            let toolbar = try XCTUnwrap(card.actionButtons.compactMap { $0 as? PillActionButton }
+                .first { $0.toolTip == "첨부 링크 복사" })
+            XCTAssertTrue(toolbar.accessibilityPerformPress())
+            XCTAssertEqual(pasteboard.text, link)
+            XCTAssertEqual(try perform("첨부 링크 복사", in: menu, capturing: pasteboard), link)
+            XCTAssertEqual(try perform("메시지 복사", in: menu, capturing: pasteboard), message)
+            XCTAssertEqual(try copyUsingVoiceOver(from: card, capturing: pasteboard), message)
+
+            panel.coalesce(tied)
+            var enrichedEarlier = earlier
+            enrichedEarlier.attachment = NotificationAttachment(title: "First file revised", text: nil,
+                                                                 titleLink: earlier.attachment?.titleLink, colorHex: nil)
+            panel.update(with: enrichedEarlier)
+            XCTAssertEqual(panel.bodyTextForTesting, "Jordan: Ready for review.")
+            XCTAssertTrue(card.accessibilityLabel()?.contains("Jordan") == true)
+            XCTAssertNil(panel.attachmentTitleForTesting)
+            let updatedMenu = panel.contextMenuForTesting()
+            XCTAssertFalse(updatedMenu.items.contains { $0.title == "첨부 링크 복사" })
+            XCTAssertEqual(try copyUsingVoiceOver(from: card, capturing: pasteboard),
+                           "[Review Room] Jordan: Ready for review.")
+            XCTAssertEqual(try perform("묶인 메시지 모두 복사 (3건)", in: updatedMenu, capturing: pasteboard),
+                           "[Review Room]\n(테스트) Avery: First draft.\nFirst file revised\n(테스트) Taylor: Please review the draft.\nDraft\nRevision two\n(테스트) Jordan: Ready for review.")
+
+            panel.setExpanded(true, maxHeight: 420)
+            let document = try XCTUnwrap(card.messageList?.documentView)
+            let labels = (document.accessibilityChildren() ?? []).compactMap { ($0 as? NSView)?.accessibilityLabel() }
+            XCTAssertEqual(labels.count, 3)
+            XCTAssertEqual(labels.map { $0.components(separatedBy: ", ").first }, ["Avery", "Taylor", "Jordan"])
+            XCTAssertTrue(labels.first?.contains("First file revised") == true)
+        }
+    }
+
     func testBannerMessageCopyMenuSeparatesTextFromAttachmentLink() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         try Self.withPasteboardDouble { pasteboard in
