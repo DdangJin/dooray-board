@@ -1083,10 +1083,10 @@ struct ThreadAndAdapterResilienceTests {
     }
 
     enum QueuedReplyChange: CaseIterable {
-        case unchanged, unfollowed, refollowed, disconnected, accountChanged
+        case unchanged, unfollowed, refollowed, disconnected, accountChanged, stopped
     }
 
-    @Test("Queued replies and OS matches honor follow changes but preserve exact mentions",
+    @Test("Queued replies, recall history and OS matches honor follow changes but preserve exact mentions",
           arguments: QueuedReplyChange.allCases)
     func queuedRepliesHonorFollowChanges(change: QueuedReplyChange) {
         let callbacks = DispatchQueue(label: "thread-follow-test")
@@ -1102,50 +1102,65 @@ struct ThreadAndAdapterResilienceTests {
         h.start()
         stream.send(.connected(memberId: "42"))
         h.watcher.flushForTesting()
+        h.setFeed(2, read: 1, entries: [h.entry(2)], viewerId: "42")
+        stream.send(.changed(channelId: "9101", seq: 2))
+        h.watcher.flushForTesting()
         callbacks.sync {}
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+        #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == [2])
 
         callbacks.suspend()
-        let replies = (2...5).map { (seq: Int64) in
+        let replies = (3...6).map { (seq: Int64) in
             DoorayChannelLogEntry(id: "m\(seq)", channelId: "9101", seq: seq, type: 0, senderId: "12",
                                   senderName: "Sender", sentAt: h.clock.now(), text: "Reply \(seq)",
-                                  isBotMessage: false, attachment: nil, mentionedMemberIds: seq >= 4 ? ["42"] : [])
+                                  isBotMessage: false, attachment: nil, mentionedMemberIds: seq >= 5 ? ["42"] : ["420"])
         }
-        for reply in replies where reply.seq == 3 || reply.seq == 5 {
+        for reply in replies where reply.seq == 4 || reply.seq == 6 {
             var receipt = threadWatcherOSNotification(
                 "9101", title: "개발팀 | 첫 댓글", body: "Sender: \(reply.text)", at: reply.sentAt, recId: reply.seq
             )
             receipt.roomReadAccountGeneration = account.value
             h.watcher.recordOSNotificationDelivered(receipt)
         }
-        h.setFeed(5, read: 1, entries: replies, viewerId: "42")
-        stream.send(.changed(channelId: "9101", seq: 5))
+        h.setFeed(6, read: 1, entries: replies, viewerId: "42")
+        stream.send(.changed(channelId: "9101", seq: 6))
         h.watcher.flushForTesting()
+        #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == [2])
         if change == .disconnected { stream.send(.disconnected) }
         if change == .unfollowed || change == .refollowed || change == .disconnected {
             stream.send(.unfollowed(channelId: "9101"))
             h.watcher.flushForTesting()
         }
         if change == .refollowed {
-            h.setFeed(6, read: 1, entries: [h.entry(6)], viewerId: "42")
-            stream.send(.changed(channelId: "9101", seq: 6))
+            h.fetcher.setThreadSnapshot(threadWatcherSnapshot(
+                "9101", seq: 7, readSeq: 1, at: h.clock.now(), topic: "Updated topic", entries: [h.entry(7)], viewerId: "42"
+            ))
+            stream.send(.changed(channelId: "9101", seq: 7))
             h.watcher.flushForTesting()
         }
         if change == .accountChanged { account.withLock { $0 += 1 } }
+        if change == .stopped { h.watcher.stop() }
+        #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == (change == .accountChanged ? [] : [2]))
         callbacks.resume()
         callbacks.sync {}
 
         let delivered: [Int64]
         let correlated: [Int64]
         switch change {
-        case .unchanged, .disconnected: (delivered, correlated) = ([2, 4], [3, 5])
-        case .unfollowed: (delivered, correlated) = ([4], [5])
-        case .refollowed: (delivered, correlated) = ([4, 6], [5])
-        case .accountChanged: (delivered, correlated) = ([], [])
+        case .unchanged, .disconnected: (delivered, correlated) = ([2, 3, 5], [4, 6])
+        case .unfollowed: (delivered, correlated) = ([2, 5], [6])
+        case .refollowed: (delivered, correlated) = ([2, 5, 7], [6])
+        case .accountChanged, .stopped: (delivered, correlated) = ([2], [])
         }
         #expect(h.emitted.elements.compactMap(\.channelSeq) == delivered)
         #expect(h.emitted.elements.filter(\.hasDirectMemberMention).compactMap(\.channelSeq) ==
-                (change == .accountChanged ? [] : [4]))
+                (change == .accountChanged || change == .stopped ? [] : [5]))
         #expect(matched.elements == correlated)
+        let history = h.watcher.recentNotifications
+        #expect(history.compactMap(\.channelSeq).sorted() == (change == .accountChanged ? [] : delivered))
+        if change == .refollowed {
+            #expect(history.map { $0.thread?.topic } == ["Updated topic", "Updated topic", "Updated topic"])
+        }
     }
 
     @Test("An unfollow while resolving a name or a missing page suppresses both late deliveries")
@@ -2917,7 +2932,7 @@ struct ThreadAndAdapterResilienceTests {
             h.setFeed(2, read: 1, entries: [h.entry(2)], viewerId: "42")
             stream.send(.changed(channelId: "9101", seq: 2))
             h.watcher.flushForTesting()
-            try #require(h.watcher.recentNotifications.map(\.channelSeq) == [2])
+            try #require(h.watcher.recentNotifications.isEmpty)
             if changesAccount {
                 account.withLock { $0 += 1 }
                 #expect(h.watcher.recentNotifications.isEmpty)
@@ -2926,7 +2941,9 @@ struct ThreadAndAdapterResilienceTests {
 
         try enqueue()
         callbacks.sync {}
-        #expect(h.emitted.elements.map(\.channelSeq) == (changesAccount ? [] : [2]))
+        let expected: [Int64?] = changesAccount ? [] : [2]
+        #expect(h.emitted.elements.map(\.channelSeq) == expected)
+        #expect(h.watcher.recentNotifications.map(\.channelSeq) == expected)
         #expect(h.partialReads.elements == (changesAccount ? [] : [1]))
         #expect(confirmed.elements == (changesAccount ? [] : [0]))
     }
@@ -3018,7 +3035,7 @@ struct ThreadAndAdapterResilienceTests {
             try #require(await lookup.next() != nil)
             watcher.flushForTesting()
             if replacementTiming == "beforeCallback" {
-                try #require(watcher.recentNotifications.compactMap(\.channelSeq) == [1])
+                try #require(watcher.recentNotifications.isEmpty)
                 try rotate()
             }
             callbackQueue.resume()

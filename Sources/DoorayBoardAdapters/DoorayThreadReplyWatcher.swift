@@ -10,13 +10,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var lastPolledAt: Duration?
     }
 
-    // A queued callback can check its captured epoch without blocking on watchQueue.
-    private final class FollowEpoch: @unchecked Sendable {
-        private let lock = NSLock()
-        private var current = true
-
-        var isCurrent: Bool { lock.withLock { current } }
-        func invalidate() { lock.withLock { current = false } }
+    // Updated on watchQueue under stateLock so recall and callback eligibility share one decision.
+    private final class ReplyState: @unchecked Sendable {
+        var followEpoch: UInt64 = 0
+        var identity: ThreadIdentity?
     }
 
     private struct TrackedFeedThread {
@@ -31,15 +28,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var lastSeenSeq: Int64
         var lastReadSeq: Int64
         var targetSeq: Int64
-        var isFollowing = false {
-            didSet {
-                if oldValue && !isFollowing {
-                    followEpoch.invalidate()
-                    followEpoch = FollowEpoch()
-                }
-            }
-        }
-        var followEpoch = FollowEpoch()
+        private(set) var isFollowing = false
+        let replyState = ReplyState()
         var viewerId: String?
         var needsReadConfirmation = false
         var processedAhead: Set<Int64> = []
@@ -47,6 +37,13 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var minimumSentAt: Date?
         var startupHistoryCutoff: Date?
         var lastActivityAt: Duration
+
+        mutating func setFollowing(_ following: Bool, stateLock: NSLock) {
+            if isFollowing && !following {
+                stateLock.withLock { replyState.followEpoch &+= 1 }
+            }
+            isFollowing = following
+        }
 
         var identity: ThreadIdentity {
             let parent = parentTitle ?? resolvedParentName
@@ -100,15 +97,16 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let entry: DoorayChannelLogEntry
         let fromFeed: Bool
         let incarnation: UInt64
-        let followEpoch: FollowEpoch
+        let followEpoch: UInt64
         var resolvedSender: String?
     }
 
     private struct ResolvedReply: Sendable {
         let item: DoorayNotification
-        let followEpoch: FollowEpoch
+        let followEpoch: UInt64
+        let state: ReplyState
 
-        var isEligible: Bool { item.hasDirectMemberMention || followEpoch.isCurrent }
+        var isEligible: Bool { item.hasDirectMemberMention || followEpoch == state.followEpoch }
     }
 
     private let logsFetcher: any ChannelLogsFetching
@@ -561,7 +559,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             emitRoomSyncSignal(.message(channelId: id, seq: seq))
         case .unfollowed(let id):
             guard socketConnected else { return }
-            feedThreads[id]?.isFollowing = false
+            feedThreads[id]?.setFollowing(false, stateLock: stateLock)
             pendingDetails.remove(id)
             retryDetails[id] = nil
             expectedSequences[id] = nil
@@ -1154,7 +1152,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 thread.startupHistoryCutoff = nil
             }
             thread.viewerId = summary.viewerId ?? thread.viewerId
-            thread.isFollowing = summary.isFollowing
+            thread.setFollowing(summary.isFollowing, stateLock: stateLock)
             thread.parentChannelId = summary.parentChannelId ?? thread.parentChannelId
             thread.parentTitle = Self.nonempty(summary.parentChannelTitle) ?? thread.parentTitle
             if let opponent = Self.nonempty(summary.parentChannelOpponentId), thread.parentOpponentId != opponent {
@@ -1287,7 +1285,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 continue
             }
             candidates.append(PendingReplyCandidate(
-                entry: entry, fromFeed: fromFeed, incarnation: thread.incarnation, followEpoch: thread.followEpoch
+                entry: entry, fromFeed: fromFeed, incarnation: thread.incarnation, followEpoch: thread.replyState.followEpoch
             ))
         }
         // An outstanding page can still supply a reply from its older recovery window.
@@ -1323,7 +1321,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 trackedThreads[id]?.lastPolledAt = now
             }
             let incarnation = thread.incarnation
-            let followEpoch = thread.followEpoch
+            let followEpoch = thread.replyState.followEpoch
             let wasFollowing = thread.isFollowing
             logsFetcher.fetchRecentChannelLogs(channelId: id, limit: logLimit(for: thread), bypassLogCache: true) { [weak self] page in
                 guard let self else { return }
@@ -1331,7 +1329,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     guard let self, self.generation == generation, !self.updateTenantLocked() else { return }
                     self.logRequestsInFlight.remove(id)
                     guard self.retryDetails[id] == nil, let current = self.feedThreads[id],
-                          current.incarnation == incarnation, current.followEpoch === followEpoch,
+                          current.incarnation == incarnation, current.replyState.followEpoch == followEpoch,
                           current.isFollowing == wasFollowing else {
                         self.drainLogQueueLocked()
                         return
@@ -1536,9 +1534,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 return nil
             }
             guard shouldDeliverLocked(candidate, activeChannel: activeChannel, rule: mentionRule),
+                  let state = feedThreads[id]?.replyState,
                   let item = makeNotification(for: candidate.entry, nameMap: nameMap, mentionRule: mentionRule,
                                               resolvedSender: candidate.resolvedSender) else { return nil }
-            return ResolvedReply(item: item, followEpoch: candidate.followEpoch)
+            return ResolvedReply(item: item, followEpoch: candidate.followEpoch, state: state)
         }
         let deliveries: [ResolvedReply]
         if recentOSNotifications.isEmpty {
@@ -1559,27 +1558,36 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 let osId = recentOSNotifications.remove(at: index).id
                 logger?.log("thread-watcher", "matchedOS", fields: item.logFields)
                 if let handler = stateLock.withLock({ _onDeliveryMatched }) {
-                    dispatchCallback {
-                        if reply.isEligible { handler(item, osId) }
+                    dispatchCallback(acceptingReply: { _, _ in reply.isEligible ? item : nil }) { accepted in
+                        handler(accepted, osId)
                     }
                 }
                 return false
             }
         }
         guard !deliveries.isEmpty else { return }
-        if let logger {
-            for reply in deliveries { logger.log("thread-watcher", "detected", fields: reply.item.logFields) }
-        }
-        recordRecentNotifications(deliveries.lazy.map(\.item))
-        if let handler = stateLock.withLock({ _onNotifications }) {
-            dispatchCallback {
-                let eligible = deliveries.compactMap { $0.isEligible ? $0.item : nil }
-                if !eligible.isEmpty { handler(eligible) }
+        let handler = stateLock.withLock { _onNotifications }
+        dispatchCallback(acceptingReply: { watcher, session -> [DoorayNotification]? in
+            let accepted = deliveries.compactMap { reply -> DoorayNotification? in
+                guard reply.isEligible else { return nil }
+                var item = reply.item
+                if let identity = reply.state.identity {
+                    item.thread = identity
+                }
+                return item
             }
+            guard !accepted.isEmpty else { return nil }
+            watcher.recordRecentNotificationsLocked(accepted, session: session)
+            return accepted
+        }) { [logger] accepted in
+            if let logger {
+                for item in accepted { logger.log("thread-watcher", "detected", fields: item.logFields) }
+            }
+            handler?(accepted)
         }
     }
 
-    private func exclusionLocked(_ entry: DoorayChannelLogEntry, rule: MentionRule?, followEpoch: FollowEpoch? = nil) -> LogValue? {
+    private func exclusionLocked(_ entry: DoorayChannelLogEntry, rule: MentionRule?, followEpoch: UInt64? = nil) -> LogValue? {
         guard let thread = feedThreads[entry.channelId] else { return "untracked" }
         guard !entry.displayText.isEmpty || entry.attachment != nil else { return "empty" }
         if let viewer = thread.viewerId, let currentViewerId, viewer != currentViewerId { return "accountChanged" }
@@ -1587,7 +1595,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             if entry.senderId == me { return "self" }
             if entry.mentionedMemberIds.contains(me) { return nil }
         }
-        guard thread.isFollowing, followEpoch == nil || followEpoch === thread.followEpoch else { return "notFollowing" }
+        guard thread.isFollowing, followEpoch == nil || followEpoch == thread.replyState.followEpoch else { return "notFollowing" }
         if entry.isBotMessage, let rule,
            !NotificationClassifier.containsMentionKeyword(in: entry.displayText, rule: rule),
            !NotificationClassifier.attachmentMentionsUser(entry.attachment, rule: rule) { return "bot" }
@@ -1654,44 +1662,66 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    private func recordRecentNotifications(_ newItems: some Collection<DoorayNotification>) {
+    private func recordRecentNotifications(_ newItems: [DoorayNotification]) {
         guard !newItems.isEmpty else { return }
-        stateLock.withLock {
-            if recentNotificationsSession != sessionGeneration {
-                _recentNotifications.removeAll()
-                recentNotificationsSession = sessionGeneration
+        stateLock.withLock { recordRecentNotificationsLocked(newItems, session: sessionGeneration) }
+    }
+
+    private func recordRecentNotificationsLocked(_ newItems: [DoorayNotification], session: UInt64?) {
+        if recentNotificationsSession != session {
+            _recentNotifications.removeAll()
+            recentNotificationsSession = session
+        }
+        for item in newItems {
+            _recentNotifications.removeAll { $0.matchesDelivery(of: item, within: osNotificationSuppressionWindow) }
+            _recentNotifications.append(item)
+        }
+        _recentNotifications.sort { lhs, rhs in
+            if lhs.deliveredDate != rhs.deliveredDate {
+                return lhs.deliveredDate > rhs.deliveredDate
             }
-            for item in newItems {
-                _recentNotifications.removeAll { $0.matchesDelivery(of: item, within: osNotificationSuppressionWindow) }
-                _recentNotifications.append(item)
-            }
-            _recentNotifications.sort { lhs, rhs in
-                if lhs.deliveredDate != rhs.deliveredDate {
-                    return lhs.deliveredDate > rhs.deliveredDate
-                }
-                return lhs.title < rhs.title
-            }
-            if _recentNotifications.count > maxRecentNotifications {
-                _recentNotifications = Array(_recentNotifications.prefix(maxRecentNotifications))
-            }
+            return lhs.title < rhs.title
+        }
+        if _recentNotifications.count > maxRecentNotifications {
+            _recentNotifications = Array(_recentNotifications.prefix(maxRecentNotifications))
         }
     }
 
     private func dispatchCallback(_ work: @escaping @Sendable () -> Void) {
+        dispatchCallback { _, _, _ in work() }
+    }
+
+    private func dispatchCallback<Accepted: Sendable>(
+        acceptingReply accept: @escaping @Sendable (DoorayThreadReplyWatcher, UInt64?) -> Accepted?,
+        _ work: @escaping @Sendable (Accepted) -> Void
+    ) {
+        dispatchCallback { watcher, generation, session in
+            // Give recall and the notification callback the same acceptance decision.
+            let accepted = watcher.stateLock.withLock { () -> Accepted? in
+                guard watcher.generation == generation else { return nil }
+                return accept(watcher, session)
+            }
+            if let accepted { work(accepted) }
+        }
+    }
+
+    private func dispatchCallback(_ work: @escaping @Sendable (DoorayThreadReplyWatcher, UInt64, UInt64?) -> Void) {
+        let generation = self.generation
         let session = sessionGeneration
         let account = accountGeneration
         let host = tenantHost
+        let deliver: @Sendable (DoorayThreadReplyWatcher) -> Void = { watcher in
+            guard watcher.stateLock.withLock({ watcher.generation == generation }),
+                  watcher.apiHostProvider?()?.lowercased() == host, watcher.accountGenerationProvider?() == account,
+                  watcher.sessionObserver?.authenticatedSessionGeneration == session else { return }
+            work(watcher, generation, session)
+        }
         if let callbackQueue {
-            let generation = self.generation
             callbackQueue.async { [weak self] in
-                guard let self, self.stateLock.withLock({ self.generation == generation }),
-                      self.apiHostProvider?()?.lowercased() == host, self.accountGenerationProvider?() == account,
-                      self.sessionObserver?.authenticatedSessionGeneration == session else { return }
-                work()
+                if let self { deliver(self) }
             }
-        } else if apiHostProvider?()?.lowercased() == host, accountGenerationProvider?() == account,
-                  sessionObserver?.authenticatedSessionGeneration == session {
-            work()
+        } else {
+            deliver(self)
         }
     }
 
@@ -1726,6 +1756,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private func emitThreadsConfirmed(_ threads: [ThreadIdentity]) {
         guard !threads.isEmpty else { return }
         let handler = stateLock.withLock {
+            for thread in threads {
+                feedThreads[thread.channelId]?.replyState.identity = thread
+            }
             for index in _recentNotifications.indices {
                 if let thread = threads.first(where: { $0.channelId == _recentNotifications[index].channelId }) {
                     _recentNotifications[index].thread = thread
