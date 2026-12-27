@@ -37,17 +37,22 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     let displays = ScreenBridge.descriptors()
     // A separate CLI invocation cannot see the running app's in-memory --display override.
     let displayScope = "savedSettingsOnly"
-    let targetName = settings.targetDisplayName ?? ScreenMatcher.defaultDisplayName(from: displays)
-    let resolved = ScreenMatcher.resolveTargetDisplay(
+    // Use real labels for matching, but do not echo host-like labels in diagnostics.
+    func diagnosticDisplayName(_ name: String) -> String {
+        if name.contains("://")
+            || name.contains(#/[\p{L}\p{N}_-]+(?:[.\u{3002}\u{FF0E}\u{FF61}][\p{L}\p{N}_-]+)+/#)
+            || name.contains(#/(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f]{0,4}/#) {
+            return "(name hidden)"
+        }
+        return name
+    }
+    let targetName = diagnosticDisplayName(settings.targetDisplayName ?? ScreenMatcher.defaultDisplayName(from: displays))
+    let resolvedName = ScreenMatcher.resolveTargetDisplay(
         named: settings.targetDisplayName,
         preferredDisplayId: settings.targetDisplayId,
         preferredDisplayUUID: settings.targetDisplayUUID,
         in: displays
-    )
-    let screens = displays.map { d in
-        let tag = d.isPrimary ? "primary" : "secondary"
-        return "\(d.name) (\(Int(d.frame.width))x\(Int(d.frame.height)), \(tag))"
-    }
+    ).map { diagnosticDisplayName($0.name) }
 
     let appLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
     let run = ConsoleLogger.currentRun(at: appLogPath, runningPIDs: running.map(\.processIdentifier),
@@ -103,11 +108,11 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "displayStyle": settings.displayMode.rawValue,
             "boardHidden": settings.isBoardHidden,
             "targetDisplay": targetName,
-            "resolvedDisplay": resolved?.name ?? NSNull(),
+            "resolvedDisplay": resolvedName ?? NSNull(),
             "displayScope": displayScope,
             "connectedDisplays": displays.map { d in
                 [
-                    "name": d.name,
+                    "name": diagnosticDisplayName(d.name),
                     "width": Int(d.frame.width),
                     "height": Int(d.frame.height),
                     "isPrimary": d.isPrimary,
@@ -173,8 +178,12 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("runningPids: \(pidsText)")
     print("displayStyle: \(settings.displayMode.rawValue)")
     print("boardHidden: \(settings.isBoardHidden)")
-    print("targetDisplay: \(targetName) -> \(resolved?.name ?? "disconnected")")
+    print("targetDisplay: \(targetName) -> \(resolvedName ?? "disconnected")")
     print("displayScope: \(displayScope) (live --display override not reported)")
+    let screens = displays.map { d in
+        let tag = d.isPrimary ? "primary" : "secondary"
+        return "\(diagnosticDisplayName(d.name)) (\(Int(d.frame.width))x\(Int(d.frame.height)), \(tag))"
+    }
     print("connectedDisplays: \(screens.isEmpty ? "none" : screens.joined(separator: "; "))")
     print("filterMode: \(settings.filterMode.rawValue) (includeChannelMention=\(settings.includeChannelMention))")
     print("mentionKeywordsCount: \(settings.mentionKeywords.count)")

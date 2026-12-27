@@ -314,6 +314,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 
 `--status`와 `--status --json`은 최근 로그 512 KiB에서 이번 실행의 마지막 기록을 찾습니다. 실시간 상태가 아니므로 시각도 확인하세요.
 `displayScope: savedSettingsOnly`는 저장한 화면 설정을 기준으로 조회했다는 뜻입니다. 실행 중인 앱에만 적용한 `--display`는 반영하지 않습니다.
+주소나 도메인 형태의 문자열이 들어간 화면 이름은 두 출력에서 `(name hidden)`으로 표시합니다. 실제 화면 설정과 연결 판정은 바뀌지 않습니다.
 
 | 항목 | 확인할 내용 |
 |---|---|

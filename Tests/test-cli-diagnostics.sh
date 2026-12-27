@@ -40,6 +40,7 @@ struct NSRunningApplication {
     let launchDate: Date? = nil
     static func runningApplications(withBundleIdentifier _: String) -> [Self] { [Self()] }
 }
+func processStartDate(_ pid: pid_t) -> Date? { nil }
 struct ProcessInfo {
     static let processInfo = Self()
     let isLowPowerModeEnabled = false
@@ -49,7 +50,11 @@ struct ProcessInfo {
     static func descriptors() -> [DisplayDescriptor] { connected }
 }
 struct ConsoleLogger {
-    static func latestEvents(at path: String, runningPIDs: [Int32], launchedAt: Date?) -> [String: String] { [:] }
+    struct RunRecords {
+        let latestEvents: [String: String] = [:]
+        func fieldCounts(category: String, event: String, field: String) -> [String: Int] { [:] }
+    }
+    static func currentRun(at path: String, runningPIDs: [Int32], launchedAt: Date?) -> RunRecords { .init() }
 }
 enum ReadOnlySQLiteProbe {
     case ok, permissionDenied(Int32), error(Int32)
@@ -157,6 +162,39 @@ for (connected, resolution) in [([saved, temporary], saved.name), ([temporary], 
 }
 expect(store.load().cliDisplayOverride == temporary.name && store.load().targetDisplayName == saved.name,
        "status does not write or clear the temporary override")
+
+for (name, host, connected) in [
+    ("monitor.private.example", "monitor.private.example", false),
+    ("Desk (OPS.CORP:8443)", "OPS.CORP", true),
+    ("http://intranet/screen", "intranet", false),
+    ("Desk [2001:db8::2]", "2001:db8::2", true),
+] {
+    let confidential = DisplayDescriptor(displayId: 3, name: name, frame: bounds, visibleFrame: bounds, isPrimary: false)
+    let store = UserDefaultsSettingsStore(saved: SettingsSnapshot(targetDisplayName: name))
+    ScreenBridge.connected = connected ? [saved, confidential] : [saved]
+
+    Probe.lines.removeAll()
+    printStatus(settingsStore: store, jsonOutput: false)
+    expect(!Probe.lines.contains { $0.contains(host) }, "text must not disclose a hostname in a display label")
+    expect(Probe.lines.contains("targetDisplay: (name hidden) -> \(connected ? "(name hidden)" : "disconnected")"),
+           "text reports resolution without disclosing the saved name")
+
+    Probe.lines.removeAll()
+    printStatus(settingsStore: store, jsonOutput: true)
+    let output = Probe.lines.joined()
+    let payload = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any]
+    expect(!output.contains(host), "JSON must not disclose a hostname in a display label")
+    expect(payload?["targetDisplay"] as? String == "(name hidden)", "JSON retains the target string")
+    expect(connected ? (payload?["resolvedDisplay"] as? String == "(name hidden)") : (payload?["resolvedDisplay"] is NSNull),
+           "JSON retains the resolved string or disconnection null")
+    let displays = payload?["connectedDisplays"] as? [[String: Any]]
+    expect(displays?.first?["name"] as? String == saved.name, "JSON retains ordinary connected display names")
+    if connected {
+        expect(displays?.last?["name"] as? String == "(name hidden)" && displays?.last?["width"] as? Int == 800,
+               "JSON retains connected display metadata without the hostname")
+    }
+    expect(store.load().targetDisplayName == name, "status does not change the configured name")
+}
 exit(Probe.failures == 0 ? 0 : 1)
 SWIFT
 } > "$work/main.swift"
