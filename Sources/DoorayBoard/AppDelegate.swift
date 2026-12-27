@@ -21,7 +21,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     let threadReplyWatcher: DoorayThreadReplyWatcher
     let summarizer: AppleIntelligenceSummarizer
     let loginItemManager: ServiceManagementLoginItemManager
-    let updater: GitHubReleaseUpdater
+    let updater: any AppUpdaterPort
     let hotKeyManager: GlobalHotKeyManager
     let engine: BoardEngine
     let overlayCoordinator: OverlayCoordinator
@@ -59,10 +59,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var updateCheckTimer: Timer?
     private var initialUpdateCheckWorkItem: DispatchWorkItem?
 
-    public init(
+    public convenience init(
         settingsStore: UserDefaultsSettingsStore = UserDefaultsSettingsStore(),
         logger: ConsoleLogger = ConsoleLogger()
     ) {
+        self.init(settingsStore: settingsStore, logger: logger, updater: GitHubReleaseUpdater(logger: logger))
+    }
+
+    init(settingsStore: UserDefaultsSettingsStore, logger: ConsoleLogger, updater: any AppUpdaterPort) {
         let clock = SystemClock()
         let readClock = ReadClock(clock: clock)
         let calendar = SystemCalendar()
@@ -147,7 +151,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         let summarizer = AppleIntelligenceSummarizer(logger: logger)
         let loginItemManager = ServiceManagementLoginItemManager()
-        let updater = GitHubReleaseUpdater(logger: logger)
         let engine = BoardEngine(
             clock: clock,
             calendar: calendar,

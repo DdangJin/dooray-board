@@ -26,7 +26,16 @@ struct AppLifecycleTests {
         try runFixture("UpdateRelaunch", fixtureArguments: ["--settings-stale-target"])
     }
 
-    @Test(arguments: ["--helper-stale-target", "--helper-stale-metadata"])
+    @Test(arguments: ["--install-during-managed-lookup", "--install-during-fallback-lookup"])
+    func restartLookupDoesNotInterruptNewerInstall(mode: String) throws {
+        try runFixture("UpdateRelaunch", fixtureArguments: [mode])
+    }
+
+    @Test(arguments: [
+        "--helper-stale-target", "--helper-stale-metadata", "--helper-wrong-type",
+        "--helper-lf-CFBundleIdentifier", "--helper-lf-CFBundleShortVersionString",
+        "--helper-lf-CFBundleVersion", "--helper-lf-CFBundleExecutable",
+    ])
     func relaunchHelperRejectsTargetChangedAfterHandoff(change: String) throws {
         try runFixture("UpdateRelaunch", fixtureArguments: [change])
     }

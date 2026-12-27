@@ -4,6 +4,30 @@ import Foundation
 
 @main
 struct UpdateRelaunchFixture {
+    private struct FixtureUpdater: AppUpdaterPort {
+        let installed: AppUpdateInstallResult
+        let currentVersion = "1.15.0"
+        let canInstallInPlace = true
+
+        func checkLatestRelease(
+            completion: @escaping @Sendable (Result<AppReleaseInfo?, AppUpdateError>) -> Void
+        ) {
+            preconditionFailure("unexpected update check")
+        }
+
+        func installUpdate(
+            release: AppReleaseInfo,
+            completion: @escaping @Sendable (Result<AppUpdateInstallResult, AppUpdateError>) -> Void
+        ) {
+            if release.version == installed.installedVersion {
+                completion(.success(installed))
+            } else {
+                precondition(release.version == "1.17.0")
+                // Hold the second install before it modifies the bundle.
+            }
+        }
+    }
+
     @MainActor
     static func main() async throws {
         let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -14,8 +38,6 @@ struct UpdateRelaunchFixture {
         let suite = "UpdateRelaunchFixture-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let app = AppDelegate(settingsStore: UserDefaultsSettingsStore(defaults: defaults),
-                              logger: ConsoleLogger(filePath: directory.appendingPathComponent("app.log").path))
         let loginItemManager = ServiceManagementLoginItemManager(homeDirectory: directory.path)
         precondition(loginItemManager.legacyLaunchAgentPath == nil, "an empty stale plist is not a configured job")
 
@@ -23,11 +45,12 @@ struct UpdateRelaunchFixture {
         let bundleURL = directory.appendingPathComponent("Applications With Spaces/DoorayBoard.app")
         let bundle = bundleURL.path
         let version = "1.16.0"
-        func writeMetadata(id: String) throws {
-            let plist: [String: String] = [
-                "CFBundleIdentifier": id, "CFBundleShortVersionString": version,
+        func writeMetadata(change: (inout [String: Any]) -> Void = { _ in }) throws {
+            var plist: [String: Any] = [
+                "CFBundleIdentifier": AppConstants.bundleID, "CFBundleShortVersionString": version,
                 "CFBundleVersion": version, "CFBundleExecutable": "DoorayBoard",
             ]
+            change(&plist)
             let metadata = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
             try metadata.write(to: bundleURL.appendingPathComponent("Contents/Info.plist"))
         }
@@ -36,7 +59,7 @@ struct UpdateRelaunchFixture {
             try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data().write(to: executable)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
-            try writeMetadata(id: AppConstants.bundleID)
+            try writeMetadata()
         }
         try createBundle()
         var entry = stat()
@@ -45,6 +68,9 @@ struct UpdateRelaunchFixture {
             installedVersion: version, bundlePath: bundle,
             bundleFileIdentity: "\(entry.st_dev):\(entry.st_ino):\(entry.st_birthtimespec.tv_sec)"
         )
+        let app = AppDelegate(settingsStore: UserDefaultsSettingsStore(defaults: defaults),
+                              logger: ConsoleLogger(filePath: directory.appendingPathComponent("app.log").path),
+                              updater: FixtureUpdater(installed: installed))
         func replaceBundle() throws {
             try FileManager.default.moveItem(at: bundleURL, to: bundleURL.appendingPathExtension("moved"))
             try createBundle()
@@ -61,6 +87,7 @@ struct UpdateRelaunchFixture {
             process.executableURL = URL(fileURLWithPath: "/usr/bin/printf")
             process.arguments = ["%s", output]
             try process.run()
+            process.waitUntilExit() // Reap the small synthetic producer without signaling it.
         }
         func runHelper(_ process: Process) {
             precondition(process.executableURL?.path == "/bin/bash")
@@ -80,6 +107,37 @@ struct UpdateRelaunchFixture {
         let otherPID = launchdJob(pid: pid + 1, properties: "keepalive | runatload")
         let terminate = { calls.append("terminate") }
         let current = launchdJob(pid: pid, properties: "keepalive | runatload | inferred program")
+        let duringManagedLookup = CommandLine.arguments.contains("--install-during-managed-lookup")
+        if duringManagedLookup || CommandLine.arguments.contains("--install-during-fallback-lookup") {
+            let coordinator = app.sessionCoordinator
+            let page = URL(string: "https://example.invalid/releases")!
+            let first = AppReleaseInfo(tagName: "v\(version)", version: version, releasePageURL: page)
+            let newer = AppReleaseInfo(tagName: "v1.17.0", version: "1.17.0", releasePageURL: page)
+            let result = await withCheckedContinuation { continuation in
+                coordinator.installUpdateInApp(first) { continuation.resume(returning: $0) }
+            }
+            precondition(result == .success(installed) && coordinator.updateStatus == .restartRequired(installed))
+            let output = duringManagedLookup ? current : unrelated
+            var blocked = false
+            do {
+                try await app.relaunchAfterInAppUpdate(installed, runLookup: { process in
+                    DispatchQueue.main.sync {
+                        coordinator.installUpdateInApp(newer) { _ in
+                            preconditionFailure("the newer install must remain in progress during the lookup")
+                        }
+                        precondition(coordinator.updateStatus == .installing(version: newer.version))
+                    }
+                    try runLookup(process, output: output)
+                }, runHelper: runHelper, terminate: terminate)
+            } catch {
+                blocked = true
+            }
+            guard blocked, calls.isEmpty, coordinator.updateStatus == .installing(version: newer.version) else {
+                FileHandle.standardError.write(Data("Restart interrupted newer install during lookup: \(calls)\n".utf8))
+                exit(EXIT_FAILURE)
+            }
+            return
+        }
         if CommandLine.arguments.contains("--settings-stale-target") {
             // A different installation at the remembered path may declare the same ID and version.
             try replaceBundle()
@@ -109,7 +167,6 @@ struct UpdateRelaunchFixture {
                     writerReleased.signal()
                 }
                 try runLookup(process, output: completeLookingJob)
-                process.waitUntilExit() // Reap the producer before exercising the timeout; no signal is sent.
             }, runHelper: runHelper, terminate: terminate)
             let returnedBeforeEOF = await withCheckedContinuation { continuation in
                 DispatchQueue.global().async {
@@ -165,7 +222,10 @@ struct UpdateRelaunchFixture {
 
         let parentTimesOut = CommandLine.arguments.contains("--parent-timeout")
         let helperTargetReplaced = CommandLine.arguments.contains("--helper-stale-target")
-        let helperMetadataChanged = CommandLine.arguments.contains("--helper-stale-metadata")
+        let unrelatedIdentifier = CommandLine.arguments.contains("--helper-stale-metadata")
+        let wrongType = CommandLine.arguments.contains("--helper-wrong-type")
+        let newlineKey = CommandLine.arguments.first { $0.hasPrefix("--helper-lf-") }?.dropFirst("--helper-lf-".count)
+        let helperMetadataChanged = unrelatedIdentifier || wrongType || newlineKey != nil
         let parentMarker = directory.appendingPathComponent("parent-running")
         try Data().write(to: parentMarker)
         let fakeOpen = directory.appendingPathComponent("fake-open")
@@ -202,7 +262,18 @@ struct UpdateRelaunchFixture {
             shell = process
         }, terminate: {
             if helperTargetReplaced { try! replaceBundle() }
-            if helperMetadataChanged { try! writeMetadata(id: "com.example.other-app") }
+            if helperMetadataChanged {
+                try! writeMetadata { plist in
+                    if let newlineKey {
+                        let key = String(newlineKey)
+                        plist[key] = (plist[key] as! String) + "\n"
+                    } else if wrongType {
+                        plist["CFBundleIdentifier"] = Data(AppConstants.bundleID.utf8)
+                    } else {
+                        plist["CFBundleIdentifier"] = "com.example.other-app"
+                    }
+                }
+            }
             if !parentTimesOut { try! FileManager.default.removeItem(at: parentMarker) }
             gate.fileHandleForWriting.write(Data("start helper\n".utf8))
             gate.fileHandleForWriting.closeFile()

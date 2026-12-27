@@ -280,9 +280,14 @@ extension AppDelegate {
             } catch {
                 let failed = NSAlert()
                 failed.messageText = "자동 재시작 실패"
-                failed.informativeText = error is ChangedUpdateRestartTarget
-                    ? "설치 위치에서 업데이트한 DoorayBoard를 확인할 수 없습니다. 설치 상태를 확인한 뒤 다시 시도해 주세요.\n\n\(installed.bundlePath)"
-                    : "새 버전은 설치되었습니다. DoorayBoard를 종료한 뒤 다음 위치의 앱을 다시 열어 주세요.\n\n\(installed.bundlePath)"
+                switch error as? UpdateRestartError {
+                case .installInProgress:
+                    failed.informativeText = "더 최신 버전을 설치 중입니다. 설치가 끝난 뒤 다시 시도해 주세요."
+                case .changedTarget:
+                    failed.informativeText = "설치 위치에서 업데이트한 DoorayBoard를 확인할 수 없습니다. 설치 상태를 확인한 뒤 다시 시도해 주세요.\n\n\(installed.bundlePath)"
+                case nil:
+                    failed.informativeText = "새 버전은 설치되었습니다. DoorayBoard를 종료한 뒤 다음 위치의 앱을 다시 열어 주세요.\n\n\(installed.bundlePath)"
+                }
                 failed.alertStyle = .warning
                 failed.addButton(withTitle: "확인")
                 failed.window.level = level
@@ -291,7 +296,10 @@ extension AppDelegate {
         }
     }
 
-    private struct ChangedUpdateRestartTarget: Error {}
+    private enum UpdateRestartError: Error {
+        case installInProgress
+        case changedTarget
+    }
 
     private static func matchesInstalledUpdate(_ installed: AppUpdateInstallResult) -> Bool {
         let bundle = URL(fileURLWithPath: installed.bundlePath)
@@ -327,14 +335,17 @@ extension AppDelegate {
                 continuation.resume(returning: Self.legacyLaunchAgentWillRestart(pid: pid, run: runLookup))
             }
         }
-        // Validate after the asynchronous lookup, including when launchd will restart us.
-        guard Self.matchesInstalledUpdate(installed) else { throw ChangedUpdateRestartTarget() }
+        // Neither restart path may interrupt an install started during the lookup.
+        if case .installing = sessionCoordinator.updateStatus { throw UpdateRestartError.installInProgress }
+        guard Self.matchesInstalledUpdate(installed) else { throw UpdateRestartError.changedTarget }
         if !managedRestart {
             let helper = Process()
             helper.executableURL = URL(fileURLWithPath: "/bin/bash")
             helper.arguments = [
                 "-c",
                 """
+                set -o pipefail
+
                 wait_for_exit() {
                     i=0
                     while kill -0 "$1" 2>/dev/null; do
@@ -342,6 +353,11 @@ extension AppDelegate {
                         /bin/sleep 0.2
                         i=$((i + 1))
                     done
+                }
+                plist_string_matches() {
+                    # Compare raw bytes; command substitution strips trailing newlines.
+                    /usr/bin/plutil -extract "$2" raw -expect string -n -o - "$1" 2>/dev/null |
+                        /usr/bin/cmp -s - <(printf '%s' "$3")
                 }
                 matches_install() {
                     local app=$1 identity=$2 version=$3 bundle_id=$4
@@ -352,10 +368,10 @@ extension AppDelegate {
                         [ -d "$macos" ] && [ ! -L "$macos" ] &&
                         [ -f "$plist" ] && [ ! -L "$plist" ] &&
                         [ -f "$executable" ] && [ ! -L "$executable" ] && [ -x "$executable" ] &&
-                        [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -expect string -o - "$plist" 2>/dev/null)" = "$bundle_id" ] &&
-                        [ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -expect string -o - "$plist" 2>/dev/null)" = "$version" ] &&
-                        [ "$(/usr/bin/plutil -extract CFBundleVersion raw -expect string -o - "$plist" 2>/dev/null)" = "$version" ] &&
-                        [ "$(/usr/bin/plutil -extract CFBundleExecutable raw -expect string -o - "$plist" 2>/dev/null)" = DoorayBoard ] &&
+                        plist_string_matches "$plist" CFBundleIdentifier "$bundle_id" &&
+                        plist_string_matches "$plist" CFBundleShortVersionString "$version" &&
+                        plist_string_matches "$plist" CFBundleVersion "$version" &&
+                        plist_string_matches "$plist" CFBundleExecutable DoorayBoard &&
                         [ "$(/usr/bin/stat -f '%d:%i:%B' "$app" 2>/dev/null)" = "$identity" ]
                 }
 
