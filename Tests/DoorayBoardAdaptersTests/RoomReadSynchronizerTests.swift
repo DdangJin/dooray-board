@@ -22,6 +22,8 @@ struct RoomReadSynchronizerTests {
         let logRequests = LockedArray<String>()
         let heldDetail = LockedBox<(@Sendable () -> Void)?>(nil)
         let holdsDetails = LockedBox(false)
+        let heldLog = LockedBox<(@Sendable () -> Void)?>(nil)
+        let heldLogRoom = LockedBox<String?>(nil)
 
         func fetchRooms(
             channelId: String?, expectedHost: String?, completion: @escaping @Sendable ([DoorayRoomSummary]?) -> Void
@@ -41,7 +43,12 @@ struct RoomReadSynchronizerTests {
             completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
         ) {
             logRequests.append(channelId)
-            completion(pages.value[channelId])
+            let page = pages.value[channelId]
+            if heldLogRoom.value == channelId {
+                heldLog.withLock { $0 = { completion(page) } }
+            } else {
+                completion(page)
+            }
         }
 
         func resolveMemberNames(memberIds: Set<String>, completion: @escaping @Sendable ([String: String]) -> Void) {
@@ -62,20 +69,21 @@ struct RoomReadSynchronizerTests {
         let accountGeneration = LockedBox(UInt64(0))
         let sync: RoomReadSynchronizer
 
-        init(sharedTitles: [String: Set<String>] = [:], callbackQueue: DispatchQueue? = nil) {
+        init(
+            sharedTitles: [String: Set<String>] = [:], callbackQueue: DispatchQueue? = nil,
+            candidates: (@Sendable (String) -> Set<String>)? = nil,
+            publish: @escaping @Sendable ([ServerRoom], Bool, @escaping @Sendable (Bool) -> Void) -> Void = { _, _, done in done(true) }
+        ) {
             scheduler = FakeScheduler(clock: clock)
             let (applied, completeLists, identified, identifiedDeliveries, order) = (applied, completeLists, identified, identifiedDeliveries, order)
-            sync = RoomReadSynchronizer(
-                fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, callbackQueue: callbackQueue,
-                accountGenerationProvider: { [accountGeneration] _ in accountGeneration.value },
-                candidates: { title, host in
-                    host == RoomReadSynchronizerTests.host ? sharedTitles[title] ?? [] : []
-                }
-            ) { rooms, isCompleteList, host, _ in
+            sync = RoomReadSynchronizer(fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, callbackQueue: callbackQueue, accountGenerationProvider: { [accountGeneration] _ in accountGeneration.value }, candidates: { title, host in
+                host == RoomReadSynchronizerTests.host ? candidates?(title) ?? sharedTitles[title] ?? [] : []
+            }) { rooms, isCompleteList, host, _, published in
                 #expect(host == RoomReadSynchronizerTests.host)
                 applied.append(contentsOf: rooms)
                 completeLists.append(isCompleteList)
                 order.append(contentsOf: rooms.map { "read \($0.receipt.channelId)" })
+                publish(rooms, isCompleteList, published)
             }
             sync.onResolved = { message, delivery in
                 identified.append(message)
@@ -180,16 +188,20 @@ struct RoomReadSynchronizerTests {
         h.send(.message(channelId: "302"))
         let first = h.delivery(1, "김개발, 이영희", "회의 시작합니다", at: at.addingTimeInterval(1))
         h.resolve(first)
+        h.scheduler.advance(by: 7) { h.sync.flushForTesting() }
         #expect(h.identified.elements.map(\.channelId) == ["301"])
         #expect(h.identified.elements.map(\.channelSeq) == [7])
         #expect(h.identifiedDeliveries.elements == [first.id])
         #expect(Set(h.fetcher.logRequests.elements) == ["301", "302"])
 
         // The notification can be seen before the socket reports its room.
-        h.clock.advance(by: 2)
-        h.resolve(h.delivery(2, "박민수, 최지우", "점심 드실 분", at: at.addingTimeInterval(2)))
+        let secondAt = h.clock.now().addingTimeInterval(1)
+        h.fetcher.pages.withLock { $0["304"] = page(entry(2, room: "304", at: secondAt, text: "점심 드실 분")) }
+        h.resolve(h.delivery(2, "박민수, 최지우", "점심 드실 분", at: secondAt))
         #expect(h.identified.elements.count == 1)
+        h.clock.advance(by: 1)
         h.send(.message(channelId: "304"))
+        h.scheduler.advance(by: 6) { h.sync.flushForTesting() }
         #expect(h.identified.elements.map(\.channelId) == ["301", "304"])
 
         // Without a message near the delivery there is no room to ask.
@@ -198,6 +210,112 @@ struct RoomReadSynchronizerTests {
         h.resolve(h.delivery(3, "박민수, 최지우", "점심 드실 분", at: h.clock.now()))
         #expect(h.fetcher.logRequests.elements.count == requests)
         #expect(h.identified.elements.count == 2)
+    }
+
+    @Test("Every candidate reported in the full unknown-title window participates", arguments: ["same", "different", "unavailable"])
+    func unknownTitleWaitsForEveryCandidate(secondPage: String) {
+        let h = Harness()
+        h.send(.connected)
+        let at = h.clock.now()
+        h.fetcher.pages.withLock {
+            $0["301"] = page(entry(7, room: "301", at: at, text: "회의 시작합니다"))
+            if secondPage != "unavailable" {
+                $0["302"] = page(entry(3, room: "302", at: at, text: secondPage == "same" ? "회의 시작합니다" : "다른 말"))
+            }
+        }
+        h.send(.message(channelId: "301"))
+        let delivery = h.delivery(1, "김개발, 이영희", "회의 시작합니다", at: at)
+        h.resolve(delivery)
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+        h.scheduler.advance(by: 5) { h.sync.flushForTesting() }
+        h.send(.message(channelId: "302"))
+        h.send(.message(channelId: "302"))
+        #expect(h.identified.elements.isEmpty)
+        h.scheduler.advance(by: 1) { h.sync.flushForTesting() }
+
+        #expect(h.fetcher.logRequests.elements == ["301", "302"])
+        #expect(h.identifiedDeliveries.elements == (secondPage == "different" ? [delivery.id] : []))
+        #expect(h.identified.elements.compactMap(\.channelId) == (secondPage == "different" ? ["301"] : []))
+    }
+
+    @Test("Identification waits for the shared titles from a directory to become visible")
+    func directoryTitlePublicationWakesIdentification() {
+        let titles = LockedBox<Set<String>>([])
+        let publishDirectory = LockedBox<(@Sendable () -> Void)?>(nil)
+        let h = Harness(candidates: { title in title == "홍길동" ? titles.value : [] }) { rooms, isCompleteList, done in
+            guard isCompleteList else { done(true); return }
+            publishDirectory.withLock { $0 = {
+                titles.withLock { $0 = Set(rooms.filter { $0.title == "홍길동" }.map(\.receipt.channelId)) }
+                done(true)
+            } }
+        }
+        let at = h.clock.now()
+        let first = h.room("201", title: "홍길동", seq: 5, read: 5)
+        h.fetcher.directory.withLock { $0 = [first, h.room("202", title: "홍길동", seq: 3, read: 3)] }
+        h.fetcher.details.withLock { $0["201"] = first }
+        h.fetcher.pages.withLock {
+            $0["201"] = page(entry(5, room: "201", at: at, text: "확인했습니다"))
+            $0["202"] = page(entry(3, room: "202", at: at, text: "다른 말"))
+        }
+        let delivery = h.delivery(1, "홍길동", "확인했습니다", at: at)
+        h.resolve(delivery)
+        h.send(.connected)
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+
+        h.send(.read(channelId: "201", through: 5))
+        #expect(h.fetcher.requests.elements == ["all"])
+        publishDirectory.value?()
+        h.sync.flushForTesting()
+        #expect(h.fetcher.logRequests.elements == ["201", "202"])
+        #expect(h.identifiedDeliveries.elements == [delivery.id])
+    }
+
+    @Test("A new title candidate published during a lookup invalidates its old result")
+    func changedTitleCandidatesInvalidateActiveLookup() {
+        let titles = LockedBox<Set<String>>(["301"])
+        let publishRoom = LockedBox<(@Sendable () -> Void)?>(nil)
+        let h = Harness(candidates: { title in title == "홍길동" ? titles.value : [] }) { _, isCompleteList, done in
+            guard !isCompleteList else { done(true); return }
+            publishRoom.withLock { $0 = {
+                titles.withLock { _ = $0.insert("302") }
+                done(true)
+            } }
+        }
+        let at = h.clock.now()
+        h.fetcher.pages.withLock {
+            $0["301"] = page(entry(7, room: "301", at: at))
+            $0["302"] = page(entry(3, room: "302", at: at))
+        }
+        h.fetcher.details.withLock { $0["302"] = h.room("302", title: "홍길동", seq: 3, read: 3) }
+        h.fetcher.heldLogRoom.withLock { $0 = "301" }
+        h.send(.connected)
+        h.resolve(h.delivery(1, "홍길동", "기록", at: at))
+        #expect(h.fetcher.logRequests.elements == ["301"])
+        h.send(.read(channelId: "302", through: 3))
+        h.fetcher.heldLogRoom.withLock { $0 = nil }
+        h.fetcher.heldLog.value?()
+        h.sync.flushForTesting()
+        #expect(h.identified.elements.isEmpty)
+
+        publishRoom.value?()
+        h.sync.flushForTesting()
+        #expect(h.fetcher.logRequests.elements == ["301", "301", "302"])
+        #expect(h.identified.elements.isEmpty)
+    }
+
+    @Test("More than five unknown-title candidates cannot resolve a delivery")
+    func unknownTitleCandidateOverflowDoesNotFetchLogs() {
+        let h = Harness()
+        h.send(.connected)
+        let at = h.clock.now()
+        h.fetcher.pages.withLock { $0["301"] = page(entry(1, room: "301", at: at)) }
+        h.send(.message(channelId: "301"))
+        h.resolve(h.delivery(1, "이름 없는 방", "기록", at: at))
+        for id in 302...306 { h.send(.message(channelId: "\(id)")) }
+        h.scheduler.advance(by: 6) { h.sync.flushForTesting() }
+
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+        #expect(h.identified.elements.isEmpty)
     }
 
     @Test("An unidentified delivery waits for the room list and is retried when a candidate room is read")
@@ -522,8 +640,9 @@ struct RoomReadSynchronizerTests {
             let fetcher = StubFetcher()
             let synchronizer = RoomReadSynchronizer(
                 fetcher: fetcher, clock: clock, callbackQueue: nil, accountGenerationProvider: { _ in generation.value }
-            ) { rooms, isCompleteList, host, owner in
-                watcher.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner, isCompleteList: isCompleteList)
+            ) { rooms, isCompleteList, host, owner, published in
+                watcher.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner,
+                                          isCompleteList: isCompleteList, published: published)
             }
             func enqueueDirectory(_ id: String, _ title: String) {
                 fetcher.directory.value = [

@@ -119,10 +119,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             candidates: { [weak doorayLogWatcher] title, tenantHost in
                 doorayLogWatcher?.candidateChannelIds(forTitle: title, tenantHost: tenantHost) ?? []
             }
-        ) { [weak doorayLogWatcher] rooms, isCompleteList, tenantHost, accountGeneration in
-            doorayLogWatcher?.recordServerRooms(
-                rooms, tenantHost: tenantHost, accountGeneration: accountGeneration, isCompleteList: isCompleteList
-            )
+        ) { [weak doorayLogWatcher] rooms, isCompleteList, tenantHost, accountGeneration, published in
+            guard let doorayLogWatcher else { published(false); return }
+            doorayLogWatcher.recordServerRooms(rooms, tenantHost: tenantHost, accountGeneration: accountGeneration, isCompleteList: isCompleteList, published: published)
         }
         threadReplyWatcher.onRoomSyncSignal = { signal, tenantHost, socketMemberId in
             let generation: UInt64?
