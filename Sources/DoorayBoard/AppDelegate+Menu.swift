@@ -235,7 +235,7 @@ extension AppDelegate {
             action: #selector(replayLatest),
             badge: replayBadge
         )
-        replayItem.isEnabled = !recentItems.isEmpty
+        replayItem.isEnabled = settings.displayMode == .banner ? disappearedCount > 0 : !recentItems.isEmpty
         menu.addItem(replayItem)
 
         let cards = engine.snapshot.cards

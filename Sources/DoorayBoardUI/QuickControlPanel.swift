@@ -1449,6 +1449,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private func buildRecoveryRow(state: QuickControlState) -> NSView {
         let disappearedCount = state.recentItems.lazy.filter(\.isReplayLatestCandidate).count
         let hasRecent = !state.recentItems.isEmpty
+        let canReplayLatest = state.settings.displayMode == .banner ? disappearedCount > 0 : hasRecent
         let recallTitle = disappearedCount > 0 ? "다시 보기 \(disappearedCount)건" : "다시 보기"
 
         let recallBtn = PillActionButton(
@@ -1459,16 +1460,16 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             height: 28,
             horizontalPadding: 10,
             cornerRadius: 8,
-            baseAlpha: hasRecent ? 0.16 : 0.06,
-            hoverAlpha: hasRecent ? 0.28 : 0.06,
-            borderAlpha: hasRecent ? 0.28 : 0.10,
-            toolTip: hasRecent ? "누를 때마다 사라진 최근 알림을 차례대로 다시 띄웁니다" : "다시 볼 최근 알림이 없습니다",
-            onTap: hasRecent ? { [weak self] in
+            baseAlpha: canReplayLatest ? 0.16 : 0.06,
+            hoverAlpha: canReplayLatest ? 0.28 : 0.06,
+            borderAlpha: canReplayLatest ? 0.28 : 0.10,
+            toolTip: canReplayLatest ? "누를 때마다 사라진 최근 알림을 차례대로 다시 띄웁니다" : "다시 볼 최근 알림이 없습니다",
+            onTap: canReplayLatest ? { [weak self] in
                 self?.callbacks.onReplayLatest()
             } : nil
         )
-        recallBtn.isEnabled = hasRecent
-        if !hasRecent { recallBtn.alphaValue = 0.45 }
+        recallBtn.isEnabled = canReplayLatest
+        if !canReplayLatest { recallBtn.alphaValue = 0.45 }
         self.recallButton = recallBtn
 
         let drawerBtn = PillActionButton(

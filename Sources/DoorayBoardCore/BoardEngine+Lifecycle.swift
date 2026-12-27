@@ -505,9 +505,9 @@ extension BoardEngine {
                 isCurrentlyVisible: isVisible,
                 thread: item.thread
             )
-            // The individual row follows presentation. Replay Latest skips resident banners.
+            // The row follows presentation; Replay Latest skips resident banners even while hidden.
             if displayMode == .banner {
-                row.isReplayLatestCandidate = !isResident
+                row.isReplayLatestCandidate = !_snapshot.isScreenLocked && !isResident
             }
             return row
         }

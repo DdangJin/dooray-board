@@ -1731,9 +1731,120 @@ final class EndToEndContractTests: XCTestCase {
         }
     }
 
+    func testReplayLatestControlsTrackBannerTargetsWithoutDisablingExplicitReplay() throws {
+        let frame = NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let rect = DisplayRect(x: frame.minX, y: frame.minY, width: frame.width, height: frame.height)
+        let display = DisplayDescriptor(displayId: 1, name: "Offscreen", frame: rect, visibleFrame: rect, isPrimary: true)
+        let initial = SettingsSnapshot(displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: false)
+        try withIsolatedStatusMenu(settings: initial, displays: [display]) { delegate, menu in
+            defer { delegate.overlayCoordinator.stop() }
+            let coordinator = delegate.sessionCoordinator
+            let panel = QuickControlPanel(
+                callbacks: coordinator.buildQuickControlCallbacks(),
+                motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+            )
+            defer { panel.dismiss() }
+            @MainActor func state() -> QuickControlState { replayControlState(for: delegate, display: display) }
+            panel.show(
+                anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24),
+                state: state(), visibleFrameOverride: frame
+            )
+            @MainActor func checkControls(enabled: Bool, _ phase: String) throws -> (NSMenuItem, PillActionButton) {
+                delegate.menuWillOpen(menu)
+                panel.update(state: state())
+                let item = try statusMenuItem("최근 알림 다시 보기", in: menu)
+                let content = try XCTUnwrap(panel.contentView)
+                let button = try XCTUnwrap(allSubviews(in: content).compactMap { $0 as? PillActionButton }.first {
+                    $0.accessibilityLabel()?.hasPrefix("다시 보기") == true
+                })
+                XCTAssertEqual(item.isEnabled, enabled, "Status menu: \(phase)")
+                XCTAssertEqual(button.isAccessibilityEnabled(), enabled, "Quick Control: \(phase)")
+                return (item, button)
+            }
+
+            _ = try checkControls(enabled: false, "empty history")
+            coordinator.sendTestToast()
+            let id = try XCTUnwrap(delegate.engine.snapshot.recentNotifications.first?.id)
+            XCTAssertEqual(delegate.overlayCoordinator.activeBannerPanelsForTesting.map(\.notification.id), [id])
+            _ = try checkControls(enabled: false, "presented banner")
+
+            coordinator.setBannerStackHidden(true)
+            XCTAssertTrue(delegate.engine.snapshot.isBannerStackHidden)
+            XCTAssertEqual(delegate.overlayCoordinator.activeBannerCount, 0)
+            let (_, hiddenButton) = try checkControls(enabled: false, "hidden resident banner")
+            XCTAssertFalse(hiddenButton.accessibilityPerformPress())
+            panel.simulateRecentDrawerToggleForTesting()
+            XCTAssertTrue(panel.isRecentDrawerExpandedForTesting)
+            panel.simulateRecentRowTapForTesting(index: 0)
+            XCTAssertFalse(delegate.engine.snapshot.isBannerStackHidden)
+            XCTAssertEqual(delegate.overlayCoordinator.activeBannerPanelsForTesting.map(\.notification.id), [id])
+            _ = try checkControls(enabled: false, "explicitly replayed banner")
+            panel.simulateRecentDrawerToggleForTesting()
+
+            coordinator.dismissVisible()
+            XCTAssertEqual(delegate.overlayCoordinator.activeBannerCount, 0)
+            let (_, dismissedButton) = try checkControls(enabled: true, "dismissed banner")
+            XCTAssertTrue(dismissedButton.accessibilityPerformPress())
+            XCTAssertEqual(delegate.overlayCoordinator.activeBannerPanelsForTesting.map(\.notification.id), [id])
+            _ = try checkControls(enabled: false, "replayed from Quick Control")
+
+            coordinator.dismissVisible()
+            let (dismissedItem, _) = try checkControls(enabled: true, "dismissed again")
+            try sendStatusMenuAction(dismissedItem)
+            XCTAssertEqual(delegate.overlayCoordinator.activeBannerPanelsForTesting.map(\.notification.id), [id])
+            _ = try checkControls(enabled: false, "replayed from status menu")
+
+            coordinator.dismissVisible()
+            coordinator.handleScreenLocked()
+            XCTAssertEqual(delegate.engine.snapshot.recentNotifications.map(\.id), [id])
+            _ = try checkControls(enabled: false, "dismissed banner while locked")
+        }
+    }
+
+    func testBoardReplayLatestControlsKeepHistoryFallback() throws {
+        let rect = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(displayId: 1, name: "Offscreen", frame: rect, visibleFrame: rect, isPrimary: true)
+        let initial = SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: false)
+        try withIsolatedStatusMenu(settings: initial, displays: [display]) { delegate, menu in
+            defer { delegate.overlayCoordinator.stop() }
+            let coordinator = delegate.sessionCoordinator
+            coordinator.sendTestToast()
+            let state = replayControlState(for: delegate, display: display)
+            XCTAssertEqual(state.recentItems.map(\.isCurrentlyVisible), [true])
+            XCTAssertEqual(delegate.engine.visibleCount, 1)
+            delegate.menuWillOpen(menu)
+            XCTAssertTrue(try statusMenuItem("최근 알림 다시 보기", in: menu).isEnabled)
+            let panel = QuickControlPanel(callbacks: coordinator.buildQuickControlCallbacks())
+            defer { panel.dismiss() }
+            panel.show(
+                anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24), state: state,
+                visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+            )
+            let content = try XCTUnwrap(panel.contentView)
+            let button = try XCTUnwrap(allSubviews(in: content).compactMap { $0 as? PillActionButton }.first {
+                $0.accessibilityLabel()?.hasPrefix("다시 보기") == true
+            })
+            XCTAssertTrue(button.isAccessibilityEnabled())
+        }
+    }
+
+    private func replayControlState(for delegate: AppDelegate, display: DisplayDescriptor) -> QuickControlState {
+        // Use the real receipt projection without querying system login-item state.
+        QuickControlState(
+            settings: delegate.settingsStore.load(), watcherStatus: delegate.engine.snapshot.watcherStatus,
+            displays: [display], resolvedDisplay: display, targetDisplayName: display.name,
+            highPriorityItems: [], recentItems: delegate.sessionCoordinator.recentNotificationMenuItems(),
+            dismissedHistory: [], snoozedCards: [], recentTitles: [], visibleCount: delegate.engine.visibleCount,
+            hasPinnedCards: false, hasUnpinnedCards: false, isSummarizerAvailable: false,
+            updateStatus: .idle, loginItemState: nil, appVersion: AppConstants.appVersion,
+            now: delegate.clock.now(), calendar: delegate.calendar.calendar
+        )
+    }
+
     private func withIsolatedStatusMenu(
         settings initialSettings: SettingsSnapshot,
         clock: any ClockPort = SystemClock(),
+        displays: [DisplayDescriptor] = [],
         check: (AppDelegate, NSMenu) throws -> Void
     ) throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
@@ -1745,9 +1856,10 @@ final class EndToEndContractTests: XCTestCase {
         // Build the real menu without launching watchers or opening any board windows.
         let delegate = AppDelegate(
             settingsStore: settings, logger: ConsoleLogger(), updater: FakeAppUpdater(),
-            clock: clock, displaysProvider: { [] }
+            clock: clock, displaysProvider: { displays }
         )
         let menu = NSMenu()
+        menu.autoenablesItems = false
         delegate.menuWillOpen(menu)
         try check(delegate, menu)
     }
