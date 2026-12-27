@@ -152,6 +152,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     }
     var threadReadThrough: [TenantChannelKey: Int64] = [:]
     var threadReadThroughOrder: [TenantChannelKey] = []
+    var roomReadThrough: [TenantChannelKey: Int64] = [:]
     var lastSoundDate: Date = .distantPast
     var snoozeWakeToken: (any SchedulerToken)?
 

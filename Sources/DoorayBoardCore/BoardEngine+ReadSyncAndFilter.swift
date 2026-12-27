@@ -62,7 +62,14 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        let receiptsByRoom = Dictionary(receipts.map { ($0.channelId, $0) }, uniquingKeysWith: { $1 })
+        var receiptsByRoom: [String: RoomReadReceipt] = [:]
+        for receipt in receipts {
+            receiptsByRoom[receipt.channelId] = receipt
+            // A room ID and sequence may not be known until after this receipt.
+            let key = TenantChannelKey(tenantHost: tenantHost, channelId: receipt.channelId)
+            if let previous = roomReadThrough[key], previous >= receipt.through { continue }
+            roomReadThrough[key] = receipt.through
+        }
         let settings = settingsStore.load()
         var roomsByTitle: [String: String?] = [:]
         // An inferred ID can be stale. Only the current, unambiguous title mapping identifies those rooms.

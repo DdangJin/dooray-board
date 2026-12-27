@@ -133,6 +133,53 @@ struct BoardEngineTests {
         #expect(h.logger.messages.contains { $0.contains("event=readRemoved") && $0.contains("reason=roomRead") && $0.contains("seq=6") })
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
+    func roomReadSequenceSurvivesLateCorrelation(mode: DisplayMode, hasCutoff: Bool) {
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        watcher.ambiguousTitles = ["Shared"]
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .priorityAll), readSyncWatcher: watcher)
+        let now = h.clock.now()
+        let tenant = "alpha.example"
+        func message(_ n: Int64, room: String? = nil, seq: Int64? = nil, host: String = tenant) -> DoorayNotification {
+            var item = DoorayNotification(
+                recId: room == nil ? n : 0, title: "Shared", subtitle: nil, body: "Message \(n)", priority: .group,
+                deliveredDate: now.addingTimeInterval(TimeInterval(n)), isTest: false, channelId: room, channelSeq: seq
+            )
+            item.tenantHost = host
+            return item
+        }
+        let read = message(1)
+        let unread = message(2)
+        let otherRoom = message(3)
+        let otherTenant = message(4, host: "beta.example")
+        let deliveries = [read, unread, otherRoom, otherTenant]
+        h.engine.showBatch(deliveries)
+        func visible() -> Set<UUID> {
+            Set((mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)).map(\.id))
+        }
+        let cutoff = hasCutoff ? unread.deliveredDate : nil
+        h.engine.markRoomsRead([RoomReadReceipt(channelId: "201", through: 5, unsequencedThrough: cutoff)], tenantHost: tenant)
+        h.engine.markRoomsRead([RoomReadReceipt(channelId: "201", through: 4, unsequencedThrough: nil)], tenantHost: tenant)
+        #expect(visible() == Set(deliveries.map(\.id)))
+
+        watcher.alreadyReadHandler = { channel, _, date in
+            guard channel == "201", let cutoff else { return false }
+            return date <= cutoff
+        }
+        let resolvedRead = message(1, room: "201", seq: 5)
+        _ = h.engine.correlateReply(resolvedRead, with: read.id)
+        _ = h.engine.correlateReply(message(2, room: "201", seq: 6), with: unread.id)
+        _ = h.engine.correlateReply(message(3, room: "202", seq: 5), with: otherRoom.id)
+        _ = h.engine.correlateReply(message(4, room: "201", seq: 5, host: "beta.example"), with: otherTenant.id)
+        #expect(visible() == [unread.id, otherRoom.id, otherTenant.id])
+        #expect(h.engine.snapshot.recentNotifications.first { $0.id == read.id }?.channelSeq == 5)
+
+        h.engine.replayNotification(id: read.id)
+        _ = h.engine.correlateReply(resolvedRead, with: read.id)
+        #expect(visible() == Set(deliveries.map(\.id)))
+    }
+
     @Test("A delivery accepted without a room records whether its title is shared or unknown")
     func acceptedDeliveryExplainsMissingRoom() {
         let watcher = StubReadSyncWatcher()

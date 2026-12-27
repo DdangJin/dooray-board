@@ -312,12 +312,18 @@ extension BoardEngine {
                 correctedAttachmentRequest = message
             }
         }
+        let isRoomCorrelation = matchedID != nil && item.recId == 0 && !item.isThread
         func alreadyRead(_ message: DoorayNotification) -> Bool {
-            if let channel = message.conversationChannelId, let seq = message.channelSeq, seq > 0,
-               let through = threadReadThrough[TenantChannelKey(tenantHost: message.tenantHost, channelId: channel)],
-               seq <= through { return true }
-            // A room's read can arrive while its delivery is still unidentified.
-            return matchedID != nil && item.recId == 0 && !item.isThread && readSyncWatcher?.isAlreadyRead(
+            if let channel = message.conversationChannelId, let seq = message.channelSeq, seq > 0 {
+                let key = TenantChannelKey(tenantHost: message.tenantHost, channelId: channel)
+                if isRoomCorrelation && !message.isThread && !message.channelIdInferredFromTitle {
+                    // A verified sequence takes precedence over the OS delivery time.
+                    if let through = roomReadThrough[key] { return seq <= through }
+                } else if let through = threadReadThrough[key], seq <= through {
+                    return true
+                }
+            }
+            return isRoomCorrelation && readSyncWatcher?.isAlreadyRead(
                 channelId: item.channelId, title: message.title, deliveredDate: message.deliveredDate,
                 tenantHost: message.tenantHost
             ) == true
