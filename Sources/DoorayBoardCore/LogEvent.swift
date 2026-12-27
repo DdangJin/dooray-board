@@ -120,12 +120,12 @@ public extension DoorayNotification {
 }
 
 extension DoorayNotification {
-    /// A title may be unknown, shared, or useful as a candidate but not verified.
-    func acceptedLogFields(hasTitleCandidate: Bool) -> [String: LogValue] {
+    /// The room reason counts first admissions, not presentations of existing receipts.
+    func acceptedLogFields(isDelivery: Bool, hasTitleCandidate: @autoclosure () -> Bool) -> [String: LogValue] {
         var fields = logFields
-        if recId > 0, !isTest, thread == nil, channelId == nil {
+        if isDelivery, recId > 0, !isTest, thread == nil, channelId == nil {
             fields["room"] = hasAmbiguousConversationTitle ? "sharedTitle"
-                : hasTitleCandidate ? "unverifiedTitle" : "unknownTitle"
+                : hasTitleCandidate() ? "unverifiedTitle" : "unknownTitle"
         }
         return fields
     }

@@ -77,10 +77,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
         latestSocketEvent: latest["thread-socket"], latestDirectoryEvent: latest["read-sync"]
     )
     let roomDirectory = RoomDirectoryCounts(latestDirectoryEvent: latest["read-sync"])
-    // Banner-only mode records the same deliveries under its own category.
-    let roomless = run.fieldCounts(
-        category: settings.displayMode == .dedicatedBoard ? "board" : "toast", event: "accepted", field: "room"
-    )
+    let roomless = run.fieldCounts(category: "board", "toast", event: "accepted", field: "room")
     let unknownTitleCount = roomless["unknownTitle", default: 0]
     let sharedTitleCount = roomless["sharedTitle", default: 0]
     let unverifiedTitleCount = roomless["unverifiedTitle", default: 0]

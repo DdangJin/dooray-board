@@ -560,6 +560,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 replaying: origin == .replay, effects: &effects
             )
             logger?.log("board", "accepted", fields: item.acceptedLogFields(
+                isDelivery: origin == .delivery,
                 hasTitleCandidate: item.requiresRoomVerification && readSyncWatcher?.lookupChannelId(forTitle: item.title) != nil
             ).merging(["coalesced": .bool(wasCoalesced)], uniquingKeysWith: { _, value in value }))
             acceptedCount += 1
@@ -771,6 +772,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 if keepReplayBatch { replayBannerIDs.insert(banner.id) }
             }
             logger?.log("toast", "accepted", fields: item.acceptedLogFields(
+                isDelivery: origin == .delivery,
                 hasTitleCandidate: item.requiresRoomVerification && readSyncWatcher?.lookupChannelId(forTitle: item.title) != nil
             ))
             presentationEffects.append(.showBanner(banner))

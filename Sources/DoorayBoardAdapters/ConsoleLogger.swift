@@ -190,11 +190,11 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
             return result
         }
 
-        /// Counts the records of one event by the value of one field.
-        public func fieldCounts(category: String, event: String, field: String) -> [String: Int] {
+        /// Counts the records of one event across the given categories by the value of one field.
+        public func fieldCounts(category categories: String..., event: String, field: String) -> [String: Int] {
             let prefix = field + "="
             var counts: [String: Int] = [:]
-            for record in records where record.category == category && record.event == event {
+            for record in records where record.event == event && categories.contains(where: { $0 == record.category }) {
                 guard let token = record.line.split(separator: " ").first(where: { $0.hasPrefix(prefix) }) else { continue }
                 counts[String(token.dropFirst(prefix.count)), default: 0] += 1
             }

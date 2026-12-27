@@ -24,13 +24,27 @@ trap 'rm -rf -- "$work"' EXIT
     cat <<'SWIFT'
 }
 
-struct UserDefaultsSettingsStore {
-    let saved: SettingsSnapshot
-    func load() -> SettingsSnapshot { saved }
+final class UserDefaultsSettingsStore: SettingsStorePort, @unchecked Sendable {
+    private let lock = NSLock()
+    private var saved: SettingsSnapshot
+    init(saved: SettingsSnapshot) { self.saved = saved }
+    func load() -> SettingsSnapshot { lock.withLock { saved } }
+    func save(_ snapshot: SettingsSnapshot) { lock.withLock { saved = snapshot } }
+    func update(_ mutate: (inout SettingsSnapshot) -> Void) -> SettingsSnapshot {
+        lock.withLock {
+            mutate(&saved)
+            return saved
+        }
+    }
 }
-struct SystemClock { func now() -> Date { Date(timeIntervalSince1970: 1_700_000_000) } }
-struct SystemCalendar { let calendar = Calendar(identifier: .gregorian) }
-func NSHomeDirectory() -> String { "/dev/null" }
+struct SystemClock: ClockPort { func now() -> Date { Date(timeIntervalSince1970: 1_700_000_000) } }
+struct SystemCalendar: CalendarPort { let calendar = Calendar(identifier: .gregorian) }
+struct IdleScheduler: SchedulerPort, SchedulerToken {
+    func scheduleOnce(after _: TimeInterval, action _: @escaping @Sendable () -> Void) -> any SchedulerToken { self }
+    func scheduleRepeating(interval _: TimeInterval, action _: @escaping @Sendable () -> Void) -> any SchedulerToken { self }
+    func cancel() {}
+}
+@MainActor func NSHomeDirectory() -> String { Probe.profile }
 struct FocusModeWatcher {
     enum State { case active, inactive }
     static func parseAssertionsData(_ data: Data, now: Date) -> State { .inactive }
@@ -39,7 +53,7 @@ func getpid() -> pid_t { 99 }
 @MainActor struct NSRunningApplication {
     let processIdentifier: pid_t
     let bundleURL: URL?
-    let launchDate: Date? = nil
+    let launchDate: Date? = Date(timeIntervalSince1970: 1_700_000_000)
     static var running = [Self(processIdentifier: -1, bundleURL: nil)]
     static func runningApplications(withBundleIdentifier _: String) -> [Self] { running }
 }
@@ -52,12 +66,8 @@ struct ProcessInfo {
     static var connected: [DisplayDescriptor] = []
     static func descriptors() -> [DisplayDescriptor] { connected }
 }
-struct ConsoleLogger {
-    struct RunRecords {
-        let latestEvents: [String: String] = [:]
-        func fieldCounts(category: String, event: String, field: String) -> [String: Int] { [:] }
-    }
-    static func currentRun(at path: String, runningPIDs: [Int32], launchedAt: Date?) -> RunRecords { .init() }
+struct OperationMemoryMeter {
+    func begin(_ operation: MemoryOperation, emit: @escaping @Sendable (LogEvent) -> Void) -> (@Sendable () -> Void)? { nil }
 }
 enum ReadOnlySQLiteProbe {
     case ok, permissionDenied(Int32), error(Int32)
@@ -81,6 +91,7 @@ struct ServiceManagementLoginItemManager {
     static var posts: [(String, [AnyHashable: Any]?)] = []
     static var lines: [String] = []
     static var failures = 0
+    static var profile = "/dev/null"
 }
 @MainActor func print(_ line: String) { Probe.lines.append(line) }
 @MainActor func expect(_ condition: Bool, _ message: String) {
@@ -244,6 +255,81 @@ for (name, host, connected) in [
     }
     expect(store.load().targetDisplayName == name, "status does not change the configured name")
 }
+func roomless(_ id: Int64, body: String = "Synthetic content") -> DoorayNotification {
+    DoorayNotification(recId: id, title: "Room \(id)", subtitle: nil, body: body,
+                       priority: .group, deliveredDate: SystemClock().now(), isTest: false)
+}
+
+func presented(_ item: DoorayNotification, in effects: [BoardEffect]) -> Bool {
+    effects.contains { effect in
+        if case let .showBanner(banner) = effect { return banner.id == item.id }
+        return false
+    }
+}
+
+@MainActor func checkDeliveryCounts(_ scenario: String, mode: DisplayMode,
+                                    exercise: (BoardEngine, DoorayNotification) -> Void,
+                                    expected: Int) throws {
+    let profile = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent(scenario)
+    Probe.profile = profile.path
+    NSRunningApplication.running = [.init(processIdentifier: -1, bundleURL: installationURL)]
+    let log = profile.appendingPathComponent(AppConstants.appLogFileRelativePath)
+    try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let logger = ConsoleLogger(filePath: log.path)
+    let store = UserDefaultsSettingsStore(saved: SettingsSnapshot(displayMode: mode, mutedKeywords: ["muted-probe"]))
+    func makeEngine() -> BoardEngine {
+        BoardEngine(clock: SystemClock(), calendar: SystemCalendar(), settingsStore: store,
+                    scheduler: IdleScheduler(), logger: logger)
+    }
+    let prior = roomless(91)
+    logger.log("app", "started", fields: ["pid": .number(-2)])
+    makeEngine().show(prior)
+    logger.log("app", "started", fields: ["pid": .number(-1)])
+    exercise(makeEngine(), prior)
+    logger.flush()
+    for flags in [["--status"], ["--status", "--json"]] {
+        let status = try parse(flags).get()
+        Probe.lines.removeAll()
+        printStatus(settingsStore: store, jsonOutput: status.jsonOutput)
+        if status.jsonOutput {
+            let data = Data(Probe.lines.joined().utf8)
+            let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            expect(payload?["deliveriesWithoutRoom"] as? [String: Int] ==
+                   ["unknownTitle": expected, "sharedTitle": 0, "unverifiedTitle": 0], "\(scenario): JSON delivery counts")
+        } else {
+            expect(Probe.lines.contains("deliveriesWithoutRoom: unknownTitle=\(expected) sharedTitle=0 unverifiedTitle=0"),
+                   "\(scenario): text delivery counts (\(Probe.lines.first { $0.hasPrefix("deliveriesWithoutRoom:") } ?? "missing"))")
+        }
+    }
+}
+
+try checkDeliveryCounts("mixed-mode", mode: .dedicatedBoard, exercise: { engine, _ in
+    let boardItem = roomless(1)
+    let bannerItem = roomless(2)
+    engine.show(boardItem)
+    expect(engine.snapshot.isNotificationVisible(boardItem), "mixed-mode: board delivery admitted")
+    engine.setDisplayMode(.banner)
+    expect(presented(bannerItem, in: engine.show(bannerItem)), "mixed-mode: banner delivery admitted")
+    engine.setDisplayMode(.dedicatedBoard)
+    expect(engine.snapshot.isNotificationVisible(bannerItem), "mixed-mode: banner transferred to board")
+    engine.markAllRead()
+    let filtered = roomless(3, body: "muted-probe")
+    engine.show(filtered)
+    expect(!engine.snapshot.isNotificationVisible(filtered), "mixed-mode: muted receipt filtered")
+}, expected: 2)
+
+for mode in [DisplayMode.dedicatedBoard, .banner] {
+    try checkDeliveryCounts("replay-\(mode.rawValue)", mode: mode, exercise: { engine, prior in
+        let current = roomless(1)
+        engine.show(current)
+        engine.dismissVisible()
+        for item in [current, prior] {
+            let effects = engine.replayNotification(id: item.id, fallbackCandidates: [prior])
+            expect(mode == .banner ? presented(item, in: effects) : engine.snapshot.isNotificationVisible(item),
+                   "replay: receipt \(item.recId) presented without new delivery")
+        }
+    }, expected: 1)
+}
 exit(Probe.failures == 0 ? 0 : 1)
 SWIFT
 } > "$work/main.swift"
@@ -252,6 +338,7 @@ swiftc -j 2 -swift-version 6 -warnings-as-errors -whole-module-optimization -pac
     -emit-library -static -emit-module -module-name DoorayBoardCore \
     -emit-module-path "$work/DoorayBoardCore.swiftmodule" \
     Sources/DoorayBoardCore/*.swift -o "$work/libDoorayBoardCore.a"
-swiftc -j 2 -swift-version 6 -warnings-as-errors -I "$work" \
-    "$work/main.swift" Sources/DoorayBoard/CLIOptions.swift "$work/libDoorayBoardCore.a" -o "$work/cli-probe"
-"$work/cli-probe"
+swiftc -j 2 -swift-version 6 -warnings-as-errors -package-name DoorayBoard -I "$work" \
+    "$work/main.swift" Sources/DoorayBoard/CLIOptions.swift Sources/DoorayBoardAdapters/ConsoleLogger.swift \
+    "$work/libDoorayBoardCore.a" -o "$work/cli-probe"
+"$work/cli-probe" "$work/profiles"

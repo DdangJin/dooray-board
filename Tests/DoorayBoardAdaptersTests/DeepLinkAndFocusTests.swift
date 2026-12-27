@@ -732,6 +732,8 @@ struct DeepLinkAndFocusTests {
             let run = ConsoleLogger.currentRun(at: file.path)
             #expect(run.fieldCounts(category: "board", event: "accepted", field: "room") == ["unknownTitle": 2, "sharedTitle": 1])
             #expect(run.fieldCounts(category: "toast", event: "accepted", field: "room") == ["unknownTitle": 1])
+            #expect(run.fieldCounts(category: "board", "toast", event: "accepted", field: "room")
+                == ["unknownTitle": 3, "sharedTitle": 1])
             #expect(ConsoleLogger.currentRun(at: file.path, runningPIDs: [])
                 .fieldCounts(category: "board", event: "accepted", field: "room").isEmpty)
         }
