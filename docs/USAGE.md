@@ -578,7 +578,7 @@ grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Lib
 임시 파일 정리에만 실패한 경우 버전 변경 결과는 바뀌지 않습니다. 남은 파일은 경고에 안내된 경로에서 확인하세요.
 
 `package-dmg.sh`를 인수 없이 실행하면 직접 빌드해 DMG를 만듭니다. 빈 인수나 지정된 형식보다 많은 인수를 주면 빌드하지 않습니다.
-DMG에 서명할 인증서는 `SIGN_IDENTITY`에 정확한 이름이나 지문으로 지정하세요. 같은 이름의 인증서가 여러 개면 지문으로 지정하세요. `NOTARY_PROFILE`은 Developer ID Application 인증서로 서명할 때만 쓸 수 있습니다.
+DMG에 서명할 인증서는 `SIGN_IDENTITY`에 정확한 이름이나 지문으로 지정하세요. `build.sh`와 같은 순서로 조회하므로 `DoorayBoard Local Signer`는 로그인 키체인부터 찾고, 다른 이름과 지문은 키체인 검색 목록부터 찾습니다. 첫 조회가 성공했지만 일치하는 인증서가 없으면 다른 범위를 조회합니다. 일치하는 이름이 여러 개면 지문으로 지정하세요. `NOTARY_PROFILE`은 Developer ID Application 인증서로 서명할 때만 쓸 수 있습니다.
 
 앱이 종료되지 않거나 종료를 확인하는 동안 앱 또는 실행 파일이 바뀌면 등록·삭제를 중단합니다. 같은 경로의 plist가 다른 작업에 속해도 중단합니다. 앱의 번들 식별자가 정확히 일치하지 않거나 `Info.plist`가 심볼릭 링크여도 제거하지 않습니다. 다른 설치본과 단일 실행 잠금 파일은 지우지 않습니다.
 업데이트나 빌드로 앱을 교체한 뒤에도 같은 경로의 이전 실행 파일이 실행 중이고 LaunchAgent로 종료할 수 없다면 설치·제거를 중단합니다. 메뉴 막대에서 이전 DoorayBoard의 **종료**를 선택한 뒤 스크립트를 다시 실행하세요.

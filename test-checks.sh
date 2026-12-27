@@ -9,7 +9,7 @@ CDPATH= cd -- "${script_path%/*}/"
 
 # Shared by the full test driver and the compiler-free scanner fixtures.
 scripts=(build.sh install-launchagent.sh launchagent-common.sh lifecycle-paths.sh setup-signing-cert.sh uninstall.sh
-         test-lifecycle.sh test-lifecycle-build.sh package-dmg.sh bump-version.sh check-docs.sh test-docs.sh
+         test-lifecycle.sh test-lifecycle-build.sh package-dmg.sh signing-identity.sh bump-version.sh check-docs.sh test-docs.sh
          Tests/test-cli-diagnostics.sh Tests/test-signing-setup-race.sh Tests/test-voiceover-focus.sh
          Tests/Fixtures/test-updater-bundle-version.sh .githooks/commit-msg)
 case ${1:-} in

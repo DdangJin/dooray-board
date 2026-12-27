@@ -19,6 +19,7 @@ esac
 SCRIPT_DIR="$(physical_dir "$SCRIPT_DIR")"
 SCRIPT_DIR="${SCRIPT_DIR%.}"
 source "$SCRIPT_DIR/lifecycle-paths.sh"
+source "$SCRIPT_DIR/signing-identity.sh"
 VERSION="$(
     awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$SCRIPT_DIR/Sources/DoorayBoardCore/DomainModels.swift"
 )"
@@ -26,60 +27,14 @@ if [[ -z "$VERSION" ]]; then
     echo "Error: Could not parse appVersion from DomainModels.swift" >&2
     exit 1
 fi
-LOCAL_SIGNER="DoorayBoard Local Signer"
-SIGN_IDENTITY="${SIGN_IDENTITY:-$LOCAL_SIGNER}"
-SIGN_HASH="-"
+SIGN_IDENTITY="${SIGN_IDENTITY:-$DOORAY_LOCAL_SIGNER}"
+resolve_signing_identity "$SIGN_IDENTITY"
 SIGN_OPTIONS=(--force --deep)
-
-matching_signing_identities() {
-    SIGN_IDENTITY="$SIGN_IDENTITY" awk '
-        BEGIN {
-            identity = ENVIRON["SIGN_IDENTITY"]
-            by_hash = length(identity) == 40 && identity ~ /^[[:xdigit:]]+$/
-            name = "\"" identity "\""
-        }
-        $1 ~ /^[0-9]+\)$/ && length($2) == 40 && $2 ~ /^[[:xdigit:]]+$/ {
-            fingerprint = toupper($2)
-            sub(/^[[:space:]]*[0-9]+\)[[:space:]]+[[:xdigit:]]+[[:space:]]+/, "")
-            if ((by_hash ? fingerprint == toupper(identity) : $0 == name) && !seen[fingerprint]++)
-                print fingerprint, ($0 ~ /^"Developer ID Application:/ ? "developer-id" : "other")
-        }
-    '
-}
-
-if [[ "$SIGN_IDENTITY" != "-" ]]; then
-    LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
-    # Keep the usual search list first for explicit signers, but setup can put
-    # a custom signer in the login keychain even when it is not on that list.
-    KEYCHAIN_SCOPES=("" "$LOGIN_KEYCHAIN")
-    if [[ "$SIGN_IDENTITY" == "$LOCAL_SIGNER" ]]; then
-        KEYCHAIN_SCOPES=("$LOGIN_KEYCHAIN" "")
-    fi
-    for keychain in "${KEYCHAIN_SCOPES[@]}"; do
-        if ! CODESIGN_IDS="$(security find-identity -v -p codesigning ${keychain:+"$keychain"} 2>/dev/null)"; then
-            scope="keychain search list"
-            if [[ -n "$keychain" ]]; then scope="login keychain"; fi
-            echo "Error: Could not list signing identities in the $scope." >&2
-            exit 1
-        fi
-        SIGNING_MATCH="$(matching_signing_identities <<<"$CODESIGN_IDS")"
-        if [[ -n "$SIGNING_MATCH" ]]; then
-            if [[ -n "$keychain" ]]; then SIGN_OPTIONS+=(--keychain "$keychain"); fi
-            break
-        fi
-    done
-    if [[ -z "$SIGNING_MATCH" ]]; then
-        echo "Error: Signing identity '$SIGN_IDENTITY' not found. Run ./setup-signing-cert.sh for the local signer, or explicitly use SIGN_IDENTITY=- for ad-hoc signing." >&2
-        exit 1
-    fi
-    if [[ "$SIGNING_MATCH" == *$'\n'* ]]; then
-        echo "Error: Signing identity '$SIGN_IDENTITY' is ambiguous. Specify the intended fingerprint in SIGN_IDENTITY." >&2
-        exit 1
-    fi
-    read -r SIGN_HASH SIGN_KIND <<<"$SIGNING_MATCH"
-    if [[ "$SIGN_KIND" == developer-id ]]; then
-        SIGN_OPTIONS+=(--options runtime --timestamp)
-    fi
+if [[ -n "$SIGN_KEYCHAIN" ]]; then
+    SIGN_OPTIONS+=(--keychain "$SIGN_KEYCHAIN")
+fi
+if [[ "$SIGN_KIND" == developer-id ]]; then
+    SIGN_OPTIONS+=(--options runtime --timestamp)
 fi
 
 APP_PARENT="${APP_PARENT:-/Applications}"

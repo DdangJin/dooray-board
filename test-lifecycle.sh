@@ -1076,7 +1076,7 @@ if [[ $# != 0 ]]; then exit 0; fi
 
 # Intercept either the old mv call or the exclusive rename in these synthetic fixtures.
 copy_package_fixture() {
-    cp "$ROOT/"{package-dmg.sh,Package.swift} "$1/"
+    cp "$ROOT/"{package-dmg.sh,signing-identity.sh,Package.swift} "$1/"
     sed 's|/usr/bin/ruby|ruby|' "$ROOT/lifecycle-paths.sh" > "$1/lifecycle-paths.sh"
 }
 
@@ -1084,8 +1084,8 @@ copy_package_fixture() {
 (
     set -euo pipefail
     work="$tmp/dmg publication"
-    export TMPDIR="$work/stage"
-    mkdir -p "$work"/{bin,checkout/Sources/DoorayBoardCore,payload,slices,stage}
+    export TMPDIR="$work/stage" HOME="$work/home"
+    mkdir -p "$work"/{bin,checkout/Sources/DoorayBoardCore,payload,slices,stage,home}
     copy_package_fixture "$work/checkout"
     cp "$ROOT/Sources/DoorayBoardCore/DomainModels.swift" "$work/checkout/Sources/DoorayBoardCore/"
     version=$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$work/checkout/Sources/DoorayBoardCore/DomainModels.swift")
@@ -1126,13 +1126,21 @@ case "$SIGN_IDENTITY" in
         signer=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA ;;
     'Developer ID Application Fixture'|BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB)
         signer=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB ;;
+    'DoorayBoard Local Signer'|cccccccccccccccccccccccccccccccccccccccc)
+        signer=CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC ;;
     *) exit 2 ;;
+esac
+scope=
+case "$FAIL_PHASE:$1" in
+    login-*:--force)
+        [[ "${@: -5:1}" == --keychain && "${@: -4:1}" == "$HOME/Library/Keychains/login.keychain-db" ]]
+        scope=" --keychain $HOME/Library/Keychains/login.keychain-db" ;;
 esac
 case "$*" in
     "--verify --deep --strict "*) [[ -d "$target" ]]; event=verify-app ;;
-    "--force --deep --options runtime --timestamp --sign $signer "*) [[ -d "$target" ]]; event=sign-hardened-app ;;
-    "--force --deep --sign $signer "*) [[ -d "$target" ]]; event=sign-app ;;
-    "--force --timestamp --sign $signer "*) [[ -f "$target" ]]; event=sign-dmg ;;
+    "--force --deep --options runtime --timestamp$scope --sign $signer "*) [[ -d "$target" ]]; event=sign-hardened-app ;;
+    "--force --deep$scope --sign $signer "*) [[ -d "$target" ]]; event=sign-app ;;
+    "--force --timestamp$scope --sign $signer "*) [[ -f "$target" ]]; event=sign-dmg ;;
     *) exit 2 ;;
 esac
 if [[ -n ${SIGN_EVENTS:-} ]]; then printf '%s\n' "$event" >> "$SIGN_EVENTS"; fi
@@ -1140,8 +1148,32 @@ SH
     cat > "$work/bin/security" <<'SH'
 #!/bin/bash
 set -eu
-[[ "$*" == 'find-identity -v -p codesigning' ]]
-if [[ "$FAIL_PHASE" == identity-lookup ]]; then exit 1; fi
+[[ $# == 4 || $# == 5 ]]
+[[ "$1 $2 $3 $4" == 'find-identity -v -p codesigning' ]]
+if [[ $# == 5 ]]; then
+    [[ "$5" == "$HOME/Library/Keychains/login.keychain-db" ]]
+    printf 'login\n' >> "$LOOKUP_EVENTS"
+    case "$FAIL_PHASE" in
+        login-local)
+            printf '  1) CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC "DoorayBoard Local Signer"\n' ;;
+        login-developer|login-ambiguous)
+            printf '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Developer ID Application: Fixture"\n'
+            if [[ "$FAIL_PHASE" == login-ambiguous ]]; then
+                printf '  2) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB "Developer ID Application: Fixture"\n'
+            fi ;;
+        login-failed) exit 1 ;;
+    esac
+    exit 0
+fi
+printf 'search-list\n' >> "$LOOKUP_EVENTS"
+case "$FAIL_PHASE" in
+    identity-lookup) exit 1 ;;
+    login-*)
+        printf '  1) DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD "Developer ID Application: Fixture Extra"\n'
+        # A common name that happens to be a fingerprint must not win.
+        printf '  2) EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n'
+        exit 0 ;;
+esac
 cat <<'IDS'
   1) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB "Developer ID Application Fixture"
   2) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Developer ID Application: Fixture"
@@ -1320,9 +1352,17 @@ SH
         seed_pair
         rm -f "$work/guide-new"
         : > "$SIGN_EVENTS"
+        : > "$LOOKUP_EVENTS"
         package "${6:-none}" "$4"
         [[ $(<"$SIGN_EVENTS") == "$expected" ]] ||
             fail "expected signing steps: [$expected]; got [$(<"$SIGN_EVENTS")]"
+        if [[ "$#" -ge 7 ]]; then
+            [[ $(<"$LOOKUP_EVENTS") == "$7" ]] ||
+                fail "expected lookup scopes: [$7]; got [$(<"$LOOKUP_EVENTS")]"
+        fi
+        if [[ "$#" -ge 8 ]]; then
+            grep -Fq "$8" "$work/log" || fail "expected diagnostic: $8"
+        fi
         if [[ "$4" == 0 ]]; then
             check_pair new
             check_guide
@@ -1331,7 +1371,7 @@ SH
         fi
         printf 'PASS DMG signing: %s\n' "$case_name"
     }
-    export SIGN_EVENTS="$work/signing-steps"
+    export SIGN_EVENTS="$work/signing-steps" LOOKUP_EVENTS="$work/lookup-steps"
     fingerprint=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     named_developer='Developer ID Application: Fixture'
     local_fingerprint=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
@@ -1341,7 +1381,13 @@ SH
     signing_case developer-fingerprint "$fingerprint" fixture-notary 0 "$notarized"
     signing_case developer-name "$named_developer" fixture-notary 0 "$notarized"
     signing_case developer-without-profile "$fingerprint" '' 0 "$signed"
-    signing_case ad-hoc-without-profile - '' 0 $'sign-app\nverify-app'
+    signing_case ad-hoc-without-profile - '' 0 $'sign-app\nverify-app' none ''
+    signing_case login-developer-name "$named_developer" fixture-notary 0 "$notarized" login-developer $'search-list\nlogin'
+    signing_case login-developer-fingerprint "$fingerprint" '' 0 "$signed" login-developer $'search-list\nlogin'
+    signing_case login-default-name 'DoorayBoard Local Signer' '' 0 $'sign-app\nverify-app' login-local login
+    signing_case login-local-fingerprint cccccccccccccccccccccccccccccccccccccccc '' 0 $'sign-app\nverify-app' login-local $'search-list\nlogin'
+    signing_case login-ambiguous-name "$named_developer" '' 1 '' login-ambiguous $'search-list\nlogin' ambiguous
+    signing_case login-lookup-failure "$named_developer" '' 1 '' login-failed $'search-list\nlogin' 'Could not list'
     signing_case local-without-profile "$local_fingerprint" '' 0 $'sign-app\nverify-app'
     signing_case lookalike-without-profile "$local_lookalike" '' 0 $'sign-app\nverify-app'
     signing_case profile-with-ad-hoc - fixture-notary 1 ''
@@ -1351,7 +1397,7 @@ SH
     signing_case failed-identity-lookup "$fingerprint" fixture-notary 1 '' identity-lookup
     signing_case failed-notarization "$fingerprint" fixture-notary 1 "$signed"$'\nsubmit' notarization
     signing_case failed-stapling "$fingerprint" fixture-notary 1 "$notarized" stapling
-    unset package_identity package_profile SIGN_EVENTS
+    unset package_identity package_profile SIGN_EVENTS LOOKUP_EVENTS
 
     case_name=empty-argument-with-extra
     seed_pair

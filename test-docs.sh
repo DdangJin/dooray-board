@@ -114,6 +114,19 @@ message 'Initial change'
 expect 0 check
 git update-ref HEAD "$root"
 
+put signing-identity.sh changed
+message 'Change signer selection'
+expect 1 ./check-docs.sh --commit-msg "$msg"
+contains 'staged: missing usage (docs/USAGE.md)'
+contains 'staged: missing development (docs/DEVELOPMENT.md)'
+signing_uncovered=$(make_commit 'Change signer selection' -p "$root")
+expect 1 ./check-docs.sh --range "$root" "$signing_uncovered"
+contains "$signing_uncovered: missing usage (docs/USAGE.md)"
+contains "$signing_uncovered: missing development (docs/DEVELOPMENT.md)"
+message $'Factor signer lookup\n\nDocs-Skip: usage,development — Exact identity lookup order and signing commands are unchanged.'
+expect 0 ./check-docs.sh --commit-msg "$msg"
+git read-tree "$root"
+
 put lifecycle-paths.sh changed
 message 'Change shared lifecycle paths'
 expect 1 ./check-docs.sh --commit-msg "$msg"

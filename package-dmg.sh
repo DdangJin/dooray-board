@@ -40,6 +40,7 @@ script="${BASH_SOURCE[0]}"
 SCRIPT_DIR="$(physical_dir "${script%/*}/")"
 SCRIPT_DIR="${SCRIPT_DIR%.}"
 source "$SCRIPT_DIR/lifecycle-paths.sh"
+source "$SCRIPT_DIR/signing-identity.sh"
 OUTPUT_DIR="${OUTPUT_DIR:-$SCRIPT_DIR/dist}"
 DMG_UNIVERSAL="${DMG_UNIVERSAL:-1}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
@@ -275,42 +276,8 @@ case "${1:-}" in
         ;;
 esac
 
-developer_id=false
-sign_hash=-
-if [[ "$SIGN_IDENTITY" != "-" ]]; then
-    if ! identities="$(security find-identity -v -p codesigning 2>/dev/null)"; then
-        echo "Error: Could not list valid code signing identities." >&2
-        exit 1
-    fi
-    # Classify the resolved certificate and sign with its fingerprint, so a
-    # name cannot classify one certificate and select a different one.
-    signing_match="$(SIGN_IDENTITY="$SIGN_IDENTITY" awk '
-        BEGIN {
-            identity = ENVIRON["SIGN_IDENTITY"]
-            by_hash = length(identity) == 40 && identity ~ /^[[:xdigit:]]+$/
-            name = "\"" identity "\""
-        }
-        $1 ~ /^[0-9]+\)$/ && length($2) == 40 && $2 ~ /^[[:xdigit:]]+$/ {
-            fingerprint = toupper($2)
-            sub(/^[[:space:]]*[0-9]+\)[[:space:]]+[[:xdigit:]]+[[:space:]]+/, "")
-            if ((by_hash ? fingerprint == toupper(identity) : $0 == name) && !seen[fingerprint]++)
-                print fingerprint, ($0 ~ /^"Developer ID Application:/ ? "developer-id" : "other")
-        }
-    ' <<<"$identities")"
-    if [[ -z "$signing_match" ]]; then
-        echo "Error: Signing identity not found among valid code signing identities." >&2
-        exit 1
-    fi
-    if [[ "$signing_match" == *$'\n'* ]]; then
-        echo "Error: Signing identity is ambiguous. Specify the intended fingerprint in SIGN_IDENTITY." >&2
-        exit 1
-    fi
-    read -r sign_hash sign_kind <<<"$signing_match"
-    if [[ "$sign_kind" == developer-id ]]; then
-        developer_id=true
-    fi
-fi
-if [[ -n "$NOTARY_PROFILE" && "$developer_id" != true ]]; then
+resolve_signing_identity "$SIGN_IDENTITY"
+if [[ -n "$NOTARY_PROFILE" && "$SIGN_KIND" != developer-id ]]; then
     echo "Error: NOTARY_PROFILE requires a Developer ID Application signing identity." >&2
     exit 1
 fi
@@ -409,11 +376,14 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 EOF
 
 echo "Signing $APP_NAME with identity: $SIGN_IDENTITY"
-if $developer_id; then
-    codesign --force --deep --options runtime --timestamp --sign "$sign_hash" "$APP_DIR"
-else
-    codesign --force --deep --sign "$sign_hash" "$APP_DIR"
+SIGN_OPTIONS=(--force --deep)
+if [[ "$SIGN_KIND" == developer-id ]]; then
+    SIGN_OPTIONS+=(--options runtime --timestamp)
 fi
+if [[ -n "$SIGN_KEYCHAIN" ]]; then
+    SIGN_OPTIONS+=(--keychain "$SIGN_KEYCHAIN")
+fi
+codesign "${SIGN_OPTIONS[@]}" --sign "$SIGN_HASH" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 ln -s /Applications "$STAGE_DIR/Applications"
@@ -476,8 +446,8 @@ hdiutil create \
     -format UDZO \
     "$STAGED_DMG" >/dev/null
 
-if $developer_id; then
-    codesign --force --timestamp --sign "$sign_hash" "$STAGED_DMG"
+if [[ "$SIGN_KIND" == developer-id ]]; then
+    codesign --force --timestamp ${SIGN_KEYCHAIN:+--keychain "$SIGN_KEYCHAIN"} --sign "$SIGN_HASH" "$STAGED_DMG"
 fi
 if [[ -n "$NOTARY_PROFILE" ]]; then
     echo "Notarizing DMG with keychain profile: $NOTARY_PROFILE"
