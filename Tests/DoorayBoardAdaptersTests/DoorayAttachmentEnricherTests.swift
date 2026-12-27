@@ -3852,7 +3852,7 @@ struct DoorayAttachmentEnricherTests {
                 readClockGeneration: { 0 }
             ) { rooms, _, _, _, _, _, done in
                 updates.continuation.yield(rooms)
-                done(true)
+                done(.accepted)
             }
             var results = updates.stream.makeAsyncIterator()
             sync.handle(.connected, tenantHost: host, connectedAccountGeneration: generation)
@@ -3966,7 +3966,7 @@ struct DoorayAttachmentEnricherTests {
                 title: "Verified room", updatedAt: clock.now(),
                 receipt: RoomReadReceipt(channelId: "101", through: 2, unsequencedThrough: nil)
             )
-            let checked = LockedArray<Bool>()
+            let checked = LockedArray<RoomReadPublication>()
             let isAccountCurrent: @Sendable () -> Bool = {
                 enricher.confirmedRoomAccountGeneration(forHost: host) == oldGeneration
             }
@@ -3982,13 +3982,13 @@ struct DoorayAttachmentEnricherTests {
             resume.signal()
             callbacks.sync {}
             #expect(receipts.elements.isEmpty)
-            #expect(checked.elements == [false])
+            #expect(checked.elements == [.rejected])
 
             let blocked = ServerRoom(title: "Unverified", updatedAt: clock.now(), receipt: serverRoom.receipt)
             watcher.recordServerRooms([blocked], tenantHost: host, accountGeneration: oldGeneration,
                                       isCurrent: isAccountCurrent) { checked.append($0) }
             watcher.syncForTesting()
-            #expect(checked.elements == [false, false])
+            #expect(checked.elements == [.rejected, .rejected])
             #expect(watcher.lookupChannelId(forTitle: "Unverified") == nil)
 
             #expect(enricher.confirmedRoomAccountGeneration(forHost: host) == nil)
