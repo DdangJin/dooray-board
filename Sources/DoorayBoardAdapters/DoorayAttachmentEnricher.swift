@@ -2176,12 +2176,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         pattern: #"\[@[^\]\r\n]+\]\(dooray://[0-9]+/members/([0-9]+)(?:\s+"[^"\r\n]*")?\)"#
     )
 
-    private static func mentionedMembers(in text: String?) -> Set<String> {
-        guard let text, text.contains("](dooray://"), let regex = memberMention else { return [] }
-        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
-        return Set(matches.compactMap { match in
-            Range(match.range(at: 1), in: text).map { String(text[$0]) }
-        })
+    private static func collectMentionedMembers(in prose: String, into ids: inout Set<String>) {
+        guard prose.contains("](dooray://"), let regex = memberMention else { return }
+        for match in regex.matches(in: prose, range: NSRange(prose.startIndex..., in: prose)) {
+            if let range = Range(match.range(at: 1), in: prose) {
+                ids.insert(String(prose[range]))
+            }
+        }
     }
 
     private func parseChannelLogEntry(
@@ -2224,9 +2225,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             envelopeAnomalies.record(issue, source: "server", logType: logType, logger: logger)
         }
         let messageText = envelope.text ?? rawText
-        let text = isEvent ? "" : (type == 5 ? "[스티커]" : MessageParser.prepareServerLogText(
-            messageText ?? "", normalizeMentions: mentionNormalizer
-        ))
+        var mentionedMemberIds: Set<String> = []
+        let text = isEvent ? "" : (type == 5 ? "[스티커]" : MessageParser.prepareServerLogText(messageText ?? "") { prose in
+            Self.collectMentionedMembers(in: prose, into: &mentionedMemberIds)
+            return mentionNormalizer(prose)
+        })
         let embeddedID = log["id"] as? String
         let channelLogId = embeddedID?.isEmpty == false ? embeddedID : referencedLogId
         let id = channelLogId ?? "\(fallbackChannelId):\(seq)"
@@ -2251,7 +2254,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             fileName: parsedFileName,
             isImageFile: isImageFile,
             channelLogId: channelLogId,
-            mentionedMemberIds: isEvent ? [] : Self.mentionedMembers(in: messageText)
+            mentionedMemberIds: mentionedMemberIds
         )
         if !isEvent { entry.rawText = rawText }
         if senderId != nil {
