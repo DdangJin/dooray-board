@@ -132,7 +132,8 @@ public enum CardSummaryPolicy {
             }
             rest = rest[end...].drop(while: \.isWhitespace)
         }
-        return count > 0
+        // Each token could be only symbols, as in "👍 👍".
+        return true
     }
 
     public static func shouldSummarize(_ card: ChannelCard) -> Bool {

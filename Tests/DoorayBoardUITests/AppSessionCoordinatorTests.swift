@@ -3599,7 +3599,10 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.overlay.apply([.showBanner(emojiHeart)])
         XCTAssertEqual(h.summarizer.cards.count, 0)
 
-        let third = bannerNote(5, "Share the result")
+        h.overlay.apply([.showBanner(bannerNote(5, "👍 👍"))])
+        XCTAssertTrue(h.summarizer.cards.isEmpty)
+
+        let third = bannerNote(6, "Share the result")
         h.overlay.apply([.showBanner(third)])
         XCTAssertEqual(h.summarizer.cards.count, 1)
         XCTAssertEqual(h.summarizer.cards.last?.messages.map(\.recId), [third.recId, second.recId, first.recId])
@@ -3662,6 +3665,44 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertNil(panel.summaryResult)
         XCTAssertFalse(panel.hasDismissTimerForTesting)
         XCTAssertFalse(h.overlay.activeBannerPanelsForTesting.contains { $0 === panel })
+    }
+
+    func testReactionOnlyRepliesDoNotStartBoardSummaryOrShowLoading() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, targetDisplayName: "Offscreen Display", targetDisplayId: 1,
+            enableOnDeviceSummary: true
+        ))
+        defer { h.overlay.stop() }
+        h.summarizer.deferred = true
+
+        let cases: [(room: String, replies: [String], shouldSummarize: Bool)] = [
+            ("41", ["👍", "👍", "👍"], false),
+            ("42", ["👍 👍", "👍 👍", "👍 👍"], false),
+            ("43", ["👍🏽 👩‍💻", "❤️\t👍", "❤\u{FE0E} 👩‍💻"], false),
+            ("44", ["👍 점검 요청", "👍 배포 중단", "👍 로그 확인"], true),
+        ]
+        for (index, scenario) in cases.enumerated() {
+            let notes = scenario.replies.enumerated().map { offset, body in
+                bannerNote(Int64(index * 10 + offset + 1), body, room: scenario.room)
+            }
+            h.coordinator.handleWatcherEvent(.notifications(notes))
+            let card = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == scenario.room })
+            let expectedIDs = scenario.shouldSummarize ? notes.reversed().map(\.id) : []
+            let requests = h.summarizer.cards.filter { $0.channelId == scenario.room }
+            XCTAssertEqual(requests.flatMap { $0.messages.map(\.id) }, expectedIDs, scenario.room)
+            let isLoading = h.overlay.boardPanelForTesting?.cardViewsForTesting.contains {
+                $0.summaryLabelTextForTesting == "요약 생성 중…"
+            }
+            XCTAssertEqual(isLoading, scenario.shouldSummarize, scenario.room)
+            XCTAssertEqual(card.isSummarizing, scenario.shouldSummarize, scenario.room)
+        }
+
+        let reply = try XCTUnwrap(h.summarizer.replies.last)
+        reply(.success(CardSummaryResult(text: "배포 중단 및 로그 확인")))
+        await drainSummaryCallbacks()
+        let mixed = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == "44" })
+        XCTAssertEqual(mixed.summaryText, "배포 중단 및 로그 확인")
+        XCTAssertFalse(mixed.isSummarizing)
     }
 
     func testRevertedBoardSummaryIgnoresCancelledAttemptWithSameInput() async throws {
