@@ -683,32 +683,50 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         let displays = displaysProvider()
         let target = resolveTargetDisplay(settings: settings, displays: displays)
         let rect = DisplayRect(nsRect: frame)
-        boardWindowPlacement = target.map { BoardWindowPlacement(target: $0, frame: rect) }
         boardWindowUsedDisplayOverride = settings.cliDisplayOverride != nil
-        if boardWindowUsedDisplayOverride, !wasMove { return }
-        let holder = BoardWindowGeometry.holdingDisplay(for: rect, in: displays)
         if wasMove {
+            let holder = BoardWindowGeometry.holdingDisplay(for: rect, in: displays)
             let movedToDisplay = holder.flatMap { holder in
                 target.map { BoardWindowGeometry.isSameDisplay($0, holder) } == true ? nil : holder
             }
-            if let movedToDisplay {
-                boardWindowPlacement = BoardWindowPlacement(target: movedToDisplay, frame: rect)
-            }
-            if settings.cliDisplayOverride == nil || movedToDisplay != nil {
-                onBoardWindowFrameCommitted?(rect, (movedToDisplay ?? target)?.visibleFrame, movedToDisplay)
+            let destination = movedToDisplay ?? target
+            boardWindowPlacement = destination.map { BoardWindowPlacement(target: $0, frame: rect) }
+            if !boardWindowUsedDisplayOverride || movedToDisplay != nil {
+                onBoardWindowFrameCommitted?(rect, destination?.visibleFrame, movedToDisplay)
             }
         } else if let target {
-            // Only a move can retarget the board. Fit a resize whose overlap would make the
-            // next layout treat it as belonging to another display.
-            let resized: DisplayRect
-            if holder.map({ BoardWindowGeometry.isSameDisplay($0, target) }) == true {
-                resized = rect
+            let intended: DisplayRect
+            let visible: DisplayRect
+            let reference: DisplayRect
+            if let previous = boardWindowPlacement?.target,
+               BoardWindowGeometry.isSameDisplay(previous, target),
+               Self.losesVisibleArea(rect, from: previous.visibleFrame, to: target.visibleFrame) {
+                // Layout was deferred during the drag. Fit the panel, but save the resize against
+                // the bounds it was made in so it survives the temporary resolution change.
+                intended = rect
+                visible = BoardWindowGeometry.clamped(rect, into: target.visibleFrame)
+                reference = previous.visibleFrame
             } else {
-                resized = BoardWindowGeometry.clamped(rect, into: target.visibleFrame)
-                boardPanel?.updateBoardFrame(NSRect(displayRect: resized))
+                // Only a move can retarget the board. Fit a resize whose overlap would make the
+                // next layout treat it as belonging to another display.
+                let holder = boardWindowUsedDisplayOverride ? nil : BoardWindowGeometry.holdingDisplay(for: rect, in: displays)
+                if boardWindowUsedDisplayOverride || holder.map({ BoardWindowGeometry.isSameDisplay($0, target) }) == true {
+                    intended = rect
+                } else {
+                    intended = BoardWindowGeometry.clamped(rect, into: target.visibleFrame)
+                }
+                visible = intended
+                reference = target.visibleFrame
             }
-            boardWindowPlacement = BoardWindowPlacement(target: target, frame: resized)
-            onBoardWindowFrameCommitted?(resized, target.visibleFrame, nil)
+            boardWindowPlacement = BoardWindowPlacement(target: target, frame: intended, referenceVisibleFrame: reference)
+            if visible != rect {
+                boardPanel?.updateBoardFrame(NSRect(displayRect: visible))
+            }
+            if !boardWindowUsedDisplayOverride {
+                onBoardWindowFrameCommitted?(intended, reference, nil)
+            }
+        } else {
+            boardWindowPlacement = nil
         }
     }
 

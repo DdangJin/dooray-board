@@ -579,6 +579,66 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(committedFrames, [dragged])
     }
 
+    func testDisplayShrinkDuringResizeFitsOnReleaseAndRestoresCommittedFrame() throws {
+        func display(height: Double) -> DisplayDescriptor {
+            let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: height)
+            return DisplayDescriptor(
+                displayId: displayA.displayId, name: displayA.name, frame: frame, visibleFrame: frame, isPrimary: true
+            )
+        }
+
+        let original = display(height: 1000)
+        let smaller = display(height: 700)
+        let saved = DisplayRect(x: -4900, y: -4600, width: 900, height: 500)
+        let intended = DisplayRect(x: -4900, y: -4600, width: 950, height: 500)
+        let fitted = DisplayRect(x: -4900, y: -4800, width: 950, height: 500)
+        var settings = windowSettings(target: original, saved: saved)
+        let box = DisplaysBox([original])
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { box.displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        var commitCount = 0
+        coordinator.onBoardWindowFrameCommitted = { frame, reference, movedToDisplay in
+            commitCount += 1
+            settings.boardWindowFrame = frame
+            settings.boardWindowReferenceVisibleFrame = reference
+            XCTAssertNil(movedToDisplay, "Resizing must not select a different display")
+        }
+        defer { coordinator.stop() }
+
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertFalse(panel.occlusionState.contains(.visible))
+        panel.simulateWindowInteractionForTesting(resizeEdges: .right, mouseFrom: .zero, to: NSPoint(x: 50, y: 0), finish: false)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), intended)
+
+        box.displays = [smaller]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), intended, "Display changes must not fight a live drag")
+        XCTAssertEqual(commitCount, 0)
+
+        panel.finishWindowInteractionForTesting()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "Fit the header inside the smaller display after release")
+        XCTAssertEqual(commitCount, 1)
+        XCTAssertEqual(settings.boardWindowFrame, intended, "Save the user's resize, not the temporary fit")
+        XCTAssertEqual(settings.boardWindowReferenceVisibleFrame, original.visibleFrame)
+        coordinator.refreshBoardIfEligible()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted)
+
+        // Reload the persisted frame at the smaller resolution, then recover it when the display grows.
+        coordinator.stop()
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let reopened = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(DisplayRect(nsRect: reopened.frame), fitted)
+        box.displays = [original]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: reopened.frame), intended)
+        XCTAssertEqual(commitCount, 1, "Temporary display fitting never rewrites the saved frame")
+    }
+
     func testSelectingDifferentMonitorWithReusedIDDoesNotRestoreOldFrame() throws {
         let large = DisplayRect(x: -5000, y: -5000, width: 1280, height: 1440)
         let small = DisplayRect(x: -5000, y: -5000, width: 1280, height: 920)
