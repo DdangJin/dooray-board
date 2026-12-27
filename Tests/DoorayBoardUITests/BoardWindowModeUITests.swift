@@ -579,6 +579,60 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(committedFrames, [dragged])
     }
 
+    func testDisplayShrinkDuringSubthresholdPressFitsOnReleaseWithoutCommit() throws {
+        DedicatedBoardPanel.setBackgroundCursorEnablerForTesting { false }
+        defer { DedicatedBoardPanel.setBackgroundCursorEnablerForTesting(nil) }
+
+        let saved = DisplayRect(x: -4900, y: -4730, width: 900, height: 500)
+        let smallerArea = DisplayRect(x: -5000, y: -5000, width: 1280, height: 700)
+        let smaller = DisplayDescriptor(
+            displayId: displayA.displayId, name: displayA.name,
+            frame: smallerArea, visibleFrame: smallerArea, isPrimary: true
+        )
+        let settings = windowSettings(target: displayA, saved: saved)
+        let box = DisplaysBox([displayA])
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { box.displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        defer { coordinator.stop() }
+
+        var committedFrames: [DisplayRect] = []
+        coordinator.onBoardWindowFrameCommitted = { frame, _, _ in committedFrames.append(frame) }
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertFalse(panel.occlusionState.contains(.visible))
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved)
+
+        panel.simulateWindowInteractionForTesting(
+            resizeEdges: .right, mouseFrom: .zero, to: NSPoint(x: 2, y: 0), finish: false
+        )
+        coordinator.relayoutIfNeeded()
+        panel.finishWindowInteractionForTesting()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "An ordinary press and release must not resize")
+        XCTAssertTrue(committedFrames.isEmpty)
+
+        panel.simulateWindowInteractionForTesting(
+            resizeEdges: .right, mouseFrom: .zero, to: NSPoint(x: 2, y: 0), finish: false
+        )
+        box.displays = [smaller]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Do not fit the window while the button is held")
+        XCTAssertTrue(committedFrames.isEmpty)
+
+        panel.finishWindowInteractionForTesting()
+        let fitted = DisplayRect(x: -4900, y: -4800, width: 900, height: 500)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "Fit the header on release even without a resize")
+        XCTAssertTrue(committedFrames.isEmpty, "Display fitting must not be saved as a resize")
+
+        box.displays = [displayA]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Recover the original frame when the display grows")
+        XCTAssertTrue(committedFrames.isEmpty)
+    }
+
     func testDisplayShrinkDuringResizeFitsOnReleaseAndRestoresCommittedFrame() throws {
         func display(height: Double) -> DisplayDescriptor {
             let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: height)

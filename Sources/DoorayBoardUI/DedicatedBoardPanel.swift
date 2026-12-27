@@ -183,6 +183,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onClearAll: ((Bool) -> Void)?
     /// Fired once when a user drag or resize of the window-mode board ends, with the final frame.
     var onWindowFrameCommitted: ((_ frame: NSRect, _ wasMove: Bool) -> Void)?
+    var onWindowPressReleased: (() -> Void)?
     /// Window mode only: non-drag recovery and VoiceOver paths for moving/resizing the board window.
     public var onResetWindowFrame: (() -> Void)?
     public var onStepResizeWindow: ((_ grow: Bool) -> Void)?
@@ -604,7 +605,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         if resized || deferredCanvasUpdate != nil {
             rebuildCanvas(highlightedCardId: nil, pulseHighPriority: false)
         }
-        guard interaction.hasMoved else { return }
+        guard interaction.hasMoved else {
+            if !cancelled { onWindowPressReleased?() }
+            return
+        }
         invalidateShadow()
         if !cancelled {
             onWindowFrameCommitted?(frame, wasMove)

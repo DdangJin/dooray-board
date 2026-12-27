@@ -59,6 +59,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     // The intended frame and its reference display survive temporary fits and panel teardown.
     private var boardWindowPlacement: BoardWindowPlacement?
+    private var boardWindowLayoutDeferred = false
     private var latestSnapshot: BoardSnapshot = BoardSnapshot()
     private var isScreenLocked = false
     private var isDisplaySleeping = false
@@ -472,7 +473,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         return BoardWindowGeometry.isSameDisplay(oldDisplay, newDisplay)
     }
 
-    private func renderBoardIfEligible(_ snapshot: BoardSnapshot) {
+    private func renderBoardIfEligible(_ snapshot: BoardSnapshot, persistWindowPlacement: Bool = true) {
         let settings = settingsProvider()
         let shouldShow = !isScreenLocked
             && !snapshot.isScreenLocked
@@ -493,6 +494,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         // Cancel an interrupted gesture before reading the panel's frame or interaction state.
         boardPanel?.setDisplaySleeping(isDisplaySleeping || snapshot.isDisplaySleeping)
 
+        boardWindowLayoutDeferred = false
         let placement = settings.boardPlacement
         let boardRect: NSRect
         var placedFrameToPersist: DisplayRect?
@@ -502,7 +504,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             boardRect = NSRect(displayRect: display.frame)
         case .window:
             if let existing = boardPanel, existing.isWindowInteractionActive {
-                // Never fight an in-flight drag or resize; commit the frame on mouse-up.
+                // Keep the live frame until mouse-up, even if the press hasn't become a drag.
+                boardWindowLayoutDeferred = boardWindowPlacement?.target != display
                 boardRect = existing.frame
             } else {
                 let usesDisplayOverride = settings.cliDisplayOverride != nil
@@ -532,7 +535,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                     )
                     boardWindowPlacement = BoardWindowPlacement(target: display, frame: resolved.unclippedFrame ?? resolved.frame)
                     boardRect = NSRect(displayRect: resolved.frame)
-                    if resolved.shouldPersist && !usesDisplayOverride {
+                    if persistWindowPlacement && resolved.shouldPersist && !usesDisplayOverride {
                         placedFrameToPersist = resolved.frame
                     }
                 }
@@ -653,6 +656,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onWindowFrameCommitted = { [weak self] frame, wasMove in
             self?.handleBoardWindowFrameCommitted(frame, wasMove: wasMove)
         }
+        panel.onWindowPressReleased = { [weak self] in
+            guard let self, boardWindowLayoutDeferred else { return }
+            renderBoardIfEligible(latestSnapshot, persistWindowPlacement: false)
+        }
         panel.onResetWindowFrame = { [weak self] in self?.onResetBoardWindowFrame?() }
         panel.onStepResizeWindow = { [weak self] grow in self?.onStepResizeBoardWindow?(grow) }
     }
@@ -691,6 +698,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     private func handleBoardWindowFrameCommitted(_ frame: NSRect, wasMove: Bool) {
+        boardWindowLayoutDeferred = false
         interruptPlacementSampling()
         let settings = settingsProvider()
         let displays = displaysProvider()
@@ -749,6 +757,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     private func closeBoardPanel() {
+        boardWindowLayoutDeferred = false
         guard let panel = boardPanel else { return }
         interruptPlacementSampling()
         let finish = logger?.beginMemoryMeasurement(.boardClose)
