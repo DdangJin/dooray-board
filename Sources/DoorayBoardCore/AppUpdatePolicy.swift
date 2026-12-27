@@ -237,16 +237,34 @@ public enum AppUpdatePolicy {
         let canonicalDmg = "DoorayBoard-\(version)-universal.dmg"
         let assets = (payload.assets ?? []).lazy.filter { isSafeAssetFilename($0.name) }
         let architecture = hostArchitecture ?? runningArchitecture
-        let chosenDmg = assets.first { $0.name == canonicalDmg }
-            ?? assets.first { $0.name.lowercased().hasSuffix("-universal.dmg") }
-            ?? assets.first { asset in
-                let name = asset.name.lowercased()
-                // Only exclude explicitly incompatible assets. Legacy filenames may
-                // omit the architecture; the staged executable is still validated.
-                if name.hasSuffix("-arm64.dmg") { return architecture == "arm64" }
-                if name.hasSuffix("-x86_64.dmg") { return architecture == "x86_64" }
-                return name.hasSuffix(".dmg")
+        let compatibleDMGs = assets.filter { asset in
+            let name = asset.name.lowercased()
+            guard name.hasSuffix(".dmg") else { return false }
+
+            let suffix: String
+            if name.hasSuffix("-universal.dmg") {
+                suffix = "-universal.dmg"
+            } else if name.hasSuffix("-arm64.dmg") {
+                guard architecture == "arm64" else { return false }
+                suffix = "-arm64.dmg"
+            } else if name.hasSuffix("-x86_64.dmg") {
+                guard architecture == "x86_64" else { return false }
+                suffix = "-x86_64.dmg"
+            } else {
+                suffix = ".dmg"
             }
+
+            let prefix = "doorayboard-"
+            // Legacy filenames need not declare a version; the staged bundle
+            // still has to match the release before the installed app is replaced.
+            guard name.hasPrefix(prefix) else { return true }
+            let versionText = asset.name.dropFirst(prefix.count).dropLast(suffix.count)
+            guard let declaredVersion = SemanticVersion(parsing: String(versionText)) else { return true }
+            return declaredVersion == remoteSemver
+        }
+        let chosenDmg = compatibleDMGs.first { $0.name == canonicalDmg }
+            ?? compatibleDMGs.first { $0.name.lowercased().hasSuffix("-universal.dmg") }
+            ?? compatibleDMGs.first
 
         let dmgURL: URL?
         let dmgFilename: String?

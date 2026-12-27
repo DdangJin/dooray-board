@@ -395,6 +395,8 @@ fixture.filename = "DoorayBoard-\(advertisedVersion)-arm64.dmg"
 let fallbackAsset = releasePage.appendingPathComponent(fixture.filename)
 let intelDMG = "DoorayBoard-\(advertisedVersion)-x86_64.dmg"
 let universalDMG = "DoorayBoard-\(advertisedVersion)-universal.dmg"
+let oldUniversalDMG = "DoorayBoard-\(payloadVersion)-universal.dmg"
+let oldArmDMG = "DoorayBoard-\(payloadVersion)-arm64.dmg"
 let legacyUniversalDMG = "DoorayBoard-universal.dmg"
 let legacyDMG = "DoorayBoard.dmg"
 let checksum = "SHA256SUMS.txt"
@@ -421,6 +423,13 @@ let metadataCases: [(String?, [String], String?, String?)] = [
     ("x86_64", [fixture.filename, legacyUniversalDMG, universalDMG, checksum], universalDMG, checksum),
     ("x86_64", [fixture.filename, legacyUniversalDMG, checksum], legacyUniversalDMG, checksum),
     ("x86_64", [fixture.filename, legacyDMG, checksum], legacyDMG, checksum),
+    ("arm64", [oldUniversalDMG, fixture.filename, checksum], fixture.filename, checksum),
+    ("arm64", [fixture.filename, oldUniversalDMG, checksum], fixture.filename, checksum),
+    ("arm64", [oldUniversalDMG, oldArmDMG, fixture.filename, universalDMG, checksum], universalDMG, checksum),
+    ("arm64", [oldArmDMG, fixture.filename, checksum], fixture.filename, checksum),
+    ("arm64", [oldUniversalDMG, oldArmDMG, intelDMG, checksum], nil, checksum),
+    ("x86_64", [oldUniversalDMG, fixture.filename, intelDMG, checksum], intelDMG, checksum),
+    ("x86_64", [oldUniversalDMG, legacyUniversalDMG, checksum], legacyUniversalDMG, checksum),
     ("arm64", [fixture.filename, checksum], fixture.filename, checksum),
     ("arm64", [fixture.filename, "SHA256SUMS-arm64.txt"], fixture.filename, nil),
 ]
@@ -442,7 +451,7 @@ for (architecture, filenames, expectedDMG, expectedChecksum) in metadataCases {
     }, "\(host) with \(filenames): unexpected in-app checksum selection")
 }
 print("Checked \(metadataCases.count) release metadata combinations for Intel and Apple Silicon")
-let metadata = try metadataFor([fixture.filename, checksum])
+let metadata = try metadataFor([oldUniversalDMG, fixture.filename, checksum])
 guard case .updateAvailable(let fallback) = AppUpdatePolicy.parseLatestReleaseResult(
     metadata, currentVersion: fixture.currentVersion, allowedHosts: fixture.allowedHosts, hostArchitecture: "arm64"
 ), fallback.dmgDownloadURL == fallbackAsset, fallback.releasePageURL == releasePage else {
