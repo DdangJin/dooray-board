@@ -1618,6 +1618,47 @@ struct BoardEngineTests {
         #expect(shown == (matchesBroadcast ? [] : [first.id, second.id]))
     }
 
+    @Test("Explicit replay does not extend cross-room broadcast evidence",
+          arguments: DisplayMode.allCases, [300.0, 301.0])
+    func replayDoesNotRefreshBroadcastEvidence(mode: DisplayMode, elapsed: TimeInterval) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .humanOnly))
+        func reply(channelId: String, parentChannelId: String, room: String) -> DoorayNotification {
+            let thread = ThreadIdentity(channelId: channelId, parentChannelId: parentChannelId,
+                                        parentRoom: room, topic: "Review")
+            var item = NotificationClassifier.makeNotification(
+                recId: 0, title: "\(room) | \(thread.topic)", subtitle: nil, body: "커스텀알람",
+                deliveredDate: h.clock.now(), isTest: false, channelId: channelId, rule: MentionRule(),
+                inferSenderFromBody: false, thread: thread, channelSeq: 3
+            )
+            item.tenantHost = "tenant.example"
+            return item
+        }
+        func visibleIDs() -> Set<UUID> {
+            if mode == .banner { return Set(h.engine.bannerNotifications.map(\.id)) }
+            return Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.id))
+        }
+
+        let first = reply(channelId: "9101", parentChannelId: "9100", room: "Room A")
+        h.engine.show(first)
+        try #require(visibleIDs() == [first.id])
+        h.engine.dismissVisible()
+        try #require(visibleIDs().isEmpty)
+
+        h.clock.advance(by: elapsed)
+        let replayEffects = h.engine.replayNotification(id: first.id)
+        try #require(visibleIDs() == [first.id])
+        if mode == .banner { #expect(presented(replayEffects) == [first.id]) }
+
+        let second = reply(channelId: "9201", parentChannelId: "9200", room: "Room B")
+        let effects = h.engine.show(second)
+        let matchesBroadcast = elapsed == 300
+        #expect(visibleIDs() == (matchesBroadcast ? [] : [first.id, second.id]))
+        if mode == .banner {
+            #expect(presented(effects) == (matchesBroadcast ? [] : [second.id]))
+            #expect(effects.contains(.dismissBanner(first.id)) == matchesBroadcast)
+        }
+    }
+
     @Test(arguments: DisplayMode.allCases, ["same room", "distinct ID", "unverified title"])
     func broadcastLearningRequiresRoomIdentity(mode: DisplayMode, scenario: String) throws {
         let watcher = StubReadSyncWatcher()

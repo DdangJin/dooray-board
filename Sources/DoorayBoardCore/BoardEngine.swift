@@ -442,6 +442,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 item = applyLearnedNonDMClassificationLocked(item)
                 detectAndLearnBroadcastBotLocked(
                     &item,
+                    origin: origin,
                     enrichmentRequests: &pausedEnrichmentRequests,
                     updatedBannerNotifications: &dummyBanners,
                     boardDirty: &dummyDirty,
@@ -543,6 +544,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             item = applyLearnedNonDMClassificationLocked(item)
             detectAndLearnBroadcastBotLocked(
                 &item,
+                origin: origin,
                 enrichmentRequests: &enrichmentRequests,
                 updatedBannerNotifications: &updatedBannerNotifications,
                 boardDirty: &boardDirty,
@@ -733,6 +735,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             item = applyLearnedNonDMClassificationLocked(item)
             detectAndLearnBroadcastBotLocked(
                 &item,
+                origin: origin,
                 enrichmentRequests: &enrichmentRequests,
                 updatedBannerNotifications: &updatedBannerNotifications,
                 boardDirty: &boardDirty,

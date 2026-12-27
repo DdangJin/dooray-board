@@ -1723,12 +1723,14 @@ extension BoardEngine {
 
     func detectAndLearnBroadcastBotLocked(
         _ item: inout DoorayNotification,
+        origin: BatchOrigin,
         enrichmentRequests: inout [(DoorayNotification, String)],
         updatedBannerNotifications: inout [DoorayNotification],
         boardDirty: inout Bool,
         effects: inout [BoardEffect]
     ) {
-        guard !item.isTest, !item.hasUnverifiedTenantOrigin, !item.requiresRoomVerification,
+        // Replaying a historical receipt must neither match nor refresh broadcast evidence.
+        guard origin != .replay, !item.isTest, !item.hasUnverifiedTenantOrigin, !item.requiresRoomVerification,
               item.sender == nil,
               NotificationClassifier.isStandaloneWebhookBroadcastCandidate(item.cleanBody) else {
             return
