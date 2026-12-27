@@ -222,6 +222,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             && appliedAccountDiscriminator == accountDiscriminator(for: host)
     }
 
+    public func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool {
+        mapLock.withLock {
+            let origin = localReadOriginLocked()
+            return tenantHost == origin.host && accountGeneration == origin.generation && hasCurrentTenantLocked
+        }
+    }
+
     public var activeChannelId: String? {
         mapLock.withLock { hasCurrentTenantLocked ? currentActiveChannelId : nil }
     }
@@ -1494,7 +1501,10 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 }
             }
             if emitEvents {
-                emit(.channelMappingDiscovered(title: title, channelId: channelId, tenantHost: mapLock.withLock { appliedHost }))
+                let origin = mapLock.withLock { localReadOriginLocked() }
+                emit(.channelMappingDiscovered(
+                    title: title, channelId: channelId, tenantHost: origin.host, accountGeneration: origin.generation
+                ))
             }
         }
     }

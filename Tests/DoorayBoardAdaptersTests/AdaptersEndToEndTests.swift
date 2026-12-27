@@ -180,7 +180,7 @@ struct AdaptersEndToEndTests {
             _ = engine.showBatch([inferred, explicit])
             #expect(engine.snapshot.cards.flatMap(\.messages).allSatisfy { $0.channelId == "201" })
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let channelId, _) = event {
+                if case .channelMappingDiscovered(let title, let channelId, _, _) = event {
                     _ = engine.backfillChannelId(title: title, channelId: channelId)
                 }
             }
@@ -269,8 +269,9 @@ struct AdaptersEndToEndTests {
             let engine = BoardEngine(clock: clock, calendar: FakeCalendar(), settingsStore: store,
                                      scheduler: scheduler, deepLinkResolver: resolver, readSyncWatcher: watcher)
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let channelId, let tenantHost) = event {
-                    _ = engine.backfillChannelId(title: title, channelId: channelId, tenantHost: tenantHost)
+                if case .channelMappingDiscovered(let title, let channelId, let tenantHost, let accountGeneration) = event {
+                    _ = engine.backfillChannelId(title: title, channelId: channelId, tenantHost: tenantHost,
+                                                 accountGeneration: accountGeneration)
                 }
             }
             watcher.seedForTesting()
@@ -455,7 +456,7 @@ struct AdaptersEndToEndTests {
 
             let discovered = LockedBox<(String, String)?>(nil)
             logWatcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let channelId, _) = event {
+                if case .channelMappingDiscovered(let title, let channelId, _, _) = event {
                     discovered.value = (title, channelId)
                 }
             }

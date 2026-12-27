@@ -217,7 +217,7 @@ struct DoorayLogWatcherTests {
 
             let discovered = LockedArray<(String, String)>()
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let chId, _) = event {
+                if case .channelMappingDiscovered(let title, let chId, _, _) = event {
                     discovered.append((title, chId))
                 }
             }
@@ -288,7 +288,7 @@ struct DoorayLogWatcherTests {
             let title = "Release Room"
             let discovered = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let channelId, _) = event {
+                if case .channelMappingDiscovered(let title, let channelId, _, _) = event {
                     discovered.append(channelId)
                     _ = engine.backfillChannelId(title: title, channelId: channelId)
                 }
@@ -402,8 +402,8 @@ struct DoorayLogWatcherTests {
 
             let fresh = deliver(3, title: liveTitle, to: engine)
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let id, let tenantHost) = event {
-                    _ = engine.backfillChannelId(title: title, channelId: id, tenantHost: tenantHost)
+                if case .channelMappingDiscovered(let title, let id, let tenantHost, let accountGeneration) = event {
+                    _ = engine.backfillChannelId(title: title, channelId: id, tenantHost: tenantHost, accountGeneration: accountGeneration)
                 }
             }
             if initialLog == .inaccessible {
@@ -465,8 +465,8 @@ struct DoorayLogWatcherTests {
         "ce03b4642250b0430fae4f2d1803ac979f474a21ef5883c91d35f6b6dbc2b420"
     }
 
-    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
-    func tenantSwitchDoesNotOpenOldTitleMapping(mode: DisplayMode) throws {
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
+    func tenantSwitchDoesNotOpenOldTitleMapping(mode: DisplayMode, sameHost: Bool) throws {
         try withTempDirectory { dir in
             let log = dir.appendingPathComponent("log.log")
             let config = dir.appendingPathComponent("config.json")
@@ -482,19 +482,22 @@ struct DoorayLogWatcherTests {
             initial.cachedTitleMappingScope = TitleMappingScope(discriminator: alphaMappingDiscriminator, historyCutoff: nil)
             let settings = InMemorySettingsStore(initial: initial)
             let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            let generation = LockedBox(UInt64(0))
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: log.path, clock: clock,
                 scheduler: scheduler, settingsStore: settings, callbackQueue: nil,
-                apiHostProvider: { resolver.apiHost }
+                apiHostProvider: { resolver.apiHost }, accountGenerationProvider: { generation.value }
             )
             watcher.seedForTesting()
             let engine = BoardEngine(
                 clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
                 deepLinkResolver: resolver, readSyncWatcher: watcher
             )
+            let discoveries = LockedArray<ReadSyncEvent>()
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let id, let tenantHost) = event {
-                    _ = engine.backfillChannelId(title: title, channelId: id, tenantHost: tenantHost)
+                if case .channelMappingDiscovered(let title, let id, let tenantHost, let accountGeneration) = event {
+                    discoveries.append(event)
+                    _ = engine.backfillChannelId(title: title, channelId: id, tenantHost: tenantHost, accountGeneration: accountGeneration)
                 }
             }
             func deliver(_ id: Int64) -> DoorayNotification {
@@ -503,6 +506,7 @@ struct DoorayLogWatcherTests {
                     deliveredDate: clock.now(), isTest: false, channelId: nil, rule: settings.load().mentionRule
                 )
                 item.tenantHost = resolver.apiHost
+                item.roomReadAccountGeneration = generation.value
                 _ = engine.show(item)
                 return item
             }
@@ -516,8 +520,9 @@ struct DoorayLogWatcherTests {
             let oldURL = try #require(URL(string: "dooray-messenger-pubo://alpha.dooray.com/messenger/channel/201?memberId=42"))
             try #require(activated(existing, as: .openDeepLink(oldURL)))
 
-            try writeTenant("beta", to: config)
-            try #require(resolver.apiHost == "beta.dooray.com")
+            if sameHost { generation.value = 1 } else { try writeTenant("beta", to: config) }
+            let host = try #require(resolver.apiHost)
+            try #require(host == (sameHost ? "alpha.dooray.com" : "beta.dooray.com"))
             #expect(activated(existing, as: .activateMessenger))
             #expect(watcher.lookupChannelId(forTitle: title) == nil)
             let arriving = deliver(2)
@@ -527,9 +532,15 @@ struct DoorayLogWatcherTests {
 
             try append("[info] 노티 :: {\"channelId\":\"301\",\"title\":\"Shared Room\"}\n", to: log.path)
             watcher.readIncrementalForTesting()
-            let newURL = try #require(URL(string: "dooray-messenger-pubo://beta.dooray.com/messenger/channel/301?memberId=42"))
+            let newURL = try #require(URL(string: "dooray-messenger-pubo://\(host)/messenger/channel/301?memberId=42"))
+            #expect(discoveries.elements == [
+                .channelMappingDiscovered(title: title, channelId: "301", tenantHost: host, accountGeneration: generation.value)
+            ])
             #expect(watcher.lookupChannelId(forTitle: title) == "301")
             #expect(activated(arriving, as: .openDeepLink(newURL)))
+            #expect(activated(existing, as: .activateMessenger))
+            #expect(engine.snapshot.recentNotifications.first { $0.id == existing.id }?.channelId == "201")
+            #expect(engine.visibleCount == 2)
             #expect(settings.load().cachedTitleToChannelId[title] == "301")
         }
     }
@@ -1794,7 +1805,7 @@ struct DoorayLogWatcherTests {
             )
             let discoveries = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(_, let id, _) = event { discoveries.append(id) }
+                if case .channelMappingDiscovered(_, let id, _, _) = event { discoveries.append(id) }
             }
             watcher.seedForTesting()
             try #require(watcher.lookupChannelId(forTitle: "Old room") == "55501")

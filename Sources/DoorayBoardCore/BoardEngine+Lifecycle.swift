@@ -58,6 +58,7 @@ extension BoardEngine {
         let settings: SettingsSnapshot
         let mappingHost: String?
         let originHost: String?
+        let accountGeneration: UInt64?
         let bannerNotificationId: UUID?
         let boardCardsMutated: Bool
         let cancelledEffects: [BoardEffect]
@@ -73,6 +74,7 @@ extension BoardEngine {
         var channelId: String?
         let mappingHost = deepLinkResolver?.apiHost?.lowercased()
         let originHost: String?
+        let accountGeneration: UInt64?
         let mayNavigate: Bool
         let cardTitle: String
         let thread: ThreadIdentity?
@@ -87,7 +89,8 @@ extension BoardEngine {
             cardTitle = _snapshot.cards[cardIdx].title
             let anchor = _snapshot.cards[cardIdx].conversationAnchor
             originHost = anchor?.tenantHost
-            mayNavigate = anchor?.canUseTenantHost(mappingHost) ?? false
+            accountGeneration = anchor?.roomReadAccountGeneration
+            mayNavigate = anchor.map(canUseCurrentTitleMapping(for:)) ?? false
             if mayNavigate, let id = _snapshot.cards[cardIdx].channelId, let anchor {
                 channelId = validatedActivationChannelId(id, for: anchor)
             }
@@ -96,7 +99,7 @@ extension BoardEngine {
                let resolved = lookupChannelIdForTitleLocked(cardTitle, settings: settings),
                !resolved.isEmpty {
                 channelId = resolved
-                if backfillCard {
+                if backfillCard, isCurrentRoutingAccount(tenantHost: originHost, accountGeneration: accountGeneration) {
                     let beforeCount = _snapshot.cards.count
                     let beforeIds = _snapshot.cards.map(\.id)
                     _snapshot.cards[cardIdx].channelId = resolved
@@ -114,7 +117,8 @@ extension BoardEngine {
             channelSeq = banner.channelSeq
             cardTitle = banner.title
             originHost = banner.tenantHost
-            mayNavigate = banner.canUseTenantHost(mappingHost)
+            accountGeneration = banner.roomReadAccountGeneration
+            mayNavigate = canUseCurrentTitleMapping(for: banner)
             if mayNavigate {
                 if let id = banner.channelId {
                     channelId = validatedActivationChannelId(id, for: banner)
@@ -147,6 +151,7 @@ extension BoardEngine {
             settings: settings,
             mappingHost: mappingHost,
             originHost: originHost,
+            accountGeneration: accountGeneration,
             bannerNotificationId: bannerNotificationId,
             boardCardsMutated: boardCardsMutated,
             cancelledEffects: preEffects,
@@ -183,6 +188,7 @@ extension BoardEngine {
         let urlHost = url.host?.lowercased()
         if let originHost = context.originHost, urlHost != originHost { return nil }
         if readSyncWatcher?.ownsTitleMappingCache == true, urlHost != context.mappingHost { return nil }
+        guard isCurrentRoutingAccount(tenantHost: context.originHost, accountGeneration: context.accountGeneration) else { return nil }
         return url
     }
 
@@ -252,7 +258,7 @@ extension BoardEngine {
                 return nil
             }
             let mappingHost = deepLinkResolver?.apiHost?.lowercased()
-            let mayNavigate = recent.canUseTenantHost(mappingHost)
+            let mayNavigate = canUseCurrentTitleMapping(for: recent)
             var directChannelId = mayNavigate ? recent.channelId.flatMap { validatedActivationChannelId($0, for: recent) } : nil
             if mayNavigate, recent.channelId == nil,
                !recent.isTest,
@@ -279,6 +285,7 @@ extension BoardEngine {
                 settings: settings,
                 mappingHost: mappingHost,
                 originHost: recent.tenantHost,
+                accountGeneration: recent.roomReadAccountGeneration,
                 bannerNotificationId: nil,
                 boardCardsMutated: false,
                 cancelledEffects: [],

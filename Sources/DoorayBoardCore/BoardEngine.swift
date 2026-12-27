@@ -115,10 +115,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
 
         let tenantHost: String?
+        let accountGeneration: UInt64?
         let room: Room
 
-        init(tenantHost: String?, channelId: String?, normalizedTitle: @autoclosure () -> String) {
+        init(tenantHost: String?, accountGeneration: UInt64?, channelId: String?, normalizedTitle: @autoclosure () -> String) {
             self.tenantHost = tenantHost
+            self.accountGeneration = accountGeneration
             if let channelId, !channelId.isEmpty {
                 room = .channel(channelId)
             } else {

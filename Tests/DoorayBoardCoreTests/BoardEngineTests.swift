@@ -40,6 +40,7 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
     var titleToChannelId: [String: String] = [:]
     var ambiguousTitles: Set<String> = []
     var ownsTitleMappingCache = false
+    var accountGeneration: UInt64?
     var alreadyReadHandler: ((String?, String, Date) -> Bool)?
 
     func start() {}
@@ -51,6 +52,9 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
     }
     func isTitleMappingAmbiguous(_ title: String) -> Bool {
         ambiguousTitles.contains(title)
+    }
+    func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool {
+        tenantHost == nil || accountGeneration == self.accountGeneration
     }
     func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool {
         alreadyReadHandler?(channelId, title, deliveredDate) ?? false
@@ -427,6 +431,11 @@ struct BoardEngineTests {
         current.tenantHost = host
         current.roomReadAccountGeneration = 1
         h.engine.showBatch([previous, current])
+        try #require(h.engine.snapshot.cards.count == 2)
+        // Exercise per-receipt retirement even when presented with a pre-existing mixed row.
+        let previousIndex = try #require(h.engine._snapshot.cards.firstIndex { $0.messages.first?.id == previous.id })
+        h.engine._snapshot.cards[previousIndex].retainedMessages[0].foldBotRepeat(current, receiptLimit: 2)
+        h.engine._snapshot.cards.removeAll { $0.messages.first?.id == current.id }
         try #require(h.engine.snapshot.cards.flatMap(\.messages).map(\.repeatCount) == [2])
 
         switch kind {
@@ -459,6 +468,97 @@ struct BoardEngineTests {
         #expect(remaining.map(\.id) == [previous.id])
         #expect(remaining.map(\.repeatCount) == [1])
         #expect(remaining.map(\.deliveredDate) == [previous.deliveredDate])
+    }
+
+    enum AccountRouting: CaseIterable {
+        case unresolved, inferred, explicit
+    }
+
+    @Test(arguments: AccountRouting.allCases, [DisplayMode.dedicatedBoard, .banner])
+    func roomRoutingStaysWithDeliveryAccount(kind: AccountRouting, mode: DisplayMode) throws {
+        let host = "example.dooray.com"
+        let title = "Ops"
+        let previousRoom = "101"
+        let currentRoom = kind == .unresolved ? "202" : previousRoom
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        watcher.accountGeneration = 0
+        if kind == .inferred { watcher.titleToChannelId[title] = previousRoom }
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: mode, filterMode: .priorityAll, doorayMemberId: "300", useDeepLinkOnCardClick: true
+        ), readSyncWatcher: watcher)
+        func message(_ recId: Int64, generation: UInt64, channelId: String? = nil) -> DoorayNotification {
+            var item = makeNotif(recId: recId, title: title, body: "Delivery \(recId)",
+                                 deliveredDate: h.clock.now().addingTimeInterval(Double(recId)), channelId: channelId)
+            item.tenantHost = host
+            item.roomReadAccountGeneration = generation
+            return item
+        }
+        func target(_ id: UUID) throws -> UUID {
+            if mode == .banner { return id }
+            return try #require(h.engine.snapshot.cards.first { $0.messages.contains { $0.id == id } }).id
+        }
+
+        let previous = message(1, generation: 0, channelId: kind == .explicit ? previousRoom : nil)
+        h.engine.show(previous)
+        let previousTarget = try target(previous.id)
+        #expect(h.engine.opensRoomOnActivation(cardId: previousTarget) == (kind != .unresolved))
+
+        watcher.accountGeneration = 1
+        watcher.titleToChannelId.removeAll()
+        let current = message(2, generation: 1)
+        h.engine.show(current)
+        watcher.titleToChannelId[title] = currentRoom
+
+        #expect(!h.engine.opensRoomOnActivation(cardId: previousTarget))
+        let oldAction: BoardEffect = mode == .banner
+            ? .executeBannerActivation(.activateMessenger, notificationId: previous.id)
+            : .executeActivation(.activateMessenger)
+        #expect(h.engine.activateNotification(notificationId: previous.id) == [oldAction])
+        #expect(h.engine.backfillChannelId(title: title, channelId: currentRoom, tenantHost: host, accountGeneration: 0).effects.isEmpty)
+        #expect(h.engine.snapshot.recentNotifications.first { $0.id == current.id }?.channelId == nil)
+        _ = h.engine.backfillChannelId(title: title, channelId: currentRoom, tenantHost: host, accountGeneration: 1)
+
+        let recent = h.engine.snapshot.recentNotifications
+        #expect(recent.first { $0.id == previous.id }?.channelId == (kind == .unresolved ? nil : previousRoom))
+        #expect(recent.first { $0.id == current.id }?.channelId == currentRoom)
+        let currentTarget = try target(current.id)
+        #expect(currentTarget != previousTarget)
+        #expect(h.engine.visibleCount == 2)
+        let url = try #require(StubDeepLinkResolver().buildChannelURL(channelId: currentRoom, memberId: "300"))
+        let newAction: BoardEffect = mode == .banner
+            ? .executeBannerActivation(.openDeepLink(url), notificationId: current.id)
+            : .executeActivation(.openDeepLink(url))
+        #expect(h.engine.activateNotification(notificationId: current.id) == [newAction])
+        #expect(h.engine.snapshot.recentNotifications.contains { $0.id == previous.id })
+    }
+
+    @Test
+    func recalledDeliveryDoesNotUseCurrentAccountTitle() throws {
+        let host = "example.dooray.com"
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        watcher.accountGeneration = 1
+        watcher.titleToChannelId["Ops"] = "202"
+        let h = makeHarness(settings: SettingsSnapshot(doorayMemberId: "300", useDeepLinkOnCardClick: true),
+                            readSyncWatcher: watcher)
+        var old = makeNotif(recId: 1, title: "Ops", body: "Archived delivery", deliveredDate: h.clock.now())
+        old.tenantHost = host
+        old.roomReadAccountGeneration = 0
+        var current = makeNotif(recId: 2, title: old.title, body: "Current delivery", deliveredDate: h.clock.now())
+        current.tenantHost = host
+        current.roomReadAccountGeneration = 1
+        let local = makeNotif(recId: 3, title: old.title, body: "Local delivery", deliveredDate: h.clock.now())
+        let options = [old, current, local]
+        let url = try #require(StubDeepLinkResolver().buildChannelURL(channelId: "202", memberId: "300"))
+        #expect(h.engine.activateNotification(notificationId: old.id, fallbackCandidates: options)
+                == [.executeActivation(.activateMessenger)])
+        #expect(h.engine.activateNotification(notificationId: current.id, fallbackCandidates: options)
+                == [.executeActivation(.openDeepLink(url))])
+        #expect(h.engine.activateNotification(notificationId: local.id, fallbackCandidates: options)
+                == [.executeActivation(.openDeepLink(url))])
+        h.engine.replayNotification(id: old.id, fallbackCandidates: options)
+        #expect(h.engine.snapshot.isNotificationVisible(old))
     }
 
     @Test("A delivery accepted without a room records whether its title is shared or unknown")

@@ -97,7 +97,7 @@ public struct ChannelTransitionRecord: Equatable, Sendable {
 }
 
 public enum ReadSyncEvent: Equatable, Sendable {
-    case channelMappingDiscovered(title: String, channelId: String, tenantHost: String? = nil)
+    case channelMappingDiscovered(title: String, channelId: String, tenantHost: String? = nil, accountGeneration: UInt64? = nil)
     case channelRead(channelId: String, knownTitles: Set<String>, observedAt: Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil)
     case roomsRead([RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64)
     case allRead
@@ -150,8 +150,10 @@ public extension ThreadReplyWatcherPort {
 
 public protocol ReadSyncWatcherPort: AnyObject {
     var activeChannelId: String? { get }
-    /// The watcher validates title mappings against the current tenant, including cache hits.
+    /// The watcher validates title mappings against the current account, including cache hits.
     var ownsTitleMappingCache: Bool { get }
+    /// A passive check of the account that owns the routing data.
+    func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool
     var onEvent: (@Sendable (ReadSyncEvent) -> Void)? { get set }
 
     func start()
@@ -165,6 +167,7 @@ public protocol ReadSyncWatcherPort: AnyObject {
 }
 
 public extension ReadSyncWatcherPort {
+    func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool { accountGeneration == nil }
     func isTitleMappingAmbiguous(_ title: String) -> Bool { false }
     var ownsTitleMappingCache: Bool { false }
 }

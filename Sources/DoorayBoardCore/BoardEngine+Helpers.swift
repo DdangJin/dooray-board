@@ -19,9 +19,9 @@ extension BoardEngine {
 
     func resolveChannelIdIfMissingLocked(_ notification: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
         var copy = notification
-        if !copy.isTest, copy.channelId == nil, copy.thread == nil, canUseCurrentTitleMapping(for: copy) {
-            let mapping = channelMappingForTitleLocked(copy.title, settings: settings)
-            if let id = mapping?.id {
+        if !copy.isTest, copy.channelId == nil, copy.thread == nil, canUseCurrentTitleMapping(for: copy),
+           let mapping = channelMappingForTitleLocked(copy.title, settings: settings), canUseCurrentTitleMapping(for: copy) {
+            if let id = mapping.id {
                 copy.channelId = id
                 copy.channelIdInferredFromTitle = true
                 copy.hasAmbiguousConversationTitle = false
@@ -44,7 +44,15 @@ extension BoardEngine {
     }
 
     func canUseCurrentTitleMapping(for item: DoorayNotification) -> Bool {
-        item.canUseTenantHost(item.tenantHost == nil ? nil : deepLinkResolver?.apiHost?.lowercased())
+        !item.hasUnverifiedTenantOrigin
+            && isCurrentRoutingAccount(tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration)
+    }
+
+    func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool {
+        if tenantHost == nil && accountGeneration == nil { return true } // Local deliveries.
+        if let tenantHost, tenantHost != deepLinkResolver?.apiHost?.lowercased() { return false }
+        return readSyncWatcher?.isCurrentRoutingAccount(tenantHost: tenantHost, accountGeneration: accountGeneration)
+            ?? (accountGeneration == nil)
     }
 
     func lookupChannelIdForTitleLocked(_ title: String, settings: SettingsSnapshot) -> String? {
@@ -1220,7 +1228,7 @@ extension BoardEngine {
         let incomingID = item.conversationChannelId
         var titleMatch: Int?
         for (index, group) in groups.enumerated()
-            where group[0].isTest == item.isTest && group[0].tenantHost == item.tenantHost {
+            where group[0].hasSameConversationScope(as: item) {
             if let incomingID, let knownID = group.lazy.compactMap(\.conversationChannelId).first {
                 if knownID == incomingID { return index }
             } else if titleMatch == nil, group[0].isSameBannerConversation(as: item) {
@@ -1426,7 +1434,7 @@ extension BoardEngine {
         card.isVIP = settings.isVIPChannel(title: latest.title, thread: latest.thread)
         guard card.retainedMessages.dropFirst().contains(where: {
             latest.hasAmbiguousConversationTitle || $0.hasAmbiguousConversationTitle
-                || $0.tenantHost != latest.tenantHost
+                || !$0.hasSameConversationScope(as: latest)
                 || $0.conversationChannelId != latest.conversationChannelId || $0.thread != latest.thread
         }) else { return [] }
         let groups = Self.groupBanners(card.retainedMessages)
@@ -1549,7 +1557,8 @@ extension BoardEngine {
             knownNonDMChannelIdOrder.append(key)
         }
         guard !normalizedTitle.isEmpty else { return }
-        let titleKey = LearnedRoomKey(tenantHost: key.tenantHost, channelId: nil, normalizedTitle: normalizedTitle)
+        let titleKey = LearnedRoomKey(tenantHost: key.tenantHost, accountGeneration: key.accountGeneration,
+                                      channelId: nil, normalizedTitle: normalizedTitle)
         if !knownNonDMChannelTitles.contains(titleKey) {
             if knownNonDMChannelTitles.count >= 500 {
                 let trimCount = min(100, knownNonDMChannelTitleOrder.count)
@@ -1572,7 +1581,8 @@ extension BoardEngine {
     func recordChannelTypeObservationLocked(_ item: DoorayNotification) {
         guard canUseNonDMRoomLearning(for: item) else { return }
         let normTitle = ChannelTitleMatcher.normalize(item.title)
-        let key = LearnedRoomKey(tenantHost: item.tenantHost, channelId: item.channelId, normalizedTitle: normTitle)
+        let key = LearnedRoomKey(tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration,
+                                 channelId: item.channelId, normalizedTitle: normTitle)
 
         if item.priority == .bot || NotificationClassifier.isGroupSystemMessage(item.cleanBody) {
             markKnownNonDMLocked(key, normalizedTitle: normTitle)
@@ -1615,12 +1625,14 @@ extension BoardEngine {
         }
         let body = item.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
         let normTitle = ChannelTitleMatcher.normalize(item.title)
-        let channelKey = LearnedRoomKey(tenantHost: item.tenantHost, channelId: item.channelId, normalizedTitle: normTitle)
+        let channelKey = LearnedRoomKey(tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration,
+                                        channelId: item.channelId, normalizedTitle: normTitle)
 
         recentStandaloneBodies.removeAll { now.timeIntervalSince($0.date) > 300.0 }
 
         let matchingPrior = recentStandaloneBodies.filter { obs in
-            obs.channelKey.tenantHost == channelKey.tenantHost && obs.channelKey != channelKey && obs.body == body
+            obs.channelKey.tenantHost == channelKey.tenantHost && obs.channelKey.accountGeneration == channelKey.accountGeneration
+                && obs.channelKey != channelKey && obs.body == body
         }
         if !matchingPrior.isEmpty {
             item.learnStandaloneBroadcast(matching: body)
@@ -1740,8 +1752,8 @@ extension BoardEngine {
 
     func applyLearnedNonDMClassificationLocked(_ item: DoorayNotification) -> DoorayNotification {
         guard item.priority == .dm, canUseNonDMRoomLearning(for: item) else { return item }
-        let key = LearnedRoomKey(tenantHost: item.tenantHost, channelId: item.channelId,
-                                 normalizedTitle: ChannelTitleMatcher.normalize(item.title))
+        let key = LearnedRoomKey(tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration,
+                                 channelId: item.channelId, normalizedTitle: ChannelTitleMatcher.normalize(item.title))
         guard isKnownNonDMLocked(key) else { return item }
         var copy = item
         copy.priority = .group

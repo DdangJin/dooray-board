@@ -25,7 +25,7 @@ struct DoorayLogWatcherRecordLimitTests {
             let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: file.path, callbackQueue: nil)
             let discovered = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(_, let channelId, _) = event {
+                if case .channelMappingDiscovered(_, let channelId, _, _) = event {
                     discovered.append(channelId)
                 }
             }

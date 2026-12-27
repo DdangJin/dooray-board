@@ -32,17 +32,19 @@ extension BoardEngine {
     }
 
     @discardableResult
-    public func backfillChannelId(title: String, channelId: String, tenantHost: String? = nil)
+    public func backfillChannelId(
+        title: String, channelId: String, tenantHost: String? = nil, accountGeneration: UInt64? = nil
+    )
         -> (backfilled: [DoorayNotification], effects: [BoardEffect])
     {
         lock.lock()
         defer { lock.unlock() }
 
-        guard !channelId.isEmpty, tenantHost == nil || tenantHost == deepLinkResolver?.apiHost?.lowercased() else {
+        guard !channelId.isEmpty, isCurrentRoutingAccount(tenantHost: tenantHost, accountGeneration: accountGeneration) else {
             return ([], [])
         }
 
-        return reconcileChannelsLocked(mapping: (title, channelId), tenantHost: tenantHost)
+        return reconcileChannelsLocked(mapping: (title, channelId), tenantHost: tenantHost, accountGeneration: accountGeneration)
     }
 
     @discardableResult
@@ -67,7 +69,7 @@ extension BoardEngine {
     }
 
     private func reconcileChannelsLocked(
-        mapping: (title: String, id: String)?, tenantHost: String?, accountGeneration: UInt64? = nil
+        mapping: (title: String, id: String)?, tenantHost: String?, accountGeneration: UInt64?
     )
         -> (backfilled: [DoorayNotification], effects: [BoardEffect])
     {
@@ -77,7 +79,12 @@ extension BoardEngine {
         var effects: [BoardEffect] = []
         var changed = false
         var changedBanners = Set<UUID>()
-        let canUseCurrentMapping = tenantHost == nil || tenantHost == deepLinkResolver?.apiHost?.lowercased()
+        let canUseCurrentMapping = isCurrentRoutingAccount(tenantHost: tenantHost, accountGeneration: accountGeneration)
+        func currentTitleMapping(for title: String) -> ChannelTitleMatcher.CachedTitleMapping? {
+            guard canUseCurrentMapping, let value = channelMappingForTitleLocked(title, settings: settings),
+                  isCurrentRoutingAccount(tenantHost: tenantHost, accountGeneration: accountGeneration) else { return nil }
+            return value
+        }
         func backfillId(for title: String, titleMapping: ChannelTitleMatcher.CachedTitleMapping?) -> String? {
             guard let mapping, ChannelTitleMatcher.titlesMatch(title, mapping.title),
                   titleMapping == nil || titleMapping == .unique(mapping.id) else { return nil }
@@ -88,19 +95,22 @@ extension BoardEngine {
             // title and tenant rules so a title gaining an ID is not evidence of another room.
             for index in recentStandaloneBodies.indices {
                 let observation = recentStandaloneBodies[index]
-                guard observation.allowsTitleMapping, observation.channelKey.tenantHost == tenantHost else { continue }
+                guard observation.allowsTitleMapping, observation.channelKey.tenantHost == tenantHost,
+                      observation.channelKey.accountGeneration == accountGeneration else { continue }
                 let title = observation.title
-                let titleMapping = channelMappingForTitleLocked(title, settings: settings)
+                let titleMapping = currentTitleMapping(for: title)
                 switch observation.channelKey.room {
                 case .title:
                     guard let id = backfillId(for: title, titleMapping: titleMapping) else { continue }
                     recentStandaloneBodies[index].channelKey = LearnedRoomKey(
-                        tenantHost: tenantHost, channelId: id, normalizedTitle: ChannelTitleMatcher.normalize(title)
+                        tenantHost: tenantHost, accountGeneration: accountGeneration, channelId: id,
+                        normalizedTitle: ChannelTitleMatcher.normalize(title)
                     )
                 case .channel(let id):
                     guard let titleMapping, titleMapping != .unique(id) else { continue }
                     recentStandaloneBodies[index].channelKey = LearnedRoomKey(
-                        tenantHost: tenantHost, channelId: nil, normalizedTitle: ChannelTitleMatcher.normalize(title)
+                        tenantHost: tenantHost, accountGeneration: accountGeneration, channelId: nil,
+                        normalizedTitle: ChannelTitleMatcher.normalize(title)
                     )
                 }
             }
@@ -110,13 +120,10 @@ extension BoardEngine {
         }
         func update(_ message: inout DoorayNotification, enrich: Bool = false, observeEnvelope: Bool = false) -> Bool {
             guard !message.isTest, !message.hasUnverifiedTenantOrigin,
-                  message.tenantHost == tenantHost else { return false }
-            if mapping == nil {
-                guard message.roomReadAccountGeneration == accountGeneration,
-                      message.foldedReceipts.allSatisfy({ $0.roomReadAccountGeneration == accountGeneration }) else { return false }
-            }
-            let titleMapping = canUseCurrentMapping && (message.channelId == nil || message.channelIdInferredFromTitle)
-                ? channelMappingForTitleLocked(message.title, settings: settings) : nil
+                  message.tenantHost == tenantHost, message.roomReadAccountGeneration == accountGeneration,
+                  message.foldedReceipts.allSatisfy({ $0.roomReadAccountGeneration == accountGeneration }) else { return false }
+            let titleMapping = message.channelId == nil || message.channelIdInferredFromTitle
+                ? currentTitleMapping(for: message.title) : nil
             if message.channelIdInferredFromTitle, let channelId = message.channelId,
                let titleMapping, titleMapping != .unique(channelId) {
                 discardAttachmentLocked(for: message.id)

@@ -207,5 +207,5 @@ macOS 알림과 합치면 수신 순서와 관계없이 macOS 원문을 보존�
 
 > [!IMPORTANT]
 > 1. **임시 파일 미생성 & 쿠키 비노출**: Dooray `Cookies` DB는 `sqlite3_backup_init`으로 `:memory:`에 복제해 읽기 전용으로만 조회하며, `SESSION` 값은 디스크·로그·`UserDefaults` 어디에도 남기지 않습니다.
-> 2. **안전한 딥링크 & 첨부 URL 검증**: `DoorayDeepLinkResolver` / `DeepLinkValidator`는 `config.json`에서 테넌트 도메인을 동적으로 읽고 `channelId`·`memberId`가 엄격한 ASCII 숫자일 때만 `dooray-messenger-pubo://` 링크를 생성하며, 첨부 링크는 `http`/`https`와 유효 호스트만 허용합니다.
+> 2. **안전한 딥링크 & 첨부 URL 검증**: `DoorayDeepLinkResolver` / `DeepLinkValidator`는 `config.json`에서 테넌트 도메인을 동적으로 읽고 `channelId`·`memberId`가 엄격한 ASCII 숫자일 때만 `dooray-messenger-pubo://` 링크를 생성하며, 첨부 링크는 `http`/`https`와 유효 호스트만 허용합니다. 보드는 알림의 호스트와 계정 세대가 현재 계정과 일치할 때만 해당 대화방을 엽니다. 같은 호스트에서 계정을 바꿔도 이전 계정의 알림은 새 대화방 정보로 갱신하거나 묶지 않습니다.
 > 3. **TCC 우회 없음**: macOS 전체 디스크 접근 권한이 없으면 우회하지 않고 `⚠️ 권한 필요` 상태로 대기하며 3초마다 안전하게 재확인합니다.

@@ -348,8 +348,9 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
 }
 
 extension DoorayNotification {
-    func canUseTenantHost(_ currentHost: String?) -> Bool {
-        !hasUnverifiedTenantOrigin && (tenantHost == nil || tenantHost == currentHost)
+    func hasSameConversationScope(as other: Self) -> Bool {
+        isTest == other.isTest && tenantHost == other.tenantHost
+            && roomReadAccountGeneration == other.roomReadAccountGeneration
     }
 
     mutating func confirmThread(_ identity: ThreadIdentity) -> MessageAnomaly? {
@@ -615,7 +616,7 @@ extension DoorayNotification {
     fileprivate func isSameConversation(
         as other: DoorayNotification, otherChannelId: String? = nil, otherTitle: String? = nil
     ) -> Bool {
-        guard isTest == other.isTest, tenantHost == other.tenantHost else { return false }
+        guard hasSameConversationScope(as: other) else { return false }
         if hasUnverifiedTenantOrigin || other.hasUnverifiedTenantOrigin {
             return hasSameLocalDelivery(as: other)
         }

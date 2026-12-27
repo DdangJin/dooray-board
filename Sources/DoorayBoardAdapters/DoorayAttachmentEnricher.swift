@@ -559,8 +559,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return
             }
             let tenant = self.currentTenant()
-            // A retained notification can outlive its tenant. Check ownership before joining any work.
-            guard let host = tenant.host, notification.tenantHost == nil || notification.tenantHost == host else {
+            // Recalled deliveries can outlive their account, including on the same host.
+            guard let host = tenant.host, notification.tenantHost == nil || notification.tenantHost == host,
+                  notification.roomReadAccountGeneration == nil
+                    || notification.roomReadAccountGeneration == self.observedAccountGeneration else {
                 Self.deliverCompletion(completion, on: cbQueue, id: key.notificationId, attachment: nil)
                 return
             }

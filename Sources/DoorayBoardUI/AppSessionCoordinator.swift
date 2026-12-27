@@ -484,8 +484,11 @@ public final class AppSessionCoordinator {
 
     public func handleReadSyncEvent(_ event: ReadSyncEvent) {
         switch event {
-        case .channelMappingDiscovered(let title, let channelId, let tenantHost):
-            applyNotificationEffects { engine.backfillChannelId(title: title, channelId: channelId, tenantHost: tenantHost).effects }
+        case .channelMappingDiscovered(let title, let channelId, let tenantHost, let accountGeneration):
+            applyNotificationEffects {
+                engine.backfillChannelId(title: title, channelId: channelId, tenantHost: tenantHost,
+                                         accountGeneration: accountGeneration).effects
+            }
             overlayCoordinator.refreshBannerOpenActionTitle()
         case .channelRead(let channelId, let knownTitles, let observedAt, let tenantHost, let accountGeneration):
             threadReplyWatcher?.recordChannelRead(
