@@ -41,6 +41,7 @@ private final class InstallFixture {
     let currentVersion = "1.15.0"
     var duringManifestDownload: (() throws -> Void)?
     var afterCopy: (() throws -> Void)?
+    var duringQuarantineRemoval: ((URL) throws -> Void)?
     enum AttachFailure: CaseIterable {
         case beforeAttachment, partial, timeout, stillAttaching, unknown, busy, stillAttached
     }
@@ -153,7 +154,7 @@ private final class InstallFixture {
                     return ProcessResult(exitCode: 1, stdout: "", stderr: "fixture invalid signature")
                 }
             case ("/usr/bin/xattr", "-dr"):
-                break
+                try duringQuarantineRemoval?(URL(fileURLWithPath: arguments[2]))
             case ("/usr/bin/codesign", "-dv"):
                 return ProcessResult(exitCode: 0, stdout: "", stderr: "Signature=adhoc")
             case ("/usr/bin/uname", "-m"):
@@ -270,11 +271,33 @@ do {
         expect(lstat(target.path, &entry) == 0, "the restart target should exist")
         expect(result.bundleFileIdentity == "\(entry.st_dev):\(entry.st_ino):\(entry.st_birthtimespec.tv_sec)",
                "restart must remember the published bundle, not the retained old bundle")
+        let executable = executableURL(target)
+        expect(lstat(executable.path, &entry) == 0, "the published executable should exist")
+        let hash = SHA256.hash(data: try Data(contentsOf: executable)).map { String(format: "%02x", $0) }.joined()
+        expect(result.executableEvidence == "\(entry.st_dev):\(entry.st_ino):\(entry.st_birthtimespec.tv_sec):\(hash)",
+               "restart must remember the validated bytes and identity of the executable actually published")
         let retainedPath = result.retainedWorkspacePath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
         expect(workspaces.count == 1 && retainedPath == workspaces.first?.resolvingSymlinksInPath().path,
                "installation should report the actual retained directory (reported \(retainedPath ?? "none"), found \(workspaces.map(\.path)))")
     } else {
         expect(false, "cleanup failure should not fail the installation")
+    }
+}
+
+do {
+    try writeBundle(target, version: fixture.currentVersion)
+    fixture.duringQuarantineRemoval = { staged in
+        let writer = try FileHandle(forWritingTo: executableURL(staged))
+        defer { try! writer.close() }
+        try writer.seekToEnd()
+        try writer.write(contentsOf: Data([0]))
+    }
+    defer { fixture.duringQuarantineRemoval = nil }
+    let outcome = fixture.install(release: release(payloadVersion))
+    if case .failure(.installFailed) = outcome {
+        expect(try bundleField(target) == fixture.currentVersion, "staging change must preserve the running installation")
+    } else {
+        expect(false, "must not publish executable bytes changed after validation")
     }
 }
 

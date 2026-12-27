@@ -1,4 +1,5 @@
 import AppKit
+import DoorayBoardAdapters
 import DoorayBoardCore
 import DoorayBoardUI
 import Foundation
@@ -312,13 +313,14 @@ extension AppDelegate {
             lstat(url.path, &entry) == 0 && entry.st_mode & S_IFMT == type
         }
         guard hasType(bundle, S_IFDIR), hasType(contents, S_IFDIR), hasType(metadata, S_IFREG),
-              hasType(macOS, S_IFDIR), hasType(executable, S_IFREG), access(executable.path, X_OK) == 0,
+              hasType(macOS, S_IFDIR),
               let data = try? Data(contentsOf: metadata),
               let plist = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
               plist["CFBundleIdentifier"] as? String == AppConstants.bundleID,
               plist["CFBundleShortVersionString"] as? String == installed.installedVersion,
               plist["CFBundleVersion"] as? String == installed.installedVersion,
               plist["CFBundleExecutable"] as? String == "DoorayBoard",
+              UpdateExecutableEvidence.token(at: executable) == installed.executableEvidence,
               hasType(bundle, S_IFDIR) else { return false }
         return "\(entry.st_dev):\(entry.st_ino):\(entry.st_birthtimespec.tv_sec)" == installed.bundleFileIdentity
     }
@@ -359,26 +361,36 @@ extension AppDelegate {
                     /usr/bin/plutil -extract "$2" raw -expect string -n -o - "$1" 2>/dev/null |
                         /usr/bin/cmp -s - <(printf '%s' "$3")
                 }
+                matches_executable() {
+                    local executable=$1 evidence=$2 digest
+                    local identity=${evidence%:*}
+                    [ -f "$executable" ] && [ ! -L "$executable" ] && [ -x "$executable" ] &&
+                    [ "$(/usr/bin/stat -f '%d:%i:%B' "$executable" 2>/dev/null)" = "$identity" ] &&
+                        digest=$(/usr/bin/shasum -a 256 < "$executable") &&
+                        [ "${digest%% *}" = "${evidence##*:}" ] &&
+                        [ "$(/usr/bin/stat -f '%d:%i:%B' "$executable" 2>/dev/null)" = "$identity" ] &&
+                        [ -f "$executable" ] && [ ! -L "$executable" ] && [ -x "$executable" ]
+                }
                 matches_install() {
-                    local app=$1 identity=$2 version=$3 bundle_id=$4
+                    local app=$1 identity=$2 version=$3 bundle_id=$4 evidence=$5
                     local contents=$app/Contents plist=$app/Contents/Info.plist
                     local macos=$app/Contents/MacOS executable=$app/Contents/MacOS/DoorayBoard
                     [ -d "$app" ] && [ ! -L "$app" ] &&
                         [ -d "$contents" ] && [ ! -L "$contents" ] &&
                         [ -d "$macos" ] && [ ! -L "$macos" ] &&
                         [ -f "$plist" ] && [ ! -L "$plist" ] &&
-                        [ -f "$executable" ] && [ ! -L "$executable" ] && [ -x "$executable" ] &&
                         plist_string_matches "$plist" CFBundleIdentifier "$bundle_id" &&
                         plist_string_matches "$plist" CFBundleShortVersionString "$version" &&
                         plist_string_matches "$plist" CFBundleVersion "$version" &&
                         plist_string_matches "$plist" CFBundleExecutable DoorayBoard &&
+                        matches_executable "$executable" "$evidence" &&
                         [ "$(/usr/bin/stat -f '%d:%i:%B' "$app" 2>/dev/null)" = "$identity" ]
                 }
 
                 parent_exited=false
                 wait_for_exit "$1" && parent_exited=true
                 guidance="기존 앱을 종료한 뒤 다음 위치의 DoorayBoard를 직접 열어 주세요."
-                if ! matches_install "$2" "$3" "$4" "$5"; then
+                if ! matches_install "$2" "$3" "$4" "$5" "$6"; then
                     guidance="설치 위치에서 업데이트한 DoorayBoard를 확인할 수 없습니다. 설치 상태를 확인한 뒤 다시 시도해 주세요."
                 elif [ "$parent_exited" = true ]; then
                     /usr/bin/open "$2" && exit 0
@@ -395,6 +407,7 @@ extension AppDelegate {
                 installed.bundleFileIdentity,
                 installed.installedVersion,
                 AppConstants.bundleID,
+                installed.executableEvidence,
             ]
             try runHelper(helper)
         }

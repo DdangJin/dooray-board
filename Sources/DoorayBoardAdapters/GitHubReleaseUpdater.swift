@@ -428,7 +428,13 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             let mayNeedTCCRegrant = AppUpdatePolicy.isAdHocSignature(codesignOutput: infoRes.stderr)
 
             // Prepare a private sibling copy and detach before replacing the installed app.
-            let (identity, retainedWorkspace) = try swap.install(validateExisting: { installedApp in
+            let executablePath = "Contents/MacOS/DoorayBoard"
+            let (identity, retainedWorkspace, executableEvidence) = try swap.install(validateStaged: { stagedApp, evidence in
+                let executable = stagedApp.appendingPathComponent(executablePath)
+                guard UpdateExecutableEvidence.token(at: executable) == evidence else {
+                    throw AppUpdateError.installFailed("설치 준비 중 실행 파일이 바뀌어 기존 앱을 교체하지 않았습니다.")
+                }
+            }, validateExisting: { installedApp in
                 guard let plist = Self.bundleInfo(at: installedApp),
                       (plist["CFBundleIdentifier"] as? String) == AppConstants.bundleID,
                       let installedVersion = plist["CFBundleShortVersionString"] as? String,
@@ -438,7 +444,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                 guard AppUpdatePolicy.isNewer(remoteVersion: release.version, currentVersion: installedVersion) else {
                     throw AppUpdateError.installFailed("설치된 앱보다 새 버전인지 확인할 수 없어 기존 앱을 교체하지 않았습니다.")
                 }
-            }) { stagedAppURL in
+            }) { stagedAppURL -> String in
                 let copyRes = runProcess("/usr/bin/ditto", arguments: [mountedApp.path, stagedAppURL.path])
                 guard copyRes.exitCode == 0 else {
                     throw AppUpdateError.installFailed("앱 복사 실패 (\(copyRes.stderr))")
@@ -449,9 +455,11 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                       (plist["CFBundleVersion"] as? String) == release.version else {
                     throw AppUpdateError.installFailed("다운로드한 앱의 식별자 또는 버전이 업데이트 정보와 일치하지 않습니다.")
                 }
-                try validateExecutable(in: stagedAppURL, plist: plist)
+                let executable = stagedAppURL.appendingPathComponent(executablePath)
+                let evidence = try validateExecutable(in: stagedAppURL, executable: executable, plist: plist)
                 _ = runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedAppURL.path])
                 try detachImage()
+                return evidence
             }
 
             logger?.log("updater", "installed", fields: [
@@ -462,6 +470,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                 installedVersion: release.version,
                 bundlePath: bundlePath,
                 bundleFileIdentity: identity,
+                executableEvidence: executableEvidence,
                 requiresRelaunch: true,
                 mayNeedTCCRegrant: mayNeedTCCRegrant,
                 retainedWorkspacePath: retainedWorkspace?.path
@@ -543,20 +552,15 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         return (entry.st_mode & S_IFMT) != S_IFLNK
     }
 
-    private func validateExecutable(in stagedApp: URL, plist: [String: Any]) throws(AppUpdateError) {
-        let relativePath = "Contents/MacOS/DoorayBoard"
-        let executable = stagedApp.appendingPathComponent(relativePath)
+    private func validateExecutable(in stagedApp: URL, executable: URL, plist: [String: Any]) throws(AppUpdateError) -> String {
         let workspace = stagedApp.deletingLastPathComponent().resolvingSymlinksInPath()
         let expectedPath = workspace.appendingPathComponent(stagedApp.lastPathComponent)
-            .appendingPathComponent(relativePath).path
-        var entry = stat()
+            .appendingPathComponent("Contents/MacOS/DoorayBoard").path
         guard (plist["CFBundleExecutable"] as? String) == "DoorayBoard",
-              lstat(executable.path, &entry) == 0,
-              (entry.st_mode & S_IFMT) == S_IFREG,
               executable.resolvingSymlinksInPath().path == expectedPath,
-              access(executable.path, X_OK) == 0,
               let bundle = Bundle(url: stagedApp),
-              bundle.executableURL?.resolvingSymlinksInPath().path == expectedPath else {
+              bundle.executableURL?.resolvingSymlinksInPath().path == expectedPath,
+              let evidence = UpdateExecutableEvidence.token(at: executable) else {
             throw .installFailed("다운로드한 앱의 실행 파일이 없거나 실행할 수 없습니다. 기존 앱은 교체하지 않았습니다.")
         }
 
@@ -573,6 +577,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             throw .installFailed("다운로드한 앱이 이 Mac의 아키텍처에서 실행 가능한지 확인할 수 없습니다. 기존 앱은 교체하지 않았습니다.")
         }
         try Self.validateMinimumOS(plist: plist, architecture: host.stdout, executable: executable, cpuType: cpuType)
+        return evidence
     }
 
     private static func validateMinimumOS(

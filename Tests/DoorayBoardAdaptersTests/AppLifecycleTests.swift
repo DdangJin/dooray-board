@@ -26,6 +26,14 @@ struct AppLifecycleTests {
         try runFixture("UpdateRelaunch", fixtureArguments: ["--settings-stale-target"])
     }
 
+    @Test(arguments: [
+        "--settings-replaced-executable", "--settings-overwritten-executable",
+        "--fallback-replaced-executable", "--fallback-overwritten-executable",
+    ])
+    func restartRejectsExecutableChangedBeforeConfirmation(change: String) throws {
+        try runFixture("UpdateRelaunch", fixtureArguments: [change])
+    }
+
     @Test(arguments: ["--install-during-managed-lookup", "--install-during-fallback-lookup"])
     func restartLookupDoesNotInterruptNewerInstall(mode: String) throws {
         try runFixture("UpdateRelaunch", fixtureArguments: [mode])
@@ -33,6 +41,7 @@ struct AppLifecycleTests {
 
     @Test(arguments: [
         "--helper-stale-target", "--helper-stale-metadata", "--helper-wrong-type",
+        "--helper-replaced-executable", "--helper-overwritten-executable",
         "--helper-lf-CFBundleIdentifier", "--helper-lf-CFBundleShortVersionString",
         "--helper-lf-CFBundleVersion", "--helper-lf-CFBundleExecutable",
     ])

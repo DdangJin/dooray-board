@@ -93,6 +93,7 @@ public struct AppUpdateInstallResult: Equatable, Sendable {
     public let installedVersion: String
     public let bundlePath: String
     public let bundleFileIdentity: String
+    public let executableEvidence: String
     public let requiresRelaunch: Bool
     public let mayNeedTCCRegrant: Bool
     public let retainedWorkspacePath: String?
@@ -101,6 +102,7 @@ public struct AppUpdateInstallResult: Equatable, Sendable {
         installedVersion: String,
         bundlePath: String,
         bundleFileIdentity: String,
+        executableEvidence: String,
         requiresRelaunch: Bool = true,
         mayNeedTCCRegrant: Bool = true,
         retainedWorkspacePath: String? = nil
@@ -108,6 +110,7 @@ public struct AppUpdateInstallResult: Equatable, Sendable {
         self.installedVersion = installedVersion
         self.bundlePath = bundlePath
         self.bundleFileIdentity = bundleFileIdentity
+        self.executableEvidence = executableEvidence
         self.requiresRelaunch = requiresRelaunch
         self.mayNeedTCCRegrant = mayNeedTCCRegrant
         self.retainedWorkspacePath = retainedWorkspacePath

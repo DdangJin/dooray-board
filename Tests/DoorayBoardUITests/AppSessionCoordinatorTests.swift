@@ -625,7 +625,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var canInstallInPlace: Bool = true
         var checkResult: Result<AppReleaseInfo?, AppUpdateError> = .success(nil)
         var installResult: Result<AppUpdateInstallResult, AppUpdateError> = .success(
-            AppUpdateInstallResult(installedVersion: "1.12.0", bundlePath: "/Applications/DoorayBoard.app", bundleFileIdentity: "1:2:3")
+            AppUpdateInstallResult(installedVersion: "1.12.0", bundlePath: "/Applications/DoorayBoard.app", bundleFileIdentity: "1:2:3", executableEvidence: "fixture-executable")
         )
         var checkCalls = 0
         var installCalls = 0
@@ -3908,7 +3908,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.coordinator.updateStatus, .updateAvailable(release))
 
         // Mode B success leaves a restart pending for the replaced bundle.
-        let installed = AppUpdateInstallResult(installedVersion: "1.12.0", bundlePath: "/Applications/DoorayBoard.app", bundleFileIdentity: "1:2:3")
+        let installed = AppUpdateInstallResult(installedVersion: "1.12.0", bundlePath: "/Applications/DoorayBoard.app", bundleFileIdentity: "1:2:3", executableEvidence: "fixture-executable")
         h.updater.installResult = .success(installed)
         let okExp = expectation(description: "mode B succeeds")
         var okResult: Result<AppUpdateInstallResult, AppUpdateError>?
@@ -4006,7 +4006,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             let h = makeHarness()
             h.updater.deferCheck = true
             h.updater.deferInstall = true
-            let installed = AppUpdateInstallResult(installedVersion: release.version, bundlePath: "/Applications/DoorayBoard.app", bundleFileIdentity: "1:2:3")
+            let installed = AppUpdateInstallResult(installedVersion: release.version, bundlePath: "/Applications/DoorayBoard.app", bundleFileIdentity: "1:2:3", executableEvidence: "fixture-executable")
             h.updater.installResult = .success(installed)
 
             var checkResults: [AppUpdateStatus] = []
@@ -4055,7 +4055,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let installed = AppUpdateInstallResult(
             installedVersion: release.version,
             bundlePath: "/Applications/DoorayBoard.app",
-            bundleFileIdentity: "1:2:3",
+            bundleFileIdentity: "1:2:3", executableEvidence: "fixture-executable",
             requiresRelaunch: true
         )
         h.updater.currentVersion = "1.11.0"
@@ -4104,7 +4104,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let first = try release("1.12.0")
         let newer = try release("1.13.0")
         let installed = AppUpdateInstallResult(
-            installedVersion: first.version, bundlePath: "/Applications/DoorayBoard.app", bundleFileIdentity: "1:2:3"
+            installedVersion: first.version, bundlePath: "/Applications/DoorayBoard.app", bundleFileIdentity: "1:2:3", executableEvidence: "fixture-executable"
         )
 
         var manualResults: [AppUpdateStatus] = []

@@ -45,6 +45,8 @@ struct UpdateRelaunchFixture {
         let bundleURL = directory.appendingPathComponent("Applications With Spaces/DoorayBoard.app")
         let bundle = bundleURL.path
         let version = "1.16.0"
+        let executable = bundleURL.appendingPathComponent("Contents/MacOS/DoorayBoard")
+        let originalExecutable = Data("original".utf8)
         func writeMetadata(change: (inout [String: Any]) -> Void = { _ in }) throws {
             var plist: [String: Any] = [
                 "CFBundleIdentifier": AppConstants.bundleID, "CFBundleShortVersionString": version,
@@ -55,9 +57,8 @@ struct UpdateRelaunchFixture {
             try metadata.write(to: bundleURL.appendingPathComponent("Contents/Info.plist"))
         }
         func createBundle() throws {
-            let executable = bundleURL.appendingPathComponent("Contents/MacOS/DoorayBoard")
             try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data().write(to: executable)
+            try originalExecutable.write(to: executable)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
             try writeMetadata()
         }
@@ -66,7 +67,8 @@ struct UpdateRelaunchFixture {
         precondition(lstat(bundle, &entry) == 0)
         let installed = AppUpdateInstallResult(
             installedVersion: version, bundlePath: bundle,
-            bundleFileIdentity: "\(entry.st_dev):\(entry.st_ino):\(entry.st_birthtimespec.tv_sec)"
+            bundleFileIdentity: "\(entry.st_dev):\(entry.st_ino):\(entry.st_birthtimespec.tv_sec)",
+            executableEvidence: UpdateExecutableEvidence.token(at: executable)!
         )
         let app = AppDelegate(settingsStore: UserDefaultsSettingsStore(defaults: defaults),
                               logger: ConsoleLogger(filePath: directory.appendingPathComponent("app.log").path),
@@ -74,6 +76,23 @@ struct UpdateRelaunchFixture {
         func replaceBundle() throws {
             try FileManager.default.moveItem(at: bundleURL, to: bundleURL.appendingPathExtension("moved"))
             try createBundle()
+        }
+        func changeExecutable(overwrite: Bool) throws {
+            var previous = stat()
+            precondition(lstat(executable.path, &previous) == 0)
+            if overwrite {
+                let writer = try FileHandle(forWritingTo: executable)
+                defer { try! writer.close() }
+                try writer.write(contentsOf: Data("modified".utf8))
+            } else {
+                let replacement = executable.appendingPathExtension("replacement")
+                try originalExecutable.write(to: replacement)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: replacement.path)
+                precondition(rename(replacement.path, executable.path) == 0)
+            }
+            var changed = stat()
+            precondition(lstat(executable.path, &changed) == 0)
+            precondition((changed.st_ino == previous.st_ino) == overwrite && changed.st_size == previous.st_size)
         }
         let prompt = AppDelegate.inAppUpdateDestinationDescription(bundlePath: bundle)
         precondition(prompt.contains(bundle), "the update prompt must identify the current app in the user's Applications folder")
@@ -151,6 +170,19 @@ struct UpdateRelaunchFixture {
             FileHandle.standardError.write(Data("Settings restart accepted a replaced bundle: \(calls)\n".utf8))
             exit(EXIT_FAILURE)
         }
+        if let change = CommandLine.arguments.last, change.hasPrefix("--settings-") || change.hasPrefix("--fallback-") {
+            try changeExecutable(overwrite: change.contains("overwritten"))
+            let output = change.hasPrefix("--settings-") ? current : unrelated
+            do {
+                try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: output) },
+                                                       runHelper: runHelper, terminate: terminate)
+            } catch {
+                precondition(calls.isEmpty, "must keep the running app alive when the installed executable changed")
+                return
+            }
+            FileHandle.standardError.write(Data("Restart accepted a changed executable: \(calls)\n".utf8))
+            exit(EXIT_FAILURE)
+        }
         if CommandLine.arguments.contains("--stalled-stdout") {
             let completeLookingJob = launchdJob(pid: pid, properties: "keepalive | runatload")
             let releaseWriter = DispatchSemaphore(value: 0)
@@ -222,6 +254,8 @@ struct UpdateRelaunchFixture {
 
         let parentTimesOut = CommandLine.arguments.contains("--parent-timeout")
         let helperTargetReplaced = CommandLine.arguments.contains("--helper-stale-target")
+        let helperExecutableOverwritten = CommandLine.arguments.contains("--helper-overwritten-executable")
+        let helperExecutableChanged = helperExecutableOverwritten || CommandLine.arguments.contains("--helper-replaced-executable")
         let unrelatedIdentifier = CommandLine.arguments.contains("--helper-stale-metadata")
         let wrongType = CommandLine.arguments.contains("--helper-wrong-type")
         let newlineKey = CommandLine.arguments.first { $0.hasPrefix("--helper-lf-") }?.dropFirst("--helper-lf-".count)
@@ -242,7 +276,7 @@ struct UpdateRelaunchFixture {
             // Run the helper with a synthetic parent and no live process or UI operations.
             arguments[1] = """
                 IFS= read -r released || exit 98
-                parent_marker=$6
+                parent_marker=$7
                 kill() { [ -f "$parent_marker" ]; }
                 wait_for_parent() { :; }
                 show_alert() {
@@ -250,7 +284,7 @@ struct UpdateRelaunchFixture {
                     printf 'alert:%s\\n' "$last" >&2
                 }
                 """ + "\n" + arguments[1]
-                    .replacingOccurrences(of: "/usr/bin/open", with: "\"$7\"")
+                    .replacingOccurrences(of: "/usr/bin/open", with: "\"$8\"")
                     .replacingOccurrences(of: "/usr/bin/osascript", with: "show_alert")
                     .replacingOccurrences(of: "/bin/sleep", with: "wait_for_parent")
             arguments += [parentMarker.path, fakeOpen.path]
@@ -262,6 +296,7 @@ struct UpdateRelaunchFixture {
             shell = process
         }, terminate: {
             if helperTargetReplaced { try! replaceBundle() }
+            if helperExecutableChanged { try! changeExecutable(overwrite: helperExecutableOverwritten) }
             if helperMetadataChanged {
                 try! writeMetadata { plist in
                     if let newlineKey {
@@ -282,7 +317,7 @@ struct UpdateRelaunchFixture {
         child.waitUntilExit()
         let openedBundle = String(decoding: attemptedBundle.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         let diagnostic = String(decoding: guidance.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        if helperTargetReplaced || helperMetadataChanged {
+        if helperTargetReplaced || helperMetadataChanged || helperExecutableChanged {
             guard openedBundle.isEmpty, child.terminationStatus != 0,
                   diagnostic.contains("설치 위치"), diagnostic.contains("alert:\(bundle)\n"),
                   !diagnostic.contains("직접 열어 주세요") else {
