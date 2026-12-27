@@ -145,6 +145,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private weak var standbyView: BoardStandbyView?
     public private(set) var standbyViewRebuildCountForTesting: Int = 0
     private weak var botTickerView: BotTickerBarView?
+    var botTickerOptionPressed: () -> Bool = {
+        NSApp.currentEvent?.modifierFlags.contains(.option) == true
+    }
 
     private var deferredCanvasUpdate: (highlightedCardId: UUID?, pulseHighPriority: Bool)?
     private var canvasMasksPrivateContent = false
@@ -1908,6 +1911,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     // MARK: - Bot Ticker Menu
 
+    private struct BotTickerOpenSelection {
+        let cardId: UUID
+        let opening: CardRoomOpening
+    }
+
     private struct BotTickerLink: Equatable {
         let cardId: UUID
         let messageId: UUID
@@ -1948,6 +1956,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         return id
     }
 
+    private func botTickerOpening(for id: UUID) -> CardRoomOpening {
+        cardRoomOpening?(id) ?? CardRoomOpening(click: false, optionClick: false)
+    }
+
     public func buildBotTickerMenu(for botCards: [ChannelCard]) -> NSMenu {
         let menu = NSMenu()
         for card in botCards {
@@ -1966,10 +1978,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
             let item = NSMenuItem(title: itemTitle, action: #selector(botTickerOpenCard(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = card.id.uuidString
-            let opening = cardRoomOpening?(card.id)
-            let opensRoom = opening?.click == true
-            let optionOpensRoom = opening?.optionClick == true
+            let opening = botTickerOpening(for: card.id)
+            item.representedObject = BotTickerOpenSelection(cardId: card.id, opening: opening)
+            let opensRoom = opening.click
+            let optionOpensRoom = opening.optionClick
             let hint = opensRoom ? "클릭하여 해당 대화방 열기" : "클릭하여 Dooray 메신저 열기"
             if opensRoom == optionOpensRoom {
                 item.toolTip = hint
@@ -2051,9 +2063,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     @objc private func botTickerOpenCard(_ sender: NSMenuItem) {
-        guard let id = activeBotTickerRowID(sender) else { return }
-        let optionPressed = NSApp.currentEvent?.modifierFlags.contains(.option) == true
-        onCardActivate?(id, optionPressed)
+        guard let selection = sender.representedObject as? BotTickerOpenSelection,
+              activeBotTickerCard(id: selection.cardId) != nil else { return }
+        let optionPressed = botTickerOptionPressed()
+        guard selection.opening.matches(botTickerOpening(for: selection.cardId),
+                                        optionPressed: optionPressed) else { return }
+        onCardActivate?(selection.cardId, optionPressed)
     }
 
     @objc private func botTickerPinCard(_ sender: NSMenuItem) {

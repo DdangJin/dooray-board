@@ -1413,6 +1413,7 @@ final class EndToEndContractTests: XCTestCase {
             let link = try XCTUnwrap(row.item(withTitle: "첨부 링크 열기"))
             let copiedLink = try XCTUnwrap(link.copy() as? NSMenuItem)
             let dismiss = try XCTUnwrap(row.item(withTitle: "이 알림 닫기"))
+            let pin = try XCTUnwrap(row.item(withTitle: "상단 고정"))
 
             try send(openRoom)
             XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/102"])
@@ -1448,6 +1449,19 @@ final class EndToEndContractTests: XCTestCase {
             XCTAssertEqual(h.workspace.openedURLs.count, beforeRemoved, "No link or room opens for a removed row")
             XCTAssertEqual(h.workspace.activateCount, 0)
             XCTAssertFalse(panel.isUndoToastVisibleForTesting, "The removed row was not dismissed again")
+
+            let nextBot = DoorayNotification(
+                recId: 3, title: bot.title, subtitle: nil, body: "New status",
+                sender: bot.sender, priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "103"
+            )
+            h.coordinator.handleWatcherEvent(.notifications([nextBot]))
+            let nextCard = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == nextBot.channelId })
+            XCTAssertNotEqual(nextCard.id, liveCard.id)
+            try send(pin)
+            XCTAssertEqual(h.engine.snapshot.cards.first { $0.id == nextCard.id }?.isPinned, false)
+            let nextRow = try rowActions(in: panel.botTickerMenuForTesting(for: [nextCard]))
+            try send(XCTUnwrap(nextRow.item(withTitle: "상단 고정")))
+            XCTAssertEqual(h.engine.snapshot.cards.first { $0.id == nextCard.id }?.isPinned, true)
         }
 
         @MainActor final class Tracking {

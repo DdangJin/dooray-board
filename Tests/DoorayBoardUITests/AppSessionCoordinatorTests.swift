@@ -106,6 +106,57 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testRetainedBotTickerOpeningRechecksSelectedModifierForTheSameRow() throws {
+        for (preferDeepLink, optionPressed, startsInRoom, retainedActivates, freshOpensRoom) in [
+            (true, false, true, false, true),
+            (false, true, true, false, true),
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (true, true, true, true, false),
+            (false, false, true, true, false)
+        ] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard, useDeepLinkOnCardClick: preferDeepLink
+            ))
+            defer { h.overlay.stop() }
+            h.workspace.doorayRunning = true
+            h.readSyncWatcher.activeChannelId = startsInRoom ? "42" : "99"
+            h.readSyncWatcher.routingAccountGeneration = 1
+
+            var human = bannerNote(1, "Example message", room: "51")
+            human.tenantHost = "example.dooray.com"
+            human.roomReadAccountGeneration = 1
+            var bot = DoorayNotification(
+                recId: 2, title: "Example Alerts", subtitle: nil, body: "Build finished",
+                sender: "Example Bot", priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "42"
+            )
+            bot.tenantHost = human.tenantHost
+            bot.roomReadAccountGeneration = 1
+            h.coordinator.handleWatcherEvent(.notifications([human, bot]))
+
+            let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+            XCTAssertNotNil(panel.botTickerViewForTesting)
+            let card = try XCTUnwrap(h.engine.snapshot.cards.first { $0.highestPriority == .bot })
+            let menu = panel.botTickerMenuForTesting(for: [card])
+            // Select the modifier at invocation, not at menu construction.
+            panel.botTickerOptionPressed = { optionPressed }
+            h.readSyncWatcher.activeChannelId = startsInRoom ? "99" : "42"
+            let current = try XCTUnwrap(h.engine.snapshot.cards.first { $0.id == card.id })
+            let context = "prefer: \(preferDeepLink), Option: \(optionPressed), started in room: \(startsInRoom)"
+            menu.performActionForItem(at: 0)
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), [], context)
+            XCTAssertEqual(h.workspace.activateCount, retainedActivates ? 1 : 0, context)
+
+            let beforeOpen = h.workspace.openedURLs.count
+            let beforeActivate = h.workspace.activateCount
+            let fresh = panel.botTickerMenuForTesting(for: [current])
+            fresh.performActionForItem(at: 0)
+            XCTAssertEqual(h.workspace.openedURLs.dropFirst(beforeOpen).map(\.path),
+                           freshOpensRoom ? ["/messenger/channel/42"] : [], context)
+            XCTAssertEqual(h.workspace.activateCount - beforeActivate, freshOpensRoom ? 0 : 1, context)
+        }
+    }
+
     func testRetainedVoiceOverOpenActionDoesNotSwitchFromMessengerToRoom() throws {
         for mode: DisplayMode in [.banner, .dedicatedBoard] {
             let h = makeHarness(initialSettings: SettingsSnapshot(
