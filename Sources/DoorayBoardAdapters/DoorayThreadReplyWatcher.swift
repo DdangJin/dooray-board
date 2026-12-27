@@ -137,7 +137,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var _onThreadReadThrough: (@Sendable (String, Int64, String?) -> Void)?
     private var _onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?) -> Void)?
     private var _onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
-    private var _onRoomSyncSignal: (@Sendable (RoomSyncSignal, String?) -> Void)?
+    private var _onRoomSyncSignal: (@Sendable (RoomSyncSignal, String?, String?) -> Void)?
     private var generation: UInt64 = 0
     private var _recentNotifications: [DoorayNotification] = []
     private var recentNotificationsSession: UInt64?
@@ -213,7 +213,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     /// Called in socket order on this watcher's queue, with the tenant that owns the socket.
-    public var onRoomSyncSignal: (@Sendable (RoomSyncSignal, String?) -> Void)? {
+    public var onRoomSyncSignal: (@Sendable (_ signal: RoomSyncSignal, _ tenantHost: String?, _ socketMemberId: String?) -> Void)? {
         get { stateLock.withLock { _onRoomSyncSignal } }
         set { stateLock.withLock { _onRoomSyncSignal = newValue } }
     }
@@ -1528,7 +1528,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     private func emitRoomSyncSignal(_ signal: RoomSyncSignal) {
-        stateLock.withLock { _onRoomSyncSignal }?(signal, tenantHost)
+        stateLock.withLock { _onRoomSyncSignal }?(signal, tenantHost, currentViewerId)
     }
 
     private func emitThreadReadThrough(channelId: String, through seq: Int64) {

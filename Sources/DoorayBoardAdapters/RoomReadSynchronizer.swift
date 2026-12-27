@@ -117,6 +117,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
 
     private struct Unidentified {
         let delivery: DoorayNotification
+        let accountGeneration: UInt64
         var rooms: Set<String> = []
         // Rooms known by the title are the only candidates. Otherwise a later message can add one.
         var hasTitledRooms = false
@@ -129,15 +130,21 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private let scheduler: any SchedulerPort
     private let logger: (any LoggerPort)?
     private let candidates: @Sendable (_ title: String, _ tenantHost: String?) -> Set<String>
-    private let apply: @Sendable (_ rooms: [ServerRoom], _ isCompleteList: Bool, _ tenantHost: String?) -> Void
+    private let accountGenerationProvider: @Sendable (String?) -> UInt64?
+    private let callbackQueue: DispatchQueue?
+    private let apply: @Sendable (_ rooms: [ServerRoom], _ isCompleteList: Bool, _ tenantHost: String?, _ accountGeneration: UInt64) -> Void
     private let queue = DispatchQueue(label: "io.github.ddangjin.dooray-board.room-read-sync", qos: .utility)
     private let handlerLock = NSLock()
     private var _onResolved: (@Sendable (DoorayNotification, UUID) -> Void)?
 
     // A connection owns everything below. Results from an earlier one are dropped.
     private var connection: UInt64 = 0
-    private var isConnected = false
+    private var accountGeneration: UInt64?
     private var tenantHost: String?
+    private var isCurrentConnection: Bool {
+        guard let accountGeneration else { return false }
+        return accountGenerationProvider(tenantHost) == accountGeneration
+    }
     private var isLoadingDirectory = false
     private var hasDirectory = false
     private var waitingReads: [(id: String, through: Int64)] = []
@@ -146,7 +153,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     // A room with a title delivers under it, so it is never the source of a title that no room has.
     private var titledRooms: Set<String> = []
 
-    // These outlive a connection: the next one may be able to tell their rooms apart.
+    // Deliveries outlive connections only within the same confirmed account.
     private var unidentified: [Unidentified] = []
     private var isIdentifying = false
     private var recentMessages: [(room: String, at: Date)] = []
@@ -156,13 +163,17 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         clock: any ClockPort = SystemClock(),
         scheduler: (any SchedulerPort)? = nil,
         logger: (any LoggerPort)? = nil,
+        callbackQueue: DispatchQueue? = .main,
+        accountGenerationProvider: @escaping @Sendable (String?) -> UInt64?,
         candidates: @escaping @Sendable (_ title: String, _ tenantHost: String?) -> Set<String> = { _, _ in [] },
-        apply: @escaping @Sendable (_ rooms: [ServerRoom], _ isCompleteList: Bool, _ tenantHost: String?) -> Void
+        apply: @escaping @Sendable (_ rooms: [ServerRoom], _ isCompleteList: Bool, _ tenantHost: String?, _ accountGeneration: UInt64) -> Void
     ) {
         self.fetcher = fetcher
         self.clock = clock
         self.scheduler = scheduler ?? DispatchScheduler(queue: queue)
         self.logger = logger
+        self.callbackQueue = callbackQueue
+        self.accountGenerationProvider = accountGenerationProvider
         self.candidates = candidates
         self.apply = apply
     }
@@ -173,29 +184,34 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     }
 
     public func resolve(_ delivery: DoorayNotification) {
+        guard let generation = accountGenerationProvider(delivery.tenantHost) else { return }
         queue.async { [weak self] in
-            guard let self, delivery.recId > 0, !delivery.isTest, delivery.thread == nil,
-                  !delivery.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !self.unidentified.contains(where: { $0.delivery.hasSameLocalDelivery(as: delivery) }) else { return }
+            guard let self, self.accountGenerationProvider(delivery.tenantHost) == generation,
+                  delivery.recId > 0, !delivery.isTest, delivery.thread == nil,
+                  !delivery.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            self.retainDeliveries(tenantHost: delivery.tenantHost, accountGeneration: generation)
+            guard !self.unidentified.contains(where: { $0.delivery.hasSameLocalDelivery(as: delivery) }) else { return }
             if self.unidentified.count >= Self.maxUnidentified { self.unidentified.removeFirst() }
             var sample = delivery
             sample.attachment = nil
-            self.unidentified.append(Unidentified(delivery: sample))
+            self.unidentified.append(Unidentified(delivery: sample, accountGeneration: generation))
             self.identifyNext()
         }
     }
 
-    public func handle(_ signal: RoomSyncSignal, tenantHost: String?) {
+    public func handle(_ signal: RoomSyncSignal, tenantHost: String?, connectedAccountGeneration: UInt64? = nil) {
         queue.async { [weak self] in
             guard let self else { return }
             switch signal {
             case .connected:
-                self.reset(connected: true, tenantHost: tenantHost)
+                self.reset(tenantHost: tenantHost, accountGeneration: connectedAccountGeneration)
+                guard let connectedAccountGeneration, self.isCurrentConnection else { return }
+                self.retainDeliveries(tenantHost: tenantHost, accountGeneration: connectedAccountGeneration)
                 self.loadDirectory()
             case .disconnected:
-                self.reset(connected: false, tenantHost: nil)
+                self.reset(tenantHost: nil, accountGeneration: nil)
             case .read(let id, let through):
-                guard self.isConnected, self.tenantHost == tenantHost else { return }
+                guard self.tenantHost == tenantHost, self.isCurrentConnection else { return }
                 if let index = self.waitingReads.firstIndex(where: { $0.id == id }) {
                     self.waitingReads[index].through = max(self.waitingReads[index].through, through)
                 } else {
@@ -203,7 +219,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 }
                 self.lookUpNextRead()
             case .message(let id):
-                guard self.isConnected, self.tenantHost == tenantHost, !self.titledRooms.contains(id) else { return }
+                guard self.tenantHost == tenantHost, self.isCurrentConnection, !self.titledRooms.contains(id) else { return }
                 let now = self.clock.now()
                 self.recentMessages.removeAll { now.timeIntervalSince($0.at) > Self.messageRetention }
                 if self.recentMessages.count >= Self.maxRecentMessages { self.recentMessages.removeFirst() }
@@ -226,9 +242,13 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         for _ in 0..<16 { queue.sync {} }
     }
 
-    private func reset(connected: Bool, tenantHost: String?) {
+    private func retainDeliveries(tenantHost: String?, accountGeneration: UInt64) {
+        unidentified.removeAll { $0.accountGeneration != accountGeneration || $0.delivery.tenantHost != tenantHost }
+    }
+
+    private func reset(tenantHost: String?, accountGeneration: UInt64?) {
         connection &+= 1
-        isConnected = connected
+        self.accountGeneration = accountGeneration
         self.tenantHost = tenantHost
         isLoadingDirectory = false
         hasDirectory = false
@@ -244,7 +264,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
 
     private func onQueue(for connection: UInt64, _ work: @escaping @Sendable (RoomReadSynchronizer) -> Void) {
         queue.async { [weak self] in
-            guard let self, self.connection == connection else { return }
+            guard let self, self.connection == connection, self.isCurrentConnection else { return }
             work(self)
         }
     }
@@ -291,7 +311,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 "roomCount": .number(rooms.count), "untitledRooms": .number(untitledRooms),
                 "unnamedDirect": .number(unnamedDirect),
             ])
-            sync.apply(served, true, sync.tenantHost)
+            sync.applyRooms(served, isCompleteList: true)
             sync.lookUpNextRead()
             sync.identifyNext()
         }
@@ -339,7 +359,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 "channelId": .id(room.receipt.channelId), "readSeq": .number(room.receipt.through),
                 "hasCutoff": .bool(room.receipt.unsequencedThrough != nil), "hasTitle": .bool(room.hasTitle),
             ])
-            apply([room], false, tenantHost)
+            applyRooms([room], isCompleteList: false)
             if room.hasTitle {
                 titledRooms.insert(room.receipt.channelId)
             } else {
@@ -354,10 +374,15 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         identifyNext()
     }
 
+    private func applyRooms(_ rooms: [ServerRoom], isCompleteList: Bool) {
+        guard let accountGeneration else { return }
+        apply(rooms, isCompleteList, tenantHost, accountGeneration)
+    }
+
     // One round at a time, so that deliveries arriving together share one request per room.
     private func identifyNext() {
-        guard hasDirectory, !isIdentifying else { return }
-        unidentified.removeAll { $0.delivery.tenantHost != tenantHost }
+        guard hasDirectory, !isIdentifying, isCurrentConnection, let accountGeneration else { return }
+        retainDeliveries(tenantHost: tenantHost, accountGeneration: accountGeneration)
         var due: [UUID: Set<String>] = [:]
         var isRetry = false
         for index in unidentified.indices where unidentified[index].isDue {
@@ -424,7 +449,16 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 logger?.log("read-sync", "roomIdentified", fields: matches[0].logFields.merging(
                     ["candidates": .number(rooms.count)], uniquingKeysWith: { _, value in value }
                 ))
-                handler?(matches[0], item.delivery.id)
+                if let handler {
+                    let message = matches[0]
+                    let id = item.delivery.id
+                    let generation = item.accountGeneration
+                    let deliver: @Sendable () -> Void = { [accountGenerationProvider] in
+                        guard accountGenerationProvider(message.tenantHost) == generation else { return }
+                        handler(message, id)
+                    }
+                    if let callbackQueue { callbackQueue.async(execute: deliver) } else { deliver() }
+                }
                 continue
             }
             logger?.log("read-sync", "roomUnidentified", fields: [

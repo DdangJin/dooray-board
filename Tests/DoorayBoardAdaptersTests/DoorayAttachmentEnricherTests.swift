@@ -3840,8 +3840,10 @@ struct DoorayAttachmentEnricherTests {
                 cookieDBPath: cookieDB, deepLinkResolver: resolver, session: session, callbackQueue: nil
             )
             let initialGeneration = enricher.observedAccountGeneration
+            #expect(enricher.confirmedRoomAccountGeneration(forHost: host) == nil)
             let authorization = try #require(await enricher.authorizeThreadSocket())
             #expect(enricher.observedAccountGeneration == initialGeneration)
+            #expect(enricher.confirmedRoomAccountGeneration(forHost: host, memberId: "90") == initialGeneration)
             let request = authorization.request
             let components = try #require(request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) })
             #expect(authorization.memberId == "90")
@@ -3863,6 +3865,8 @@ struct DoorayAttachmentEnricherTests {
             #expect(await enricher.authorizeThreadSocket()?.memberId == "91")
             let newGeneration = enricher.observedAccountGeneration
             #expect(newGeneration != initialGeneration)
+            #expect(enricher.confirmedRoomAccountGeneration(forHost: host, memberId: "90") == nil)
+            #expect(enricher.confirmedRoomAccountGeneration(forHost: host, memberId: "91") == newGeneration)
 
             memberId.value = "92"
             changeHost.value = true

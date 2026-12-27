@@ -59,14 +59,19 @@ struct RoomReadSynchronizerTests {
         let identifiedDeliveries = LockedArray<UUID>()
         let order = LockedArray<String>()
         let logger = StubLogger()
+        let accountGeneration = LockedBox(UInt64(0))
         let sync: RoomReadSynchronizer
 
-        init(sharedTitles: [String: Set<String>] = [:]) {
+        init(sharedTitles: [String: Set<String>] = [:], callbackQueue: DispatchQueue? = nil) {
             scheduler = FakeScheduler(clock: clock)
             let (applied, completeLists, identified, identifiedDeliveries, order) = (applied, completeLists, identified, identifiedDeliveries, order)
-            sync = RoomReadSynchronizer(fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, candidates: { title, host in
-                host == RoomReadSynchronizerTests.host ? sharedTitles[title] ?? [] : []
-            }) { rooms, isCompleteList, host in
+            sync = RoomReadSynchronizer(
+                fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, callbackQueue: callbackQueue,
+                accountGenerationProvider: { [accountGeneration] _ in accountGeneration.value },
+                candidates: { title, host in
+                    host == RoomReadSynchronizerTests.host ? sharedTitles[title] ?? [] : []
+                }
+            ) { rooms, isCompleteList, host, _ in
                 #expect(host == RoomReadSynchronizerTests.host)
                 applied.append(contentsOf: rooms)
                 completeLists.append(isCompleteList)
@@ -93,7 +98,7 @@ struct RoomReadSynchronizerTests {
         }
 
         func send(_ signal: RoomSyncSignal) {
-            sync.handle(signal, tenantHost: RoomReadSynchronizerTests.host)
+            sync.handle(signal, tenantHost: RoomReadSynchronizerTests.host, connectedAccountGeneration: accountGeneration.value)
             sync.flushForTesting()
         }
 
@@ -448,7 +453,7 @@ struct RoomReadSynchronizerTests {
             // More rooms than the log-derived cache used to keep.
             let many = (1000..<1700).map { room("\($0)", "대화방 \($0)") }
             let rooms = many + [room("101", "배포 알림", cutoff: readAt), room("201", "홍길동"), room("202", "홍길동")]
-            watcher.recordServerRooms(rooms, tenantHost: Self.host)
+            watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0)
             watcher.syncForTesting()
 
             #expect(watcher.lookupChannelId(forTitle: "배포 알림") == "101")
@@ -458,17 +463,17 @@ struct RoomReadSynchronizerTests {
             #expect(watcher.candidateChannelIds(forTitle: "배포 알림", tenantHost: Self.host) == ["101"])
             #expect(watcher.candidateChannelIds(forTitle: "홍길동", tenantHost: "other.invalid").isEmpty)
             // A third room joins a title that is already shared.
-            watcher.recordServerRooms([room("203", "홍길동")], tenantHost: Self.host)
+            watcher.recordServerRooms([room("203", "홍길동")], tenantHost: Self.host, accountGeneration: 0)
             watcher.syncForTesting()
             #expect(watcher.candidateChannelIds(forTitle: "홍길동", tenantHost: Self.host) == ["201", "202", "203"])
             // Only a complete list shows that a room is gone. A room that was left must stop being a candidate,
             // or its unreadable log would keep every delivery under the title unidentified.
-            watcher.recordServerRooms([room("201", "홍길동")], tenantHost: Self.host)
+            watcher.recordServerRooms([room("201", "홍길동")], tenantHost: Self.host, accountGeneration: 0)
             watcher.syncForTesting()
             #expect(watcher.candidateChannelIds(forTitle: "홍길동", tenantHost: Self.host) == ["201", "202", "203"])
             watcher.recordServerRooms(
                 many + [room("101", "배포 알림"), room("201", "홍길동"), room("203", "홍길동")],
-                tenantHost: Self.host, isCompleteList: true
+                tenantHost: Self.host, accountGeneration: 0, isCompleteList: true
             )
             watcher.syncForTesting()
             #expect(watcher.candidateChannelIds(forTitle: "홍길동", tenantHost: Self.host) == ["201", "203"])
@@ -481,10 +486,119 @@ struct RoomReadSynchronizerTests {
             #expect(isRead(0))
             #expect(!isRead(0.1))
 
-            watcher.recordServerRooms([room("999", "다른 조직")], tenantHost: "other.invalid")
+            watcher.recordServerRooms([room("999", "다른 조직")], tenantHost: "other.invalid", accountGeneration: 0)
             watcher.syncForTesting()
             #expect(watcher.lookupChannelId(forTitle: "다른 조직") == nil)
         }
+    }
+
+    @Test("A queued room result cannot adopt a different confirmed account on the same host")
+    func queuedRoomResultKeepsItsAccount() throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let generation = LockedBox(UInt64(0))
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil,
+                apiHostProvider: { Self.host }, accountGenerationProvider: { generation.value }
+            )
+            let events = LockedArray<ReadSyncEvent>()
+            let entered = DispatchSemaphore(value: 0)
+            let resume = DispatchSemaphore(value: 0)
+            watcher.onEvent = { event in
+                events.append(event)
+                if case .roomsRead(let receipts, _) = event, receipts.first?.channelId == "101" {
+                    entered.signal()
+                    _ = resume.wait(timeout: .now() + 5)
+                }
+            }
+            watcher.start()
+            watcher.syncForTesting()
+            func room(_ id: String, _ title: String) -> ServerRoom {
+                ServerRoom(title: title, updatedAt: clock.now(),
+                           receipt: RoomReadReceipt(channelId: id, through: 5, unsequencedThrough: clock.now()))
+            }
+
+            let fetcher = StubFetcher()
+            let synchronizer = RoomReadSynchronizer(
+                fetcher: fetcher, clock: clock, callbackQueue: nil, accountGenerationProvider: { _ in generation.value }
+            ) { rooms, isCompleteList, host, owner in
+                watcher.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner, isCompleteList: isCompleteList)
+            }
+            func enqueueDirectory(_ id: String, _ title: String) {
+                fetcher.directory.value = [
+                    DoorayRoomSummary(channelId: id, title: title, seq: 5, readSeq: 5, unreadCount: 0, updatedAt: clock.now()),
+                ]
+                synchronizer.handle(.connected, tenantHost: Self.host, connectedAccountGeneration: generation.value)
+                synchronizer.flushForTesting()
+            }
+
+            let first = room("101", "First A")
+            let current = room("103", "Current B")
+            watcher.recordServerRooms([first], tenantHost: Self.host, accountGeneration: 0)
+            #expect(entered.wait(timeout: .now() + 5) == .success)
+            enqueueDirectory("102", "Queued A")
+            generation.withLock { $0 += 1 }
+            resume.signal()
+            watcher.syncForTesting()
+
+            enqueueDirectory("103", "Current B")
+            watcher.syncForTesting()
+            #expect(watcher.lookupChannelId(forTitle: "Queued A") == nil)
+            #expect(!watcher.isAlreadyRead(channelId: "102", title: "Queued A", deliveredDate: clock.now(), tenantHost: Self.host))
+            #expect(watcher.lookupChannelId(forTitle: "Current B") == "103")
+            #expect(events.elements == [
+                .roomsRead([first.receipt], tenantHost: Self.host),
+                .roomsRead([current.receipt], tenantHost: Self.host),
+            ])
+        }
+    }
+
+    @Test("Unresolved deliveries retry only within the same confirmed account")
+    func unresolvedDeliveryKeepsItsAccountOnReconnect() {
+        let h = Harness(sharedTitles: ["Shared": ["201", "202"]])
+        let at = h.clock.now()
+        let a = h.delivery(1, "Shared", "Same message", at: at)
+        h.resolve(a)
+        h.send(.connected)
+        #expect(h.identifiedDeliveries.elements.isEmpty)
+        h.send(.disconnected)
+
+        h.accountGeneration.withLock { $0 += 1 }
+        h.fetcher.pages.withLock {
+            $0 = ["201": page(entry(5, room: "201", at: at, text: "Same message")), "202": page()]
+        }
+        h.send(.connected)
+        #expect(h.identifiedDeliveries.elements.isEmpty)
+
+        h.send(.disconnected)
+        let b = h.delivery(2, "Shared", "Same message", at: at)
+        h.resolve(b)
+        h.send(.connected)
+        #expect(h.identifiedDeliveries.elements == [b.id])
+    }
+
+    @Test("A queued resolution cannot identify a delivery after an account change")
+    func queuedResolutionKeepsItsAccount() {
+        let callbacks = DispatchQueue(label: "test.room-identification-callbacks")
+        let h = Harness(sharedTitles: ["Shared": ["201", "202"]], callbackQueue: callbacks)
+        let at = h.clock.now()
+        h.fetcher.pages.value = ["201": page(entry(5, room: "201", at: at, text: "Same message")), "202": page()]
+
+        h.send(.connected)
+        callbacks.suspend()
+        h.resolve(h.delivery(1, "Shared", "Same message", at: at))
+        #expect(h.fetcher.logRequests.elements == ["201", "202"])
+        h.accountGeneration.value += 1
+        callbacks.resume()
+        callbacks.sync {}
+        #expect(h.identifiedDeliveries.elements.isEmpty)
+
+        h.send(.connected)
+        let current = h.delivery(2, "Shared", "Same message", at: at)
+        h.resolve(current)
+        callbacks.sync {}
+        #expect(h.identifiedDeliveries.elements == [current.id])
     }
 
     @Test("The socket watcher forwards room reads and connection changes")
@@ -503,8 +617,9 @@ struct RoomReadSynchronizerTests {
             eventStream: stream, apiHostProvider: { Self.host }
         )
         let signals = LockedArray<RoomSyncSignal>()
-        watcher.onRoomSyncSignal = { signal, host in
+        watcher.onRoomSyncSignal = { signal, host, memberId in
             #expect(host == Self.host)
+            if case .connected = signal { #expect(memberId == "42") }
             signals.append(signal)
         }
         watcher.start()

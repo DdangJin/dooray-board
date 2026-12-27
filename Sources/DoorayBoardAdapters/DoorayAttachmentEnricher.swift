@@ -838,9 +838,21 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     var authenticatedSessionGeneration: UInt64 { observeTenant().generation }
 
-    // A passive snapshot of confirmed same-host account changes. An unobserved
-    // session or a credential rotation by itself does not identify another member.
+    // A passive snapshot of confirmed account changes. An unobserved session
+    // or a credential rotation by itself does not identify another member.
     public var observedAccountGeneration: UInt64 { tenantLock.withLock { accountGeneration } }
+
+    // The socket's member must still match the confirmed profile when it connects.
+    // Later checks need only the same host and generation; no credential lookup.
+    public func confirmedRoomAccountGeneration(forHost host: String?, memberId: String? = nil) -> UInt64? {
+        guard let host, deepLinkResolver.apiHost?.lowercased() == host else { return nil }
+        let expected = memberId.map { DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: $0) }
+        return tenantLock.withLock {
+            guard let member = authenticatedMember, member.owner.host == host,
+                  expected == nil || member.discriminator == expected else { return nil }
+            return accountGeneration
+        }
+    }
 
     // Last confirmed profile for log ownership; does not observe or read credentials.
     public func observedAccountDiscriminator(forHost host: String) -> String? {
@@ -866,7 +878,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let discriminator = DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: id)
         return tenantLock.withLock {
             guard observedTenant == owner else { return false }
-            if let previous = authenticatedMember, previous.owner.host == host, previous.discriminator != discriminator {
+            if let previous = authenticatedMember, previous.discriminator != discriminator {
                 accountGeneration &+= 1
             }
             authenticatedMember = (owner, discriminator)

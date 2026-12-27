@@ -474,12 +474,18 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     /// Adopts titles and read positions confirmed by the server, so read sync works without the Messenger log.
-    public func recordServerRooms(_ rooms: [ServerRoom], tenantHost: String?, isCompleteList: Bool = false) {
+    public func recordServerRooms(
+        _ rooms: [ServerRoom], tenantHost: String?, accountGeneration: UInt64, isCompleteList: Bool = false
+    ) {
         watchQueue.async { [weak self] in
             guard let self else { return }
-            // Adopt a changed tenant or account first. Doing so later would discard these rooms.
-            self.readNewBytes(emitEvents: true)
-            guard self.mapLock.withLock({ self.hasCurrentTenantLocked && self.appliedHost == tenantHost }) else {
+            // Adopt only the account that produced the result, not whichever account is current now.
+            if self.currentHost == tenantHost, self.currentAccountGeneration == accountGeneration {
+                self.readNewBytes(emitEvents: true)
+            }
+            guard self.mapLock.withLock({
+                self.appliedHost == tenantHost && self.appliedAccountGeneration == accountGeneration && self.hasCurrentTenantLocked
+            }) else {
                 self.logger?.log("dooray-log", "serverRoomsIgnored", level: .warning, fields: ["count": .number(rooms.count)])
                 return
             }

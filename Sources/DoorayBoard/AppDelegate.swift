@@ -115,14 +115,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         let roomReadSynchronizer = RoomReadSynchronizer(
             fetcher: attachmentEnricher, clock: clock, logger: logger,
+            accountGenerationProvider: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: $0) },
             candidates: { [weak doorayLogWatcher] title, tenantHost in
                 doorayLogWatcher?.candidateChannelIds(forTitle: title, tenantHost: tenantHost) ?? []
             }
-        ) { [weak doorayLogWatcher] rooms, isCompleteList, tenantHost in
-            doorayLogWatcher?.recordServerRooms(rooms, tenantHost: tenantHost, isCompleteList: isCompleteList)
+        ) { [weak doorayLogWatcher] rooms, isCompleteList, tenantHost, accountGeneration in
+            doorayLogWatcher?.recordServerRooms(
+                rooms, tenantHost: tenantHost, accountGeneration: accountGeneration, isCompleteList: isCompleteList
+            )
         }
-        threadReplyWatcher.onRoomSyncSignal = { signal, tenantHost in
-            roomReadSynchronizer.handle(signal, tenantHost: tenantHost)
+        threadReplyWatcher.onRoomSyncSignal = { signal, tenantHost, socketMemberId in
+            let generation: UInt64?
+            if case .connected = signal, let socketMemberId {
+                generation = attachmentEnricher.confirmedRoomAccountGeneration(forHost: tenantHost, memberId: socketMemberId)
+            } else {
+                generation = nil
+            }
+            roomReadSynchronizer.handle(signal, tenantHost: tenantHost, connectedAccountGeneration: generation)
         }
         let summarizer = AppleIntelligenceSummarizer(logger: logger)
         let loginItemManager = ServiceManagementLoginItemManager()
