@@ -2143,20 +2143,17 @@ struct DoorayAttachmentEnricherTests {
         static let saturatedTenantHost = "saturated-detail-tenant.example.invalid"
         static let sameHostDetails = "held-account-detail.example.invalid"
         static let sameHostLogsAndNames = "held-account-logs-names.example.invalid"
-        static let sameHostAttachmentRetry = "held-profile-attachment.example.invalid"
         static let enrichment = AsyncStream<Response>.makeStream()
         static let offline = AsyncStream<Response>.makeStream()
         static let formerTenant = AsyncStream<Response>.makeStream()
         static let saturated = AsyncStream<Response>.makeStream()
         static let sameAccountHost = AsyncStream<Response>.makeStream()
         static let sameAccountLogsAndNames = AsyncStream<Response>.makeStream()
-        static let accountAttachment = AsyncStream<Response>.makeStream()
 
         override class func canInit(with request: URLRequest) -> Bool {
             request.url?.host == enrichmentHost || request.url?.host == formerTenantHost
                 || request.url?.host == saturatedTenantHost || request.url?.host == sameHostDetails
                 || request.url?.host == sameHostLogsAndNames
-                || (request.url?.host == sameHostAttachmentRetry && request.url?.lastPathComponent == "logs")
                 || (request.url?.host == offlineHost && request.url?.lastPathComponent == "30")
         }
 
@@ -2170,7 +2167,6 @@ struct DoorayAttachmentEnricherTests {
             case Self.saturatedTenantHost: Self.saturated.continuation.yield(response)
             case Self.sameHostDetails: Self.sameAccountHost.continuation.yield(response)
             case Self.sameHostLogsAndNames: Self.sameAccountLogsAndNames.continuation.yield(response)
-            case Self.sameHostAttachmentRetry: Self.accountAttachment.continuation.yield(response)
             default: Self.offline.continuation.yield(response)
             }
         }
@@ -4101,69 +4097,187 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
-    @Test("An attachment retry cannot follow a confirmed account transition", .timeLimit(.minutes(1)))
-    func attachmentRetryDuringConfirmedProfileChange() async throws {
+    private struct ObserveAttachmentTimers: SchedulerPort {
+        let scheduler: FakeScheduler
+        let onSchedule: @Sendable (TimeInterval) -> Void
+
+        func scheduleOnce(after delay: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            let token = scheduler.scheduleOnce(after: delay, action: action)
+            onSchedule(delay)
+            return token
+        }
+
+        func scheduleRepeating(interval: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            scheduler.scheduleRepeating(interval: interval, action: action)
+        }
+    }
+
+    private enum AttachmentProfileRetryEvent: Equatable {
+        case waiting, prematureRequest, finished(String?)
+    }
+
+    @Test("An attachment retry sends the room path only after confirming the same account",
+          .timeLimit(.minutes(1)), arguments: ["910", nil, "920"] as [String?])
+    func attachmentRetryDuringConfirmedProfileChange(member: String?) async throws {
         try await withTempDirectoryAsync { dir in
-            let host = DeferredWAPIResponse.sameHostAttachmentRetry
+            let host = "attachment-profile-\(UUID().uuidString.lowercased()).example.invalid"
             let db = dir.appendingPathComponent("Cookies")
             let replacement = dir.appendingPathComponent("Replacement")
-            // One stream, consumed in order; every transport completion is explicitly released.
-            var requests = DeferredWAPIResponse.accountAttachment.stream.makeAsyncIterator()
+            writeProfileSessionFixture(db, host: host, fixture: "fixture-first")
+            writeProfileSessionFixture(replacement, host: host, fixture: "fixture-replacement")
+            let requests = LockedArray<String>()
+            let profilePath = "/messenger/v1/api/members/me"
+            let logPath = "/messenger/v1/api/channel/903/logs"
             let profile = LockedBox("910")
-            StubURLProtocol.register(host: host) { try Self.profileFixture($0, member: profile.value) }
+            let (events, event) = AsyncStream<AttachmentProfileRetryEvent>.makeStream()
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                let preceding = requests.elements
+                requests.append(url.path)
+                if url.path == profilePath {
+                    let expected = preceding.isEmpty ? "SESSION=fixture-first" : "SESSION=fixture-replacement"
+                    #expect(request.value(forHTTPHeaderField: "Cookie") == expected)
+                    return try Self.profileFixture(request, member: profile.value)
+                }
+                try #require(url.path == logPath)
+                let rejected = preceding == [profilePath]
+                let expected = rejected ? "SESSION=fixture-first" : "SESSION=fixture-replacement"
+                #expect(request.value(forHTTPHeaderField: "Cookie") == expected)
+                if rejected {
+                    try FileManager.default.removeItem(at: db)
+                    try FileManager.default.moveItem(at: replacement, to: db)
+                } else if preceding != [profilePath, logPath, profilePath] {
+                    event.yield(.prematureRequest)
+                }
+                let response = try #require(HTTPURLResponse(
+                    url: url, statusCode: rejected ? 401 : 200, httpVersion: nil, headerFields: nil
+                ))
+                let payload = #"{"result":{"content":{"logs":[{"id":"1","seq":1,"sentAt":1800000000000,"text":"Build complete","attachments":[{"title":"Attachment for confirmed profile"}]}]}}}"#
+                return (response, rejected ? Data() : Data(payload.utf8))
+            }
             let config = URLSessionConfiguration.ephemeral
-            config.protocolClasses = [DeferredWAPIResponse.self, StubURLProtocol.self]
+            config.protocolClasses = [StubURLProtocol.self]
             let session = URLSession(configuration: config)
             defer {
                 StubURLProtocol.unregister(host: host)
                 session.invalidateAndCancel()
             }
-            writeProfileSessionFixture(db, host: host, fixture: "fixture-first")
             let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let scheduler = FakeScheduler(clock: clock)
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: db.path, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
-                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+                clock: clock, scheduler: ObserveAttachmentTimers(scheduler: scheduler) { delay in
+                    if delay == 7 { event.yield(.waiting) }
+                }, callbackQueue: nil
             )
             try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
-
-            for (recId, member) in [(1, "910"), (2, nil), (3, "920")] as [(Int, String?)] {
-                writeProfileSessionFixture(replacement, host: host, fixture: "fixture-\(recId)")
-                var notification = DoorayNotification(
-                    recId: Int64(recId), title: "Build", subtitle: nil, body: "Build complete",
-                    cleanBody: "Build complete", priority: .bot, deliveredDate: clock.now(),
-                    isTest: false, channelId: "903", channelLogId: "\(recId)", channelSeq: Int64(recId)
-                )
-                notification.tenantHost = host
-                let (results, result) = AsyncStream<String?>.makeStream()
-                let completionCount = LockedBox(0)
-                enricher.enrich(notification: notification, channelId: "903") { _, attachment in
-                    completionCount.withLock { $0 += 1 }
-                    result.yield(attachment?.title)
-                    result.finish()
-                }
-                let rejected = try #require(await requests.next())
-                try FileManager.default.removeItem(at: db)
-                try FileManager.default.moveItem(at: replacement, to: db)
-                rejected.send(Data(), status: 401)
-                let retry = try #require(await requests.next())
-                if let member {
-                    profile.value = member
-                    try #require(await enricher.authorizeThreadSocket()?.memberId == member)
-                }
-                retry.send("""
-                {"result":{"content":{"logs":[{"id":"\(recId)","seq":\(recId),"sentAt":1800000000000,
-                "text":"Build complete","attachments":[{"title":"Attachment for confirmed profile"}]}]}}}
-                """)
-                var delivered = results.makeAsyncIterator()
-                let completion = try #require(await delivered.next())
-                #expect(completion == (member == "910" ? "Attachment for confirmed profile" : nil))
-                #expect(await delivered.next() == nil)
-                if member == nil {
-                    // A late confirmation must not deliver a second result.
-                    try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
-                }
-                #expect(completionCount.value == 1)
+            var notification = DoorayNotification(
+                recId: 1, title: "Build", subtitle: nil, body: "Build complete",
+                cleanBody: "Build complete", priority: .bot, deliveredDate: clock.now(),
+                isTest: false, channelId: "903", channelLogId: "1", channelSeq: 1
+            )
+            notification.tenantHost = host
+            let completionCount = LockedBox(0)
+            enricher.enrich(notification: notification, channelId: "903") { _, attachment in
+                completionCount.withLock { $0 += 1 }
+                event.yield(.finished(attachment?.title))
+                event.finish()
             }
+            var observed = events.makeAsyncIterator()
+            try #require(await observed.next() == .waiting)
+            #expect(requests.elements == [profilePath, logPath])
+            #expect(completionCount.value == 0)
+
+            if let member {
+                profile.value = member
+                try #require(await enricher.authorizeThreadSocket()?.memberId == member)
+            } else {
+                scheduler.advance(by: 7, drain: { _ = enricher.attemptedCountForTesting })
+            }
+            #expect(await observed.next() == .finished(member == "910" ? "Attachment for confirmed profile" : nil))
+            #expect(await observed.next() == nil)
+            if member == nil {
+                #expect(requests.elements == [profilePath, logPath])
+                // A late confirmation must not send another lookup or deliver another result.
+                try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
+            }
+            scheduler.advance(by: 7, drain: { _ = enricher.attemptedCountForTesting })
+            let expected = [profilePath, logPath, profilePath] + (member == "910" ? [logPath] : [])
+            #expect(requests.elements == expected)
+            #expect(completionCount.value == 1)
+        }
+    }
+
+    @Test("A preview download does not retry with an unconfirmed session")
+    func previewRetryDoesNotCrossProfiles() async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "preview-profile-\(UUID().uuidString.lowercased()).example.invalid"
+            let db = dir.appendingPathComponent("Cookies")
+            let replacement = dir.appendingPathComponent("Replacement")
+            writeProfileSessionFixture(db, host: host, fixture: "fixture-first")
+            writeProfileSessionFixture(replacement, host: host, fixture: "fixture-replacement")
+            let profilePath = "/messenger/v1/api/members/me"
+            let logPath = "/messenger/v1/api/channel/12/logs"
+            let previewPath = "/messenger/v2/api/channel/12/file/81"
+            let requests = LockedArray<String>()
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                let preceding = requests.elements
+                requests.append(url.path)
+                if url.path == profilePath { return try Self.profileFixture(request, member: "910") }
+                switch url.path {
+                case logPath:
+                    let payload = #"{"result":{"content":{"logs":[{"id":"71","seq":1,"channelId":"12","type":4,"sentAt":1800000000000,"senderName":"Alice","file":{"id":"81","fileName":"photo.png","mimeType":"image/png"}}]}}}"#
+                    return (try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)),
+                            Data(payload.utf8))
+                case previewPath:
+                    let rejected = !preceding.contains(previewPath)
+                    let expected = rejected ? "SESSION=fixture-first" : "SESSION=fixture-replacement"
+                    #expect(request.value(forHTTPHeaderField: "Cookie") == expected)
+                    if rejected {
+                        try FileManager.default.removeItem(at: db)
+                        try FileManager.default.moveItem(at: replacement, to: db)
+                    }
+                    return (try #require(HTTPURLResponse(
+                        url: url, statusCode: rejected ? 401 : 200, httpVersion: nil, headerFields: nil
+                    )), Data())
+                default:
+                    throw URLError(.resourceUnavailable)
+                }
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                StubURLProtocol.unregister(host: host)
+                session.invalidateAndCancel()
+            }
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let startedRequests = LockedBox(0)
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: db.path, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
+                clock: clock, scheduler: ObserveAttachmentTimers(scheduler: FakeScheduler(clock: clock)) { delay in
+                    if delay == 6.5 { startedRequests.withLock { $0 += 1 } }
+                }, callbackQueue: nil
+            )
+            try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
+            var notification = threadWatcherOSNotification(
+                "12", title: "Photos", body: "Alice: 사진을 보냈습니다.", at: clock.now(), recId: 1
+            )
+            try #require(notification.mediaKind == .photo)
+            notification.channelLogId = "71"
+            notification.channelSeq = 1
+            notification.tenantHost = host
+            let preview: NotificationAttachment? = await withCheckedContinuation { done in
+                enricher.enrich(notification: notification, channelId: "12") { _, attachment in
+                    done.resume(returning: attachment)
+                }
+            }
+            // Drain past the rejected attempt's completion even if its retry has not yet reached URLProtocol.
+            _ = enricher.attemptedCountForTesting
+            #expect(preview == nil)
+            #expect(startedRequests.value == 3)
+            #expect(requests.elements == [profilePath, logPath, previewPath])
         }
     }
 

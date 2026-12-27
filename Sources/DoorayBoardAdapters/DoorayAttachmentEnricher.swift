@@ -386,6 +386,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     // Keep wire bytes, not the much larger JSON object graph, between lookups.
     private struct CachedLogs {
         let channelId: String
+        let requiredAccount: String?
         let data: Data
         let limit: Int
         let expiryUptime: TimeInterval
@@ -422,7 +423,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let canRetryWithFreshSession: Bool
         let requiredAccount: String?
         var callbacks: [@Sendable (UUID, NotificationAttachment?) -> Void]
-        var retry: (serial: UInt64, token: any SchedulerToken)?
+        var retry: (serial: UInt64, token: any SchedulerToken, awaitingProfile: Bool)?
     }
 
     private var enrichmentFlights: [EnrichmentKey: EnrichmentFlight] = [:]
@@ -612,14 +613,25 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             generation: generation, notification: notification, channelId: key.channelId,
             canRetryWithFreshSession: canRetryWithFreshSession, requiredAccount: requiredAccount, callbacks: callbacks
         )
+        if let requiredAccount {
+            let confirmed = confirmedAccount(for: tenant)
+            guard confirmed == requiredAccount else {
+                if confirmed == nil, !canRetryWithFreshSession {
+                    awaitProfileForEnrichment(key, generation: generation)
+                } else {
+                    finishEnrichment(key, generation: generation, attachment: nil)
+                }
+                return
+            }
+        }
+
         // Join an ongoing fetch so its earlier deliveries match first. Only an exact
         // text match is strong enough to claim a row without looking for fresher logs.
         let request = ChannelLogsRequest(
-            channelId: key.channelId, limit: Self.enrichmentLogLimit, generation: generation, requiredAccount: nil
+            channelId: key.channelId, limit: Self.enrichmentLogLimit, generation: generation, requiredAccount: requiredAccount
         )
         if notification.mediaKind == nil, inFlightByChannel[request] == nil,
-           hasConfirmedAccount(requiredAccount, for: tenant),
-           let cached = cachedLogs(channelId: key.channelId, limit: 0),
+           let cached = cachedLogs(channelId: key.channelId, limit: 0, requiredAccount: requiredAccount),
            let attachment = matchEnrichmentAttachmentLocked(
                in: cached.logs, for: notification, channelId: key.channelId, scope: .cached
            ) {
@@ -629,6 +641,39 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         performEnrichLocked(notification: notification, key: key, tenant: tenant, generation: generation, mayRetry: true)
     }
 
+    private func awaitProfileForEnrichment(_ key: EnrichmentKey, generation: UInt64) {
+        retrySerial &+= 1
+        let serial = retrySerial
+        // Allow an independently triggered profile request to finish; never start one here.
+        let token = scheduler.scheduleOnce(after: 7) { [weak self] in
+            self?.enrichQueue.async { [weak self] in
+                guard let self, self.enrichmentFlights[key]?.retry?.serial == serial else { return }
+                self.finishEnrichment(key, generation: generation, attachment: nil)
+            }
+        }
+        enrichmentFlights[key]?.retry = (serial, token, true)
+    }
+
+    private func resumeEnrichmentsAfterProfile(tenant: Tenant) {
+        // Preserve the order of deliveries on the rejected page when rejoining their fetch.
+        let waiting = enrichmentFlights.compactMap { key, flight in
+            flight.retry.flatMap { $0.awaitingProfile ? (key: key, serial: $0.serial) : nil }
+        }.sorted { $0.serial < $1.serial }
+        for (key, _) in waiting {
+            guard let flight = enrichmentFlights[key] else { continue }
+            guard flight.generation == purgeGeneration, hasConfirmedAccount(flight.requiredAccount, for: tenant) else {
+                finishEnrichment(key, generation: flight.generation, attachment: nil)
+                continue
+            }
+            flight.retry?.token.cancel()
+            enrichmentFlights[key]?.retry = nil
+            performEnrichLocked(
+                notification: flight.notification, key: key, tenant: tenant,
+                generation: flight.generation, mayRetry: true
+            )
+        }
+    }
+
     private func performEnrichLocked(
         notification: DoorayNotification,
         key: EnrichmentKey,
@@ -636,12 +681,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         generation: UInt64,
         mayRetry: Bool
     ) {
+        guard let flight = enrichmentFlights[key], flight.generation == generation else { return }
+        let requiredAccount = flight.requiredAccount
         let channelId = key.channelId
         fetchChannelLogsOnQueue(
-            channelId: channelId, limit: Self.enrichmentLogLimit, bypassLogCache: true, tenant: tenant, enrichment: key
+            channelId: channelId, limit: Self.enrichmentLogLimit, bypassLogCache: true, tenant: tenant,
+            requiredAccount: requiredAccount, enrichment: key
         ) { [weak self] logs, didSucceed in
-            guard let self, let flight = self.enrichmentFlights[key], flight.generation == generation else { return }
-            let requiredAccount = flight.requiredAccount
+            guard let self, self.enrichmentFlights[key]?.generation == generation else { return }
             guard self.purgeGeneration == generation,
                   self.hasConfirmedAccount(requiredAccount, for: tenant) else {
                 self.finishEnrichment(key, generation: generation, attachment: nil)
@@ -651,7 +698,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             if let logs, let path = MediaPreview.path(in: logs, for: notification, channelId: channelId),
                !isPhoto || self.reservePhoto(path, for: key.notificationId) {
                 let finishDownload = self.logger?.beginMemoryMeasurement(.imageDownload)
-                self.fetchAuthenticatedWAPIAsync(path: path, operation: .mediaPreview, tenant: tenant) { [weak self] data, owner in
+                self.fetchAuthenticatedWAPIAsync(
+                    path: path, operation: .mediaPreview, tenant: tenant, requiredAccount: requiredAccount
+                ) { [weak self] data, owner in
                     finishDownload?()
                     guard let self else { return }
                     let currentData = owner == tenant && self.observeTenant() == tenant
@@ -698,7 +747,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         )
                     }
                 }
-                self.enrichmentFlights[key]?.retry = (serial, token)
+                self.enrichmentFlights[key]?.retry = (serial, token, false)
                 return
             }
             self.finishEnrichment(key, generation: generation, attachment: nil, markAttempted: didSucceed)
@@ -732,7 +781,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 // Equal delivery times retain the OS database's record order.
                 let precedes = interval > 0 || (interval == 0 && earlier.recId > 0
                     && earlier.recId < notification.recId && earlier.osDatabaseEpoch == notification.osDatabaseEpoch)
-                return flight.retry != nil && flight.generation == purgeGeneration && flight.channelId == channelId
+                return flight.retry?.awaitingProfile == false && flight.generation == purgeGeneration && flight.channelId == channelId
                     && hasConfirmedAccount(flight.requiredAccount, for: tenant)
                     && earlier.mediaKind == nil && precedes && interval <= Self.attachmentBurstWindow
                     && earlier.cleanBody.caseInsensitiveCompare(notification.cleanBody) == .orderedSame
@@ -1789,6 +1838,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                             }
                             self.recoveryGeneration &+= 1
                             self.detailOfflineUntilUptime = nil
+                            self.resumeEnrichmentsAfterProfile(tenant: owner)
                             continuation.resume(returning: authorization)
                         }
                     }
@@ -2211,15 +2261,15 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         return (logs: logs, hasPrev: hasPrev)
     }
 
-    private func cachedLogs(channelId: String, limit: Int) -> (logs: [[String: Any]], hasPrev: Bool)? {
-        guard let entry = channelLogsCache.last(where: { $0.channelId == channelId }),
+    private func cachedLogs(channelId: String, limit: Int, requiredAccount: String?) -> (logs: [[String: Any]], hasPrev: Bool)? {
+        guard let entry = channelLogsCache.last(where: { $0.channelId == channelId && $0.requiredAccount == requiredAccount }),
               entry.limit >= limit, entry.expiryUptime > uptime() else { return nil }
         guard let page = Self.decodeLogsPayload(from: entry.data) else { return nil }
         guard limit > 0, page.logs.count > limit else { return page }
         return (Array(page.logs.suffix(limit)), true)
     }
 
-    private func cacheLogs(_ data: Data, channelId: String, limit: Int) {
+    private func cacheLogs(_ data: Data, channelId: String, limit: Int, requiredAccount: String?) {
         let budget = 2 * 1024 * 1024
         if let index = channelLogsCache.firstIndex(where: { $0.channelId == channelId }) {
             cachedLogBytes -= channelLogsCache.remove(at: index).data.count
@@ -2231,7 +2281,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
               oldest.expiryUptime <= now || channelLogsCache.count >= 40 || cachedLogBytes + data.count > budget {
             cachedLogBytes -= channelLogsCache.removeFirst().data.count
         }
-        channelLogsCache.append(CachedLogs(channelId: channelId, data: data, limit: limit,
+        channelLogsCache.append(CachedLogs(channelId: channelId, requiredAccount: requiredAccount, data: data, limit: limit,
                                           expiryUptime: now + channelLogsCacheTTL))
         cachedLogBytes += data.count
         scheduleLogExpiry(now: now)
@@ -2258,11 +2308,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         limit: Int,
         bypassLogCache: Bool,
         tenant: Tenant,
+        requiredAccount: String? = nil,
         enrichment: EnrichmentKey? = nil,
         completion: @escaping (_ logs: [[String: Any]]?, _ didSucceed: Bool) -> Void
     ) {
         fetchChannelLogsPayloadOnQueue(
-            channelId: channelId, limit: limit, bypassLogCache: bypassLogCache, tenant: tenant, enrichment: enrichment
+            channelId: channelId, limit: limit, bypassLogCache: bypassLogCache, tenant: tenant,
+            requiredAccount: requiredAccount, enrichment: enrichment
         ) { logs, _, didSucceed in
             completion(logs, didSucceed)
         }
@@ -2277,7 +2329,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         enrichment: EnrichmentKey? = nil,
         completion: @escaping (_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void
     ) {
-        if !bypassLogCache, let cached = cachedLogs(channelId: channelId, limit: limit) {
+        if !bypassLogCache, let cached = cachedLogs(channelId: channelId, limit: limit, requiredAccount: requiredAccount) {
             completion(cached.logs, cached.hasPrev, true)
             return
         }
@@ -2311,8 +2363,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 let parsedLogs = decoded?.logs
                 let hasPrev = decoded?.hasPrev ?? false
                 let resolvedSuccess = didSucceed && (parsedLogs != nil)
-                if let data, resolvedSuccess, requiredAccount == nil, self.purgeGeneration == coalesceKey.generation {
-                    self.cacheLogs(data, channelId: channelId, limit: limit)
+                if let data, resolvedSuccess, self.purgeGeneration == coalesceKey.generation,
+                   requiredAccount == nil || waiters.contains(where: { $0.enrichment != nil }) {
+                    self.cacheLogs(data, channelId: channelId, limit: limit, requiredAccount: requiredAccount)
                 } else if didSucceed && data != nil && parsedLogs == nil {
                     self.logWAPIFailure(.channelLogs(channelId), reason: "invalidResponse")
                 }
