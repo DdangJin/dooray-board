@@ -1365,6 +1365,29 @@ struct BoardEngineTests {
         #expect(engine.snapshot.cards.flatMap(\.messages).map(\.recId).isEmpty)
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner],
+          ["Run `key: value`", "Run ``key: value``", "Run ```key: value```", "Run ````key: value````"])
+    func inlineCodeColonKeepsSenderlessDMVisible(mode: DisplayMode, body: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .dmAndMentionOnly,
+                                                       includeChannelMention: false, mentionKeywords: []))
+        let item = makeNotif(recId: 71, title: "Mina", body: body, deliveredDate: h.clock.now())
+        let group = makeNotif(recId: 72, title: "Release Room", body: "Alex: \(body)", deliveredDate: h.clock.now())
+        #expect(group.sender == "Alex")
+        #expect(group.cleanBody == body)
+        #expect(group.priority == .group)
+
+        let effects = h.engine.show(item) + h.engine.show(group)
+        let visible = mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)
+        #expect(visible.map(\.id) == [item.id])
+        let dm = try #require(visible.first)
+        #expect(dm.sender == nil)
+        #expect(dm.cleanBody == body)
+        #expect(dm.priority == .dm)
+        if mode == .banner {
+            #expect(presented(effects) == [item.id])
+        }
+    }
+
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
     func filteredOSCopyDoesNotSwallowThreadAttachmentMention(mode: DisplayMode) {
         let rule = MentionRule(keywords: ["@담당"])

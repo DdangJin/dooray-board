@@ -142,7 +142,7 @@ public enum MessageParser {
     ) -> (sender: String?, cleanBody: String) {
         var sender: String?
         var bodyLines: [String] = []
-        var codeStart: Int?
+        var openCode: (start: Int, delimiter: Substring)?
         var hasCode = false
         var pendingBlank = false
 
@@ -152,7 +152,7 @@ public enum MessageParser {
             } else {
                 bodyLines.removeSubrange(start...)
             }
-            codeStart = nil
+            openCode = nil
         }
 
         for (index, rawLine) in rawLines.enumerated() {
@@ -162,16 +162,20 @@ public enum MessageParser {
                 line = extracted.remainder
             }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if let start = codeStart {
-                if trimmed == "```" {
+            if let code = openCode {
+                if trimmed[...] == code.delimiter {
                     if keepFences { bodyLines.append(trimmed) }
-                    finishCode(at: start)
+                    finishCode(at: code.start)
                 } else {
                     bodyLines.append(line)
                     hasCode = hasCode || !trimmed.isEmpty
                 }
-            } else if trimmed.hasPrefix("```"), !trimmed.dropFirst(3).contains("`") {
-                codeStart = bodyLines.count
+                continue
+            }
+
+            let delimiter = trimmed.prefix { $0 == "`" }
+            if delimiter.count >= 3, !trimmed[delimiter.endIndex...].contains("`") {
+                openCode = (bodyLines.count, delimiter)
                 if pendingBlank { bodyLines.append("") }
                 if keepFences { bodyLines.append(trimmed) }
                 hasCode = false
@@ -186,7 +190,7 @@ public enum MessageParser {
                 }
             }
         }
-        if let start = codeStart { finishCode(at: start) }
+        if let code = openCode { finishCode(at: code.start) }
         return (sender, bodyLines.joined(separator: "\n"))
     }
 
@@ -211,8 +215,30 @@ public enum MessageParser {
         if candidate.unicodeScalars.allSatisfy({ digitsAndColonsChars.contains($0) }) {
             return nil
         }
+        if candidate.contains("`"), inlineCodeContainsDelimiter(in: firstLine, at: colonRange.lowerBound) {
+            return nil
+        }
         let remainder = String(firstLine[colonRange.upperBound...])
         return (candidate, remainder)
+    }
+
+    private static func inlineCodeContainsDelimiter(in line: String, at colon: String.Index) -> Bool {
+        // Only runs in the short sender candidate can open a span across the colon.
+        var remaining = line.prefix { !$0.isNewline }
+        while let start = remaining.firstIndex(of: "`"), start < colon {
+            let opening = remaining[start...].prefix { $0 == "`" }
+            remaining = remaining[opening.endIndex...]
+            var search = remaining
+            while let end = search.firstIndex(of: "`") {
+                let closing = search[end...].prefix { $0 == "`" }
+                search = search[closing.endIndex...]
+                guard closing == opening else { continue }
+                if end > colon { return true }
+                remaining = search
+                break
+            }
+        }
+        return false
     }
 }
 

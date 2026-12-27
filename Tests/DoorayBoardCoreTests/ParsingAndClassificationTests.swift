@@ -366,6 +366,13 @@ struct ParsingAndClassificationTests {
         #expect(parsed.cleanBody == body)
     }
 
+    @Test(arguments: ["Alex ``nickname``", "Alex ``nickname`", "Alex `nickname"])
+    func codeOutsideSenderColonKeepsPrefix(prefix: String) {
+        let parsed = MessageParser.parse(body: "\(prefix): message\n` on the next line")
+        #expect(parsed.sender == prefix)
+        #expect(parsed.cleanBody == "message\n` on the next line")
+    }
+
     @Test("Step 1 audit: multi-tenant cross-tenant collision prevented, tenant bot titles recognized, inline backticks preserved")
     func multiTenantCollisionTenantBotsAndInlineBackticks() {
         // Cross-tenant titles with different prefixes must NOT match

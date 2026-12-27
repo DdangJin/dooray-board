@@ -971,6 +971,11 @@ struct ThreadAndAdapterResilienceTests {
                 "```text\n[@Example](dooray://123/members/420)\n```\n"
                     + "[@Example](dooray://123/members/42 \"member\")\n\(fenced)",
                 "[@Example](dooray://123/channels/42)",
+                "  ````markdown\r\n```\r\n\(link)\r\n````\r\nprose [@Other](dooray://123/members/420)",
+                "````text\n```\n\(link)\n````\n[@Example](dooray://123/members/42 \"member\")",
+                "````bad`info\n[@Other](dooray://123/members/420)",
+                "````sample````\n[@Other](dooray://123/members/420)",
+                "````\n\(link)\n````",
                 link,
             ]
             let sent = Int64(h.clock.now().timeIntervalSince1970 * 1000)
@@ -1000,20 +1005,25 @@ struct ThreadAndAdapterResilienceTests {
                 }
             }
             let entries = try #require(page?.entries)
-            try #require(entries.map(\.seq) == Array(Int64(2)...8))
+            let latest = Int64(bodies.count) + 1
+            try #require(entries.map(\.seq) == Array(Int64(2)...latest))
             #expect(entries.first?.displayText == fenced)
-            #expect(entries.map(\.mentionedMemberIds) == [[], [], [], ["420"], ["42"], [], ["42"]])
+            #expect(entries[6].displayText == "````markdown\n```\n\(link)\n````\nprose @Other")
+            #expect(entries.map(\.mentionedMemberIds) == [
+                [], [], [], ["420"], ["42"], [], ["420"], ["42"], ["420"], ["420"], [], ["42"],
+            ])
 
             h.fetcher.setThreadSnapshot(threadWatcherSnapshot(channel, seq: 1, readSeq: 0, at: h.clock.now(),
                                                              following: false, viewerId: "42"))
             h.start()
-            h.fetcher.setThreadSnapshot(threadWatcherSnapshot(channel, seq: 8, readSeq: 0, at: h.clock.now(),
+            h.fetcher.setThreadSnapshot(threadWatcherSnapshot(channel, seq: latest, readSeq: 0, at: h.clock.now(),
                                                              entries: entries, following: false, viewerId: "42"))
             h.poll()
 
-            #expect(h.emitted.elements.compactMap(\.channelSeq) == [6])
-            #expect(h.emitted.elements.map(\.priority) == [.mention])
-            #expect(h.emitted.elements.map(\.hasDirectMemberMention) == [true])
+            #expect(h.emitted.elements.compactMap(\.channelSeq) == [6, 9])
+            #expect(h.emitted.elements.map(\.priority) == [.mention, .mention])
+            #expect(h.emitted.elements.map(\.hasDirectMemberMention) == [true, true])
+            #expect(h.emitted.elements.last?.cleanBody == "```\n\(link)\n@Example")
         }
     }
 
