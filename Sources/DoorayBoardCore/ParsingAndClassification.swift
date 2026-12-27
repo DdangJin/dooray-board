@@ -581,17 +581,21 @@ public enum NotificationClassifier {
         rule: MentionRule,
         isThread: Bool = false
     ) -> PriorityTier {
-        // 1. Direct mention check (highest priority, even inside Dooray! News)
         if containsMentionKeyword(in: rawBody, rule: rule) {
             return .mention
         }
+        return classifyWithoutMention(title: title, rawBody: rawBody, parsedSender: parsedSender, isThread: isThread)
+    }
 
-        // 2. Pure bot feeds, bot senders, or attachment-only standalone bot sender bodies
+    private static func classifyWithoutMention(
+        title: String, rawBody: String, parsedSender: String?, isThread: Bool
+    ) -> PriorityTier {
+        // Pure bot feeds, bot senders, or attachment-only standalone bot sender bodies.
         if isBotLike(title: title, parsedSender: parsedSender, rawBody: rawBody, isThread: isThread) {
             return .bot
         }
 
-        // 3. Human messages: sender prefix, group system event, or group room/thread -> group; otherwise DM.
+        // Human messages: sender prefix, group system event, or group room/thread -> group; otherwise DM.
         if isThread || parsedSender != nil || isGroupSystemMessage(rawBody) || isGroupRoomTitle(title) {
             return .group
         }
@@ -757,9 +761,12 @@ public enum NotificationClassifier {
     }
 
     static func priority(for item: DoorayNotification, rule: MentionRule) -> PriorityTier {
-        if item.hasDirectMemberMention { return .mention }
-        let base = classify(title: item.title, rawBody: item.cleanBody, parsedSender: item.sender, rule: rule, isThread: item.isThread)
-        if base == .mention || attachmentMentionsUser(item.attachment, rule: rule) { return .mention }
+        if item.hasDirectMemberMention || containsMentionKeyword(in: item.cleanBody, rule: rule)
+            || attachmentMentionsUser(item.attachment, rule: rule) { return .mention }
+        if item.isVerifiedDirectMessage { return .dm }
+        let base = classifyWithoutMention(
+            title: item.title, rawBody: item.cleanBody, parsedSender: item.sender, isThread: item.isThread
+        )
         // Reapplying mention rules must not turn a learned standalone broadcast into a DM or group.
         if item.sender == nil, item.mediaKind == nil,
            (item.hasLearnedStandaloneBroadcast || item.priority == .bot || (base == .dm && item.attachment != nil)),

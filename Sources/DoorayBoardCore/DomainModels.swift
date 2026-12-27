@@ -284,6 +284,9 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     var hasRevisedAttachment = false
     // Only the authenticated match is carried across sources; never the member ID.
     package var hasDirectMemberMention = false
+    // Evidence for channelId, independent of the current mention-based priority.
+    package var hasVerifiedDirectOpponent = false
+    var isVerifiedDirectMessage: Bool { hasVerifiedDirectOpponent && !isThread }
     public var repeatCount: Int
     // A folded row keeps its individual receipts, including the first delivery.
     // Its public ID remains a stable row identifier even after a partial read.
@@ -546,6 +549,8 @@ extension DoorayNotification {
             result.channelId = other.channelId ?? other.thread?.channelId
             result.channelIdInferredFromTitle = other.channelIdInferredFromTitle
         }
+        result.hasVerifiedDirectOpponent = (hasVerifiedDirectOpponent && result.channelId == channelId)
+            || (other.hasVerifiedDirectOpponent && result.channelId == other.channelId)
         if result.conversationChannelId == nil {
             result.hasAmbiguousConversationTitle = hasAmbiguousConversationTitle || other.hasAmbiguousConversationTitle
             result.requiresRoomVerification = requiresRoomVerification || other.requiresRoomVerification
@@ -580,8 +585,8 @@ extension DoorayNotification {
         }
         result.channelLogId = channelLogId ?? other.channelLogId
         result.channelSeq = channelSeq ?? other.channelSeq
-        if result.hasDirectMemberMention {
-            result.priority = .mention
+        if result.hasDirectMemberMention || result.isVerifiedDirectMessage {
+            result.priority = NotificationClassifier.priority(for: result, rule: rule)
         } else if result.priority == .mention,
                   NotificationClassifier.attachmentMentionsUser(attachment, rule: rule)
                     || NotificationClassifier.attachmentMentionsUser(other.attachment, rule: rule) {

@@ -1817,10 +1817,12 @@ struct RoomReadSynchronizerTests {
                 apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
             )
             watcher.seedForTesting()
+            let settings = InMemorySettingsStore(initial: SettingsSnapshot(
+                displayMode: .dedicatedBoard, filterMode: .dmAndMentionOnly, useDeepLinkOnCardClick: true
+            ))
             let board = BoardEngine(
-                clock: clock, calendar: SystemCalendar(), settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(
-                    displayMode: .dedicatedBoard, useDeepLinkOnCardClick: true
-                )), scheduler: scheduler, deepLinkResolver: LinkResolver(), readSyncWatcher: watcher
+                clock: clock, calendar: SystemCalendar(), settingsStore: settings,
+                scheduler: scheduler, deepLinkResolver: LinkResolver(), readSyncWatcher: watcher
             )
             let callbackQueue = DispatchQueue(label: "test.direct-opponent-resolution")
             let h = Harness(
@@ -1910,6 +1912,21 @@ struct RoomReadSynchronizerTests {
                 #expect(current.channelId == nil)
                 #expect(board.activateCard(cardId: current.id).contains(.executeActivation(.activateMessenger)))
             }
+
+            settings.update { $0.mentionKeywords = ["부탁드립니다"] }
+            board.reclassifyAll()
+            #expect(board.snapshot.cards.first?.messages.first?.priority == .mention)
+            let group = h.delivery(2, "운영 회의", "다른 사람: 별도 공지", at: at)
+            try #require(group.priority == .group)
+            board.showBatch([group], bypassFilter: false)
+            #expect(!board.snapshot.cards.contains { $0.messages.contains { $0.id == group.id } })
+
+            settings.update { $0.mentionKeywords = ["unrelated-keyword"] }
+            board.reclassifyAll()
+            let reclassified = try #require(board.snapshot.cards.first)
+            #expect(reclassified.messages.first?.priority == .dm)
+            #expect(reclassified.messages.first?.id == delivery.id)
+            #expect(reclassified.channelId == current.channelId)
 
             h.fetcher.details.value["101"] = h.room("101", title: title, opponent: "901", seq: 6, read: 6)
             h.send(.read(channelId: "101", through: 6))

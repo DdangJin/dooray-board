@@ -1654,7 +1654,7 @@ extension BoardEngine {
 
     private func canUseNonDMRoomLearning(for item: DoorayNotification) -> Bool {
         // Shared titles cannot supply room identity, but a channel ID still can.
-        !item.isTest && !item.hasUnverifiedTenantOrigin
+        !item.isTest && !item.hasUnverifiedTenantOrigin && !item.isVerifiedDirectMessage
             && (!item.blocksTitleGrouping || item.channelId?.isEmpty == false)
     }
 

@@ -1039,7 +1039,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 continue
             }
             guard let reason else {
-                let message = matches[0]
+                var resolved = matches[0]
+                resolved.hasVerifiedDirectOpponent = senderIsOpponent
+                let message = resolved
                 let id = item.delivery.id
                 let generation = item.accountGeneration
                 let deliver: @Sendable () -> Void = { [logger] in
