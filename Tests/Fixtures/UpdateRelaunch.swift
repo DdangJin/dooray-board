@@ -5,7 +5,7 @@ import Foundation
 @main
 struct UpdateRelaunchFixture {
     @MainActor
-    static func main() throws {
+    static func main() async throws {
         let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let agents = directory.appendingPathComponent("Library/LaunchAgents")
         try FileManager.default.createDirectory(at: agents, withIntermediateDirectories: true)
@@ -25,21 +25,19 @@ struct UpdateRelaunchFixture {
         precondition(prompt.contains(bundle), "the update prompt must identify the current app in the user's Applications folder")
         let pid = ProcessInfo.processInfo.processIdentifier
         var calls: [String] = []
-        func run(_ process: Process, launchdOutput: String, helperFails: Bool = false) throws {
-            switch process.executableURL?.path {
-            case "/bin/launchctl":
-                // Feed synthetic job output through the real lookup without invoking launchctl.
-                precondition(process.arguments == ["print", "gui/\(getuid())/\(AppConstants.bundleID)"])
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/printf")
-                process.arguments = ["%s", launchdOutput]
-                try process.run()
-            case "/bin/sh":
-                precondition(process.arguments?.last == bundle, "helper must open the updated bundle")
-                calls.append("helper")
-                if helperFails { throw HelperStartFailed() }
-            default:
-                preconditionFailure("unexpected subprocess")
-            }
+        @Sendable func runLookup(_ process: Process, output: String) throws {
+            // Feed synthetic job output through the real lookup without invoking launchctl.
+            precondition(!Thread.isMainThread, "launchctl probing must not occupy the main thread")
+            precondition(process.executableURL?.path == "/bin/launchctl")
+            precondition(process.arguments == ["print", "gui/\(getuid())/\(AppConstants.bundleID)"])
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/printf")
+            process.arguments = ["%s", output]
+            try process.run()
+        }
+        func runHelper(_ process: Process) {
+            precondition(process.executableURL?.path == "/bin/sh")
+            precondition(process.arguments?.last == bundle, "helper must open the updated bundle")
+            calls.append("helper")
         }
 
         let unrelated = ""
@@ -53,30 +51,72 @@ struct UpdateRelaunchFixture {
         }
         let otherPID = launchdJob(pid: pid + 1, properties: "keepalive | runatload")
         let terminate = { calls.append("terminate") }
+        if CommandLine.arguments.contains("--stalled-stdout") {
+            let completeLookingJob = launchdJob(pid: pid, properties: "keepalive | runatload")
+            let releaseWriter = DispatchSemaphore(value: 0)
+            let writerReleased = DispatchSemaphore(value: 0)
+            try await app.relaunchAfterInAppUpdate(bundlePath: bundle, runLookup: { process in
+                // Withhold EOF independently of the short-lived producer. A bounded
+                // watchdog releases the descriptor even if the test regresses.
+                let output = process.standardOutput as! Pipe
+                let writer = fcntl(output.fileHandleForWriting.fileDescriptor, F_DUPFD_CLOEXEC, 0)
+                precondition(writer >= 0)
+                DispatchQueue.global().async {
+                    _ = releaseWriter.wait(timeout: .now() + .seconds(3))
+                    _ = close(writer)
+                    writerReleased.signal()
+                }
+                try runLookup(process, output: completeLookingJob)
+                process.waitUntilExit() // Reap the producer before exercising the timeout; no signal is sent.
+            }, runHelper: runHelper, terminate: terminate)
+            let returnedBeforeEOF = await withCheckedContinuation { continuation in
+                DispatchQueue.global().async {
+                    let beforeEOF = writerReleased.wait(timeout: .now()) == .timedOut
+                    if beforeEOF {
+                        releaseWriter.signal()
+                        writerReleased.wait()
+                    }
+                    continuation.resume(returning: beforeEOF)
+                }
+            }
+            guard calls == ["helper", "terminate"], returnedBeforeEOF else {
+                FileHandle.standardError.write(Data("Stalled launchctl stdout: expected helper and termination before EOF, got \(calls)\n".utf8))
+                exit(EXIT_FAILURE)
+            }
+            return
+        }
         if CommandLine.arguments.contains("--restart-policy") {
             let runAtLoadOnly = launchdJob(pid: pid, properties: "runatload | inferred program")
-            try app.relaunchAfterInAppUpdate(bundlePath: bundle, run: { try run($0, launchdOutput: runAtLoadOnly) }, terminate: terminate)
+            try await app.relaunchAfterInAppUpdate(bundlePath: bundle, runLookup: { try runLookup($0, output: runAtLoadOnly) },
+                                                   runHelper: runHelper, terminate: terminate)
             guard calls == ["helper", "terminate"] else {
                 FileHandle.standardError.write(Data("RunAtLoad without KeepAlive: expected helper then terminate, got \(calls)\n".utf8))
                 exit(EXIT_FAILURE)
             }
             return
         }
-        try app.relaunchAfterInAppUpdate(bundlePath: bundle, run: { try run($0, launchdOutput: unrelated) }, terminate: terminate)
+        try await app.relaunchAfterInAppUpdate(bundlePath: bundle, runLookup: { try runLookup($0, output: unrelated) },
+                                               runHelper: runHelper, terminate: terminate)
         precondition(calls == ["helper", "terminate"], "a stale plist must not suppress restart")
 
         calls.removeAll()
-        try app.relaunchAfterInAppUpdate(bundlePath: bundle, run: { try run($0, launchdOutput: otherPID) }, terminate: terminate)
+        try await app.relaunchAfterInAppUpdate(bundlePath: bundle, runLookup: { try runLookup($0, output: otherPID) },
+                                               runHelper: runHelper, terminate: terminate)
         precondition(calls == ["helper", "terminate"], "a loaded job with a different PID does not own this process")
 
         calls.removeAll()
         let current = launchdJob(pid: pid, properties: "keepalive | runatload | inferred program")
-        try app.relaunchAfterInAppUpdate(bundlePath: bundle, run: { try run($0, launchdOutput: current) }, terminate: terminate)
+        try await app.relaunchAfterInAppUpdate(bundlePath: bundle, runLookup: { try runLookup($0, output: current) },
+                                               runHelper: runHelper, terminate: terminate)
         precondition(calls == ["terminate"], "a managed instance should let launchd restart it")
 
         calls.removeAll()
         do {
-            try app.relaunchAfterInAppUpdate(bundlePath: bundle, run: { try run($0, launchdOutput: unrelated, helperFails: true) }, terminate: terminate)
+            try await app.relaunchAfterInAppUpdate(bundlePath: bundle, runLookup: { try runLookup($0, output: unrelated) },
+                                                   runHelper: { process in
+                runHelper(process)
+                throw HelperStartFailed()
+            }, terminate: terminate)
             preconditionFailure("helper startup failure must be reported")
         } catch is HelperStartFailed {
             precondition(calls == ["helper"], "keep the current process alive when the helper fails")
@@ -92,11 +132,9 @@ struct UpdateRelaunchFixture {
         let attemptedBundle = Pipe()
         let guidance = Pipe()
         var shell: Process?
-        try app.relaunchAfterInAppUpdate(bundlePath: bundle, run: { process in
-            guard process.executableURL?.path == "/bin/sh" else {
-                try run(process, launchdOutput: unrelated)
-                return
-            }
+        try await app.relaunchAfterInAppUpdate(bundlePath: bundle, runLookup: { try runLookup($0, output: unrelated) },
+                                               runHelper: { process in
+            precondition(process.executableURL?.path == "/bin/sh")
             var arguments = process.arguments!
             // Run the helper with a synthetic parent and no live process or UI operations.
             arguments[1] = """

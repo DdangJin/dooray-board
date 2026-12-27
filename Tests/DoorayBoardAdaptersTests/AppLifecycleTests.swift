@@ -14,6 +14,10 @@ struct AppLifecycleTests {
         try runFixture("UpdateRelaunch", fixtureArguments: ["--restart-policy"])
     }
 
+    @Test func stalledLaunchAgentStdoutDoesNotSuppressRelaunch() throws {
+        try runFixture("UpdateRelaunch", fixtureArguments: ["--stalled-stdout"])
+    }
+
     @Test func relaunchTimeoutShowsManualRestartGuidanceWithoutOpeningBundle() throws {
         try runFixture("UpdateRelaunch", fixtureArguments: ["--parent-timeout"])
     }

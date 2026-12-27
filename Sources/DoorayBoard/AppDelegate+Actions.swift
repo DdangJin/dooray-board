@@ -249,6 +249,8 @@ extension AppDelegate {
     }
 
     func presentUpdateRestartAlert(for installed: AppUpdateInstallResult) {
+        guard !isPresentingUpdateRestart else { return }
+        isPresentingUpdateRestart = true
         NSApp.activate(ignoringOtherApps: true)
         let done = NSAlert()
         done.messageText = "DoorayBoard v\(installed.installedVersion) 설치 완료"
@@ -265,28 +267,41 @@ extension AppDelegate {
             let separator = done.informativeText.isEmpty ? "" : "\n\n"
             done.informativeText += "\(separator)이전 앱 파일 일부를 삭제하지 못했습니다. 새 버전이 정상적으로 열리면 다음 폴더를 삭제해도 됩니다.\n\(retainedPath)"
         }
-        done.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
-        guard done.runModal() == .alertFirstButtonReturn, installed.requiresRelaunch else { return }
-        do {
-            try relaunchAfterInAppUpdate(bundlePath: installed.bundlePath)
-        } catch {
-            let failed = NSAlert()
-            failed.messageText = "자동 재시작 실패"
-            failed.informativeText = "새 버전은 설치되었습니다. DoorayBoard를 종료한 뒤 다음 위치의 앱을 다시 열어 주세요.\n\n\(installed.bundlePath)"
-            failed.alertStyle = .warning
-            failed.addButton(withTitle: "확인")
-            failed.window.level = done.window.level
-            failed.runModal()
+        let level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+        done.window.level = level
+        guard done.runModal() == .alertFirstButtonReturn, installed.requiresRelaunch else {
+            isPresentingUpdateRestart = false
+            return
+        }
+        Task {
+            defer { isPresentingUpdateRestart = false }
+            do {
+                try await relaunchAfterInAppUpdate(bundlePath: installed.bundlePath)
+            } catch {
+                let failed = NSAlert()
+                failed.messageText = "자동 재시작 실패"
+                failed.informativeText = "새 버전은 설치되었습니다. DoorayBoard를 종료한 뒤 다음 위치의 앱을 다시 열어 주세요.\n\n\(installed.bundlePath)"
+                failed.alertStyle = .warning
+                failed.addButton(withTitle: "확인")
+                failed.window.level = level
+                failed.runModal()
+            }
         }
     }
 
     func relaunchAfterInAppUpdate(
         bundlePath: String,
-        run: (Process) throws -> Void = { try $0.run() },
+        runLookup: @escaping @Sendable (Process) throws -> Void = { try $0.run() },
+        runHelper: (Process) throws -> Void = { try $0.run() },
         terminate: () -> Void = { NSApp.terminate(nil) }
-    ) throws {
+    ) async throws {
         let pid = ProcessInfo.processInfo.processIdentifier
-        if !legacyLaunchAgentWillRestart(pid: pid, run: run) {
+        let managedRestart = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: Self.legacyLaunchAgentWillRestart(pid: pid, run: runLookup))
+            }
+        }
+        if !managedRestart {
             let helper = Process()
             helper.executableURL = URL(fileURLWithPath: "/bin/sh")
             helper.arguments = [
@@ -311,12 +326,12 @@ extension AppDelegate {
                 "\(pid)",
                 bundlePath,
             ]
-            try run(helper)
+            try runHelper(helper)
         }
         terminate()
     }
 
-    private func legacyLaunchAgentWillRestart(pid: Int32, run: (Process) throws -> Void) -> Bool {
+    nonisolated private static func legacyLaunchAgentWillRestart(pid: Int32, run: (Process) throws -> Void) -> Bool {
         // A matching PID establishes ownership, not restart policy. If launchctl's
         // diagnostic format differs, use the helper instead of assuming KeepAlive.
         let lookup = Process()
@@ -325,28 +340,56 @@ extension AppDelegate {
         lookup.arguments = ["print", "gui/\(getuid())/\(AppConstants.bundleID)"]
         lookup.standardOutput = output
         lookup.standardError = FileHandle.nullDevice
-        do {
-            try run(lookup)
-            let jobs = output.fileHandleForReading.readDataToEndOfFile()
-            lookup.waitUntilExit()
-            guard lookup.terminationStatus == 0 else { return false }
-            var ownsProcess = false
-            var keepsAlive = false
-            for row in String(decoding: jobs, as: UTF8.self).split(whereSeparator: \.isNewline) {
-                let pair = row.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-                guard pair.count == 2 else { continue }
-                switch pair[0] {
-                case "pid":
-                    ownsProcess = Int32(pair[1]) == pid
-                case "properties":
-                    keepsAlive = pair[1].split(separator: "|").contains { $0.trimmingCharacters(in: .whitespaces) == "keepalive" }
-                default:
-                    break
-                }
+        let exited = DispatchSemaphore(value: 0)
+        lookup.terminationHandler = { _ in exited.signal() }
+        let reader = output.fileHandleForReading
+        defer {
+            try? reader.close()
+            // Never signal the owning job; only stop the diagnostic child we started.
+            if lookup.isRunning { lookup.terminate() }
+        }
+
+        let deadline = DispatchTime.now() + .seconds(1)
+        do { try run(lookup) } catch { return false }
+        guard let jobs = readLaunchAgentOutput(reader.fileDescriptor, deadline: deadline),
+              exited.wait(timeout: deadline) == .success, lookup.terminationStatus == 0 else { return false }
+        var ownsProcess = false
+        var keepsAlive = false
+        for row in String(decoding: jobs, as: UTF8.self).split(whereSeparator: \.isNewline) {
+            let pair = row.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard pair.count == 2 else { continue }
+            switch pair[0] {
+            case "pid":
+                ownsProcess = Int32(pair[1]) == pid
+            case "properties":
+                keepsAlive = pair[1].split(separator: "|").contains { $0.trimmingCharacters(in: .whitespaces) == "keepalive" }
+            default:
+                break
             }
-            return ownsProcess && keepsAlive
-        } catch {
-            return false
+        }
+        return ownsProcess && keepsAlive
+    }
+
+    nonisolated private static func readLaunchAgentOutput(_ fd: Int32, deadline: DispatchTime) -> Data? {
+        var output = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        // The pipe has one reader. POLLIN or POLLHUP makes the next read nonblocking,
+        // including when a writer holds the pipe open without emitting any bytes.
+        let deadlineNanos = deadline.uptimeNanoseconds
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadlineNanos else { return nil }
+            let milliseconds = Int32((deadlineNanos - now + 999_999) / 1_000_000)
+            let ready = poll(&descriptor, 1, milliseconds)
+            if ready == -1, errno == EINTR { continue }
+            guard ready > 0, descriptor.revents & Int16(POLLIN | POLLHUP) != 0 else { return nil }
+
+            let count = Darwin.read(fd, &buffer, buffer.count)
+            if count == -1, errno == EINTR { continue }
+            if count == 0 { return output }
+            guard count > 0, output.count + count <= 64 * 1024 else { return nil }
+            output.append(contentsOf: buffer.prefix(count))
         }
     }
 

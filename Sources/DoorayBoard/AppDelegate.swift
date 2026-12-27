@@ -32,6 +32,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     var settingsWindowController: SettingsWindowController?
     var isInsideControlAction = false
     var isPresentingManualUpdateResult = false
+    var isPresentingUpdateRestart = false
     var lastStatusIconViewState: StatusIconViewState?
     private var screenObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
