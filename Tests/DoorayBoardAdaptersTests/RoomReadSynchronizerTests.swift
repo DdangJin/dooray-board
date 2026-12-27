@@ -1232,6 +1232,81 @@ struct RoomReadSynchronizerTests {
             RoomReadReceipt(channelId: "101", through: 5, unsequencedThrough: unreadAt.addingTimeInterval(-1)))
     }
 
+    enum DetailRetry: CaseIterable {
+        case recovered, persistentFailure, wrongRoom, accountChanged, behindHint
+    }
+
+    @Test("A failed socket read recovers only with verified room evidence",
+          arguments: DetailRetry.allCases)
+    func failedSocketReadWithMissingDirectoryCursor(recovery: DetailRetry) throws {
+        let clock = FakeClock()
+        let scheduler = FakeScheduler(clock: clock)
+        let board = BoardEngine(
+            clock: clock, calendar: SystemCalendar(),
+            settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+            scheduler: scheduler
+        )
+        let generation = LockedBox(UInt64(0))
+        let h = Harness(clock: clock, scheduler: scheduler, publish: { rooms, update, _, done in
+            board.markRoomsRead(rooms.map(\.receipt), tenantHost: Self.host,
+                                accountGeneration: generation.value, replacesDirectory: update != .read)
+            done(.accepted)
+        })
+        let roomId = "101"
+        let previous = h.room(roomId, title: "Room", seq: 6, read: 4)
+        let partial = DoorayRoomSummary(channelId: roomId, title: "Room", seq: 6,
+                                         readSeq: recovery == .behindHint ? 4 : nil, unreadCount: 1, updatedAt: clock.now())
+        h.fetcher.directory.value = [previous]
+        h.send(.connected)
+
+        let messages = [Int64(5), 6].map { seq in
+            var item = h.delivery(seq, "Room", "Message \(seq)", at: clock.now())
+            item.channelId = roomId
+            item.channelSeq = seq
+            return item
+        }
+        func visible() -> [Int64] { board.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted() }
+        board.showBatch(messages, bypassFilter: true)
+        try #require(visible() == [5, 6])
+
+        if recovery == .wrongRoom {
+            // A nonempty detail response for another room is a failure, not a thread.
+            h.fetcher.details.value[roomId] = h.room("102", seq: 3, read: 3)
+        }
+        h.send(.read(channelId: roomId, through: 5))
+        #expect(visible() == [5, 6])
+        #expect(h.fetcher.requests.elements == ["all", "101"])
+
+        h.fetcher.directory.value = [partial]
+        if recovery != .persistentFailure {
+            h.fetcher.details.value[roomId] = partial
+            h.fetcher.pages.value[roomId] = page(entry(5, room: roomId, at: clock.now()),
+                                                 entry(6, room: roomId, at: clock.now().addingTimeInterval(10)))
+        }
+        if recovery == .accountChanged {
+            h.send(.disconnected)
+            generation.value = 1
+            h.accountGeneration.value = 1
+            h.send(.connected)
+        }
+        scheduler.advance(by: 59, drain: h.sync.flushForTesting)
+        #expect(visible() == [5, 6])
+        scheduler.advance(by: 1, drain: h.sync.flushForTesting)
+        let success = recovery != .persistentFailure && recovery != .accountChanged
+        #expect(visible() == (success ? [6] : [5, 6]))
+        let requests = recovery == .accountChanged ? ["all", "101", "all"] : ["all", "101", "all", "101"]
+        #expect(h.fetcher.requests.elements == requests)
+        #expect(h.fetcher.logLimits.elements == (success ? [11] : []))
+        scheduler.advance(by: 180, drain: h.sync.flushForTesting)
+        #expect(h.fetcher.requests.elements == requests)
+        if recovery == .persistentFailure {
+            h.fetcher.details.value[roomId] = partial
+            h.send(.connected)
+            #expect(h.fetcher.requests.elements == requests + ["all", "101"])
+            #expect(visible() == [6])
+        }
+    }
+
     @Test("A persistently failing cutoff lookup does not keep reloading the room directory")
     func cutoffRecoveryDoesNotPoll() {
         let h = Harness()
@@ -1498,24 +1573,42 @@ struct RoomReadSynchronizerTests {
 
     enum RoomSequenceFields: CaseIterable {
         case missingLatest, missingLatestWithUnreadLog, zeroUnreadWithoutLatest, zeroLatest, missingRead, bothMissing
+        case negativeLatest, negativeRead
     }
 
-    @Test("Missing room sequences are not zero in directory or detail reads",
+    @Test("Missing or negative room sequences are not zero in directory or detail reads",
           arguments: RoomSequenceFields.allCases, [false, true])
     func roomReadSequenceEvidence(fields: RoomSequenceFields, directory: Bool) throws {
-        let h = Harness()
+        let clock = FakeClock()
+        let scheduler = FakeScheduler(clock: clock)
+        let board = BoardEngine(
+            clock: clock, calendar: SystemCalendar(),
+            settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+            scheduler: scheduler
+        )
+        let h = Harness(clock: clock, scheduler: scheduler, publish: { rooms, _, _, done in
+            board.markRoomsRead(rooms.map(\.receipt), tenantHost: Self.host, accountGeneration: 0)
+            done(.accepted)
+        })
         let latest: Int64? = switch fields {
         case .zeroLatest, .missingRead: 0
+        case .negativeLatest: -1
+        case .negativeRead: 0
         default: nil
         }
         let read: Int64? = switch fields {
-        case .zeroLatest: 0
+        case .zeroLatest, .negativeLatest: 0
+        case .negativeRead: -1
         case .missingRead, .bothMissing: nil
         default: 8
         }
         let count = fields == .zeroUnreadWithoutLatest ? 0 : 1
         let now = h.clock.now()
         let firstUnread = now.addingTimeInterval(-20)
+        var message = h.delivery(1, "Room", "Unsequenced message", at: firstUnread.addingTimeInterval(-5))
+        message.channelId = "101"
+        board.showBatch([message], bypassFilter: true)
+        try #require(!board.snapshot.cards.isEmpty)
         func field(_ name: String, _ value: Int64?) -> String {
             value.map { ",\"\(name)\":\($0)" } ?? ""
         }
@@ -1541,12 +1634,15 @@ struct RoomReadSynchronizerTests {
         }
 
         // A zero socket cursor is evidence in a detail lookup; a missing directory cursor is not.
-        let full = fields == .zeroUnreadWithoutLatest || fields == .zeroLatest || (fields == .missingRead && !directory)
+        let full = fields == .zeroUnreadWithoutLatest || fields == .zeroLatest
+            || ((fields == .missingRead || fields == .negativeRead) && !directory)
+        let validRead = fields == .negativeRead ? nil : read
         let cutoff = full ? now : fields == .missingLatestWithUnreadLog && !directory ? firstUnread.addingTimeInterval(-1) : nil
         #expect(h.applied.elements.map(\.receipt) == [
-            RoomReadReceipt(channelId: "101", through: directory ? read : read ?? 0, unsequencedThrough: cutoff),
+            RoomReadReceipt(channelId: "101", through: directory ? validRead : validRead ?? 0, unsequencedThrough: cutoff),
         ])
         #expect(h.fetcher.logRequests.elements == (directory || full ? [] : ["101"]))
+        #expect(board.snapshot.cards.isEmpty == (cutoff != nil))
     }
 
     @Test("A missing read position does not erase the directory's last observed prefix")
@@ -1610,15 +1706,15 @@ struct RoomReadSynchronizerTests {
         h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
         #expect(h.applied.elements.map(\.receipt.channelId) == ["101"])
 
-        h.send(.read(channelId: "101", through: 6)) // No detail is available.
+        h.send(.read(channelId: "101", through: 6)) // The list is behind this read and detail is unavailable.
         h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
-        #expect(h.fetcher.requests.elements == ["all", "all", "all", "101", "all"])
+        #expect(h.fetcher.requests.elements == ["all", "all", "all", "101", "all", "101"])
 
         h.fetcher.directory.withLock { $0 = nil }
         h.send(.connected)
         h.send(.disconnected)
         h.scheduler.advance(by: 600) { h.sync.flushForTesting() }
-        #expect(h.fetcher.requests.elements.count == 6)
+        #expect(h.fetcher.requests.elements == ["all", "all", "all", "101", "all", "101", "all"])
     }
 
     @Test("Server rooms supply title mappings and read state when the Messenger log is missing")
@@ -3395,6 +3491,54 @@ struct RoomReadSynchronizerTests {
         #expect(h.applied.elements.map(\.receipt) == [
             RoomReadReceipt(channelId: "101", through: 5, unsequencedThrough: cutoff),
         ])
+    }
+
+    enum RoomDetailIdentity: CaseIterable {
+        case ordinary, thread, differentRoom, differentThread, empty, extraRoom
+    }
+
+    @Test("Only a matching single room can be trusted as a detail response",
+          arguments: RoomDetailIdentity.allCases)
+    func roomDetailResponseIdentity(identity: RoomDetailIdentity) async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'fixture', 100, 100);")
+            }
+            let host = "room-identity-\(UUID().uuidString.lowercased()).dooray.com"
+            let matching = #"{"channelId":"101","type":"private","seq":0,"readSeq":0}"#
+            let result = switch identity {
+            case .ordinary: #""content":\#(matching)"#
+            case .thread: #""content":{"channelId":"101","type":"thread"}"#
+            case .differentRoom: #""content":{"channelId":"102","type":"private"}"#
+            case .differentThread: #""content":{"channelId":"102","type":"thread"}"#
+            case .empty: #""contents":[]"#
+            case .extraRoom: #""contents":[\#(matching),{"channelId":"102","type":"thread"}]"#
+            }
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                #expect(url.path == "/messenger/v1/api/channel/101")
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"result":{\#(result)}}"#.utf8))
+            }
+            defer { StubURLProtocol.unregister(host: host) }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer { session.invalidateAndCancel() }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host), session: session, callbackQueue: nil
+            )
+            let rooms: [DoorayRoomSummary]? = await withCheckedContinuation { done in
+                enricher.fetchRooms(channelId: "101", expectedHost: host) { done.resume(returning: $0) }
+            }
+            switch identity {
+            case .ordinary: #expect(rooms?.map(\.channelId) == ["101"])
+            case .thread: #expect(rooms == [])
+            default: #expect(rooms == nil)
+            }
+        }
     }
 
     @Test("Room requests use the list and single-room endpoints of the current tenant")

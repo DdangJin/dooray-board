@@ -1785,7 +1785,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     Self.deliverOnQueue(cbQueue) { completion(nil) }
                     return
                 }
-                let rooms = owner == tenant ? data.flatMap(DoorayRoomSummary.decode) : nil
+                let rooms = owner == tenant ? data.flatMap { DoorayRoomSummary.decode($0, requestedRoom: channelId) } : nil
                 if owner == tenant, rooms == nil { self.logWAPIFailure(.rooms(channelId), reason: "invalidResponse") }
                 self.deliverTenantResult(rooms, fallback: nil, tenant: tenant, requiredAccount: requiredAccount, completion: completion)
             }
