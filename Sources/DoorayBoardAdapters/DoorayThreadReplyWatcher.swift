@@ -1071,13 +1071,19 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             let previous = feedThreads[id]
             let socketCutoff = socketDiscoveryCutoffs.removeValue(forKey: id)
             let cutoff = socketCutoff ?? firstPostStartDate
-            let seed = previous == nil && !readSyncOnly && socketCutoff == nil && summary.updatedAt < cutoff
-                && !summary.recentEntries.contains { $0.channelId == id && $0.sentAt >= cutoff }
+            // Same-thread rows prove those positions exist, but not that the last row is the end.
+            var detailSeq = summary.seq
+            var hasLiveEntry = false
+            for entry in summary.recentEntries where entry.channelId == id {
+                detailSeq = max(detailSeq, entry.seq)
+                hasLiveEntry = hasLiveEntry || entry.sentAt >= cutoff
+            }
+            let seed = previous == nil && !readSyncOnly && socketCutoff == nil && summary.updatedAt < cutoff && !hasLiveEntry
             if previous == nil { nextThreadIncarnation &+= 1 }
             var thread = previous ?? TrackedFeedThread(
                 channelId: id, incarnation: nextThreadIncarnation,
-                lastSeenSeq: seed ? max(summary.seq, summary.readSeq) : summary.readSeq,
-                lastReadSeq: summary.readSeq, targetSeq: summary.seq,
+                lastSeenSeq: seed ? max(detailSeq, summary.readSeq) : summary.readSeq,
+                lastReadSeq: summary.readSeq, targetSeq: detailSeq,
                 minimumSentAt: seed ? nil : cutoff, startupHistoryCutoff: cutoff, lastActivityAt: now
             )
             if seed { seeded += 1 }
@@ -1095,7 +1101,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             thread.rawThreadTitle = Self.nonempty(summary.title)
             thread.rootMessageText = Self.nonempty(summary.rootMessageText) ?? thread.rootMessageText
-            thread.targetSeq = max(thread.targetSeq, summary.seq, expectedSequences.removeValue(forKey: id) ?? 0)
+            thread.targetSeq = max(thread.targetSeq, detailSeq, expectedSequences.removeValue(forKey: id) ?? 0)
             // A scheduled retry is not activity and must not renew the thread's TTL.
             if thread.targetSeq > (previous?.targetSeq ?? 0) {
                 thread.lastActivityAt = now
@@ -1116,23 +1122,26 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             let readSeq = max(summary.readSeq, pendingRead)
             let advanced = readSeq > thread.lastReadSeq
             thread.lastReadSeq = max(thread.lastReadSeq, readSeq)
-            // Only a confirmed end-of-thread can retire OS deliveries without a sequence.
-            let fullyRead = summary.readSeq >= thread.targetSeq && summary.readSeq >= thread.lastReadSeq
+            // Only a reported end that covers all known replies can retire OS deliveries without a sequence.
+            // Zero is also the decoder's fallback when the top-level sequence is unavailable.
+            let fullyRead = summary.seq > 0 && summary.seq == thread.targetSeq && summary.readSeq >= thread.lastReadSeq
+                && summary.readSeq >= thread.targetSeq
             let awaiting = thread.needsReadConfirmation || pendingRead > 0
-            thread.needsReadConfirmation = awaiting && !fullyRead && thread.lastReadSeq >= thread.targetSeq
             let title = Self.title(for: thread.identity)
             let reconcileFirstRead = previous == nil && fullyRead && readSeq > 0 && recentOSNotifications.contains {
                 $0.deliveredDate <= requestedAt && ($0.channelId.map { $0 == id } ?? ChannelTitleMatcher.titlesMatch($0.title, title))
             }
             // A newly tracked thread may still have sequenced replies on the board after TTL expiry.
             let reconcileFirstPrefix = previous == nil && !seed && !fullyRead && readSeq > 0
+            thread.needsReadConfirmation = !fullyRead && thread.lastReadSeq >= thread.targetSeq
+                && (awaiting || advanced || reconcileFirstPrefix)
             if advanced || reconcileFirstPrefix || (fullyRead && (awaiting || reconcileFirstRead)) {
                 readEvents.append((id, thread.lastReadSeq, fullyRead ? title : nil))
             }
             thread.advanceCursor()
 
             if !readSyncOnly && !seed {
-                replies.append(contentsOf: collectRepliesLocked(summary.recentEntries, for: &thread, through: summary.seq, fromFeed: true))
+                replies.append(contentsOf: collectRepliesLocked(summary.recentEntries, for: &thread, through: detailSeq, fromFeed: true))
                 if thread.canFillGap(at: now), !logRequestsInFlight.contains(id), !gapQueue.contains(id) {
                     gapQueue.append(id)
                 }

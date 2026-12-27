@@ -1986,6 +1986,105 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
+    @Test("Reconnect uses an embedded reply even when detail omits its latest sequence",
+          .timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+    func reconnectWithEmbeddedReply(reportsLatest: Bool, replyAlreadyRead: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "embedded-reply-\(UUID().uuidString.lowercased()).example.invalid"
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            Self.makeValidCookiesSQLite(at: cookieDB, host: host)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let session = Self.makeMockSession()
+            let requestedPaths = LockedArray<String>()
+            let updated = LockedBox(false)
+            let reportLatest = LockedBox(reportsLatest)
+            let replyDate = Int64(clock.now().addingTimeInterval(1).timeIntervalSince1970 * 1000)
+            StubURLProtocol.register(host: host) { request in
+                let url = request.url!
+                requestedPaths.append(url.path)
+                guard url.path == "/messenger/v1/api/channel/9101" else {
+                    throw URLError(.resourceUnavailable)
+                }
+                let payload: String
+                if updated.value {
+                    let latest = reportLatest.value ? #""seq":6,"# : ""
+                    payload = #"""
+                    {"result":{
+                      "content":{"type":"thread","channelId":"9101","parentChannelId":"9100",
+                        "memberId":"42","members":["42","12"],\#(latest)"readSeq":\#(replyAlreadyRead ? 6 : 5),
+                        "unreadCount":\#(replyAlreadyRead ? 0 : 1),"threadLogs":["806","899"]},
+                      "references":{"channelLogMap":{
+                        "805":{"channelId":"9101","seq":5,"senderId":"12","senderName":"Peer","sentAt":\#(replyDate),"text":"Old reply"},
+                        "806":{"seq":6,"senderId":"12","senderName":"Peer","sentAt":\#(replyDate),"text":"New reply"},
+                        "899":{"channelId":"9100","seq":99,"senderId":"12","senderName":"Peer","sentAt":\#(replyDate),"text":"Other room"}
+                      }}
+                    }}
+                    """#
+                } else {
+                    payload = #"{"result":{"content":{"type":"thread","channelId":"9101","parentChannelId":"9100","memberId":"42","members":["42","12"],"seq":5,"readSeq":5}}}"#
+                }
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (response, Data(payload.utf8))
+            }
+            defer { session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
+
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host),
+                session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let (batches, completed) = AsyncStream<[String]>.makeStream()
+            let stream = Events()
+            let watcher = DoorayThreadReplyWatcher(
+                logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed),
+                settingsStore: MemSettings(), memberIdProvider: { nil }, activeChannelIdProvider: { nil },
+                clock: clock, scheduler: scheduler, callbackQueue: nil, initialLowPowerMode: false, eventStream: stream
+            )
+            defer { watcher.stop(); completed.finish() }
+
+            let replies = LockedArray<DoorayNotification>()
+            let partial = LockedArray<Int64>()
+            let full = LockedArray<Int64>()
+            watcher.onNotifications = { $0.forEach { replies.append($0) } }
+            watcher.onThreadReadThrough = { _, seq, _, _ in partial.append(seq) }
+            watcher.onThreadRead = { _, seq, _, _, _, _ in full.append(seq) }
+
+            var batch = batches.makeAsyncIterator()
+            watcher.start()
+            try #require(await batch.next() == [])
+            watcher.seedThreadCandidates(["9101"])
+            try #require(await batch.next() == ["9101"])
+            watcher.flushForTesting()
+            try #require(watcher.trackedThreadIdsForTesting == ["9101"])
+            try #require(replies.elements.isEmpty)
+
+            clock.advance(by: 1)
+            updated.value = true
+            stream.send(.disconnected)
+            stream.send(.connected(memberId: "42"))
+            try #require(await batch.next() == ["9101"])
+            watcher.flushForTesting()
+
+            #expect(replies.elements.compactMap(\.channelSeq) == (replyAlreadyRead ? [] : [6]))
+            #expect(replies.elements.map(\.cleanBody) == (replyAlreadyRead ? [] : ["New reply"]))
+            #expect(partial.elements == (replyAlreadyRead && !reportsLatest ? [6] : []))
+            #expect(full.elements == (replyAlreadyRead && reportsLatest ? [6] : []))
+            #expect(requestedPaths.elements == Array(repeating: "/messenger/v1/api/channel/9101", count: 2))
+
+            if replyAlreadyRead && !reportsLatest {
+                reportLatest.value = true
+                stream.send(.disconnected)
+                stream.send(.connected(memberId: "42"))
+                try #require(await batch.next() == ["9101"])
+                watcher.flushForTesting()
+                #expect(partial.elements == [6])
+                #expect(full.elements == [6])
+                #expect(replies.elements.isEmpty)
+                #expect(requestedPaths.elements == Array(repeating: "/messenger/v1/api/channel/9101", count: 3))
+            }
+        }
+    }
+
     @Test("Detail recovery retries the failed room, not the room already confirmed ordinary",
           .timeLimit(.minutes(1)), arguments: [false, true])
     func ordinaryRoomDetailRecovery(initialBatch: Bool) async throws {
