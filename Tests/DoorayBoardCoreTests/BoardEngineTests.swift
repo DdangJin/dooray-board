@@ -3063,6 +3063,48 @@ struct BoardEngineTests {
         #expect(presented(engine.setDisplayMode(.banner)).isEmpty)
     }
 
+    @Test func bannerHandoffPreservesUnpinnedCardsAndFillsVacanciesByPriority() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let now = h.clock.now()
+        let bots = (101...130).map { index in
+            makeNotif(recId: Int64(index), title: "Dooray! News", body: "Bot \(index)",
+                      deliveredDate: now.addingTimeInterval(Double(index)), channelId: String(index))
+        }
+        engine.showBatch(bots)
+        let residents = engine.snapshot.cards
+        try #require(residents.count == 30)
+        try #require(residents.allSatisfy { !$0.isPinned && $0.highestPriority == .bot })
+        let residentIDs = Set(residents.map(\.id))
+        let dm = makeNotif(recId: 1, title: "Person", body: "Direct message",
+                           deliveredDate: now, channelId: "1")
+        let laterBot = makeNotif(recId: 2, title: "Dooray! News", body: "Later bot",
+                                 deliveredDate: now.addingTimeInterval(140), channelId: "2")
+        try #require(dm.priority == .dm && laterBot.priority == .bot)
+
+        engine.setDisplayMode(.banner)
+        #expect(presented(engine.showBatch([dm, laterBot])) == [dm.id, laterBot.id])
+        engine.setDisplayMode(.dedicatedBoard)
+        #expect(Set(engine.snapshot.cards.map(\.id)) == residentIDs)
+        #expect(presented(engine.setDisplayMode(.banner)) == [dm.id, laterBot.id])
+        engine.setDisplayMode(.dedicatedBoard)
+
+        let removed = try #require(residents.first)
+        engine.dismissCard(cardId: removed.id)
+        let admitted = try #require(engine.snapshot.cards.first { $0.messages.map(\.id) == [dm.id] })
+        #expect(Set(engine.snapshot.cards.map(\.id)) == residentIDs.subtracting([removed.id]).union([admitted.id]))
+        #expect(presented(engine.setDisplayMode(.banner)) == [laterBot.id])
+        engine.setDisplayMode(.dedicatedBoard)
+
+        let newDM = makeNotif(recId: 3, title: "Another Person", body: "New delivery",
+                              deliveredDate: now.addingTimeInterval(150), channelId: "3")
+        engine.show(newDM)
+        #expect(engine.snapshot.cards.count == 30)
+        #expect(engine.snapshot.cards.contains { $0.messages.map(\.id) == [newDM.id] })
+        #expect(engine.snapshot.cards.contains { $0.id == admitted.id })
+        #expect(presented(engine.setDisplayMode(.banner)) == [laterBot.id])
+    }
+
     @Test func fullBoardMergesMatchingBannerAndShowsOnlyOverflowOnReversal() throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
         let engine = h.engine

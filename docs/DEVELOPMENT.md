@@ -191,7 +191,7 @@ Otherwise, GitHub selects the latest release by creation date and version instea
   For a directory name beginning with a single hyphen, use `--output -draft`. The help flag `-h` is reserved; use `--output ./-h` for that directory.
   `banner-mode.png` shows the collapsed group on a synthetic desktop. `banner-expanded.png` shows the same messages and summary in the expanded panel. No live account or model is required.
 - Check grouped banners with `swift test -Xswiftc -warnings-as-errors --filter 'BannerMediaTests|BannerExpansionPlacementTests|BannerMessageListViewTests|BannerSummaryTests|BannerCardInputTests|AppSessionCoordinatorTests|IntegrationWiringTests'`.
-- Check mode handoff with `swift test -Xswiftc -warnings-as-errors --filter 'BoardEngineTests/(bannerHandoff|fullBoardMergesMatchingBanner|boardHandoffOverflow|lockedModeReversal)'`. At board capacity, matching conversations still merge. Verify that waiting banners fill actual vacancies without evicting another card, and that read, clear, and mute still remove them.
+- Check mode handoff with `swift test -Xswiftc -warnings-as-errors --filter 'BoardEngineTests/(bannerHandoff|fullBoardMergesMatchingBanner|boardHandoffOverflow|lockedModeReversal)'`. At capacity, matching conversations still merge, and even a waiting DM cannot displace an unpinned BOT card. Waiting banners compete by priority for actual vacancies; new board deliveries still use normal priority-based admission. Read, clear, and mute still remove waiting banners.
 
 ## 4. Runtime Verification & Gotchas
 - Universal packages use `SHA256SUMS.txt`. With `DMG_UNIVERSAL=0`, verify the native image against `SHA256SUMS-arm64.txt` or `SHA256SUMS-x86_64.txt` in the same output directory.

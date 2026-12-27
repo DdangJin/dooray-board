@@ -218,7 +218,7 @@ extension BoardEngine {
         retryDueSnoozesLocked(preserving: recovered, to: &effects)
         guard !bannerNotifications.isEmpty else { return }
         let settings = settingsStore.load()
-        guard !transferBannersToBoardLocked(settings: settings, fillingVacanciesOnly: true, to: &effects).isEmpty else {
+        guard !transferBannersToBoardLocked(settings: settings, to: &effects).isEmpty else {
             return
         }
         if !_snapshot.isScreenLocked && !settings.isBoardHidden {

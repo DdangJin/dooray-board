@@ -1561,13 +1561,12 @@ extension BoardEngine {
         }
     }
 
-    /// The bounded banner queue also holds rows that did not fit on the board.
+    /// Merge matching conversations and fill vacancies; overflow stays in the bounded banner queue.
     @discardableResult
-    func transferBannersToBoardLocked(settings: SettingsSnapshot, fillingVacanciesOnly: Bool,
-                                      to effects: inout [BoardEffect]) -> Set<UUID> {
+    func transferBannersToBoardLocked(settings: SettingsSnapshot, to effects: inout [BoardEffect]) -> Set<UUID> {
         guard !bannerNotifications.isEmpty else { return [] }
-        let matchedOnly = fillingVacanciesOnly && _snapshot.cards.count >= maxBoardCards
-        let protectedIDs = fillingVacanciesOnly && !matchedOnly ? Set(_snapshot.cards.lazy.map(\.id)) : []
+        let matchedOnly = _snapshot.cards.count >= maxBoardCards
+        let protectedIDs = matchedOnly ? [] : Set(_snapshot.cards.lazy.map(\.id))
         var destinations: [UUID: UUID] = [:]
         for banner in bannerNotifications {
             if matchedOnly && findCardIndexLocked(banner) == nil { continue }

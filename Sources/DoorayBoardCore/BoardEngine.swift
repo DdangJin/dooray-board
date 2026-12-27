@@ -592,7 +592,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             effects.append(contentsOf: pruneStateForFilterLocked())
         }
         sortAndCapCardsLocked(effects: &effects)
-        transferBannersToBoardLocked(settings: settings, fillingVacanciesOnly: true, to: &effects)
+        transferBannersToBoardLocked(settings: settings, to: &effects)
         if !snoozeWakeTargets.isEmpty {
             let live = Set(_snapshot.cards.lazy.map(\.id))
             var woke: Set<UUID> = []

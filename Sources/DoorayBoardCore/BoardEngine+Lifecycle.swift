@@ -110,7 +110,7 @@ extension BoardEngine {
                     mergeCardsWithSameChannelIdLocked(to: &preEffects)
                     sortAndCapCardsLocked(effects: &preEffects)
                     if settings.displayMode == .dedicatedBoard, _snapshot.cards.count < beforeCount,
-                       !transferBannersToBoardLocked(settings: settings, fillingVacanciesOnly: true, to: &preEffects).isEmpty,
+                       !transferBannersToBoardLocked(settings: settings, to: &preEffects).isEmpty,
                        !_snapshot.isScreenLocked, !settings.isBoardHidden {
                         syncSummaryAndAppendRequestsLocked(settings: settings, to: &preEffects)
                     }
@@ -392,9 +392,7 @@ extension BoardEngine {
         var wakeReportedCount = false
         if updatedSettings.displayMode == .dedicatedBoard {
             _snapshot.isBannerStackHidden = false
-            let transferred = transferBannersToBoardLocked(
-                settings: updatedSettings, fillingVacanciesOnly: previousMode == .dedicatedBoard, to: &effects
-            )
+            let transferred = transferBannersToBoardLocked(settings: updatedSettings, to: &effects)
             effects.append(.dismissAllBanners)
             if previousMode == .banner {
                 let effectCountBeforeRecovery = effects.count
