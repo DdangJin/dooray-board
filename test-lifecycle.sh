@@ -2170,6 +2170,43 @@ SWIFT
             "$slash_operator" "$slash_expression" > "$panel"
         expect_static_rejection 'QuickControlPanel.swift must enforce window sharingType' || failed=1
     done
+    mixed_operator=$(/usr/bin/perl -e 'binmode STDOUT, ":encoding(UTF-8)"; print "/+\x{a1}\x{300}\x{2016}\x{1dc0}\x{2794}?\x{20d0}\x{2e00}\x{fe0f}\x{3030}\x{fe20}\x{e0100}"')
+    for unicode_operator in 'prefix /×' 'infix /⊕' "prefix $mixed_operator"; do
+        fixity=${unicode_operator%% *}
+        operator=${unicode_operator#* }
+        if [[ $fixity == prefix ]]; then
+            definition="prefix func $operator(value: Int) -> Int { value }"
+            expression="${operator}수량"
+        else
+            definition="func $operator(lhs: Int, rhs: Int) -> Int { lhs + rhs }"
+            expression="수량 $operator \"/tmp\".count"
+        fi
+        printf '%s\n' "$fixity operator $operator // Date()" "$definition" \
+            "func slashFixture(수량: Int) -> Int { $expression/* Date() */ }" > "$fixture"
+        cp "$panel_source" "$panel"
+        if ! run_scanner > "$work/unicode-operator.log" 2>&1; then
+            printf 'Comments after Swift operator %s must not violate Core purity.\n' "$operator" >&2
+            cat "$work/unicode-operator.log" >&2
+            failed=1
+        fi
+
+        printf '%s\n' 'import Foundation' "$fixity operator $operator" "$definition" \
+            "func slashFixture(수량: Int) -> Int { _ = $expression/* comment */; _ = Date(); return 0 }" > "$fixture"
+        expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
+
+        printf '%s\n' '// Readable Swift source' > "$fixture"
+        printf '%s\n' "$fixity operator $operator" "$definition" \
+            "func slashFixture(수량: Int) -> Int { $expression/* sharingType */ }" > "$panel"
+        expect_static_rejection "$sharing_diagnostic" || failed=1
+
+        printf '%s\n' 'import AppKit' "$fixity operator $operator" "$definition" \
+            "func slashFixture(수량: Int) -> Int { $expression/* comment */ }; $sharing_assignment" > "$panel"
+        if ! run_scanner > "$work/unicode-operator.log" 2>&1; then
+            printf 'A real sharingType following Swift operator %s must satisfy the check.\n' "$operator" >&2
+            cat "$work/unicode-operator.log" >&2
+            failed=1
+        fi
+    done
     for regex in ' /fi\/xture/' ' /총량\/수량/' ' /= "literal/' ' #/fixture/#' $' ##/\n  fixture /# " /* \\/##\n/##' '/"/'; do
         printf 'func fixturePattern() -> Regex<Substring> { return%s /* Date() */ }\n' "$regex" > "$fixture"
         cp "$panel_source" "$panel"
@@ -2203,7 +2240,7 @@ SWIFT
     fi
     [[ $failed == 0 ]] || exit 1
     printf 'Shell lint: malformed signing fixture rejected before compilation.\n'
-    printf 'Static scanner: 91 compiler-free cases passed.\n'
+    printf 'Static scanner: 103 compiler-free cases passed.\n'
 )
 
 # Exercise the actual publish verification shell and both onboarding surfaces.

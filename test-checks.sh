@@ -49,13 +49,34 @@ strip_swift_comments() {
         my %expression_keyword = map { $_ => 1 } qw(if in try case await catch guard throw where while return switch);
         my %spaced_expression_keyword = map { $_ => 1 } qw(yield repeat each);
 
-        # Consume a complete ASCII slash-led operator, never the start of a
-        # following comment. In Swift a comment also separates operator tokens.
-        my $slash_operator = qr{/(?:(?!/[*/])[-/=+!*%<>&|^?~])*+};
+        # Swift operator-character includes operator-head and these extra
+        # combining/variation scalars. Dot can only continue a dot-led operator.
+        my $unicode_operator_char = qr{[
+            \x{00a1}-\x{00a7} \x{00a9} \x{00ab}-\x{00ac} \x{00ae} \x{00b0}-\x{00b1} \x{00b6} \x{00bb} \x{00bf}
+            \x{00d7} \x{00f7} \x{2016}-\x{2017} \x{2020}-\x{2027} \x{2030}-\x{203e} \x{2041}-\x{2053} \x{2055}-\x{205e}
+            \x{2190}-\x{23ff} \x{2500}-\x{2775} \x{2794}-\x{2bff} \x{2e00}-\x{2e7f}
+            \x{3001}-\x{3003} \x{3008}-\x{3020} \x{3030}
+            \x{0300}-\x{036f} \x{1dc0}-\x{1dff} \x{20d0}-\x{20ff} \x{fe00}-\x{fe0f} \x{fe20}-\x{fe2f} \x{e0100}-\x{e01ef}
+        ]}xx;
+        my $ascii_operator_run = qr{(?:(?!/[*/])[-/=+!*%<>&|^?~])++};
         my $right_separator = qr{(?=\s|[),;\}\]]|/[*/]|\z)};
 
-        # Keep the scanner and comment offsets byte-based. Decode only the
-        # adjacent scalar when classifying a non-ASCII operand boundary.
+        # Decode only candidate scalars; pos and comment spans stay in bytes.
+        sub consume_swift_slash_operator {
+            my ($source) = @_;
+            $$source =~ m{\G/$ascii_operator_run?}gc;
+            while ($$source =~ /\G($utf8_scalar)/gc) {
+                my $scalar = $1;
+                my $start = pos($$source) - length($scalar);
+                unless (decode("UTF-8", $scalar, FB_QUIET) =~ /$unicode_operator_char/) {
+                    pos($$source) = $start;
+                    last;
+                }
+                # A comment opener separates tokens, including after Unicode.
+                $$source =~ /\G$ascii_operator_run/gc;
+            }
+        }
+
         sub swift_identifier_ends_at {
             my ($source, $end) = @_;
             return 0 unless $end;
@@ -101,8 +122,10 @@ strip_swift_comments() {
                 return 0 unless $start && (substr($$source, $start - 1, 1) eq "." ||
                                            swift_identifier_ends_at($source, $start));
             }
-            return $attached ? $$source =~ /\G$slash_operator/gc
-                             : $$source =~ /\G$slash_operator$right_separator/gc;
+            consume_swift_slash_operator($source);
+            return 1 if $attached || $$source =~ /\G$right_separator/gc;
+            pos($$source) = $slash;
+            return 0;
         }
 
         sub swift_comments {
@@ -150,10 +173,9 @@ strip_swift_comments() {
                     next if $$source =~ m{\G/(?=\S)(?:\\[^\r\n]|[^\s/\\]++|[^\S\r\n](?!/))*+/(?![*/])}gc;
                     # With no closing delimiter, accept an operator at a token
                     # boundary or attached to the start of a prefix operand.
-                    if ($$source =~ /\G$slash_operator/gc) {
-                        next if $$source =~ /\G(?:$right_separator|(?=[a-zA-Z0-9_(\$`]))/gc ||
-                                swift_unicode_identifier_starts_at($source, pos($$source));
-                    }
+                    consume_swift_slash_operator($source);
+                    next if $$source =~ /\G(?:$right_separator|(?=[a-zA-Z0-9_(\$`]))/gc ||
+                            swift_unicode_identifier_starts_at($source, pos($$source));
                     last;
                 } else {
                     $$source =~ m{\G(?:[^/"#()]+|.)}gcs;
