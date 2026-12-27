@@ -478,6 +478,8 @@ let prefixedArmDMG = "DoorayBoard-v\(advertisedVersion)-arm64.dmg"
 let prefixedIntelDMG = "DoorayBoard-V\(advertisedVersion)-x86_64.dmg"
 let prefixedOldArmDMG = "DoorayBoard-v\(payloadVersion)-arm64.dmg"
 let intelDMG = "DoorayBoard-\(advertisedVersion)-x86_64.dmg"
+let legacyArmDMG = "DoorayBoard-arm64.dmg"
+let legacyIntelDMG = "DoorayBoard-x86_64.dmg"
 let universalDMG = "DoorayBoard-\(advertisedVersion)-universal.dmg"
 let oldUniversalDMG = "DoorayBoard-\(payloadVersion)-universal.dmg"
 let oldArmDMG = "DoorayBoard-\(payloadVersion)-arm64.dmg"
@@ -533,6 +535,15 @@ let metadataCases: [(String?, [String], String?, String?)] = [
     ("arm64", [prefixedOldArmDMG, checksum, armChecksum], nil, checksum),
     ("arm64", [prefixedArmDMG, armChecksum], prefixedArmDMG, nil),
     ("arm64", [prefixedArmDMG, checksum, intelChecksum], prefixedArmDMG, checksum),
+    ("arm64", [oldUniversalDMG, legacyArmDMG, checksum, armChecksum], legacyArmDMG, armChecksum),
+    ("x86_64", [legacyArmDMG, legacyIntelDMG, checksum, armChecksum, intelChecksum], legacyIntelDMG, intelChecksum),
+    ("x86_64", [legacyArmDMG, checksum, armChecksum, intelChecksum], nil, checksum),
+    ("arm64", [legacyArmDMG, armChecksum], legacyArmDMG, nil),
+    ("arm64", [legacyArmDMG, checksum], legacyArmDMG, checksum),
+    ("arm64", [legacyArmDMG, checksum, intelChecksum], legacyArmDMG, checksum),
+    ("arm64", [legacyDMG, legacyArmDMG, checksum, armChecksum], legacyDMG, checksum),
+    ("arm64", [legacyArmDMG, armDMG, checksum, armChecksum], armDMG, armChecksum),
+    ("arm64", [legacyArmDMG, universalDMG, checksum, armChecksum], universalDMG, checksum),
 ]
 for (architecture, filenames, expectedDMG, expectedChecksum) in metadataCases {
     let host = architecture ?? "running architecture"
@@ -605,7 +616,7 @@ if case .success = native, nativeVersion == advertisedVersion {
 
 fixture.sharedChecksumFilename = oldUniversalDMG
 fixture.nativeChecksum = armChecksum
-for filename in [armDMG, prefixedArmDMG] {
+for filename in [armDMG, prefixedArmDMG, legacyArmDMG] {
     fixture.filename = filename
     guard case .updateAvailable(let mixed) = AppUpdatePolicy.parseLatestReleaseResult(
         try metadataFor([oldUniversalDMG, filename, checksum, armChecksum]),

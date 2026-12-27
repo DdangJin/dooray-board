@@ -240,9 +240,9 @@ public enum AppUpdatePolicy {
         let canonicalDmg = "DoorayBoard-\(version)-universal.dmg"
         let assets = (payload.assets ?? []).lazy.filter { isSafeAssetFilename($0.name) }
         let architecture = hostArchitecture ?? runningArchitecture
-        var firstCompatibleDMG: GitHubReleasePayload.Asset?
+        var firstCompatibleDMG: (asset: GitHubReleasePayload.Asset, isNative: Bool)?
         var universalDMG: GitHubReleasePayload.Asset?
-        var matchingNativeDMG: GitHubReleasePayload.Asset?
+        var versionedNativeDMG: GitHubReleasePayload.Asset?
         for asset in assets {
             let name = asset.name.lowercased()
             guard name.hasSuffix(".dmg") else { continue }
@@ -268,15 +268,16 @@ public enum AppUpdatePolicy {
                 : nil
             if let declaredVersion, declaredVersion != remoteSemver { continue }
 
-            if firstCompatibleDMG == nil { firstCompatibleDMG = asset }
+            let isNative = suffix != ".dmg" && suffix != "-universal.dmg"
+            if firstCompatibleDMG == nil { firstCompatibleDMG = (asset, isNative) }
             if suffix == "-universal.dmg" {
                 if asset.name == canonicalDmg {
                     universalDMG = asset
                     break
                 }
                 if universalDMG == nil { universalDMG = asset }
-            } else if suffix != ".dmg", declaredVersion != nil, matchingNativeDMG == nil {
-                matchingNativeDMG = asset
+            } else if isNative, declaredVersion != nil, versionedNativeDMG == nil {
+                versionedNativeDMG = asset
             }
         }
         func trustedURL(_ asset: GitHubReleasePayload.Asset?) -> URL? {
@@ -288,19 +289,21 @@ public enum AppUpdatePolicy {
         }
 
         let sharedSumsURL = trustedURL(assets.first { $0.name == "SHA256SUMS.txt" })
+        let fallbackNativeDMG = firstCompatibleDMG.flatMap { $0.isNative ? $0.asset : nil }
         let chosenDMG: GitHubReleasePayload.Asset?
         let sumsURL: URL?
         if let universalDMG {
             chosenDMG = universalDMG
             sumsURL = sharedSumsURL
-        } else if sharedSumsURL != nil, let architecture, let matchingNativeDMG,
+        } else if sharedSumsURL != nil, let architecture,
+                  let nativeDMG = versionedNativeDMG ?? fallbackNativeDMG,
                   let nativeSums = assets.first(where: { $0.name == "SHA256SUMS-\(architecture).txt" }) {
             // Mixed packages have separate manifests. Standalone native
             // releases without the shared manifest remain manual-only.
-            chosenDMG = matchingNativeDMG
+            chosenDMG = nativeDMG
             sumsURL = trustedURL(nativeSums)
         } else {
-            chosenDMG = firstCompatibleDMG
+            chosenDMG = firstCompatibleDMG?.asset
             sumsURL = sharedSumsURL
         }
         let dmgURL = trustedURL(chosenDMG)
