@@ -35,11 +35,11 @@ export sandbox="$tmp/launch" HOME="$tmp/home"
 export PATH="$sandbox/bin:$PATH" applications="$sandbox/applications"
 mkdir -p "$sandbox/bin" "$applications" "$HOME/Library/LaunchAgents"
 cd "$sandbox"
-for script in install-launchagent.sh uninstall.sh launchagent-common.sh; do
+for script in install-launchagent.sh uninstall.sh launchagent-common.sh lifecycle-paths.sh; do
     [[ -f $ROOT/$script ]] || continue
     sed -e 's|/Applications/|$applications/|g' -e 's|/tmp/dooray-board|$sandbox/dooray-board|g' \
         -e 's|$(pgrep |$("$sandbox/bin/pgrep" |g' -e 's|$(ps |$("$sandbox/bin/ps" |g' \
-        -e 's|$(lsof |$("$sandbox/bin/lsof" |g' "$ROOT/$script" > "$script"
+        -e 's|$(lsof |$("$sandbox/bin/lsof" |g' -e 's|/usr/bin/ruby|ruby|' "$ROOT/$script" > "$script"
 done
 cat > bin/stub <<'STUB'
 #!/bin/bash
@@ -185,9 +185,29 @@ case ${0##*/} in
         echo "$applications/DoorayBoard.app/Contents/MacOS/DoorayBoard --display Demo" ;;
     mv)
         for arg do case $arg in -*|"$applications"/*|"$HOME"/*) ;; *) exit 90 ;; esac; done
-        if [[ $SCENARIO == uninstall-late-failure && $2 == "$HOME/Library/LaunchAgents/"*.plist &&
-              ! -e registered && ! -e $applications/DoorayBoard.app ]]; then exit 9; fi
         exec /bin/mv "$@" ;;
+    ruby)
+        source=${@: -2:1}
+        destination=${!#}
+        for path in "$source" "$destination"; do
+            case $path in "$applications"/*|"$HOME/Library/LaunchAgents/"*) ;; *) exit 90 ;; esac
+        done
+        if [[ $SCENARIO == uninstall-late-failure && $source == "$HOME/Library/LaunchAgents/"*.plist &&
+              ! -e registered && ! -e $applications/DoorayBoard.app ]]; then exit 9; fi
+        case $SCENARIO:$source:$destination in
+            uninstall-app-exchange:"$applications/DoorayBoard.app":*/bundle)
+                /bin/mv -h "$source" "$applications/displaced.app"
+                /bin/mv -h "$applications/foreign.app" "$source"
+                ;;
+            uninstall-plist-exchange:"$HOME/Library/LaunchAgents/"*.plist:*/job.plist)
+                /bin/mv -h "$source" "$HOME/Library/LaunchAgents/displaced.plist"
+                /bin/mv -h "$HOME/Library/LaunchAgents/foreign.plist" "$source"
+                ;;
+            uninstall-app-reappears:"$HOME/Library/LaunchAgents/"*.plist:*/job.plist)
+                /bin/mv -h "$applications/foreign.app" "$applications/DoorayBoard.app"
+                ;;
+        esac
+        exec /usr/bin/ruby "$@" ;;
     rm) if [[ $SCENARIO == stageCleanup && $1 == -rf && $2 == "$HOME/Library/LaunchAgents/"*.plist.* ]]; then exit 9; fi
         for arg do case $arg in -*|"$sandbox"/*|"$HOME"/*) ;; *) exit 90 ;; esac; done
         case $SCENARIO:$2 in
@@ -210,7 +230,7 @@ case ${0##*/} in
 esac
 STUB
 chmod +x bin/stub
-for name in launchctl pgrep pkill ps lsof kill sleep mv rm; do ln -s stub "bin/$name"; done
+for name in launchctl pgrep pkill ps lsof kill sleep mv rm ruby; do ln -s stub "bin/$name"; done
 kill() { "$sandbox/bin/kill" "$@"; }
 export -f kill
 cat > "$sandbox/uninstall-hup.bash" <<'SH'
@@ -381,6 +401,16 @@ run_case() {
             cp "$plist" original.plist
             printf '%s\n' "$argument_zero" '--display' 'Synthetic display' > registered-arguments ;;
         missing) /bin/rm -rf "$app" ;;
+        uninstall-app-exchange|uninstall-app-reappears)
+            foreign_app="$applications/foreign.app"
+            cp -R "$app" "$foreign_app"
+            plutil -replace CFBundleIdentifier -string other "$foreign_app/Contents/Info.plist"
+            printf 'foreign executable\n' > "$foreign_app/Contents/MacOS/DoorayBoard" ;;
+        uninstall-plist-exchange)
+            foreign_plist="$HOME/Library/LaunchAgents/foreign.plist"
+            cp "$plist" "$foreign_plist"
+            plutil -replace Program -string "$sandbox/foreign" "$foreign_plist"
+            cp "$foreign_plist" original-foreign.plist ;;
         foreign|foreign-bundle-newline|linked-metadata)
             local info="$app/Contents/Info.plist"
             case $SCENARIO in
@@ -414,7 +444,7 @@ run_case() {
         checkout-newline)
             local checkout=$'script checkout\n'
             mkdir -p "$checkout" "search/$checkout"
-            cp "$script" launchagent-common.sh "$checkout/"
+            cp "$script" launchagent-common.sh lifecycle-paths.sh "$checkout/"
             script="$checkout/$script" ;;
         link) /bin/mv "$app" "$sandbox/target-$command"; ln -s "$sandbox/target-$command" "$app" ;;
     esac
@@ -451,6 +481,30 @@ run_case() {
                     cat output events >&2
                     exit 1
                 fi ;;
+            uninstall-app-exchange|uninstall-app-reappears|uninstall-plist-exchange)
+                if [[ -e registered ]] || grep -q '^launchctl bootstrap ' events; then
+                    echo "$SCENARIO: must not register a job after losing ownership" >&2
+                    exit 1
+                fi
+                case $SCENARIO in
+                    uninstall-app-exchange)
+                        backups=("$applications/displaced.app")
+                        cmp -s "$plist" original.plist || exit 1 ;;
+                    uninstall-app-reappears)
+                        backups=("$app".removing.*/bundle)
+                        cmp -s "$plist" original.plist &&
+                            grep -Fq "${backups[0]%/*}" output || exit 1 ;;
+                    uninstall-plist-exchange)
+                        backups=("$app")
+                        cmp -s "$plist" original-foreign.plist &&
+                            cmp -s "$HOME/Library/LaunchAgents/displaced.plist" original.plist || exit 1 ;;
+                esac
+                if [[ $SCENARIO != uninstall-plist-exchange ]]; then
+                    [[ -f $app/Contents/MacOS/DoorayBoard &&
+                        $(<"$app/Contents/MacOS/DoorayBoard") == 'foreign executable' ]] || exit 1
+                fi
+                [[ -f ${backups[0]}/Contents/MacOS/DoorayBoard &&
+                    $(<"${backups[0]}/Contents/MacOS/DoorayBoard") == 'synthetic executable' ]] || exit 1 ;;
             uninstall-hup*)
                 if ! cmp -s "$plist" original.plist || [[ ! -f $app/Contents/MacOS/DoorayBoard ||
                    $(<"$app/Contents/MacOS/DoorayBoard") != 'synthetic executable' ]] ||
@@ -663,6 +717,9 @@ run_case uninstall missing 0
 run_case uninstall uninstall-unwritable 1
 run_case uninstall uninstall-late-failure 9
 run_case uninstall uninstall-cleanup-failure 0
+for scenario in uninstall-app-exchange uninstall-plist-exchange uninstall-app-reappears; do
+    run_case uninstall "$scenario" 1
+done
 for scenario in uninstall-hup uninstall-hup-stuck uninstall-hup-query uninstall-hup-unverified; do
     run_case uninstall "$scenario" 129
 done

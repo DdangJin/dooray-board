@@ -18,6 +18,7 @@ case "${BASH_SOURCE[0]}" in
 esac
 SCRIPT_DIR="$(physical_dir "$SCRIPT_DIR")"
 SCRIPT_DIR="${SCRIPT_DIR%.}"
+source "$SCRIPT_DIR/lifecycle-paths.sh"
 VERSION="$(
     awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$SCRIPT_DIR/Sources/DoorayBoardCore/DomainModels.swift"
 )"
@@ -92,34 +93,46 @@ TMP_ICONSET_DIR="$WORK_DIR/AppIcon.iconset"
 installing=false
 installed=false
 staged_identity=
+previous_identity=
 
 cleanup_install() {
     local status=$?
     trap - EXIT
     trap '' HUP INT TERM
 
-    if ! $installed; then
-        # Check the paths as a signal can arrive immediately after either move.
-        if $installing && [[ ! -e "$STAGED_APP" && ( -e "$APP_DIR" || -L "$APP_DIR" ) ]]; then
-            if [[ -L "$APP_DIR" || "$(stat -f '%d:%i' -- "$APP_DIR" 2>/dev/null)" != "$staged_identity" ]]; then
-                echo "Error: Refusing to roll back a different item at $APP_DIR. Installation workspace preserved at $WORK_DIR." >&2
+    if $installed; then
+        if { [[ -n $previous_identity ]] &&
+             ! path_matches_identity "$BACKUP_APP" "$previous_identity"; } ||
+            ! path_matches_identity "$APP_DIR" "$staged_identity"; then
+            echo "Error: An installation path changed. Installation workspace preserved at $WORK_DIR." >&2
+            exit 1
+        fi
+    else
+        # A signal can arrive immediately after either rename. Never delete
+        # anything at the live path; inspect what actually came back into staging.
+        if $installing && ! path_exists "$STAGED_APP" && path_exists "$APP_DIR"; then
+            if ! path_matches_identity "$APP_DIR" "$staged_identity" ||
+                ! rename_exclusively "$APP_DIR" "$STAGED_APP"; then
+                echo "Error: Could not safely roll back $APP_DIR. Installation workspace preserved at $WORK_DIR." >&2
                 exit 1
             fi
-            if ! rm -rf "$APP_DIR"; then
-                echo "Error: Could not remove the failed installation at $APP_DIR." >&2
-                status=1
+            if ! path_matches_identity "$STAGED_APP" "$staged_identity"; then
+                rename_exclusively "$STAGED_APP" "$APP_DIR" || :
+                echo "Error: The rollback moved a different item. Installation workspace preserved at $WORK_DIR." >&2
+                exit 1
             fi
         fi
-        if [[ -e "$BACKUP_APP" ]]; then
-            if [[ -e "$APP_DIR" || -L "$APP_DIR" ]] || ! mv -h "$BACKUP_APP" "$APP_DIR"; then
-                echo "Error: Could not restore the previous installation. Backup preserved at $BACKUP_APP." >&2
-                exit 1
-            fi
+        # If the old path changed during the first rename, put the actual
+        # occupant back as well, but never displace a later occupant to do so.
+        if path_exists "$BACKUP_APP" && ! rename_exclusively "$BACKUP_APP" "$APP_DIR"; then
+            echo "Error: Could not restore the moved item. Backup preserved at $BACKUP_APP." >&2
+            exit 1
         fi
     fi
     if ! rm -rf "$WORK_DIR"; then
         echo "Warning: Could not clean up the installation workspace at $WORK_DIR." >&2
     fi
+    if $installed && [[ $status == 0 ]]; then echo "Built and signed: $APP_DIR"; fi
     exit "$status"
 }
 trap cleanup_install EXIT
@@ -186,12 +199,6 @@ else
 fi
 codesign --verify --deep --strict "$STAGED_APP"
 
-plist_string_matches() {
-    # Compare bytes directly; command substitution strips trailing newlines.
-    plutil -extract "$2" raw -expect string -n -o - "$1" 2>/dev/null |
-        cmp -s - <(printf '%s' "$3")
-}
-
 staged_plist="$STAGED_APP/Contents/Info.plist"
 if ! plist_string_matches "$staged_plist" CFBundleIdentifier "$BUNDLE_ID" ||
    ! plist_string_matches "$staged_plist" CFBundleShortVersionString "$VERSION" ||
@@ -204,7 +211,8 @@ if ! built_version="$("$MACOS_DIR/DoorayBoard" --version)" || [[ "$built_version
     echo "Error: The built executable does not match the source version $VERSION. Rebuild before installing." >&2
     exit 1
 fi
-staged_identity="$(stat -f '%d:%i' -- "$STAGED_APP")"
+touch "$STAGED_APP"
+staged_identity="$(path_identity "$STAGED_APP")"
 
 # All writers lock the destination directory, even from separate source trees.
 # Bash holds the descriptor until EXIT cleanup (including rollback) finishes.
@@ -214,26 +222,27 @@ exec 9< "$APP_PARENT"
     flock $directory, LOCK_EX or die "Cannot lock the installation directory: $!\n";
 '
 
-if [[ -e "$APP_DIR" || -L "$APP_DIR" ]]; then
-    # Match the LaunchAgent scripts: linked metadata or executable paths do not identify an installed bundle.
-    if [[ -L "$APP_DIR" || ! -d "$APP_DIR" || -L "$APP_DIR/Contents" ||
-          -L "$APP_DIR/Contents/Info.plist" || -L "$APP_DIR/Contents/MacOS" ||
-          -L "$APP_DIR/Contents/MacOS/DoorayBoard" ]] ||
-        ! plist_string_matches "$APP_DIR/Contents/Info.plist" CFBundleIdentifier "$BUNDLE_ID"; then
+if path_exists "$APP_DIR"; then
+    if ! previous_identity=$(path_identity "$APP_DIR") || ! dooray_bundle_is_ours "$APP_DIR" "$BUNDLE_ID"; then
         echo "Error: Refusing to replace a symbolic link or an unrelated item at $APP_DIR." >&2
         exit 1
     fi
-    mv -h "$APP_DIR" "$BACKUP_APP"
+    rename_exclusively "$APP_DIR" "$BACKUP_APP"
+    if ! path_matches_identity "$BACKUP_APP" "$previous_identity" || ! dooray_bundle_is_ours "$BACKUP_APP" "$BUNDLE_ID"; then
+        echo "Error: A different item was moved from $APP_DIR; installation aborted." >&2
+        exit 1
+    fi
 fi
 installing=true
-mv -h "$STAGED_APP" "$APP_DIR"
+rename_exclusively "$STAGED_APP" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
-touch "$APP_DIR"
+if ! path_matches_identity "$APP_DIR" "$staged_identity"; then
+    echo "Error: The installed bundle changed during verification." >&2
+    exit 1
+fi
 installed=true
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 if [[ "$APP_PARENT" == /Applications && -x "$LSREGISTER" ]]; then
     "$LSREGISTER" -f "$APP_DIR" >/dev/null 2>&1 || true
 fi
-
-echo "Built and signed: $APP_DIR"

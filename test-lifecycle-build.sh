@@ -18,6 +18,7 @@ source_with_newline="$sandbox/source with space"$'\n'
 for source in "$sandbox/source-a" "$sandbox/source-b" "$source_with_newline"; do
     mkdir -p "$source/Sources/DoorayBoardCore"
     cp "$ROOT/build.sh" "$source/"
+    sed 's|/usr/bin/ruby|ruby|' "$ROOT/lifecycle-paths.sh" > "$source/lifecycle-paths.sh"
     cp "$ROOT/Sources/DoorayBoardCore/DomainModels.swift" "$source/Sources/DoorayBoardCore/"
 done
 sed 's|/usr/bin/openssl|${sandbox}/read-only-bin/openssl|g' "$ROOT/setup-signing-cert.sh" > source-a/setup-signing-cert.sh
@@ -104,6 +105,11 @@ app=${!#}
 if [[ $1 == --verify && $app != */.dooray-board-install.*/DoorayBoard.app ]]; then
     case $scenario:$writer in
         verification:*) exit 1 ;;
+        changed-after-publish:*)
+            /bin/mv -h "$app" "$APP_PARENT/displaced.app"
+            /bin/mv -h "$APP_PARENT/replacement.app" "$app"
+            ;;
+        rollback-exchange:*) exit 1 ;;
         race:first|mixed-writers:first|lost-ownership:first)
             # Stop just after the first publication; signal only this fixture shell.
             printf 'swapped\n' >&7
@@ -140,6 +146,25 @@ elif [[ $1 == --force && $scenario == signer-* ]]; then
     printf '%s\n' "$scope" > "$sandbox/signer-scope"
 fi
 STUB
+mkdir exchange-bin
+cat > exchange-bin/ruby <<'STUB'
+#!/bin/bash
+set -eu
+source=${@: -2:1}
+destination=${!#}
+[[ $source == "$APP_PARENT/"* && $destination == "$APP_PARENT/"* && $APP_PARENT == "$sandbox/"* ]]
+app="$APP_PARENT/DoorayBoard.app"
+case $scenario:$source:$destination in
+    changed-before-backup:"$app":*/Previous.app|rollback-exchange:"$app":*/.dooray-board-install.*/DoorayBoard.app)
+        /bin/mv -h "$app" "$APP_PARENT/displaced.app"
+        /bin/mv -h "$APP_PARENT/replacement.app" "$app"
+        ;;
+    occupied-before-publish:*/.dooray-board-install.*/DoorayBoard.app:"$app")
+        /bin/mv -h "$APP_PARENT/replacement.app" "$app"
+        ;;
+esac
+exec /usr/bin/ruby "$@"
+STUB
 cat > bin/rm <<'STUB'
 #!/bin/bash
 set -eu
@@ -167,7 +192,7 @@ printf '%s\n' "${0##*/}" >> "$sandbox/setup-calls"
 exit 99
 STUB
 cp read-only-bin/mktemp read-only-bin/openssl
-chmod +x bin/* read-only-bin/*
+chmod +x bin/* exchange-bin/* read-only-bin/*
 for writer in first second; do
     writer="$writer" scenario=setup swift build --package-path "$sandbox/source-a"
 done
@@ -189,6 +214,7 @@ prepare_previous() {
 
 cases=(foreign-bundle foreign-bundle-newline linked-bundle linked-contents linked-metadata linked-macos linked-executable
        staged-identifier-newline staged-version-newline staged-build-version-type drift verification cleanup race mixed-writers lost-ownership competing-uninstall absolute cdpath newline source-and-release-newline
+       changed-before-backup occupied-before-publish changed-after-publish rollback-exchange
        signer-login signer-explicit-login signer-ambiguous-login signer-repeated-login signer-no-login signer-unique-external signer-ambiguous signer-unavailable signer-duplicate signer-fingerprint
        signer-custom-login signer-ambiguous-custom-login signer-fingerprint-login
        setup-ambiguous-login setup-unique-login setup-repeated-fingerprint setup-custom-name setup-hex-name)
@@ -343,6 +369,28 @@ for case_name in "${cases[@]}"; do
                 /bin/bash source-a/build.sh > build.log 2>&1 || status=$?
                 [[ $status == 1 && $(<"$binary") == previous ]] || fail 'failed verification did not restore the previous app'
                 ;;
+            changed-before-backup|occupied-before-publish|changed-after-publish|rollback-exchange)
+                prepare_previous "$case_name"
+                cp -R "$app" "$APP_PARENT/replacement.app"
+                plutil -replace CFBundleIdentifier -string unrelated "$APP_PARENT/replacement.app/Contents/Info.plist"
+                printf 'foreign\n' > "$APP_PARENT/replacement.app/Contents/MacOS/DoorayBoard"
+                cp -R "$APP_PARENT/replacement.app" "$APP_PARENT/expected.app"
+                PATH="$sandbox/exchange-bin:$PATH" /bin/bash source-a/build.sh > build.log 2>&1 || status=$?
+                if [[ $status != 1 ]] || ! diff -r "$APP_PARENT/expected.app" "$app" ||
+                    grep -Fq 'Built and signed:' build.log; then
+                    cat build.log >&2
+                    fail "$case_name must refuse without losing or overwriting the other bundle (exit=$status)"
+                fi
+                if [[ $case_name == changed-before-backup ]]; then
+                    previous="$APP_PARENT/displaced.app"
+                else
+                    backups=("$APP_PARENT"/.dooray-board-install.*/Previous.app)
+                    previous=${backups[0]}
+                    grep -Fq "${previous%/*}" build.log || fail 'recovery workspace location was not reported'
+                fi
+                [[ -f $previous/Contents/MacOS/DoorayBoard &&
+                    $(<"$previous/Contents/MacOS/DoorayBoard") == previous ]] || fail 'original bundle was not preserved'
+                ;;
             cleanup)
                 prepare_previous "$case_name"
                 ( /bin/bash source-a/build.sh && touch "$sandbox/restarted" ) > build.log 2>&1 || status=$?
@@ -436,7 +484,7 @@ for case_name in "${cases[@]}"; do
                 ;;
             competing-uninstall)
                 prepare_previous "$case_name"
-                trap '/bin/rm -f "$sandbox/bin/mv" "$sandbox/bin/launchctl" "$sandbox/bin/pgrep"' EXIT
+                trap '/bin/rm -f "$sandbox/bin/ruby" "$sandbox/bin/launchctl" "$sandbox/bin/pgrep"' EXIT
                 cp "$ROOT/uninstall.sh" source-b/
                 sed 's|^APP_DIR=/Applications/DoorayBoard.app$|APP_DIR="$APP_PARENT/DoorayBoard.app"|' \
                     "$ROOT/launchagent-common.sh" > source-b/launchagent-common.sh
@@ -449,18 +497,21 @@ for case_name in "${cases[@]}"; do
                 /usr/bin/plutil -insert Label -string "$label" "$plist"
                 /usr/bin/plutil -insert Program -string "$binary" "$plist"
                 touch registered
-                cat > bin/mv <<'STUB'
+                cat > bin/ruby <<'STUB'
 #!/bin/bash
 set -eu
-if [[ $1 == -h && $2 == "$APP_PARENT"/.dooray-board-install.*/DoorayBoard.app &&
-      $3 == "$APP_PARENT/DoorayBoard.app" ]]; then
-    backup="${2%/*}/Previous.app/Contents/MacOS/DoorayBoard"
-    [[ $(<"$backup") == previous && ! -e $3 ]]
+source=${@: -2:1}
+destination=${!#}
+[[ $source == "$APP_PARENT/"* || $source == "$HOME/Library/LaunchAgents/"* ]]
+[[ $destination == "$APP_PARENT/"* || $destination == "$HOME/Library/LaunchAgents/"* ]]
+if [[ $source == "$APP_PARENT"/.dooray-board-install.*/DoorayBoard.app && $destination == "$APP_PARENT/DoorayBoard.app" ]]; then
+    backup="${source%/*}/Previous.app/Contents/MacOS/DoorayBoard"
+    [[ $(<"$backup") == previous && ! -e $destination ]]
     printf 'backed-up\n' >&7
     read -r -t 12 action <&8
     [[ $action == publish ]]
 fi
-exec /bin/mv "$@"
+exec /usr/bin/ruby "$@"
 STUB
                 cat > bin/launchctl <<'STUB'
 #!/bin/bash
@@ -480,7 +531,7 @@ STUB
                 printf '#!/bin/bash\nexit 1\n' > bin/pgrep
                 kill() { touch "$sandbox/unexpected-signal"; return 90; }
                 export -f kill
-                chmod +x bin/mv bin/launchctl bin/pgrep
+                chmod +x bin/ruby bin/launchctl bin/pgrep
                 mkfifo uninstall-build-ready uninstall-build-release || fail 'cannot create competing uninstall pipes'
                 exec 7<>uninstall-build-ready 8<>uninstall-build-release
                 /bin/bash source-a/build.sh > build.log 2>&1 &

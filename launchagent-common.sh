@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+source ./lifecycle-paths.sh
+
 LABEL=io.github.ddangjin.dooray-board
 PLIST_PATH="$HOME/Library/LaunchAgents/$LABEL.plist"
 APP_DIR=/Applications/DoorayBoard.app
@@ -53,20 +55,20 @@ launchagent_is_ours() {
         launchagent_program_is_ours
 }
 
+plist_identity=
+app_identity=
 if [[ -L $PLIST_PATH || ( -e $PLIST_PATH && ! -f $PLIST_PATH ) ]]; then
     echo "Error: Invalid LaunchAgent path: $PLIST_PATH" >&2
     exit 1
 fi
-if [[ -f $PLIST_PATH ]] && ! launchagent_is_ours "$PLIST_PATH"; then
-    echo "Error: Refusing to modify $PLIST_PATH: expected Label $LABEL and a program pointing to $APP_BIN." >&2
-    exit 1
+if path_exists "$PLIST_PATH"; then
+    if ! plist_identity=$(path_identity "$PLIST_PATH") || ! launchagent_is_ours "$PLIST_PATH"; then
+        echo "Error: Refusing to modify $PLIST_PATH: expected Label $LABEL and a program pointing to $APP_BIN." >&2
+        exit 1
+    fi
 fi
-if [[ -e $APP_DIR || -L $APP_DIR ]]; then
-    # Compare bytes directly; command substitution strips trailing newlines.
-    if [[ -L $APP_DIR || -L $APP_DIR/Contents || -L $APP_DIR/Contents/Info.plist ||
-          -L $APP_DIR/Contents/MacOS || -L $APP_BIN || ! -d $APP_DIR ]] ||
-        ! plutil -extract CFBundleIdentifier raw -expect string -n -o - "$APP_DIR/Contents/Info.plist" 2>/dev/null |
-            cmp -s - <(printf '%s' "$LABEL"); then
+if path_exists "$APP_DIR"; then
+    if ! app_identity=$(path_identity "$APP_DIR") || ! dooray_bundle_is_ours "$APP_DIR" "$LABEL"; then
         echo "Error: Refusing to modify a link or unrelated bundle at $APP_DIR." >&2
         exit 1
     fi
