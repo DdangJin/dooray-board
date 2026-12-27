@@ -81,7 +81,9 @@ struct AppLifecycleTests {
         let fm = FileManager.default
         try withTempDirectory { directory in
             let runner = directory.appendingPathComponent("fixture")
-            var arguments = ["swiftc", "-swift-version", "6", "-warnings-as-errors",
+            // Parameterized fixtures already compile in parallel. Avoid spawning a frontend
+            // per source file in every process while other tests have live request deadlines.
+            var arguments = ["swiftc", "-j", "1", "-whole-module-optimization", "-swift-version", "6", "-warnings-as-errors",
                              "-I", build.path, "-I", build.appendingPathComponent("Modules").path,
                              "-lsqlite3", "-o", runner.path]
             let delegate = sources.appendingPathComponent("AppDelegate.swift")
