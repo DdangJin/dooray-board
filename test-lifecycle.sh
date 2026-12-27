@@ -1699,7 +1699,7 @@ SH
 /bin/bash "$ROOT/Tests/test-signing-setup-race.sh"
 (
     work="$tmp/signing-verification"
-    export HOME="$work/home" TMPDIR="$work" SIGN_IDENTITY='Fixture Signer'
+    export HOME="$work/home" TMPDIR="$work" SIGN_IDENTITY='Fixture QA-1.2_Name'
     export SIGNING_FIXTURE="$work"
     export KEYED_FINGERPRINT=1010101010101010101010101010101010101010
     export KEYLESS_FINGERPRINT=2020202020202020202020202020202020202020
@@ -1708,12 +1708,14 @@ SH
     cat > "$work/bin/mktemp" <<'SH'
 #!/bin/bash
 set -eu
+echo 'mktemp' >> "$SIGNING_FIXTURE/operations"
 [[ $# == 1 && $1 == -d ]] || exit 99
 exec /usr/bin/mktemp -d "$SIGNING_FIXTURE/setup.XXXXXXXX"
 SH
     cat > "$work/bin/openssl" <<'SH'
 #!/bin/bash
 set -eu
+printf 'openssl %s\n' "$1" >> "$SIGNING_FIXTURE/operations"
 case "$1" in
     rand) echo fixture ;;
     version) echo 'Fixture SSL' ;;
@@ -1750,6 +1752,7 @@ SH
     cat > "$work/bin/security" <<'SH'
 #!/bin/bash
 set -eu
+printf 'security %s\n' "$1" >> "$SIGNING_FIXTURE/operations"
 if [[ -n ${RECOVER_SIGNER:-} ]]; then
     keychain="$HOME/Library/Keychains/login.keychain-db"
     certificate() {
@@ -1799,6 +1802,19 @@ SH
     export PATH="$work/bin:/usr/bin:/bin"
 
     failed=0
+    for invalid_name in 'Fixture # QA' ' Fixture Signer' 'Fixture Signer ' \
+        'Fixture "Signer"' 'Fixture \ Signer' 'Fixture $Signer' $'Fixture\nSigner' '-'; do
+        status=0
+        : > "$work/operations"
+        SIGN_IDENTITY="$invalid_name" VALID_IDENTITY=1 /bin/bash "$work/setup.sh" > "$work/invalid-name.log" 2>&1 || status=$?
+        if [[ "$status" != 1 || -s "$work/operations" ]] ||
+           ! grep -Fq 'Error: Invalid SIGN_IDENTITY' "$work/invalid-name.log"; then
+            printf 'Signing name (%q): expected rejection before tool calls (exit %s).\n' "$invalid_name" "$status" >&2
+            cat "$work/operations" >&2
+            failed=1
+        fi
+        rm -f "$work/"{imported,trusted,verified}
+    done
     for verification in 0 error; do
         status=0
         VALID_IDENTITY="$verification" /bin/bash "$work/setup.sh" > "$work/failed.log" 2>&1 || status=$?

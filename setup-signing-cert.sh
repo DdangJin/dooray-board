@@ -7,6 +7,18 @@ if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
 fi
 
 CERT_NAME="${SIGN_IDENTITY:-DoorayBoard Local Signer}"
+
+# The name is written unquoted to openssl.cnf. Only accept text OpenSSL
+# will read literally, without comment stripping, expansion, or trimming.
+valid_signer_name() {
+    local LC_ALL=C
+    [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9._\ -]*[A-Za-z0-9._-])?$ ]]
+}
+if ! valid_signer_name "$CERT_NAME"; then
+    echo "Error: Invalid SIGN_IDENTITY for local signer setup. Start with an ASCII letter or digit; use only ASCII letters, digits, spaces, periods, underscores or hyphens, with no trailing space." >&2
+    exit 1
+fi
+
 KEYCHAIN_DIR="$HOME/Library/Keychains"
 KEYCHAIN="$KEYCHAIN_DIR/login.keychain-db"
 

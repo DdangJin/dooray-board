@@ -201,6 +201,7 @@ $APP --clear
 ```
 - **SwiftPM release bundling & signing**: `build.sh` compiles `swift build --package-path "$SCRIPT_DIR" -c release -Xswiftc -warnings-as-errors`, installs `.build/release/DoorayBoard` into `/Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard`, writes `Info.plist`, and signs with `DoorayBoard Local Signer` (or `--options runtime --timestamp` automatically when `SIGN_IDENTITY` begins with `Developer ID Application` for DMG notarization via `notarytool` + `stapler`).
 - **Signing identity required by default**: run `./setup-signing-cert.sh` once. If the requested signer is missing, `build.sh` leaves the installed app unchanged. Use `SIGN_IDENTITY=- ./build.sh` only to opt into ad-hoc signing; you may need to remove (`-`) and re-add (`+`) the app in **System Settings → Privacy & Security → Full Disk Access** after rebuilding.
+  Signing setup rejects unsupported `SIGN_IDENTITY` names before looking up the login keychain; see the [source installation instructions](USAGE.md) for the allowed characters.
   Signing setup stops before creating or trusting a certificate if the initial login keychain lookup fails.
   Partial common-name matches do not block signer creation; an exact-name certificate without its private key does.
   Setup succeeds only when one distinct valid signing identity matches the requested name.
