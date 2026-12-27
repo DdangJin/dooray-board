@@ -513,18 +513,19 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     /// Adopts titles and read positions confirmed by the server, so read sync works without the Messenger log.
     public func recordServerRooms(
         _ rooms: [ServerRoom], tenantHost: String?, accountGeneration: UInt64, update: RoomDirectoryUpdate = .read,
+        isAccountCurrent: @escaping @Sendable () -> Bool = { true },
         published: @escaping @Sendable (Bool) -> Void = { _ in }
     ) {
         let clockGeneration = mapLock.withLock { observeReadClockLocked(at: clock.now()) }
         watchQueue.async { [weak self] in
             var accepted = false
             defer { published(accepted) }
-            guard let self else { return }
+            guard let self, isAccountCurrent() else { return }
             // Adopt only the account that produced the result, not whichever account is current now.
             if self.currentHost == tenantHost, self.currentAccountGeneration == accountGeneration {
                 self.readNewBytes(emitEvents: true)
             }
-            guard self.mapLock.withLock({
+            guard isAccountCurrent(), self.mapLock.withLock({
                 self.appliedHost == tenantHost && self.appliedAccountGeneration == accountGeneration && self.hasCurrentTenantLocked
             }) else {
                 self.logger?.log("dooray-log", "serverRoomsIgnored", level: .warning, fields: ["count": .number(rooms.count)])
@@ -577,7 +578,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             }
             self.scheduleMappingPersistLocked()
             self.emit(.roomsRead(rooms.map(\.receipt), tenantHost: tenantHost, accountGeneration: accountGeneration),
-                      clockGeneration: clockGeneration)
+                      clockGeneration: clockGeneration, isAccountCurrent: isAccountCurrent)
             accepted = true
         }
     }
@@ -589,10 +590,12 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         handler?(ids, host)
     }
 
-    private func emit(_ event: ReadSyncEvent, clockGeneration: UInt64? = nil) {
+    private func emit(
+        _ event: ReadSyncEvent, clockGeneration: UInt64? = nil, isAccountCurrent: (@Sendable () -> Bool)? = nil
+    ) {
         guard let handler = onEvent else { return }
         deliver { [weak self] in
-            guard let self else { return }
+            guard let self, isAccountCurrent?() != false else { return }
             if let clockGeneration,
                self.mapLock.withLock({ self.observeReadClockLocked(at: self.clock.now()) != clockGeneration }) {
                 if case .roomsRead(let receipts, let tenantHost, let accountGeneration) = event {

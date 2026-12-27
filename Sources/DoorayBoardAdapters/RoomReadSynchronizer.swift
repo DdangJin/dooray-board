@@ -72,7 +72,8 @@ public struct DoorayRoomSummary: Equatable, Sendable {
 public protocol RoomDirectoryFetching: ChannelLogsFetching {
     /// Fetches every joined room, or one room when `channelId` is set. Threads are omitted; `nil` means the request failed.
     func fetchRooms(
-        channelId: String?, expectedHost: String?, completion: @escaping @Sendable ([DoorayRoomSummary]?) -> Void
+        channelId: String?, expectedHost: String?, expectedAccountGeneration: UInt64?,
+        completion: @escaping @Sendable ([DoorayRoomSummary]?) -> Void
     )
 }
 
@@ -766,7 +767,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         completion: @escaping @Sendable (RoomReadSynchronizer, [DoorayRoomSummary]?, [String: String]) -> Void
     ) {
         let connection = connection
-        fetcher.fetchRooms(channelId: id, expectedHost: tenantHost) { [weak self] rooms in
+        fetcher.fetchRooms(
+            channelId: id, expectedHost: tenantHost, expectedAccountGeneration: accountGeneration
+        ) { [weak self] rooms in
             self?.onQueue(for: connection) { sync in
                 let opponents = Set((rooms ?? []).compactMap(\.opponentId))
                 guard !opponents.isEmpty else { return completion(sync, rooms, [:]) }

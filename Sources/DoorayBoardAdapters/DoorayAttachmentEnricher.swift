@@ -842,13 +842,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     // or a credential rotation by itself does not identify another member.
     public var observedAccountGeneration: UInt64 { tenantLock.withLock { accountGeneration } }
 
-    // The socket's member must still match the confirmed profile when it connects.
-    // Later checks need only the same host and generation; no credential lookup.
+    // A changed session is not the connected member until its own profile confirms it.
     public func confirmedRoomAccountGeneration(forHost host: String?, memberId: String? = nil) -> UInt64? {
-        guard let host, deepLinkResolver.apiHost?.lowercased() == host else { return nil }
+        guard let host else { return nil }
+        let tenant = observeTenant()
+        guard tenant.host == host else { return nil }
         let expected = memberId.map { DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: $0) }
         return tenantLock.withLock {
-            guard let member = authenticatedMember, member.owner.host == host,
+            guard observedTenant == tenant, let member = authenticatedMember, member.owner == tenant,
                   expected == nil || member.discriminator == expected else { return nil }
             return accountGeneration
         }
@@ -1602,7 +1603,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     public func fetchRooms(
-        channelId: String?, expectedHost: String?, completion: @escaping @Sendable ([DoorayRoomSummary]?) -> Void
+        channelId: String?, expectedHost: String?, expectedAccountGeneration: UInt64? = nil,
+        completion: @escaping @Sendable ([DoorayRoomSummary]?) -> Void
     ) {
         let cbQueue = callbackQueue
         guard channelId.map(DoorayDeepLinkResolver.isStrictAsciiDigits) ?? true else {
@@ -1615,10 +1617,17 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return
             }
             let tenant = self.currentTenant()
-            guard expectedHost == nil || tenant.host == expectedHost else {
+            let (profile, generation) = self.tenantLock.withLock {
+                (self.authenticatedMember, self.accountGeneration)
+            }
+            let confirmed = profile?.owner == tenant
+            guard expectedHost == nil || tenant.host == expectedHost,
+                  expectedAccountGeneration.map({ confirmed && $0 == generation }) ?? true,
+                  profile?.owner.host != tenant.host || confirmed else {
                 Self.deliverOnQueue(cbQueue) { completion(nil) }
                 return
             }
+            let requiredAccount = confirmed ? profile?.discriminator : nil
             self.fetchAuthenticatedWAPIAsync(
                 path: channelId.map { "/messenger/v1/api/channel/\($0)" } ?? "/messenger/v1/api/channels",
                 operation: .rooms(channelId), tenant: tenant
@@ -1629,7 +1638,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
                 let rooms = owner == tenant ? data.flatMap(DoorayRoomSummary.decode) : nil
                 if owner == tenant, rooms == nil { self.logWAPIFailure(.rooms(channelId), reason: "invalidResponse") }
-                self.deliverTenantResult(rooms, fallback: nil, tenant: tenant, completion: completion)
+                self.deliverTenantResult(rooms, fallback: nil, tenant: tenant, requiredAccount: requiredAccount, completion: completion)
             }
         }
     }

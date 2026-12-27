@@ -124,7 +124,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
         ) { [weak doorayLogWatcher] rooms, update, tenantHost, accountGeneration, published in
             guard let doorayLogWatcher else { published(false); return }
-            doorayLogWatcher.recordServerRooms(rooms, tenantHost: tenantHost, accountGeneration: accountGeneration, update: update, published: published)
+            doorayLogWatcher.recordServerRooms(
+                rooms, tenantHost: tenantHost, accountGeneration: accountGeneration, update: update,
+                isAccountCurrent: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: tenantHost) == accountGeneration },
+                published: published
+            )
         }
         threadReplyWatcher.onRoomSyncSignal = { signal, tenantHost, socketMemberId in
             let generation: UInt64?

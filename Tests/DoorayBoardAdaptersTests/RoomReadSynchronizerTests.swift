@@ -27,7 +27,8 @@ struct RoomReadSynchronizerTests {
         let heldLogRoom = LockedBox<String?>(nil)
 
         func fetchRooms(
-            channelId: String?, expectedHost: String?, completion: @escaping @Sendable ([DoorayRoomSummary]?) -> Void
+            channelId: String?, expectedHost: String?, expectedAccountGeneration: UInt64?,
+            completion: @escaping @Sendable ([DoorayRoomSummary]?) -> Void
         ) {
             requests.append(channelId ?? "all")
             guard let channelId else { return completion(directory.value) }

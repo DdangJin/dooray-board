@@ -3387,6 +3387,109 @@ struct DoorayAttachmentEnricherTests {
         return (response, try JSONSerialization.data(withJSONObject: ["result": ["content": wire]]))
     }
 
+    @Test("Room requests wait for the replacement session's profile", arguments: [false, true])
+    func roomFetchAcrossUnconfirmedSession(changesMember: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "room-session-\(UUID().uuidString.lowercased()).example.invalid"
+            let db = dir.appendingPathComponent("Cookies")
+            let replacement = dir.appendingPathComponent("Replacement")
+            writeProfileSessionFixture(db, host: host, fixture: "first")
+            writeProfileSessionFixture(replacement, host: host, fixture: "second")
+            let profile = LockedBox("910")
+            let roomPaths = LockedArray<String>()
+            let profileRequests = LockedBox(0)
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                if url.lastPathComponent == "me" {
+                    profileRequests.withLock { $0 += 1 }
+                    return try Self.profileFixture(request, member: profile.value)
+                }
+                roomPaths.append(url.path)
+                let body = #"{"result":{"content":{"channelId":"101","type":"private","title":"Room","seq":2,"readSeq":2,"unreadCount":0}}}"#
+                let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+                return (response, Data(body.utf8))
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: db.path, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
+                callbackQueue: nil
+            )
+            func room(expectedGeneration: UInt64? = nil) async -> [DoorayRoomSummary]? {
+                await withCheckedContinuation { done in
+                    enricher.fetchRooms(channelId: "101", expectedHost: host, expectedAccountGeneration: expectedGeneration) {
+                        done.resume(returning: $0)
+                    }
+                }
+            }
+
+            try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
+            let oldGeneration = try #require(enricher.confirmedRoomAccountGeneration(forHost: host, memberId: "910"))
+            #expect(await room(expectedGeneration: oldGeneration)?.map(\.channelId) == ["101"])
+
+            // Hold delivery of an accepted receipt until the session changes but the
+            // passive account generation still identifies the old socket's member.
+            let clock = FakeClock()
+            let callbacks = DispatchQueue(label: "test.room-read-callback")
+            let resume = DispatchSemaphore(value: 0)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: callbacks,
+                apiHostProvider: { host }, accountGenerationProvider: { enricher.observedAccountGeneration }
+            )
+            let receipts = LockedArray<ReadSyncEvent>()
+            watcher.onEvent = { receipts.append($0) }
+            watcher.start()
+            watcher.syncForTesting()
+            callbacks.async { _ = resume.wait(timeout: .now() + 5) }
+            let serverRoom = ServerRoom(
+                title: "Room", updatedAt: clock.now(),
+                receipt: RoomReadReceipt(channelId: "101", through: 2, unsequencedThrough: nil)
+            )
+            let checked = LockedArray<Bool>()
+            let isAccountCurrent: @Sendable () -> Bool = {
+                enricher.confirmedRoomAccountGeneration(forHost: host) == oldGeneration
+            }
+            watcher.recordServerRooms([serverRoom], tenantHost: host, accountGeneration: oldGeneration,
+                                      isAccountCurrent: isAccountCurrent) { checked.append($0) }
+            watcher.syncForTesting()
+            #expect(checked.elements == [true])
+            try FileManager.default.removeItem(at: db)
+            try FileManager.default.moveItem(at: replacement, to: db)
+            resume.signal()
+            callbacks.sync {}
+            #expect(receipts.elements.isEmpty)
+
+            let blocked = ServerRoom(title: "Unverified", updatedAt: clock.now(), receipt: serverRoom.receipt)
+            watcher.recordServerRooms([blocked], tenantHost: host, accountGeneration: oldGeneration,
+                                      isAccountCurrent: isAccountCurrent) { checked.append($0) }
+            watcher.syncForTesting()
+            #expect(checked.elements == [true, false])
+            #expect(watcher.lookupChannelId(forTitle: "Unverified") == nil)
+
+            #expect(enricher.confirmedRoomAccountGeneration(forHost: host) == nil)
+            #expect(await room() == nil)
+            #expect(roomPaths.elements == ["/messenger/v1/api/channel/101"])
+            #expect(profileRequests.value == 1)
+            #expect(enricher.observedAccountGeneration == oldGeneration)
+
+            let member = changesMember ? "920" : "910"
+            profile.value = member
+            try #require(await enricher.authorizeThreadSocket()?.memberId == member)
+            let newGeneration = try #require(enricher.confirmedRoomAccountGeneration(forHost: host, memberId: member))
+            #expect((newGeneration != oldGeneration) == changesMember)
+            if changesMember { #expect(await room(expectedGeneration: oldGeneration) == nil) }
+            #expect(await room(expectedGeneration: newGeneration)?.map(\.channelId) == ["101"])
+            #expect(roomPaths.elements == Array(repeating: "/messenger/v1/api/channel/101", count: 2))
+            #expect(profileRequests.value == 2)
+        }
+    }
+
     @Test("An attachment retry cannot follow a confirmed account transition", .timeLimit(.minutes(1)))
     func attachmentRetryDuringConfirmedProfileChange() async throws {
         try await withTempDirectoryAsync { dir in
