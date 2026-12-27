@@ -950,6 +950,89 @@ struct RoomReadSynchronizerTests {
         #expect(h.fetcher.logRequests.elements == (fullyRead ? [] : ["101"]))
     }
 
+    enum RoomSequenceFields: CaseIterable {
+        case missingLatest, missingLatestWithUnreadLog, zeroUnreadWithoutLatest, zeroLatest, missingRead, bothMissing
+    }
+
+    @Test("Missing room sequences are not zero in directory or detail reads",
+          arguments: RoomSequenceFields.allCases, [false, true])
+    func roomReadSequenceEvidence(fields: RoomSequenceFields, directory: Bool) throws {
+        let h = Harness()
+        let latest: Int64? = switch fields {
+        case .zeroLatest, .missingRead: 0
+        default: nil
+        }
+        let read: Int64? = switch fields {
+        case .zeroLatest: 0
+        case .missingRead, .bothMissing: nil
+        default: 8
+        }
+        let count = fields == .zeroUnreadWithoutLatest ? 0 : 1
+        let now = h.clock.now()
+        let firstUnread = now.addingTimeInterval(-20)
+        func field(_ name: String, _ value: Int64?) -> String {
+            value.map { ",\"\(name)\":\($0)" } ?? ""
+        }
+        let row = #"{"channelId":"101","type":"private","unreadCount":\#(count)\#(field("seq", latest))\#(field("readSeq", read))}"#
+        let payload = directory ? #"{"result":{"contents":[\#(row)]}}"# : #"{"result":{"content":\#(row)}}"#
+        let rooms = try #require(DoorayRoomSummary.decode(Data(payload.utf8)))
+        if directory {
+            h.fetcher.directory.value = rooms
+        } else {
+            h.fetcher.details.value = ["101": try #require(rooms.first)]
+        }
+        if fields == .missingLatestWithUnreadLog {
+            h.fetcher.pages.value["101"] = page(hasPrev: true,
+                entry(8, room: "101", at: firstUnread.addingTimeInterval(-10)), entry(9, room: "101", at: firstUnread))
+        } else {
+            // A truncated page with no read entry cannot establish a cutoff.
+            h.fetcher.pages.value["101"] = page(hasPrev: true, entry(12, room: "101", at: now))
+        }
+
+        h.send(.connected)
+        if !directory {
+            h.send(.read(channelId: "101", through: read == 8 ? 8 : 0))
+        }
+
+        // A zero socket cursor is evidence in a detail lookup; a missing directory cursor is not.
+        let full = fields == .zeroUnreadWithoutLatest || fields == .zeroLatest || (fields == .missingRead && !directory)
+        let cutoff = full ? now : fields == .missingLatestWithUnreadLog && !directory ? firstUnread.addingTimeInterval(-1) : nil
+        #expect(h.applied.elements.map(\.receipt) == [
+            RoomReadReceipt(channelId: "101", through: read ?? 0, unsequencedThrough: cutoff),
+        ])
+        #expect(h.fetcher.logRequests.elements == (directory || full ? [] : ["101"]))
+    }
+
+    @Test("A missing read position does not erase the directory's last observed prefix")
+    func reconnectPreservesKnownPositionThroughIncompleteDirectory() throws {
+        let h = Harness()
+        func connect(_ fields: String) throws {
+            let payload = #"{"result":{"contents":[{"channelId":"101","type":"private","unreadCount":1\#(fields)}]}}"#
+            let rooms = try #require(DoorayRoomSummary.decode(Data(payload.utf8)))
+            h.fetcher.directory.value = rooms
+            h.send(.connected)
+        }
+        try connect(#","seq":9,"readSeq":8"#)
+        h.send(.disconnected)
+        try connect(#","seq":10"#)
+        h.send(.disconnected)
+        try connect(#","seq":10,"readSeq":8"#)
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+        h.send(.disconnected)
+
+        let firstUnread = h.clock.now().addingTimeInterval(-10)
+        h.fetcher.pages.value["101"] = page(hasPrev: true,
+            entry(9, room: "101", at: firstUnread.addingTimeInterval(-10)), entry(10, room: "101", at: firstUnread))
+        h.applied.removeAll()
+        try connect(#","readSeq":9"#)
+
+        #expect(h.fetcher.logRequests.elements == ["101"])
+        #expect(h.applied.elements.map(\.receipt) == [
+            RoomReadReceipt(channelId: "101", through: 9, unsequencedThrough: nil),
+            RoomReadReceipt(channelId: "101", through: 9, unsequencedThrough: firstUnread.addingTimeInterval(-1)),
+        ])
+    }
+
     @Test("A read arriving during its own lookup is looked up again")
     func readDuringLookupIsNotLost() {
         let h = Harness()

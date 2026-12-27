@@ -102,6 +102,77 @@ struct BoardEngineTests {
         #expect(!visible().contains("기록 6"))
     }
 
+    @Test("Paused catch-up uses the correlated room sequence before the OS delivery time",
+          arguments: DisplayMode.allCases, [false, true])
+    func pausedCatchUpUsesRoomSequence(mode: DisplayMode, fullRead: Bool) throws {
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        watcher.titleToChannelId = ["Room": "101"]
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .priorityAll, isPaused: true),
+                            readSyncWatcher: watcher)
+        let start = h.clock.now()
+        func message(_ n: Int64, seq: Int64? = nil) -> DoorayNotification {
+            var item = DoorayNotification(
+                recId: seq == nil ? n : 0, title: "Room", subtitle: nil, body: "Message \(n)", priority: .group,
+                deliveredDate: start.addingTimeInterval(TimeInterval(n)), isTest: false,
+                channelId: seq == nil ? nil : "101", channelSeq: seq
+            )
+            item.roomReadAccountGeneration = 0
+            return item
+        }
+        let read = message(1)
+        let newer = message(2)
+        let unsequenced = message(3)
+        let afterCutoff = message(6)
+        h.engine.showBatch([read, newer, unsequenced, afterCutoff])
+        _ = h.engine.correlateReply(message(1, seq: 10), with: read.id)
+        _ = h.engine.correlateReply(message(2, seq: 11), with: newer.id)
+        try #require(h.engine.snapshot.pausedArrivalCount == 4)
+
+        let cutoff = start.addingTimeInterval(4)
+        watcher.alreadyReadHandler = { room, _, date in room == "101" && date <= cutoff }
+        h.engine.markRoomsRead([
+            RoomReadReceipt(channelId: "101", through: fullRead ? 11 : 10, unsequencedThrough: cutoff),
+        ], tenantHost: nil, accountGeneration: 0)
+        try #require(h.engine.snapshot.pausedArrivalCount == (fullRead ? 1 : 2))
+
+        h.store.update { $0.isPaused = false }
+        h.engine.openPausedArrivals()
+        let visible = mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)
+        #expect(Set(visible.map(\.id)) == (fullRead ? [afterCutoff.id] : [afterCutoff.id, newer.id]))
+        #expect(h.engine.snapshot.pausedArrivalCount == 0)
+    }
+
+    @Test("Room correlation does not use a cached cutoff while its read event is pending")
+    func roomCorrelationBeforeReadEventUsesSequenceEvidence() {
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        watcher.ambiguousTitles = ["Shared"]
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, filterMode: .priorityAll),
+                            readSyncWatcher: watcher)
+        let now = h.clock.now()
+        func message(_ n: Int64, seq: Int64? = nil) -> DoorayNotification {
+            var item = DoorayNotification(
+                recId: seq == nil ? n : 0, title: "Shared", subtitle: nil, body: "Message \(n)", priority: .group,
+                deliveredDate: now.addingTimeInterval(TimeInterval(n)), isTest: false,
+                channelId: seq == nil ? nil : "101", channelSeq: seq
+            )
+            item.roomReadAccountGeneration = 0
+            return item
+        }
+        let read = message(1)
+        let newer = message(2)
+        h.engine.showBatch([read, newer])
+        let cutoff = newer.deliveredDate
+        watcher.alreadyReadHandler = { room, _, date in room == "101" && date <= cutoff }
+        _ = h.engine.correlateReply(message(1, seq: 10), with: read.id)
+        _ = h.engine.correlateReply(message(2, seq: 11), with: newer.id)
+        h.engine.markRoomsRead([
+            RoomReadReceipt(channelId: "101", through: 10, unsequencedThrough: cutoff),
+        ], tenantHost: nil, accountGeneration: 0)
+        #expect(h.engine.bannerNotifications.map(\.id) == [newer.id])
+    }
+
     @Test("A delivery under a shared title follows its room's reads once the server identifies it")
     func identifiedSharedTitleDeliveryFollowsRoomReads() {
         let watcher = StubReadSyncWatcher()

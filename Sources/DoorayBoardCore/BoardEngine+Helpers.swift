@@ -324,24 +324,12 @@ extension BoardEngine {
             }
         }
         func readRevision(_ message: DoorayNotification) -> UInt64? {
-            if let channel = message.conversationChannelId, let seq = message.channelSeq, seq > 0 {
-                let key = TenantChannelKey(tenantHost: message.tenantHost, channelId: channel)
-                if isRoomCorrelation && !message.isThread && !message.channelIdInferredFromTitle {
-                    // A verified sequence takes precedence over the OS delivery time.
-                    if let cursor = roomReadThrough[key], cursor.accountGeneration == message.roomReadAccountGeneration {
-                        return seq <= cursor.sequence.through ? cursor.sequence.revision : nil
-                    }
-                } else if let cursor = threadReadThrough[ThreadAccountChannelKey(
-                    tenantHost: message.tenantHost, channelId: channel, accountGeneration: message.roomReadAccountGeneration
-                )], seq <= cursor.through {
-                    return cursor.revision
-                }
-            }
-            // A cached time match has no new sequence event. Direct log reads still apply independently.
-            return isRoomCorrelation && readSyncWatcher?.isAlreadyRead(
-                channelId: item.channelId, title: message.title, deliveredDate: message.deliveredDate,
-                tenantHost: message.tenantHost, accountGeneration: message.roomReadAccountGeneration
-            ) == true ? 0 : nil
+            if isRoomCorrelation { return readDeliveryRevisionLocked(message) }
+            guard let channel = message.conversationChannelId, let seq = message.channelSeq, seq > 0,
+                  let cursor = threadReadThrough[ThreadAccountChannelKey(
+                      tenantHost: message.tenantHost, channelId: channel, accountGeneration: message.roomReadAccountGeneration
+                  )], seq <= cursor.through else { return nil }
+            return cursor.revision
         }
         func isResolvedRead(_ message: DoorayNotification) -> Bool {
             guard let revision = resolvedReads[message.id] else { return false }

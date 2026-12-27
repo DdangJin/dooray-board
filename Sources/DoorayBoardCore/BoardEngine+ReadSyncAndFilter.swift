@@ -4,12 +4,25 @@ import Foundation
 
 extension BoardEngine {
     func shouldSuppressReadDeliveryLocked(_ item: DoorayNotification) -> Bool {
+        readDeliveryRevisionLocked(item) != nil
+    }
+
+    func readDeliveryRevisionLocked(_ item: DoorayNotification) -> UInt64? {
         // A missing host on an unverified OS row is not permission to use the active tenant's read state.
-        guard !item.hasUnverifiedTenantOrigin, !(item.isThread && item.channelSeq != nil) else { return false }
+        guard !item.hasUnverifiedTenantOrigin else { return nil }
+        if let seq = item.channelSeq {
+            // A cached time cutoff is only evidence for deliveries without a sequence.
+            // Sequenced thread reads are handled by the thread watcher and correlation.
+            guard !item.isThread, !item.isTest, !item.channelIdInferredFromTitle,
+                  let channelId = item.channelId, seq > 0,
+                  let cursor = roomReadThrough[TenantChannelKey(tenantHost: item.tenantHost, channelId: channelId)],
+                  cursor.accountGeneration == item.roomReadAccountGeneration, seq <= cursor.sequence.through else { return nil }
+            return cursor.sequence.revision
+        }
         return readSyncWatcher?.isAlreadyRead(
             channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate,
             tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration
-        ) == true
+        ) == true ? 0 : nil
     }
 
     @discardableResult

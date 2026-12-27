@@ -14,14 +14,14 @@ public struct DoorayRoomSummary: Equatable, Sendable {
     public let isDirect: Bool
     public let title: String?
     public let opponentId: String?
-    public let seq: Int64
-    public let readSeq: Int64
+    public let seq: Int64?
+    public let readSeq: Int64?
     public let unreadCount: Int64?
     public let updatedAt: Date
 
     public init(
         channelId: String, isDirect: Bool = false, title: String? = nil, opponentId: String? = nil,
-        seq: Int64, readSeq: Int64, unreadCount: Int64?, updatedAt: Date
+        seq: Int64?, readSeq: Int64?, unreadCount: Int64?, updatedAt: Date
     ) {
         self.channelId = channelId
         self.isDirect = isDirect
@@ -62,7 +62,7 @@ public struct DoorayRoomSummary: Equatable, Sendable {
             return DoorayRoomSummary(
                 channelId: row.channelId, isDirect: isDirect, title: row.title?.isEmpty == false ? row.title : nil,
                 opponentId: isDirect ? row.opponentId : nil,
-                seq: row.seq ?? 0, readSeq: row.readSeq ?? 0, unreadCount: row.unreadCount,
+                seq: row.seq, readSeq: row.readSeq, unreadCount: row.unreadCount,
                 updatedAt: Date(timeIntervalSince1970: (row.updatedAt ?? 0) / 1_000)
             )
         }
@@ -128,7 +128,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
 
     private struct DirectoryCutoff {
         let room: ServerRoom
-        let latestSeq: Int64
+        let latestSeq: Int64?
         let clockGeneration: UInt64
         let retryOnFailure: Bool
     }
@@ -425,25 +425,28 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             let liveReads = Set(sync.waitingReads.map(\.id))
             let served = rooms.map { room in
                 let isRead = Self.isFullyRead(room, through: room.readSeq)
+                let through = room.readSeq ?? 0
                 let served = Self.serverRoom(
-                    room, names: names, through: isRead ? max(room.seq, room.readSeq) : room.readSeq,
+                    room, names: names, through: isRead ? max(room.seq ?? through, through) : through,
                     cutoff: isRead ? requestedAt : nil
                 )
-                positions[room.channelId] = room.readSeq
+                let previous = sync.directoryReadPositions[room.channelId]
+                positions[room.channelId] = room.readSeq ?? previous
                 if !isRead {
                     let failure = sync.failedReads[room.channelId]
                     pendingFailures[room.channelId] = failure
                     // A failed recovery can be tried again after reconnecting, not on unrelated reloads.
                     let recovering = failure != nil && failure != .exhausted(connection: sync.connection)
-                    let previous = sync.directoryReadPositions[room.channelId]
-                    let advanced = previous.map { $0 < room.readSeq } ?? false
-                    // Keep unverified progress discoverable if the connection drops between batches.
-                    if advanced { positions[room.channelId] = previous }
-                    // Do not scan all partial rooms at startup or refetch rooms awaiting a live read lookup.
-                    if (recovering || advanced), !liveReads.contains(room.channelId) {
-                        sync.waitingCutoffs.append(DirectoryCutoff(
-                            room: served, latestSeq: room.seq, clockGeneration: clockGeneration, retryOnFailure: !recovering
-                        ))
+                    if let read = room.readSeq {
+                        let advanced = previous.map { $0 < read } ?? false
+                        // Keep unverified progress discoverable if the connection drops between batches.
+                        if advanced { positions[room.channelId] = previous }
+                        // Do not scan all partial rooms at startup or refetch rooms awaiting a live read lookup.
+                        if (recovering || advanced), !liveReads.contains(room.channelId) {
+                            sync.waitingCutoffs.append(DirectoryCutoff(
+                                room: served, latestSeq: room.seq, clockGeneration: clockGeneration, retryOnFailure: !recovering
+                            ))
+                        }
                     }
                 }
                 if !served.hasTitle {
@@ -558,10 +561,10 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 sync.finishLookup()
                 return
             }
-            let through = max(room.readSeq, requested)
+            let through = max(room.readSeq ?? requested, requested)
             if Self.isFullyRead(room, through: through) {
                 sync.finishCutoffWork(id, through: through)
-                sync.finishLookup(Self.serverRoom(room, names: names, through: max(room.seq, through), cutoff: requestedAt),
+                sync.finishLookup(Self.serverRoom(room, names: names, through: max(room.seq ?? through, through), cutoff: requestedAt),
                                   clockGeneration: clockGeneration)
                 return
             }
@@ -573,13 +576,16 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     }
 
     private func lookUpCutoff(
-        for room: ServerRoom, latestSeq: Int64, clockGeneration: UInt64, fromDirectory: Bool, retryOnFailure: Bool
+        for room: ServerRoom, latestSeq: Int64?, clockGeneration: UInt64, fromDirectory: Bool, retryOnFailure: Bool
     ) {
         isLookingUp = true
         let connection = connection
         let receipt = room.receipt
-        let (gap, overflow) = latestSeq.subtractingReportingOverflow(receipt.through)
-        let limit = overflow ? Int(Self.maxLogs) : Int(min(Self.maxLogs - 10, gap) + 10)
+        var limit = Int(Self.maxLogs)
+        if let latestSeq {
+            let (gap, overflow) = latestSeq.subtractingReportingOverflow(receipt.through)
+            if !overflow { limit = Int(min(Self.maxLogs - 10, gap) + 10) }
+        }
         fetcher.fetchRecentChannelLogs(channelId: receipt.channelId, limit: limit, bypassLogCache: true) { [weak self] page in
             self?.onQueue(for: connection) { sync in
                 if page == nil, retryOnFailure {
@@ -824,8 +830,10 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     }
 
     // `seq` also counts entries that never become unread, so a read room can still trail it.
-    private static func isFullyRead(_ room: DoorayRoomSummary, through: Int64) -> Bool {
-        room.unreadCount == 0 || through >= room.seq
+    private static func isFullyRead(_ room: DoorayRoomSummary, through: Int64?) -> Bool {
+        if room.unreadCount == 0 { return true }
+        guard let through, let latest = room.seq else { return false }
+        return through >= latest
     }
 
     private static func firstUnreadDate(in page: DoorayChannelLogsPage, after through: Int64) -> Date? {
