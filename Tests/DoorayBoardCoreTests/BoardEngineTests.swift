@@ -232,8 +232,50 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.recentNotifications.first { $0.id == currentUnread.id }?.channelSeq == 80)
     }
 
-    @Test(arguments: [false, true])
-    func roomReadScopesIndividualFoldedReceipts(lateSequence: Bool) throws {
+    @Test
+    func threadReadDoesNotSuppressAnotherAccountsReply() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+        let host = "tenant.example"
+        let thread = ThreadIdentity(channelId: "400", parentRoom: "Builds", topic: "Deploy")
+        h.engine.markThreadRead(channelId: thread.channelId, through: 100, tenantHost: host, accountGeneration: 0)
+        func reply(_ seq: Int64, generation: UInt64?, recId: Int64 = 0) -> DoorayNotification {
+            var item = DoorayNotification(
+                recId: recId, title: "Builds › Deploy", subtitle: nil, body: "Reply \(seq)", priority: .group,
+                deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId,
+                thread: recId == 0 ? thread : nil, channelSeq: recId == 0 ? seq : nil
+            )
+            item.tenantHost = host
+            item.roomReadAccountGeneration = generation
+            return item
+        }
+        func visible() -> Set<UUID> { Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.id)) }
+        let previousUnread = reply(101, generation: 0)
+        let currentRead = reply(20, generation: 1)
+        let currentUnread = reply(21, generation: 1, recId: 1)
+        let previousOS = reply(22, generation: 0, recId: 2)
+        h.engine.showBatch([reply(20, generation: 0), previousUnread, currentRead, currentUnread, previousOS])
+        #expect(visible() == [previousUnread.id, currentRead.id, currentUnread.id, previousOS.id])
+        h.engine.confirmThreads([thread], tenantHost: host, accountGeneration: 1)
+        #expect(h.engine.snapshot.recentNotifications.first { $0.id == currentUnread.id }?.thread == thread)
+        #expect(h.engine.snapshot.recentNotifications.first { $0.id == previousOS.id }?.thread == nil)
+
+        h.engine.markThreadRead(channelId: thread.channelId, through: 20, tenantHost: host, accountGeneration: 1)
+        _ = h.engine.correlateReply(reply(21, generation: 1), with: currentUnread.id)
+        _ = h.engine.correlateReply(reply(22, generation: 1), with: previousOS.id)
+        #expect(visible() == [previousUnread.id, currentUnread.id, previousOS.id])
+        #expect(h.engine.snapshot.recentNotifications.first { $0.id == currentUnread.id }?.channelSeq == 21)
+        #expect(h.engine.snapshot.recentNotifications.first { $0.id == previousOS.id }?.channelSeq == nil)
+
+        h.engine.replayNotification(id: currentRead.id)
+        #expect(visible().contains(currentRead.id))
+    }
+
+    enum FoldedRead {
+        case room, lateSequence, channelLog, globalLog, thread
+    }
+
+    @Test(arguments: [FoldedRead.room, .lateSequence, .channelLog, .globalLog, .thread])
+    func readScopesIndividualFoldedReceipts(kind: FoldedRead) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
         let room = "400"
         let host = "tenant.example"
@@ -248,10 +290,23 @@ struct BoardEngineTests {
         h.engine.showBatch([previous, current])
         try #require(h.engine.snapshot.cards.flatMap(\.messages).map(\.repeatCount) == [2])
 
-        h.engine.markRoomsRead([
-            RoomReadReceipt(channelId: room, through: 5, unsequencedThrough: lateSequence ? nil : current.deliveredDate),
-        ], tenantHost: host, accountGeneration: 1)
-        if lateSequence {
+        switch kind {
+        case .room, .lateSequence:
+            h.engine.markRoomsRead([
+                RoomReadReceipt(channelId: room, through: 5, unsequencedThrough: kind == .lateSequence ? nil : current.deliveredDate),
+            ], tenantHost: host, accountGeneration: 1)
+        case .channelLog:
+            h.engine.markChannelRead(
+                channelId: room, knownTitles: [], before: current.deliveredDate, tenantHost: host, accountGeneration: 1
+            )
+        case .globalLog:
+            h.engine.markAllRead(before: current.deliveredDate, tenantHost: host, accountGeneration: 1)
+        case .thread:
+            h.engine.markThreadRead(
+                channelId: room, through: 5, unsequencedThrough: current.deliveredDate, tenantHost: host, accountGeneration: 1
+            )
+        }
+        if kind == .lateSequence {
             var matched = DoorayNotification(
                 recId: 0, title: current.title, subtitle: nil, body: current.cleanBody, priority: .bot,
                 deliveredDate: current.deliveredDate, isTest: false, channelId: room, channelSeq: 5

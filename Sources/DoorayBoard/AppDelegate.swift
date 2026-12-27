@@ -103,7 +103,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             calendar: calendar,
             logger: logger,
             eventStream: attachmentEnricher.makeThreadEventStream(),
-            apiHostProvider: { deepLinkResolver.apiHost }
+            apiHostProvider: { deepLinkResolver.apiHost },
+            accountGenerationProvider: { attachmentEnricher.observedAccountGeneration },
+            matchesObservedViewer: { attachmentEnricher.matchesObservedThreadViewer(host: $0, memberId: $1) }
         )
         doorayLogWatcher.isConfirmedThread = { [weak threadReplyWatcher] channelId, tenantHost in
             threadReplyWatcher?.isConfirmedThread(channelId: channelId, tenantHost: tenantHost) == true

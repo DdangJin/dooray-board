@@ -279,7 +279,7 @@ struct DoorayThreadReplyWatcherTests {
         #expect(emitted.elements.isEmpty)
 
         let confirmations = LockedArray<ThreadIdentity>()
-        watcher.onThreadsConfirmed = { threads, _ in
+        watcher.onThreadsConfirmed = { threads, _, _ in
             for thread in threads { confirmations.append(thread) }
         }
         logsFetcher.setThreadSnapshot(threadWatcherSnapshot(
@@ -872,7 +872,7 @@ struct DoorayThreadReplyWatcherTests {
         watcher.onNotifications = { items in
             for item in items { emitted.append(item) }
         }
-        watcher.onThreadRead = { chId, _, titles, _, _ in
+        watcher.onThreadRead = { chId, _, titles, _, _, _ in
             readSyncs.append((chId, titles))
         }
 

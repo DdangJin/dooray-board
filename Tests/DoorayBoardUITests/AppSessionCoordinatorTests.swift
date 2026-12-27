@@ -478,9 +478,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
     private final class FakeThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
         var recentNotifications: [DoorayNotification] = []
         var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
-        var onThreadRead: (@Sendable (String, Int64, Set<String>, Date, String?) -> Void)?
-        var onThreadReadThrough: (@Sendable (String, Int64, String?) -> Void)?
-        var onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?) -> Void)?
+        var onThreadRead: (@Sendable (String, Int64, Set<String>, Date, String?, UInt64?) -> Void)?
+        var onThreadReadThrough: (@Sendable (String, Int64, String?, UInt64?) -> Void)?
+        var onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?, UInt64?) -> Void)?
         var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
         var transitions: [ChannelTransitionRecord] = []
         var unreadIncreaseCalls = 0
@@ -514,11 +514,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func recordOSNotificationDelivered(_ notification: DoorayNotification) {
             deliveredOSNotifications.append(notification)
         }
-        func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?) {
+        func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?, accountGeneration: UInt64?) {
             readChannelIds.append(channelId)
             channelReadTimes.append(observedAt)
         }
-        func recordAllRead(before cutoff: Date, tenantHost: String?) {
+        func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?) {
             allReadCutoffs.append(cutoff)
         }
         func purgeCachesOnMemoryPressure(critical: Bool) {
@@ -4335,9 +4335,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let drain = expectation(description: "thread confirmation, reads, and replies arrive on main in order")
         // Offscreen AppKit animations can occupy the global worker pool across test cases.
         Thread.detachNewThread {
-            watcher.onThreadsConfirmed?([thread], tenantHost)
+            watcher.onThreadsConfirmed?([thread], tenantHost, nil)
             watcher.onNotifications?([reply5])
-            watcher.onThreadReadThrough?(thread.channelId, 5, tenantHost)
+            watcher.onThreadReadThrough?(thread.channelId, 5, tenantHost, nil)
             watcher.onNotifications?([reply6])
             DispatchQueue.main.async { drain.fulfill() }
         }
@@ -4357,12 +4357,12 @@ final class AppSessionCoordinatorTests: XCTestCase {
         correlated.channelLogId = "matched"
         correlated.thread = thread
         watcher.onDeliveryMatched?(correlated, unknownSeq.id)
-        watcher.onThreadReadThrough?(thread.channelId, 5, tenantHost)
+        watcher.onThreadReadThrough?(thread.channelId, 5, tenantHost, nil)
         XCTAssertEqual(h.engine.snapshot.cards.first { $0.channelId == thread.channelId }?.messages.map(\.id), [reply6.id])
 
-        watcher.onThreadRead?(thread.channelId, 5, [title], reply6.deliveredDate, tenantHost)
+        watcher.onThreadRead?(thread.channelId, 5, [title], reply6.deliveredDate, tenantHost, nil)
         XCTAssertEqual(h.engine.snapshot.cards.first { $0.channelId == thread.channelId }?.messages.map(\.id), [reply6.id])
-        watcher.onThreadRead?(thread.channelId, 6, [title], reply6.deliveredDate, tenantHost)
+        watcher.onThreadRead?(thread.channelId, 6, [title], reply6.deliveredDate, tenantHost, nil)
         XCTAssertFalse(h.engine.snapshot.cards.contains(where: { $0.channelId == thread.channelId }))
         XCTAssertTrue(h.readSyncWatcher.recordedSimulatedReads.isEmpty)
     }

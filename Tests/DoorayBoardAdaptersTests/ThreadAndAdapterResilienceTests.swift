@@ -22,11 +22,11 @@ struct ThreadAndAdapterResilienceTests {
         board.showBatch([known, unknown], bypassFilter: false)
         let partial = LockedArray<Int64>()
         let confirmed = LockedArray<Int64>()
-        h.watcher.onThreadReadThrough = { id, seq, host in
+        h.watcher.onThreadReadThrough = { id, seq, host, _ in
             partial.append(seq)
             board.markThreadRead(channelId: id, through: seq, tenantHost: host)
         }
-        h.watcher.onThreadRead = { id, seq, titles, cutoff, host in
+        h.watcher.onThreadRead = { id, seq, titles, cutoff, host, _ in
             confirmed.append(seq)
             board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff, tenantHost: host)
         }
@@ -75,7 +75,7 @@ struct ThreadAndAdapterResilienceTests {
             scheduler: h.scheduler
         )
         let events = LockedArray<String>()
-        h.watcher.onThreadsConfirmed = { threads, tenantHost in
+        h.watcher.onThreadsConfirmed = { threads, tenantHost, _ in
             engine.confirmThreads(threads, tenantHost: tenantHost)
             if threads.contains(where: { $0.channelId == "9101" && $0.parentRoom == "개발팀" && $0.topic == "운영" }) {
                 events.append("confirmed")
@@ -137,7 +137,7 @@ struct ThreadAndAdapterResilienceTests {
         let engine = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: settings, scheduler: h.scheduler)
         let matches = LockedArray<UUID>()
         let emissions = h.emitted
-        h.watcher.onThreadsConfirmed = { _ = engine.confirmThreads($0, tenantHost: $1) }
+        h.watcher.onThreadsConfirmed = { _ = engine.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
         h.watcher.onDeliveryMatched = { reply, id in
             matches.append(id)
             _ = engine.correlateReply(reply, with: id)
@@ -203,14 +203,14 @@ struct ThreadAndAdapterResilienceTests {
         let matches = LockedArray<UUID>()
         let shownBanners = LockedArray<UUID>()
         let confirmedVisibleCounts = LockedArray<Int>()
-        h.watcher.onThreadsConfirmed = { threads, host in
+        h.watcher.onThreadsConfirmed = { threads, host, _ in
             for thread in threads { confirmations.append(thread) }
             for case .showBanner(let item) in engine.confirmThreads(threads, tenantHost: host) {
                 shownBanners.append(item.id)
             }
             confirmedVisibleCounts.append(engine.visibleCount)
         }
-        h.watcher.onThreadRead = { id, seq, titles, cutoff, host in
+        h.watcher.onThreadRead = { id, seq, titles, cutoff, host, _ in
             engine.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff, tenantHost: host)
         }
         h.watcher.onDeliveryMatched = { reply, id in
@@ -432,21 +432,23 @@ struct ThreadAndAdapterResilienceTests {
         init(
             lowPower: Bool = false, stream: (any ThreadEventStreaming)? = nil, settings: MemSettings = MemSettings(),
             apiHostProvider: (@Sendable () -> String?)? = nil,
+            accountGenerationProvider: (@Sendable () -> UInt64)? = nil,
+            callbackQueue: DispatchQueue? = nil,
             activeChannelIdProvider: @escaping @Sendable () -> String? = { nil }
         ) {
             scheduler = FakeScheduler(clock: clock)
             watcher = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil },
                 activeChannelIdProvider: activeChannelIdProvider, clock: clock, calendar: StubCal(), scheduler: scheduler,
-                logger: logger, callbackQueue: nil, minPollCooldown: 0, initialLowPowerMode: lowPower,
-                eventStream: stream, apiHostProvider: apiHostProvider
+                logger: logger, callbackQueue: callbackQueue, minPollCooldown: 0, initialLowPowerMode: lowPower,
+                eventStream: stream, apiHostProvider: apiHostProvider, accountGenerationProvider: accountGenerationProvider
             )
             let emitted = self.emitted
             let reads = self.reads
             let partialReads = self.partialReads
             watcher.onNotifications = { for item in $0 { emitted.append(item) } }
-            watcher.onThreadRead = { id, _, _, _, _ in reads.append(id) }
-            watcher.onThreadReadThrough = { _, seq, _ in partialReads.append(seq) }
+            watcher.onThreadRead = { id, _, _, _, _, _ in reads.append(id) }
+            watcher.onThreadReadThrough = { _, seq, _, _ in partialReads.append(seq) }
         }
 
         func entry(_ seq: Int64, channel: String = "9101", sender: String? = "김개발", body: String? = nil, at: Date? = nil) -> DoorayChannelLogEntry {
@@ -726,7 +728,7 @@ struct ThreadAndAdapterResilienceTests {
         let matchedIDs = LockedArray<UUID>()
         let correctedRequests = LockedArray<DoorayNotification>()
         let roomB = "9101"
-        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1) }
+        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
         h.watcher.onDeliveryMatched = { reply, id in
             for case let .requestAttachmentEnrichment(item, channel) in board.correlateReply(reply, with: id)
                 where channel == roomB {
@@ -851,7 +853,7 @@ struct ThreadAndAdapterResilienceTests {
 
         let matched = LockedArray<UUID>()
         let effects = LockedArray<BoardEffect>()
-        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1) }
+        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
         h.watcher.onDeliveryMatched = { reply, id in
             for effect in board.correlateReply(reply, with: id) { effects.append(effect) }
             matched.append(id)
@@ -1171,10 +1173,10 @@ struct ThreadAndAdapterResilienceTests {
         let h = WatcherHarness(stream: stream)
         defer { h.watcher.stop() }
         let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
-        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1) }
+        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
         h.watcher.onNotifications = { _ = board.showBatch($0, bypassFilter: false) }
-        h.watcher.onThreadReadThrough = { id, seq, host in _ = board.markThreadRead(channelId: id, through: seq, tenantHost: host) }
-        h.watcher.onThreadRead = { id, seq, titles, cutoff, host in
+        h.watcher.onThreadReadThrough = { id, seq, host, _ in _ = board.markThreadRead(channelId: id, through: seq, tenantHost: host) }
+        h.watcher.onThreadRead = { id, seq, titles, cutoff, host, _ in
             _ = board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff, tenantHost: host)
         }
         h.fetcher.setThreadSnapshot(.init(threads: []))
@@ -1230,19 +1232,19 @@ struct ThreadAndAdapterResilienceTests {
                 case .channelTransition(let transition):
                     activeChannel.withLock { $0 = transition.toChannelId }
                     replies.recordChannelTransition(transition, activeChannelId: transition.toChannelId)
-                case .channelRead(let id, let titles, let at, let host):
+                case .channelRead(let id, let titles, let at, let host, let accountGeneration):
                     readChannels.append(id)
-                    replies.recordChannelRead(channelId: id, at: at, tenantHost: host)
+                    replies.recordChannelRead(channelId: id, at: at, tenantHost: host, accountGeneration: accountGeneration)
                     board.markChannelRead(channelId: id, knownTitles: titles,
                                           before: at.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
-                                          tenantHost: host)
+                                          tenantHost: host, accountGeneration: accountGeneration)
                 default: break
                 }
             }
-            replies.onThreadsConfirmed = { board.confirmThreads($0, tenantHost: $1) }
+            replies.onThreadsConfirmed = { board.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
             replies.onNotifications = { board.showBatch($0, bypassFilter: false) }
-            replies.onThreadReadThrough = { board.markThreadRead(channelId: $0, through: $1, tenantHost: $2) }
-            replies.onThreadRead = { id, seq, titles, cutoff, host in
+            replies.onThreadReadThrough = { board.markThreadRead(channelId: $0, through: $1, tenantHost: $2, accountGeneration: $3) }
+            replies.onThreadRead = { id, seq, titles, cutoff, host, _ in
                 board.markThreadRead(channelId: id, through: seq, knownTitles: titles,
                                      unsequencedThrough: cutoff, tenantHost: host)
             }
@@ -1311,8 +1313,8 @@ struct ThreadAndAdapterResilienceTests {
         let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
         let os = threadWatcherOSNotification("9101", title: "개발팀 | 운영", body: "확인 요청", at: h.clock.now())
         board.showBatch([os], bypassFilter: false)
-        h.watcher.onThreadReadThrough = { id, seq, host in _ = board.markThreadRead(channelId: id, through: seq, tenantHost: host) }
-        h.watcher.onThreadRead = { id, seq, titles, cutoff, host in
+        h.watcher.onThreadReadThrough = { id, seq, host, _ in _ = board.markThreadRead(channelId: id, through: seq, tenantHost: host) }
+        h.watcher.onThreadRead = { id, seq, titles, cutoff, host, _ in
             _ = board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff, tenantHost: host)
         }
         h.setFeed(5, read: 3)
@@ -1336,9 +1338,9 @@ struct ThreadAndAdapterResilienceTests {
         defer { h.watcher.stop() }
         let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(),
                                 scheduler: h.scheduler, deepLinkResolver: StubResolver(apiHost: host))
-        h.watcher.onThreadsConfirmed = { board.confirmThreads($0, tenantHost: $1) }
-        h.watcher.onThreadReadThrough = { board.markThreadRead(channelId: $0, through: $1, tenantHost: $2) }
-        h.watcher.onThreadRead = { id, seq, titles, cutoff, tenantHost in
+        h.watcher.onThreadsConfirmed = { board.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
+        h.watcher.onThreadReadThrough = { board.markThreadRead(channelId: $0, through: $1, tenantHost: $2, accountGeneration: $3) }
+        h.watcher.onThreadRead = { id, seq, titles, cutoff, tenantHost, _ in
             board.markThreadRead(channelId: id, through: seq, knownTitles: titles,
                                  unsequencedThrough: cutoff, tenantHost: tenantHost)
         }
@@ -1402,10 +1404,10 @@ struct ThreadAndAdapterResilienceTests {
         let h = WatcherHarness()
         defer { h.watcher.stop() }
         let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
-        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1) }
-        h.watcher.onThreadReadThrough = { id, seq, host in _ = board.markThreadRead(channelId: id, through: seq, tenantHost: host) }
+        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
+        h.watcher.onThreadReadThrough = { id, seq, host, _ in _ = board.markThreadRead(channelId: id, through: seq, tenantHost: host) }
         let fullReads = h.reads
-        h.watcher.onThreadRead = { id, seq, titles, cutoff, host in
+        h.watcher.onThreadRead = { id, seq, titles, cutoff, host, _ in
             fullReads.append(id)
             _ = board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff, tenantHost: host)
         }
@@ -1497,11 +1499,11 @@ struct ThreadAndAdapterResilienceTests {
             board.showBatch([note], bypassFilter: false)
             try #require(board.snapshot.cards.flatMap(\.messages).map(\.id) == [note.id])
             let fullReads = h.reads
-            h.watcher.onThreadRead = { id, seq, titles, cutoff, host in
+            h.watcher.onThreadRead = { id, seq, titles, cutoff, host, _ in
                 fullReads.append(id)
                 board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff, tenantHost: host)
             }
-            h.watcher.onThreadReadThrough = { id, seq, host in board.markThreadRead(channelId: id, through: seq, tenantHost: host) }
+            h.watcher.onThreadReadThrough = { id, seq, host, _ in board.markThreadRead(channelId: id, through: seq, tenantHost: host) }
             h.setFeed(tail, read: 0)
             h.start()
             h.fetcher.setThreadSnapshot(readDetail.map { .init(threads: [$0]) })
@@ -1533,8 +1535,8 @@ struct ThreadAndAdapterResilienceTests {
         let title = "개발팀 | 운영"
         let old = threadWatcherOSNotification("9101", title: title, body: "이전 답글", at: h.clock.now())
         board.showBatch([old], bypassFilter: false)
-        h.watcher.onThreadReadThrough = { id, seq, host in _ = board.markThreadRead(channelId: id, through: seq, tenantHost: host) }
-        h.watcher.onThreadRead = { id, seq, titles, cutoff, host in
+        h.watcher.onThreadReadThrough = { id, seq, host, _ in _ = board.markThreadRead(channelId: id, through: seq, tenantHost: host) }
+        h.watcher.onThreadRead = { id, seq, titles, cutoff, host, _ in
             _ = board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff, tenantHost: host)
         }
         h.setFeed(5, read: 3)
@@ -2281,10 +2283,10 @@ struct ThreadAndAdapterResilienceTests {
                 for item in items { emitted.append(item) }
                 board.showBatch(items, bypassFilter: false)
             }
-            h.watcher.onThreadReadThrough = { id, seq, host in
+            h.watcher.onThreadReadThrough = { id, seq, host, _ in
                 board.markThreadRead(channelId: id, through: seq, tenantHost: host)
             }
-            h.watcher.onThreadRead = { id, seq, titles, cutoff, host in
+            h.watcher.onThreadRead = { id, seq, titles, cutoff, host, _ in
                 board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff, tenantHost: host)
             }
             let dbPath = dir.appendingPathComponent("db").path
@@ -2371,8 +2373,21 @@ struct ThreadAndAdapterResilienceTests {
     @Test("Changing the authenticated member rejects a held detail and discards prior read state")
     func accountReconnectRejectsPreviousMemberRead() throws {
         let stream = Events()
-        let h = WatcherHarness(stream: stream)
+        let host = "shared.example.invalid"
+        let account = LockedBox(UInt64(0))
+        let h = WatcherHarness(stream: stream, apiHostProvider: { host }, accountGenerationProvider: { account.value })
         defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
+        let emitted = h.emitted
+        let partialReads = h.partialReads
+        h.watcher.onNotifications = { items in
+            items.forEach { emitted.append($0) }
+            board.showBatch(items, bypassFilter: false)
+        }
+        h.watcher.onThreadReadThrough = { id, seq, host, generation in
+            partialReads.append(seq)
+            board.markThreadRead(channelId: id, through: seq, tenantHost: host, accountGeneration: generation)
+        }
         let channel = "9101"
         func snapshot(viewer: String, seq: Int64, read: Int64, entries: [DoorayChannelLogEntry] = []) -> DoorayThreadChannelsSnapshot {
             threadWatcherSnapshot(channel, seq: seq, readSeq: read, at: h.clock.now(), entries: entries, viewerId: viewer)
@@ -2385,20 +2400,24 @@ struct ThreadAndAdapterResilienceTests {
         stream.send(.changed(channelId: channel))
         h.watcher.flushForTesting()
         try #require(h.fetcher.requestedChannels.elements.last == [channel])
-        h.watcher.recordChannelRead(channelId: channel, at: h.clock.now())
-        h.watcher.recordAllRead(before: h.clock.now())
+        stream.send(.read(channelId: channel, through: 100))
+        h.watcher.recordChannelRead(channelId: channel, at: h.clock.now(), tenantHost: host, accountGeneration: 0)
+        h.watcher.recordAllRead(before: h.clock.now(), tenantHost: host, accountGeneration: 0)
         h.watcher.flushForTesting()
+        try #require(partialReads.elements == [100])
         let initialReads = h.reads.elements
         let initialPartialReads = h.partialReads.elements
 
         h.fetcher.deferFeed(true)
-        h.fetcher.setThreadSnapshot(snapshot(viewer: "42", seq: 7, read: 7))
+        h.fetcher.setThreadSnapshot(snapshot(viewer: "42", seq: 107, read: 107))
         let requestsBefore = h.fetcher.feedPollCount()
-        stream.send(.changed(channelId: channel, seq: 7))
+        stream.send(.changed(channelId: channel, seq: 107))
         h.watcher.flushForTesting()
         try #require(h.fetcher.feedPollCount() == requestsBefore + 1)
 
         stream.send(.disconnected)
+        h.watcher.flushForTesting()
+        account.withLock { $0 += 1 }
         stream.send(.connected(memberId: "43"))
         h.watcher.flushForTesting()
         h.fetcher.resolveFeed()
@@ -2415,8 +2434,47 @@ struct ThreadAndAdapterResilienceTests {
         ))
         h.fetcher.resolveFeed()
         h.watcher.flushForTesting()
+        #expect(partialReads.elements == [100, 1])
         #expect(h.emitted.elements.compactMap(\.channelSeq) == unread)
+        #expect(h.emitted.elements.map(\.roomReadAccountGeneration) == unread.map { _ in 1 })
+        #expect(Set(board.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq)) == Set(unread))
         #expect(h.fetcher.requestedLogChannels.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func queuedThreadCallbacksFollowObservedAccount(changesAccount: Bool) throws {
+        let host = "shared.example.invalid"
+        let stream = Events()
+        let account = LockedBox(UInt64(0))
+        let callbacks = DispatchQueue(label: "Queued thread deliveries")
+        let h = WatcherHarness(
+            stream: stream, apiHostProvider: { host }, accountGenerationProvider: { account.value }, callbackQueue: callbacks
+        )
+        defer { h.watcher.stop() }
+        let confirmed = LockedArray<UInt64?>()
+        h.watcher.onThreadsConfirmed = { _, _, generation in confirmed.append(generation) }
+
+        func enqueue() throws {
+            callbacks.suspend()
+            defer { callbacks.resume() }
+            h.start()
+            stream.send(.connected(memberId: "42"))
+            h.clock.advance(by: 1)
+            h.setFeed(2, read: 1, entries: [h.entry(2)], viewerId: "42")
+            stream.send(.changed(channelId: "9101", seq: 2))
+            h.watcher.flushForTesting()
+            try #require(h.watcher.recentNotifications.map(\.channelSeq) == [2])
+            if changesAccount {
+                account.withLock { $0 += 1 }
+                #expect(h.watcher.recentNotifications.isEmpty)
+            }
+        }
+
+        try enqueue()
+        callbacks.sync {}
+        #expect(h.emitted.elements.map(\.channelSeq) == (changesAccount ? [] : [2]))
+        #expect(h.partialReads.elements == (changesAccount ? [] : [1]))
+        #expect(confirmed.elements == (changesAccount ? [] : [0]))
     }
 
     @Test("A held sender lookup cannot deliver a reply after a same-host account change",
@@ -2589,7 +2647,7 @@ struct ThreadAndAdapterResilienceTests {
             h.emitted.append(contentsOf: items)
             replayBoard.showBatch(items)
         }
-        h.watcher.onThreadReadThrough = { id, seq, host in
+        h.watcher.onThreadReadThrough = { id, seq, host, _ in
             h.partialReads.append(seq)
             replayBoard.markThreadRead(channelId: id, through: seq, tenantHost: host)
         }
@@ -3524,7 +3582,7 @@ struct ThreadAndAdapterResilienceTests {
         watcher.onNotifications = { items in
             for item in items { emitted.append(item) }
         }
-        watcher.onThreadRead = { chId, _, titles, _, _ in
+        watcher.onThreadRead = { chId, _, titles, _, _, _ in
             readEvents.append((chId, titles))
         }
         watcher.start()
@@ -3682,7 +3740,7 @@ struct ThreadAndAdapterResilienceTests {
                 initialLowPowerMode: true
             )
             let readEvents = LockedArray<String>()
-            watcher.onThreadRead = { chId, _, _, _, _ in readEvents.append(chId) }
+            watcher.onThreadRead = { chId, _, _, _, _, _ in readEvents.append(chId) }
             watcher.start()
             defer { watcher.stop() }
             watcher.flushForTesting()

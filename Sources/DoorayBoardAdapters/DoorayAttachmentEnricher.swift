@@ -862,6 +862,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
     }
 
+    public func matchesObservedThreadViewer(host: String, memberId: String) -> Bool {
+        guard let observed = observedAccountDiscriminator(forHost: host) else { return true }
+        return observed == DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: memberId)
+    }
+
     private func confirmedAccount(for tenant: Tenant) -> String? {
         tenantLock.withLock {
             guard let member = authenticatedMember, member.owner == tenant else { return nil }

@@ -283,7 +283,7 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public var channelSeq: Int64?
     // The host at ingestion, never looked up again when a read or replay is applied.
     package var tenantHost: String?
-    // In-process owner of a delivery for server room-read reconciliation.
+    // In-process delivery owner shared by room reads and thread reconciliation.
     package var roomReadAccountGeneration: UInt64?
     // An OS row without a verified origin cannot borrow room identity from the current Messenger tenant.
     package var hasUnverifiedTenantOrigin = false
@@ -411,8 +411,8 @@ extension DoorayNotification {
         roomReadAccountGeneration = receipt.roomReadAccountGeneration
     }
 
-    func containsRoomReadReceipt(id: UUID, matching message: Self) -> Bool {
-        guard let generation = message.roomReadAccountGeneration else { return false }
+    func containsOwnedReceipt(id: UUID, matching message: Self) -> Bool {
+        let generation = message.roomReadAccountGeneration
         if foldedReceipts.isEmpty {
             return self.id == id && tenantHost == message.tenantHost && roomReadAccountGeneration == generation
         }
@@ -615,7 +615,8 @@ extension DoorayNotification {
     }
 
     package func hasSameOSRecord(as other: DoorayNotification) -> Bool {
-        isTest == other.isTest && recId > 0 && recId == other.recId && osDatabaseEpoch == other.osDatabaseEpoch
+        isTest == other.isTest && roomReadAccountGeneration == other.roomReadAccountGeneration
+            && recId > 0 && recId == other.recId && osDatabaseEpoch == other.osDatabaseEpoch
     }
 
     package func hasSameLocalDelivery(as other: DoorayNotification) -> Bool {
@@ -629,7 +630,7 @@ extension DoorayNotification {
     /// Only missing or title-inferred identity permits OS-to-server body matching;
     /// contradictory explicit channel IDs, log IDs, or sequences never do.
     private func deliveryIdentity(as other: DoorayNotification) -> Bool? {
-        guard isTest == other.isTest else { return false }
+        guard isTest == other.isTest, roomReadAccountGeneration == other.roomReadAccountGeneration else { return false }
         if hasSameLocalDelivery(as: other) { return true }
         guard !hasUnverifiedTenantOrigin, !other.hasUnverifiedTenantOrigin,
               tenantHost == other.tenantHost else { return false }
@@ -846,11 +847,13 @@ struct NotificationReceipt: Equatable, Sendable {
     }
 
     func represents(_ message: DoorayNotification) -> Bool {
-        id == message.id || (recId > 0 && recId == message.recId && epoch == message.osDatabaseEpoch)
+        roomReadAccountGeneration == message.roomReadAccountGeneration
+            && (id == message.id || (recId > 0 && recId == message.recId && epoch == message.osDatabaseEpoch))
     }
 
     func sameDelivery(as other: Self) -> Bool {
-        id == other.id || (recId > 0 && recId == other.recId && epoch == other.epoch)
+        roomReadAccountGeneration == other.roomReadAccountGeneration
+            && (id == other.id || (recId > 0 && recId == other.recId && epoch == other.epoch))
     }
 }
 

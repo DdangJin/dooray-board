@@ -88,8 +88,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var inFlightSummaryFingerprints: Set<String> = []
     var failedSummaryFingerprints: Set<String> = []
     var failedSummaryFingerprintOrder: [String] = []
-    var confirmedThreads: [TenantChannelKey: ThreadIdentity] = [:]
-    var confirmedThreadOrder: [TenantChannelKey] = []
+    var confirmedThreads: [ThreadAccountChannelKey: ThreadIdentity] = [:]
+    var confirmedThreadOrder: [ThreadAccountChannelKey] = []
     var bannerNotifications: [DoorayNotification] = []
     var bannerAdmissionOrder: [UUID: UInt64] = [:]
     var nextBannerAdmission: UInt64 = 0
@@ -150,8 +150,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         let tenantHost: String?
         let channelId: String
     }
-    var threadReadThrough: [TenantChannelKey: Int64] = [:]
-    var threadReadThroughOrder: [TenantChannelKey] = []
+    struct ThreadAccountChannelKey: Hashable {
+        let tenantHost: String?
+        let channelId: String
+        let accountGeneration: UInt64?
+    }
+    var threadReadThrough: [ThreadAccountChannelKey: Int64] = [:]
+    var threadReadThroughOrder: [ThreadAccountChannelKey] = []
     struct RoomReadCursor {
         let accountGeneration: UInt64
         let through: Int64

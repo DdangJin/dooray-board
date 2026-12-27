@@ -193,6 +193,12 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var currentHost: String? { apiHostProvider?()?.lowercased() }
     private var currentAccountGeneration: UInt64 { accountGenerationProvider?() ?? 0 }
 
+    // Legacy local-only watchers have no account provider. Once one is installed,
+    // capture the applied generation with the host, not the generation at callback time.
+    private func localReadOriginLocked() -> (host: String?, generation: UInt64?) {
+        (appliedHost, accountGenerationProvider == nil ? nil : appliedAccountGeneration)
+    }
+
     private func accountDiscriminator(for host: String?) -> String? {
         guard let host else { return nil }
         return accountDiscriminatorProvider?(host)
@@ -472,9 +478,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             mapLock.unlock()
             return false
         }
-        let allRead = lastAllReadAt
+        let localReadMatches = accountGenerationProvider == nil
+            || (tenantHost == appliedHost && accountGeneration == appliedAccountGeneration)
+        let allRead = localReadMatches ? lastAllReadAt : nil
         let resolvedChId = (channelId?.isEmpty == false) ? channelId : titleMappingLocked(for: title)?.channelId
-        let channelRead = resolvedChId.flatMap { lastReadAtByChannel[$0] }
+        let channelRead = localReadMatches ? resolvedChId.flatMap { lastReadAtByChannel[$0] } : nil
         let serverCutoff = tenantHost == appliedHost && accountGeneration == appliedAccountGeneration
             ? resolvedChId.flatMap { serverReadCutoffsByChannel[$0] } : nil
         mapLock.unlock()
@@ -827,7 +835,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
         guard isZero else { return }
         logger?.log("dooray-log", "allReadConfirmed")
-        emit(.allReadBefore(observedAt, tenantHost: mapLock.withLock { appliedHost }), clockGeneration: clockGeneration)
+        let origin = mapLock.withLock { localReadOriginLocked() }
+        emit(.allReadBefore(observedAt, tenantHost: origin.host, accountGeneration: origin.generation), clockGeneration: clockGeneration)
     }
 
     private func recordChannelReadTime(_ channelId: String, at observedAt: Date) -> UInt64? {
@@ -1471,13 +1480,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                             if awaitingHydration {
                                 logger?.log("dooray-log", "channelHydrated", level: .debug)
                             } else {
-                                let tenantHost = mapLock.withLock { appliedHost }
+                                let origin = mapLock.withLock { localReadOriginLocked() }
                                 // Entering a confirmed thread does not establish a reply read sequence.
-                                guard isConfirmedThread?(unquoted, tenantHost) != true else { return true }
+                                guard isConfirmedThread?(unquoted, origin.host) != true else { return true }
                                 guard let clockGeneration = recordChannelReadTime(unquoted, at: observedAt) else { return true }
                                 logger?.log("dooray-log", "channelOpened", level: .debug)
                                 emit(.channelRead(channelId: unquoted, knownTitles: toKnownTitles, observedAt: observedAt,
-                                                  tenantHost: tenantHost), clockGeneration: clockGeneration)
+                                                  tenantHost: origin.host, accountGeneration: origin.generation), clockGeneration: clockGeneration)
                             }
                         }
                     }
@@ -1511,9 +1520,9 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                         ])
                         emit(.threadsOverviewUnreadDecreased)
                     } else {
-                        let tenantHost = mapLock.withLock { appliedHost }
+                        let origin = mapLock.withLock { localReadOriginLocked() }
                         // The aggregate count cannot establish which reply was read.
-                        guard isConfirmedThread?(active, tenantHost) != true else { return true }
+                        guard isConfirmedThread?(active, origin.host) != true else { return true }
                         let observedAt = timestamp ?? clock.now()
                         guard let clockGeneration = recordChannelReadTime(active, at: observedAt) else { return true }
                         let titles = titlesForChannel(active)
@@ -1521,7 +1530,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                             "previousCount": .number(oldCount), "count": .number(newCount), "view": "channel",
                         ])
                         emit(.channelRead(channelId: active, knownTitles: titles, observedAt: observedAt,
-                                          tenantHost: tenantHost), clockGeneration: clockGeneration)
+                                          tenantHost: origin.host, accountGeneration: origin.generation), clockGeneration: clockGeneration)
                     }
                 } else if emitEvents && newCount > oldCount {
                     emit(.unreadCountIncreased(oldCount: oldCount, newCount: newCount))

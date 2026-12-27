@@ -235,7 +235,7 @@ struct AdaptersEndToEndTests {
             try handle.write(contentsOf: Data("[info] TenantDataStore.data :: Set\n\"\" -> \"201\"\n".utf8))
             watcher.readIncrementalForTesting()
             for event in events.elements {
-                if case .channelRead(let id, let titles, let observedAt, _) = event {
+                if case .channelRead(let id, let titles, let observedAt, _, _) = event {
                     _ = engine.markChannelRead(channelId: id, knownTitles: titles, before: observedAt)
                 }
             }
@@ -502,7 +502,7 @@ struct AdaptersEndToEndTests {
 
             let readChannelEvent = LockedBox<(String, Set<String>)?>(nil)
             logWatcher.onEvent = { event in
-                if case .channelRead(let chId, let titles, _, _) = event {
+                if case .channelRead(let chId, let titles, _, _, _) = event {
                     readChannelEvent.value = (chId, titles)
                 }
             }

@@ -14,7 +14,8 @@ extension BoardEngine {
 
     @discardableResult
     public func markChannelRead(
-        channelId: String, knownTitles: Set<String>, before cutoffDate: Date? = nil, tenantHost: String? = nil
+        channelId: String, knownTitles: Set<String>, before cutoffDate: Date? = nil, tenantHost: String? = nil,
+        accountGeneration: UInt64? = nil
     ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
@@ -22,7 +23,9 @@ extension BoardEngine {
         let settings = settingsStore.load()
         return markReadLocked(reason: "channelRead") { item in
             if let tenantHost, item.receipt.tenantHost != tenantHost { return false }
-            if let cutoffDate, item.receipt.date > cutoffDate { return false }
+            if let cutoffDate, item.receipt.roomReadAccountGeneration != accountGeneration || item.receipt.date > cutoffDate {
+                return false
+            }
             if let itemChannel = item.channelId {
                 return itemChannel == channelId && (!item.channelIdInferredFromTitle
                     || allowsChannelMappingLocked(item.title, channelId: channelId, settings: settings))
@@ -35,12 +38,12 @@ extension BoardEngine {
     @discardableResult
     public func markThreadRead(
         channelId: String, through seq: Int64, knownTitles: Set<String> = [], unsequencedThrough cutoff: Date? = nil,
-        tenantHost: String? = nil
+        tenantHost: String? = nil, accountGeneration: UInt64? = nil
     ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
-        let key = TenantChannelKey(tenantHost: tenantHost, channelId: channelId)
+        let key = ThreadAccountChannelKey(tenantHost: tenantHost, channelId: channelId, accountGeneration: accountGeneration)
         let advancesRead = seq > threadReadThrough[key, default: 0]
         if advancesRead {
             threadReadThrough[key] = seq
@@ -52,7 +55,8 @@ extension BoardEngine {
         }
         let settings = settingsStore.load()
         return markReadLocked(reason: "threadRead") { item in
-            guard !item.isTest, item.receipt.tenantHost == tenantHost else { return false }
+            guard !item.isTest, item.receipt.tenantHost == tenantHost,
+                  item.receipt.roomReadAccountGeneration == accountGeneration else { return false }
             let itemChannel = item.channelId
             if let itemSeq = item.channelSeq {
                 return advancesRead && itemChannel == channelId && itemSeq <= seq
@@ -114,14 +118,17 @@ extension BoardEngine {
     }
 
     @discardableResult
-    public func markAllRead(includeTest: Bool = false, before cutoffDate: Date?, tenantHost: String? = nil) -> [BoardEffect] {
+    public func markAllRead(
+        includeTest: Bool = false, before cutoffDate: Date?, tenantHost: String? = nil, accountGeneration: UInt64? = nil
+    ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
         return markReadLocked(reason: "allRead") { item in
             guard includeTest || !item.isTest else { return false }
             if let tenantHost, item.receipt.tenantHost != tenantHost { return false }
-            return cutoffDate.map { item.receipt.date <= $0 } ?? true
+            guard let cutoffDate else { return true }
+            return item.receipt.roomReadAccountGeneration == accountGeneration && item.receipt.date <= cutoffDate
         }
     }
 

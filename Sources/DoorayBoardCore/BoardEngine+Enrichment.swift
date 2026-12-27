@@ -46,12 +46,14 @@ extension BoardEngine {
     }
 
     @discardableResult
-    public func confirmThreads(_ threads: [ThreadIdentity], tenantHost: String? = nil) -> [BoardEffect] {
+    public func confirmThreads(
+        _ threads: [ThreadIdentity], tenantHost: String? = nil, accountGeneration: UInt64? = nil
+    ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
         var changed = false
         for thread in threads where !thread.channelId.isEmpty {
-            let key = TenantChannelKey(tenantHost: tenantHost, channelId: thread.channelId)
+            let key = ThreadAccountChannelKey(tenantHost: tenantHost, channelId: thread.channelId, accountGeneration: accountGeneration)
             guard confirmedThreads[key] != thread else { continue }
             changed = true
             confirmedThreads[key] = thread
@@ -61,10 +63,12 @@ extension BoardEngine {
                 confirmedThreads.removeValue(forKey: confirmedThreadOrder.removeFirst())
             }
         }
-        return changed ? reconcileChannelsLocked(mapping: nil, tenantHost: tenantHost).effects : []
+        return changed ? reconcileChannelsLocked(mapping: nil, tenantHost: tenantHost, accountGeneration: accountGeneration).effects : []
     }
 
-    private func reconcileChannelsLocked(mapping: (title: String, id: String)?, tenantHost: String?)
+    private func reconcileChannelsLocked(
+        mapping: (title: String, id: String)?, tenantHost: String?, accountGeneration: UInt64? = nil
+    )
         -> (backfilled: [DoorayNotification], effects: [BoardEffect])
     {
         let settings = settingsStore.load()
@@ -107,6 +111,10 @@ extension BoardEngine {
         func update(_ message: inout DoorayNotification, enrich: Bool = false, observeEnvelope: Bool = false) -> Bool {
             guard !message.isTest, !message.hasUnverifiedTenantOrigin,
                   message.tenantHost == tenantHost else { return false }
+            if mapping == nil {
+                guard message.roomReadAccountGeneration == accountGeneration,
+                      message.foldedReceipts.allSatisfy({ $0.roomReadAccountGeneration == accountGeneration }) else { return false }
+            }
             let titleMapping = canUseCurrentMapping && (message.channelId == nil || message.channelIdInferredFromTitle)
                 ? channelMappingForTitleLocked(message.title, settings: settings) : nil
             if message.channelIdInferredFromTitle, let channelId = message.channelId,
@@ -132,8 +140,10 @@ extension BoardEngine {
                 changed = true
                 return true
             }
-            if let thread = confirmedThreads[TenantChannelKey(tenantHost: tenantHost, channelId: id)],
-               thread != message.thread {
+            if let thread = confirmedThreads[ThreadAccountChannelKey(
+                tenantHost: tenantHost, channelId: id, accountGeneration: message.roomReadAccountGeneration
+            )], thread != message.thread,
+                message.foldedReceipts.allSatisfy({ $0.roomReadAccountGeneration == message.roomReadAccountGeneration }) {
                 if let issue = message.confirmThread(thread), observeEnvelope {
                     envelopeAnomalies.record(issue, source: "os", logger: logger)
                 }
@@ -225,8 +235,8 @@ extension BoardEngine {
             } else if item.recId > 0, let thread = item.thread, thread != previous.thread, isVIP,
                       !settings.filterMode.allows(previous.priority),
                       !settings.isVIPChannel(title: previous.title, thread: previous.thread),
-                      item.channelSeq != nil || threadReadThrough[TenantChannelKey(
-                          tenantHost: item.tenantHost, channelId: thread.channelId
+                      item.channelSeq != nil || threadReadThrough[ThreadAccountChannelKey(
+                          tenantHost: item.tenantHost, channelId: thread.channelId, accountGeneration: item.roomReadAccountGeneration
                       )] == nil {
                 // With a read cursor, an unsequenced reply must wait for correlation to establish whether it is unread.
                 removePendingEnrichmentLocked(id)

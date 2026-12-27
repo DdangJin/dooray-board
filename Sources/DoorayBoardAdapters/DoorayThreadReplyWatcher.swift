@@ -95,11 +95,14 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let logsFetcher: any ChannelLogsFetching
     private let eventStream: (any ThreadEventStreaming)?
     private let apiHostProvider: (@Sendable () -> String?)?
+    private let accountGenerationProvider: (@Sendable () -> UInt64)?
+    private let matchesObservedViewer: @Sendable (String, String) -> Bool
     private let sessionObserver: (any AuthenticatedSessionObserving)?
     private var tenantHost: String?
     private var startupThreadCandidates: (host: String?, ids: Set<String>)?
     private var tenantDiscriminator: String?
     private var sessionGeneration: UInt64?
+    private var accountGeneration: UInt64?
     private var socketGeneration: UInt64 = 0
     private var socketStarted = false
     private var socketConnected = false
@@ -133,9 +136,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let watchQueueKey = DispatchSpecificKey<Bool>()
     private let stateLock = NSLock()
     private var _onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
-    private var _onThreadRead: (@Sendable (String, Int64, Set<String>, Date, String?) -> Void)?
-    private var _onThreadReadThrough: (@Sendable (String, Int64, String?) -> Void)?
-    private var _onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?) -> Void)?
+    private var _onThreadRead: (@Sendable (String, Int64, Set<String>, Date, String?, UInt64?) -> Void)?
+    private var _onThreadReadThrough: (@Sendable (String, Int64, String?, UInt64?) -> Void)?
+    private var _onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?, UInt64?) -> Void)?
     private var _onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
     private var _onRoomSyncSignal: (@Sendable (RoomSyncSignal, String?, String?) -> Void)?
     private var generation: UInt64 = 0
@@ -175,7 +178,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     public var recentNotifications: [DoorayNotification] {
         let (items, session) = stateLock.withLock { (_recentNotifications, recentNotificationsSession) }
-        guard !items.isEmpty, sessionObserver?.authenticatedSessionGeneration == session else { return [] }
+        guard let first = items.first, apiHostProvider?()?.lowercased() == first.tenantHost,
+              accountGenerationProvider?() == first.roomReadAccountGeneration,
+              sessionObserver?.authenticatedSessionGeneration == session else { return [] }
         return items
     }
 
@@ -188,7 +193,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    public var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date, _ tenantHost: String?) -> Void)? {
+    public var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? {
         get {
             stateLock.withLock { _onThreadRead }
         }
@@ -197,12 +202,12 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    public var onThreadReadThrough: (@Sendable (String, Int64, String?) -> Void)? {
+    public var onThreadReadThrough: (@Sendable (String, Int64, String?, UInt64?) -> Void)? {
         get { stateLock.withLock { _onThreadReadThrough } }
         set { stateLock.withLock { _onThreadReadThrough = newValue } }
     }
 
-    public var onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?) -> Void)? {
+    public var onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?, UInt64?) -> Void)? {
         get { stateLock.withLock { _onThreadsConfirmed } }
         set { stateLock.withLock { _onThreadsConfirmed = newValue } }
     }
@@ -248,12 +253,16 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         osNotificationSuppressionWindow: TimeInterval = 5.0,
         initialLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled,
         eventStream: (any ThreadEventStreaming)? = nil,
-        apiHostProvider: (@Sendable () -> String?)? = nil
+        apiHostProvider: (@Sendable () -> String?)? = nil,
+        accountGenerationProvider: (@Sendable () -> UInt64)? = nil,
+        matchesObservedViewer: @escaping @Sendable (_ host: String, _ viewer: String) -> Bool = { _, _ in true }
     ) {
         self.logsFetcher = logsFetcher
         self.sessionObserver = logsFetcher as? any AuthenticatedSessionObserving
         self.eventStream = eventStream
         self.apiHostProvider = apiHostProvider
+        self.accountGenerationProvider = accountGenerationProvider
+        self.matchesObservedViewer = matchesObservedViewer
         self.settingsStore = settingsStore
         self.memberIdProvider = memberIdProvider
         self.activeChannelIdProvider = activeChannelIdProvider
@@ -284,6 +293,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             self.tenantHost = self.apiHostProvider?()?.lowercased()
             self.tenantDiscriminator = self.tenantHost.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
             self.sessionGeneration = self.sessionObserver?.authenticatedSessionGeneration
+            self.accountGeneration = self.accountGenerationProvider?()
             if let candidates = self.startupThreadCandidates, candidates.host == self.tenantHost {
                 for id in candidates.ids { self.enqueueDetailLocked(id) }
             }
@@ -407,10 +417,19 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let host = apiHostProvider?()?.lowercased()
         let session = sessionObserver?.authenticatedSessionGeneration
         let hostChanged = tenantHost != host
-        guard hostChanged || sessionGeneration != session else { return false }
+        let sessionChanged = sessionGeneration != session
+        let observedAccount = accountGenerationProvider?()
+        guard hostChanged || sessionChanged || accountGeneration != observedAccount else { return false }
+        if hostChanged || sessionChanged {
+            stopSocketLocked()
+        } else if socketConnected {
+            // The in-progress authorization already observed the change. Do not restart it.
+            emitRoomSyncSignal(.disconnected)
+            socketConnected = false
+        }
         tenantHost = host
         sessionGeneration = session
-        stopSocketLocked()
+        accountGeneration = observedAccount
         changeViewerLocked(to: nil, retaining: hostChanged ? [] : accountReconciliationCandidates)
         if hostChanged {
             tenantDiscriminator = host.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
@@ -447,7 +466,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let epoch = socketGeneration
         eventStream.start { [weak self] event in
             self?.watchQueue.async { [weak self] in
-                guard let self, self.socketGeneration == epoch, self.socketStarted, !self.updateTenantLocked() else { return }
+                guard let self, self.socketGeneration == epoch, self.socketStarted else { return }
+                if self.updateTenantLocked() {
+                    guard self.socketGeneration == epoch, case .connected = event else { return }
+                }
                 self.handleSocketEventLocked(event)
             }
         }
@@ -463,6 +485,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private func handleSocketEventLocked(_ event: ThreadSocketEvent) {
         switch event {
         case .connected(let memberId):
+            guard matchesObservedViewerLocked(memberId) else { return }
             let changedMember = currentViewerId.map { $0 != memberId } ?? false
             if changedMember {
                 // Carry only IDs into the new member's reconciliation, never read or delivery state.
@@ -642,6 +665,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             guard let self, self.isRunning, !notification.isTest, notification.recId > 0 else { return }
             _ = self.updateTenantLocked()
             guard notification.tenantHost == self.tenantHost,
+                  notification.roomReadAccountGeneration == self.accountGeneration,
                   !self.recentOSNotifications.contains(where: {
                       $0.hasSameLocalDelivery(as: notification)
                   }) else { return }
@@ -677,14 +701,18 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             feedThreads[channelId] != nil && self.tenantHost == tenantHost
                 && apiHostProvider?()?.lowercased() == tenantHost
                 && sessionObserver?.authenticatedSessionGeneration == sessionGeneration
+                && accountGenerationProvider?() == accountGeneration
         }
     }
 
-    public func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String? = nil) {
+    public func recordChannelRead(
+        channelId: String, at observedAt: Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil
+    ) {
         watchQueue.async { [weak self] in
             guard let self else { return }
             _ = self.updateTenantLocked()
-            guard tenantHost == nil || tenantHost == self.tenantHost else { return }
+            guard (tenantHost == nil && accountGeneration == nil)
+                || (tenantHost == self.tenantHost && accountGeneration == self.accountGeneration) else { return }
             self.lastReadAtByChannel[channelId] = max(self.lastReadAtByChannel[channelId] ?? observedAt, observedAt)
             if self.lastReadAtByChannel.count > 200 {
                 let staleCutoff = self.clock.now().addingTimeInterval(-43_200)
@@ -693,11 +721,12 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    public func recordAllRead(before cutoff: Date, tenantHost: String? = nil) {
+    public func recordAllRead(before cutoff: Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil) {
         watchQueue.async { [weak self] in
             guard let self else { return }
             _ = self.updateTenantLocked()
-            guard tenantHost == nil || tenantHost == self.tenantHost else { return }
+            guard (tenantHost == nil && accountGeneration == nil)
+                || (tenantHost == self.tenantHost && accountGeneration == self.accountGeneration) else { return }
             self.lastAllReadBefore = max(self.lastAllReadBefore ?? cutoff, cutoff)
         }
     }
@@ -912,6 +941,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
+    private func matchesObservedViewerLocked(_ viewer: String) -> Bool {
+        guard let tenantHost else { return true }
+        return matchesObservedViewer(tenantHost, viewer)
+    }
+
     private func validatedDetailsLocked(
         _ snapshot: DoorayThreadChannelsSnapshot?, attempted: Set<String>, superseded: Set<String>
     ) -> DoorayThreadChannelsSnapshot? {
@@ -919,7 +953,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let usable = snapshot.threads.filter { !superseded.contains($0.channelId) }
         let viewers = Set(usable.lazy.filter(\.hasCompleteMembership).compactMap(\.viewerId))
         var changedViewer = false
-        if !socketConnected, viewers.count == 1, let viewer = viewers.first {
+        if !socketConnected, viewers.count == 1, let viewer = viewers.first, matchesObservedViewerLocked(viewer) {
             if let previous = currentViewerId, previous != viewer {
                 let candidates = pendingDetails.union(retryDetails.keys).union(feedThreads.keys).subtracting(attempted)
                 changeViewerLocked(to: viewer, retaining: candidates)
@@ -930,11 +964,15 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
 
         var failures = snapshot.failedChannelIds
+        // REST membership can get ahead of the socket's passive account observation.
+        // Do not attach a contradictory viewer's sequence to the observed profile.
+        let contradictsObservedViewer = viewers.contains { !matchesObservedViewerLocked($0) }
         var threads: [DoorayThreadChannelSummary] = []
         for summary in usable {
             // A missing viewer alone is not an account switch. Once a switch is
             // proven, don't use an unscoped detail from that same batch.
-            let matchesViewer = summary.viewerId.map { $0 == currentViewerId } ?? !changedViewer
+            let matchesViewer = summary.viewerId.map { $0 == currentViewerId && matchesObservedViewerLocked($0) }
+                ?? (!changedViewer && !contradictsObservedViewer)
             if summary.hasCompleteMembership && matchesViewer {
                 threads.append(summary)
             } else {
@@ -1465,6 +1503,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             notification.priority = .mention
         }
         notification.tenantHost = tenantHost
+        notification.roomReadAccountGeneration = accountGeneration
         notification.tenantDiscriminator = tenantDiscriminator
         notification.isCaptionedPhoto = entry.isImageFile && body == entry.text
         return notification
@@ -1508,14 +1547,18 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private func dispatchCallback(_ work: @escaping @Sendable () -> Void) {
         let session = sessionGeneration
+        let account = accountGeneration
+        let host = tenantHost
         if let callbackQueue {
             let generation = self.generation
             callbackQueue.async { [weak self] in
                 guard let self, self.stateLock.withLock({ self.generation == generation }),
+                      self.apiHostProvider?()?.lowercased() == host, self.accountGenerationProvider?() == account,
                       self.sessionObserver?.authenticatedSessionGeneration == session else { return }
                 work()
             }
-        } else if sessionObserver?.authenticatedSessionGeneration == session {
+        } else if apiHostProvider?()?.lowercased() == host, accountGenerationProvider?() == account,
+                  sessionObserver?.authenticatedSessionGeneration == session {
             work()
         }
     }
@@ -1523,7 +1566,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private func emitThreadRead(channelId: String, through seq: Int64, knownTitles: Set<String>, unsequencedThrough cutoff: Date) {
         if let handler = stateLock.withLock({ _onThreadRead }) {
             let host = tenantHost
-            dispatchCallback { handler(channelId, seq, knownTitles, cutoff, host) }
+            let account = accountGeneration
+            dispatchCallback { handler(channelId, seq, knownTitles, cutoff, host, account) }
         }
     }
 
@@ -1534,7 +1578,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private func emitThreadReadThrough(channelId: String, through seq: Int64) {
         if let handler = stateLock.withLock({ _onThreadReadThrough }) {
             let host = tenantHost
-            dispatchCallback { handler(channelId, seq, host) }
+            let account = accountGeneration
+            dispatchCallback { handler(channelId, seq, host, account) }
         }
     }
 
@@ -1550,7 +1595,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
         if let handler {
             let host = tenantHost
-            dispatchCallback { handler(threads, host) }
+            let account = accountGeneration
+            dispatchCallback { handler(threads, host, account) }
         }
     }
 

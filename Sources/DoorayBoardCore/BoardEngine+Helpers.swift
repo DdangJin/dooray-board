@@ -30,8 +30,11 @@ extension BoardEngine {
             }
         }
         if !copy.isTest, let id = copy.channelId,
-           let thread = confirmedThreads[TenantChannelKey(tenantHost: copy.tenantHost, channelId: id)],
-           copy.thread != thread {
+           let thread = confirmedThreads[ThreadAccountChannelKey(
+               tenantHost: copy.tenantHost, channelId: id, accountGeneration: copy.roomReadAccountGeneration
+           )],
+           copy.thread != thread,
+           copy.foldedReceipts.allSatisfy({ $0.roomReadAccountGeneration == copy.roomReadAccountGeneration }) {
             if let issue = copy.confirmThread(thread) {
                 envelopeAnomalies.record(issue, source: "os", logger: logger)
             }
@@ -290,7 +293,7 @@ extension BoardEngine {
         guard !item.isTest else { return false }
         let isRoomCorrelation = matchedID != nil && item.recId == 0 && !item.isThread
         func matchesReceipt(_ message: DoorayNotification, id: UUID) -> Bool {
-            isRoomCorrelation ? message.containsRoomReadReceipt(id: id, matching: item) : message.containsReceipt(id: id)
+            (!isRoomCorrelation || item.roomReadAccountGeneration != nil) && message.containsOwnedReceipt(id: id, matching: item)
         }
         let recentIndex: Int?
         if let matchedID {
@@ -328,7 +331,9 @@ extension BoardEngine {
                     if let cursor = roomReadThrough[key], cursor.accountGeneration == message.roomReadAccountGeneration {
                         return seq <= cursor.through
                     }
-                } else if let through = threadReadThrough[key], seq <= through {
+                } else if let through = threadReadThrough[ThreadAccountChannelKey(
+                    tenantHost: message.tenantHost, channelId: channel, accountGeneration: message.roomReadAccountGeneration
+                )], seq <= through {
                     return true
                 }
             }

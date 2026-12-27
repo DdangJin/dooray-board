@@ -98,10 +98,10 @@ public struct ChannelTransitionRecord: Equatable, Sendable {
 
 public enum ReadSyncEvent: Equatable, Sendable {
     case channelMappingDiscovered(title: String, channelId: String, tenantHost: String? = nil)
-    case channelRead(channelId: String, knownTitles: Set<String>, observedAt: Date, tenantHost: String? = nil)
+    case channelRead(channelId: String, knownTitles: Set<String>, observedAt: Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil)
     case roomsRead([RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64)
     case allRead
-    case allReadBefore(Date, tenantHost: String? = nil)
+    case allReadBefore(Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil)
     case channelTransition(ChannelTransitionRecord)
     case unreadCountIncreased(oldCount: Int, newCount: Int)
     case threadsOverviewUnreadDecreased
@@ -110,10 +110,10 @@ public enum ReadSyncEvent: Equatable, Sendable {
 public protocol ThreadReplyWatcherPort: AnyObject {
     var recentNotifications: [DoorayNotification] { get }
     var onNotifications: (@Sendable ([DoorayNotification]) -> Void)? { get set }
-    var onThreadsConfirmed: (@Sendable (_ threads: [ThreadIdentity], _ tenantHost: String?) -> Void)? { get set }
+    var onThreadsConfirmed: (@Sendable (_ threads: [ThreadIdentity], _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
     var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)? { get set }
-    var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date, _ tenantHost: String?) -> Void)? { get set }
-    var onThreadReadThrough: (@Sendable (_ channelId: String, _ seq: Int64, _ tenantHost: String?) -> Void)? { get set }
+    var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
+    var onThreadReadThrough: (@Sendable (_ channelId: String, _ seq: Int64, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
 
     func start()
     func stop()
@@ -125,8 +125,8 @@ public protocol ThreadReplyWatcherPort: AnyObject {
     func recordUnreadCountIncreased(delta: Int, activeChannelId: String?)
     func recordThreadsOverviewUnreadDecreased()
     func recordOSNotificationDelivered(_ notification: DoorayNotification)
-    func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?)
-    func recordAllRead(before cutoff: Date, tenantHost: String?)
+    func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?, accountGeneration: UInt64?)
+    func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?)
     /// Publishes any change to `recentNotifications` before returning so controls can refresh immediately.
     func purgeCachesOnMemoryPressure(critical: Bool)
 }
@@ -134,7 +134,7 @@ public protocol ThreadReplyWatcherPort: AnyObject {
 public extension ThreadReplyWatcherPort {
     var recentNotifications: [DoorayNotification] { [] }
 
-    var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date, _ tenantHost: String?) -> Void)? {
+    var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? {
         get { nil }
         set {}
     }
@@ -145,7 +145,7 @@ public extension ThreadReplyWatcherPort {
     }
 
     func recordThreadsOverviewUnreadDecreased() {}
-    func recordAllRead(before cutoff: Date, tenantHost: String?) {}
+    func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?) {}
 }
 
 public protocol ReadSyncWatcherPort: AnyObject {
