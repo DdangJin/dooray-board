@@ -47,26 +47,26 @@ matching_signing_fingerprints() {
 }
 
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
-    SIGN_HASH=
+    LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+    # Keep the usual search list first for explicit signers, but setup can put
+    # a custom signer in the login keychain even when it is not on that list.
+    KEYCHAIN_SCOPES=("" "$LOGIN_KEYCHAIN")
     if [[ "$SIGN_IDENTITY" == "$LOCAL_SIGNER" ]]; then
-        # setup-signing-cert.sh registers the local signer in this keychain.
-        LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
-        if ! CODESIGN_IDS="$(security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null)"; then
-            echo "Error: Could not list signing identities in the login keychain." >&2
+        KEYCHAIN_SCOPES=("$LOGIN_KEYCHAIN" "")
+    fi
+    for keychain in "${KEYCHAIN_SCOPES[@]}"; do
+        if ! CODESIGN_IDS="$(security find-identity -v -p codesigning ${keychain:+"$keychain"} 2>/dev/null)"; then
+            scope="keychain search list"
+            if [[ -n "$keychain" ]]; then scope="login keychain"; fi
+            echo "Error: Could not list signing identities in the $scope." >&2
             exit 1
         fi
         SIGN_HASH="$(matching_signing_fingerprints <<<"$CODESIGN_IDS")"
         if [[ -n "$SIGN_HASH" ]]; then
-            SIGN_OPTIONS+=(--keychain "$LOGIN_KEYCHAIN")
+            if [[ -n "$keychain" ]]; then SIGN_OPTIONS+=(--keychain "$keychain"); fi
+            break
         fi
-    fi
-    if [[ -z "$SIGN_HASH" ]]; then
-        if ! CODESIGN_IDS="$(security find-identity -v -p codesigning 2>/dev/null)"; then
-            echo "Error: Could not list signing identities in the keychain search list." >&2
-            exit 1
-        fi
-        SIGN_HASH="$(matching_signing_fingerprints <<<"$CODESIGN_IDS")"
-    fi
+    done
     if [[ -z "$SIGN_HASH" ]]; then
         echo "Error: Signing identity '$SIGN_IDENTITY' not found. Run ./setup-signing-cert.sh for the local signer, or explicitly use SIGN_IDENTITY=- for ad-hoc signing." >&2
         exit 1

@@ -54,6 +54,10 @@ if [[ $# == 5 ]]; then
             printf '  1) %s "DoorayBoard Local Signer"\n     1 valid identities found\n' "$login_hash" ;;
         signer-ambiguous-login)
             printf '  1) %s "DoorayBoard Local Signer"\n  2) %s "DoorayBoard Local Signer"\n     2 valid identities found\n' "$login_hash" "$other_hash" ;;
+        signer-custom-login|signer-fingerprint-login)
+            printf '  1) %s "Fixture Signer"\n     1 valid identities found\n' "$login_hash" ;;
+        signer-ambiguous-custom-login)
+            printf '  1) %s "Fixture Signer"\n  2) %s "Fixture Signer"\n     2 valid identities found\n' "$login_hash" "$other_hash" ;;
         signer-repeated-login)
             printf '  1) %s "DoorayBoard Local Signer"\n  2) %s "DoorayBoard Local Signer"\n     2 valid identities found\n' "$login_hash" "$(printf '%s' "$login_hash" | tr '[:upper:]' '[:lower:]')" ;;
         signer-no-login|signer-unique-external) printf '     0 valid identities found\n' ;;
@@ -68,6 +72,10 @@ case $scenario in
     signer-login|signer-explicit-login|signer-no-login|signer-ambiguous-login)
         name='DoorayBoard Local Signer'; second_hash=$login_hash ;;
     signer-unique-external) name='DoorayBoard Local Signer'; second_hash= ;;
+    signer-custom-login|signer-ambiguous-custom-login)
+        name='Fixture Signer Extra'; second_hash= ;;
+    signer-fingerprint-login)
+        name=$SIGN_IDENTITY; second_hash= ;;
     signer-duplicate)
         name='Fixture Signer'; second_hash=$other_hash ;;
     signer-ambiguous|signer-unavailable)
@@ -121,12 +129,15 @@ elif [[ $1 == --force && $scenario == staged-* ]]; then
     esac
 elif [[ $1 == --force && $scenario == signer-* ]]; then
     [[ $2 == --deep ]]
+    scope=search-list
     if [[ $3 == --keychain ]]; then
         [[ $4 == "$HOME/Library/Keychains/login.keychain-db" ]]
+        scope=login
         shift 2
     fi
     [[ $# == 5 && $3 == --sign ]]
     printf '%s\n' "$4" > "$sandbox/signer-used"
+    printf '%s\n' "$scope" > "$sandbox/signer-scope"
 fi
 STUB
 cat > bin/rm <<'STUB'
@@ -179,6 +190,7 @@ prepare_previous() {
 cases=(foreign-bundle foreign-bundle-newline linked-bundle linked-contents linked-metadata linked-macos linked-executable
        staged-identifier-newline staged-version-newline staged-build-version-type drift verification cleanup race mixed-writers lost-ownership competing-uninstall absolute cdpath newline source-and-release-newline
        signer-login signer-explicit-login signer-ambiguous-login signer-repeated-login signer-no-login signer-unique-external signer-ambiguous signer-unavailable signer-duplicate signer-fingerprint
+       signer-custom-login signer-ambiguous-custom-login signer-fingerprint-login
        setup-ambiguous-login setup-unique-login setup-repeated-fingerprint setup-custom-name setup-hex-name)
 failed=0
 passed=0
@@ -230,9 +242,9 @@ for case_name in "${cases[@]}"; do
                 case $case_name in
                     signer-login|signer-ambiguous-login|signer-repeated-login|signer-no-login|signer-unique-external) identity= ;;
                     signer-explicit-login) identity='DoorayBoard Local Signer' ;;
-                    signer-fingerprint) identity=$(printf '%s' "$login_hash" | tr '[:upper:]' '[:lower:]') ;;
+                    signer-fingerprint|signer-fingerprint-login) identity=$(printf '%s' "$login_hash" | tr '[:upper:]' '[:lower:]') ;;
                 esac
-                /bin/rm -f "$sandbox/signer-used"
+                /bin/rm -f "$sandbox/signer-used" "$sandbox/signer-scope"
                 SIGN_IDENTITY="$identity" /bin/bash source-a/build.sh > build.log 2>&1 || status=$?
                 observed=none
                 if [[ -f signer-used ]]; then observed=$(<signer-used); fi
@@ -253,6 +265,13 @@ for case_name in "${cases[@]}"; do
                         [[ $status == 0 && $observed == "$expected" ]] &&
                             cmp -s "$binary" second/DoorayBoard ||
                             fail "$case_name must install with $expected (exit=$status, signer=$observed)"
+                        expected_scope=search-list
+                        case $case_name in
+                            signer-login|signer-explicit-login|signer-repeated-login|signer-custom-login|signer-fingerprint-login)
+                                expected_scope=login ;;
+                        esac
+                        [[ $(<signer-scope) == "$expected_scope" ]] ||
+                            fail "$case_name must sign using $expected_scope (scope=$(<signer-scope))"
                         ;;
                 esac ;;
             foreign-bundle*|staged-*)
