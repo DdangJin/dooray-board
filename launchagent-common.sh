@@ -149,7 +149,7 @@ read_service_registration() {
     local has_arguments=0 in_arguments=0 malformed_arguments=0
     local properties= property_rows=0 conditional_startup=0 in_event_triggers=0
     local runtime= runtime_rows=0 base_runtime= base_runtime_rows=0
-    local spawn_type= spawn_type_rows=0 custom_configuration=0
+    local spawn_type= spawn_type_rows=0 custom_configuration=0 in_job_environment=0
     local -a arguments=()
     registered=0
     info=$(launchctl print "$SERVICE" 2>/dev/null) || status=$?
@@ -164,6 +164,16 @@ read_service_registration() {
                         continue ;;
                     *) malformed_arguments=1; in_arguments=0 ;;
                 esac
+            fi
+            if (( in_job_environment )); then
+                # The job's environment includes these launchd-injected entries.
+                # A PATH in this block is a job override, unlike the default PATH.
+                case $line in
+                    $'\t}') in_job_environment=0 ;;
+                    $'\t\tOSLogRateLimit => 64'|$'\t\tXPC_SERVICE_NAME => '"$LABEL") ;;
+                    *) custom_configuration=1 ;;
+                esac
+                continue
             fi
             case $line in
                 $'\tpath = '*) path=${line#$'\tpath = '} ;;
@@ -185,6 +195,8 @@ read_service_registration() {
                 $'\tspawn type = '*)
                     spawn_type_rows=$((spawn_type_rows + 1))
                     spawn_type=${line#$'\tspawn type = '} ;;
+                $'\tenvironment = {')
+                    if [[ -n $rollback_plist ]]; then in_job_environment=1; fi ;;
                 $'\tworking directory = '*|$'\troot directory = '*|$'\tstdin path = '*|$'\tstdout path = '*|$'\tstderr path = '*)
                     # An override can remain loaded after its key disappears from disk.
                     custom_configuration=1 ;;
@@ -234,7 +246,7 @@ read_service_registration() {
                 echo "Error: Cannot verify the previous LaunchAgent restart throttle against $PLIST_PATH. No registration changes were made." >&2
                 return 1
             fi
-            if (( custom_configuration || spawn_type_rows > 1 )) ||
+            if (( custom_configuration || in_job_environment || spawn_type_rows > 1 )) ||
                ! launchagent_configuration_matches "$rollback_plist" "$spawn_type"; then
                 echo "Error: Cannot verify the previous LaunchAgent configuration against $PLIST_PATH. No registration changes were made." >&2
                 return 1

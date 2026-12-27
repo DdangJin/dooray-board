@@ -62,6 +62,13 @@ case ${0##*/} in
                         if [[ -f registered-directory ]]; then printf '\tworking directory = %s\n' "$(<registered-directory)"; fi
                         if [[ -f registered-spawn-type ]]; then printf '\tspawn type = %s\n' "$(<registered-spawn-type)"; fi
                         if [[ -f registered-policy-evidence ]]; then cat registered-policy-evidence; fi
+                        if [[ $SCENARIO == bootstrap-schema-managed* ]]; then
+                            printf '\tinherited environment = {\n\t\tFIXTURE_INHERITED => synthetic inherited\n\t}\n'
+                            printf '\tdefault environment = {\n\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin\n\t}\n'
+                            printf '\tenvironment = {\n\t\tOSLogRateLimit => 64\n\t\tXPC_SERVICE_NAME => %s\n' "${2##*/}"
+                            if [[ -f registered-environment ]]; then cat registered-environment; fi
+                            printf '\t}\n'
+                        fi
                         if [[ -f registered-properties ]]; then
                             printf '\tproperties = %s\n' "$(<registered-properties)"
                         fi
@@ -76,7 +83,7 @@ case ${0##*/} in
                 if [[ $SCENARIO == slow-bootout ]]; then echo 3 > unregistering; exit 0; fi
                 rm -f "$sandbox/registered" "$sandbox/registered-arguments" "$sandbox/registered-properties" \
                     "$sandbox/registered-policy-evidence" "$sandbox/registered-runtime" \
-                    "$sandbox/registered-directory" "$sandbox/registered-spawn-type"
+                    "$sandbox/registered-directory" "$sandbox/registered-spawn-type" "$sandbox/registered-environment"
                 if [[ $SCENARIO == signal-bootout* ]]; then
                     [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
                     /bin/kill -HUP "$PPID"
@@ -211,7 +218,7 @@ seed_launch_case() {
     printf '%s\n' "$app/Contents/MacOS/DoorayBoard" > registered-program
     printf 'unrelated\n' > other-agent
     /bin/rm -f absolute-alias disabled lookup-error pid-reused registered-argument-zero registered-arguments \
-        registered-policy-evidence registered-directory registered-spawn-type unregistering
+        registered-policy-evidence registered-directory registered-spawn-type registered-environment unregistering
     : > registered-properties
     printf '\tminimum runtime = 10\n' > registered-runtime
     : > events
@@ -266,7 +273,7 @@ run_case() {
                         plutil -insert WorkingDirectory -string "$sandbox/new working directory" "$plist"
                     fi ;;
                 bootstrap-schema-custom-key) plutil -insert Umask -integer 63 "$plist" ;;
-                bootstrap-schema-process-edited|bootstrap-schema-managed)
+                bootstrap-schema-process-edited|bootstrap-schema-managed*)
                     plutil -remove Program "$plist"
                     plutil -insert ProgramArguments -array "$plist"
                     plutil -insert ProgramArguments.0 -string "$app/Contents/MacOS/DoorayBoard" "$plist"
@@ -281,7 +288,13 @@ run_case() {
                         printf '%s\n' 'interactive (4)' > registered-spawn-type
                     fi
                     printf 'keepalive | runatload | inferred program\n' > registered-properties
-                    printf '\tminimum runtime = 5\n' > registered-runtime ;;
+                    printf '\tminimum runtime = 5\n' > registered-runtime
+                    case $SCENARIO in
+                        bootstrap-schema-managed-environment)
+                            printf '\t\tFIXTURE_JOB_SETTING => synthetic custom environment\n' > registered-environment ;;
+                        bootstrap-schema-managed-path)
+                            printf '\t\tPATH => /synthetic/bin\n' > registered-environment ;;
+                    esac ;;
             esac
             cp "$plist" original.plist ;;
         bootstrap-throttle-*)
@@ -408,9 +421,14 @@ run_case() {
                     fi
                 elif grep -Eq '^(launchctl (bootout|bootstrap|enable|disable) |p?kill )' events ||
                      ! grep -Fq 'Cannot verify the previous LaunchAgent configuration' output ||
-                     grep -Fq -e "$sandbox/old working directory" -e "$sandbox/new working directory" output; then
+                     grep -Fq -e "$sandbox/old working directory" -e "$sandbox/new working directory" \
+                         -e FIXTURE_JOB_SETTING -e 'synthetic custom environment' -e /synthetic/bin output; then
                     echo "$SCENARIO: expected refusal before mutation without printing custom settings" >&2
                     cat output events >&2
+                    exit 1
+                fi
+                if [[ $SCENARIO == bootstrap-schema-managed-* && ! -f registered-environment ]]; then
+                    echo "$SCENARIO: previous job environment was lost" >&2
                     exit 1
                 fi ;;
             bootstrap-throttle-*)
@@ -539,9 +557,10 @@ run_case uninstall missing 0
 run_case install-launchagent bootstrap 1
 run_case install-launchagent bootstrap-arguments-mismatch 1
 run_case install-launchagent bootstrap-arguments-match 1
-for configuration in directory-edited directory-removed custom-key process-edited managed; do
+for configuration in directory-edited directory-removed custom-key process-edited managed managed-environment managed-path; do
     run_case install-launchagent "bootstrap-schema-$configuration" 1
 done
+run_case uninstall bootstrap-schema-managed-environment 0
 for throttle in edited removed invalid-type missing ambiguous conflicting-evidence match; do
     run_case install-launchagent "bootstrap-throttle-$throttle" 1
 done
