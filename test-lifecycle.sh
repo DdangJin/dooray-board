@@ -158,8 +158,12 @@ case ${0##*/} in
             *) exit 0 ;;
         esac ;;
     pgrep) [[ $SCENARIO != query && ! -e lookup-error ]] || exit 2
-        if [[ $SCENARIO == query-after && ! -e registered ]]; then exit 2; fi
-        if [[ $SCENARIO == signal-bootout-stuck && ! -e registered ]]; then echo 99999999; exit 0; fi
+        if [[ ! -e registered ]]; then
+            case $SCENARIO in
+                query-after|uninstall-hup-query) exit 2 ;;
+                signal-bootout-stuck|uninstall-hup-stuck) echo 99999999; exit 0 ;;
+            esac
+        fi
         case $SCENARIO in
             reuse-during-TERM|reuse-during-KILL)
                 if [[ ! -e pid-reused ]]; then printf '%s\n' 99999998 99999999; else echo 99999999; fi ;;
@@ -209,6 +213,19 @@ chmod +x bin/stub
 for name in launchctl pgrep pkill ps lsof kill sleep mv rm; do ln -s stub "bin/$name"; done
 kill() { "$sandbox/bin/kill" "$@"; }
 export -f kill
+cat > "$sandbox/uninstall-hup.bash" <<'SH'
+# Run the actual HUP handler in the fixture shell after synthetic bootout,
+# without sending a signal to any process. Do not load this in child shells.
+unset BASH_ENV
+launchctl() {
+    "$sandbox/bin/launchctl" "$@" || return $?
+    if [[ $1 == bootout ]]; then
+        eval "set -- $(trap -p HUP)"
+        [[ $# == 4 && $1 == trap && $2 == -- && $4 == SIGHUP ]] || exit 90
+        eval "$3"
+    fi
+}
+SH
 label=io.github.ddangjin.dooray-board
 plist="$HOME/Library/LaunchAgents/$label.plist"
 app="$applications/DoorayBoard.app"
@@ -247,6 +264,7 @@ run_case() {
     seed_launch_case
     case $SCENARIO in
         absent|bootstrap-unloaded) /bin/rm -f registered ;;
+        uninstall-hup-unverified) printf '\tminimum runtime = 5\n' > registered-runtime ;;
         bootstrap-fresh) /bin/rm -f registered "$plist" ;;
         bootstrap-disabled) /bin/rm -f registered; touch disabled ;;
         bootstrap-arguments-*)
@@ -400,10 +418,14 @@ run_case() {
             script="$checkout/$script" ;;
         link) /bin/mv "$app" "$sandbox/target-$command"; ln -s "$sandbox/target-$command" "$app" ;;
     esac
-    # An embedded shell may give a real child the host application's PID as PPID.
-    if [[ $SCENARIO == uninstall-unwritable ]]; then chmod a-w "$applications"; fi
-    CDPATH="$sandbox/search" /bin/bash -c 'export FIXTURE_TARGET_PID=$$; exec /bin/bash "$@"' fixture "$script" > output 2>&1 || result=$?
-    if [[ $SCENARIO == uninstall-unwritable ]]; then chmod u+w "$applications"; fi
+    if [[ $SCENARIO == uninstall-hup* ]]; then
+        CDPATH="$sandbox/search" BASH_ENV="$sandbox/uninstall-hup.bash" /bin/bash "$script" > output 2>&1 || result=$?
+    else
+        # An embedded shell may give a real child the host application's PID as PPID.
+        if [[ $SCENARIO == uninstall-unwritable ]]; then chmod a-w "$applications"; fi
+        CDPATH="$sandbox/search" /bin/bash -c 'export FIXTURE_TARGET_PID=$$; exec /bin/bash "$@"' fixture "$script" > output 2>&1 || result=$?
+        if [[ $SCENARIO == uninstall-unwritable ]]; then chmod u+w "$applications"; fi
+    fi
     if [[ $result != "$expected" ]]; then echo "$command $2: expected $expected, got $result"; cat output events; exit 1; fi
     [[ -f $lock && -f $sandbox/.DoorayBoard.app.old.other && $(<other-agent) == unrelated ]] ||
         { echo "$command $2: unrelated state changed" >&2; exit 1; }
@@ -426,6 +448,26 @@ run_case() {
                     fi
                 elif ! grep -q '^launchctl bootout ' events || ! grep -q '^launchctl bootstrap ' events; then
                     echo "$SCENARIO: expected restoration after stopping the registered job" >&2
+                    cat output events >&2
+                    exit 1
+                fi ;;
+            uninstall-hup*)
+                if ! cmp -s "$plist" original.plist || [[ ! -f $app/Contents/MacOS/DoorayBoard ||
+                   $(<"$app/Contents/MacOS/DoorayBoard") != 'synthetic executable' ]] ||
+                   ! grep -q '^launchctl bootout ' events || grep -Eq '^p?kill ' events; then
+                    echo "$SCENARIO: expected interrupted bootout with intact files and no process signals" >&2
+                    cat output events >&2
+                    exit 1
+                fi
+                if [[ $SCENARIO == uninstall-hup ]]; then
+                    if [[ ! -f registered || $(<registered) != original || $(grep -c '^launchctl bootstrap ' events) != 1 ]]; then
+                        echo "$SCENARIO: expected exactly one restoration of the previous registration" >&2
+                        cat output events >&2
+                        exit 1
+                    fi
+                elif [[ -e registered ]] || grep -q '^launchctl bootstrap ' events ||
+                     ! grep -Fq 'was not re-registered' output; then
+                    echo "$SCENARIO: expected no restart and an explanation when safe rollback could not be verified" >&2
                     cat output events >&2
                     exit 1
                 fi ;;
@@ -621,6 +663,9 @@ run_case uninstall missing 0
 run_case uninstall uninstall-unwritable 1
 run_case uninstall uninstall-late-failure 9
 run_case uninstall uninstall-cleanup-failure 0
+for scenario in uninstall-hup uninstall-hup-stuck uninstall-hup-query uninstall-hup-unverified; do
+    run_case uninstall "$scenario" 129
+done
 run_case install-launchagent bootstrap 1
 run_case install-launchagent bootstrap-arguments-mismatch 1
 run_case install-launchagent bootstrap-arguments-match 1

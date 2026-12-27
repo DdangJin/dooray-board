@@ -22,8 +22,10 @@ fi
 
 app_stage=
 plist_stage=
+stop_started=0
 stopped=0
 committed=0
+interrupted=0
 
 move_to_empty_path() {
     local source=$1 destination=$2
@@ -52,10 +54,19 @@ cleanup_uninstall() {
                 rollback_failed=1
             fi
         fi
-        if (( was_registered && ! rollback_failed )); then
+    fi
+    # An interruption can arrive after bootout but before stop returns. A normal
+    # stop failure must not trigger rollback, and an interrupted stop is unproven.
+    if (( ! committed && was_registered && ! rollback_failed && (stopped || (stop_started && interrupted)) )); then
+        if ! read_service_registration; then
+            echo "Error: Could not verify the current LaunchAgent registration; it was not re-registered. Check $PLIST_PATH." >&2
+        elif (( ! registered )); then
             if (( ! restorable )); then
                 echo "Error: The previous LaunchAgent definition could not be verified; it was not re-registered. Check $PLIST_PATH." >&2
-            elif ! read_service_registration || { (( ! registered )) && ! launchctl bootstrap "$DOMAIN" "$PLIST_PATH"; }; then
+            elif ! confirm_dooray_board_stopped; then
+                echo "Error: Could not confirm DoorayBoard has stopped; the LaunchAgent was not re-registered." >&2
+                report_stop_failure 1
+            elif ! launchctl bootstrap "$DOMAIN" "$PLIST_PATH"; then
                 echo "Error: Could not restore the previous LaunchAgent registration. Check $PLIST_PATH." >&2
             fi
         fi
@@ -69,15 +80,16 @@ cleanup_uninstall() {
 }
 
 trap cleanup_uninstall EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'interrupted=1; exit 129' HUP
+trap 'interrupted=1; exit 130' INT
+trap 'interrupted=1; exit 143' TERM
 
 # Reserve private destinations on each target's own filesystem before changing
 # the job. This detects unwritable installation directories even if the bundle
 # contents themselves are writable.
 if [[ -e $APP_DIR ]]; then app_stage=$(mktemp -d "$APP_DIR.removing.XXXXXX"); fi
 if [[ -e $PLIST_PATH ]]; then plist_stage=$(mktemp -d "$PLIST_PATH.removing.XXXXXX"); fi
+stop_started=1
 stop_dooray_board
 stopped=1
 
