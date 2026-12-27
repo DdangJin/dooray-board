@@ -19,7 +19,7 @@ struct UpdateBundleSwapTests {
             defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path) }
             try #require(access(parent.path, W_OK) == -1 && errno == EACCES)
             do {
-                try UpdateBundleSwap.install(at: target, validateExisting: { _ in
+                _ = try UpdateBundleSwap.install(at: target, validateExisting: { _ in
                     Issue.record("Unexpected validation of a nonexistent installation")
                 }) { _ in
                     Issue.record("Unexpected preparation in a nonwritable directory")
@@ -43,7 +43,7 @@ struct UpdateBundleSwapTests {
             if installed { try writeBundle("old", at: target) }
 
             #expect(throws: CopyFailure.interrupted) {
-                try UpdateBundleSwap.install(at: target, validateExisting: { _ in }) { staged in
+                _ = try UpdateBundleSwap.install(at: target, validateExisting: { _ in }) { staged in
                     try writeBundle("partial", at: staged)
                     throw CopyFailure.interrupted
                 }
@@ -55,11 +55,50 @@ struct UpdateBundleSwapTests {
                 #expect(!FileManager.default.fileExists(atPath: target.path))
             }
 
-            try UpdateBundleSwap.install(at: target, validateExisting: { _ in }) { staged in
+            let retained = try UpdateBundleSwap.install(at: target, validateExisting: { _ in }) { staged in
                 try writeBundle("new", at: staged)
             }
+            #expect(retained == nil)
             #expect(try readBundle(at: target) == script("new"))
             #expect(try readBundle(at: backup) == script("recovery"))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func reportsOnlyWorkspaceThatRemainsAfterSuccess(protectOldFiles: Bool) throws {
+        try withTempDirectory { parent in
+            let fm = FileManager.default
+            let target = parent.appendingPathComponent("DoorayBoard.app")
+            try writeBundle("old", at: target)
+            let protectedPath = "Contents/MacOS"
+            var workspace: URL?
+            defer {
+                if protectOldFiles {
+                    for bundle in [target, workspace?.appendingPathComponent("DoorayBoard.app")].compactMap({ $0 }) {
+                        let directory = bundle.appendingPathComponent(protectedPath)
+                        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+                    }
+                }
+            }
+            if protectOldFiles {
+                let directory = target.appendingPathComponent(protectedPath)
+                try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+                try #require(access(directory.path, W_OK) == -1 && errno == EACCES)
+            }
+
+            let reported = try UpdateBundleSwap.install(at: target, validateExisting: { _ in }) { staged in
+                workspace = staged.deletingLastPathComponent()
+                try writeBundle("new", at: staged)
+            }
+            let attemptedWorkspace = try #require(workspace)
+            #expect(try readBundle(at: target) == script("new"))
+            #expect(fm.fileExists(atPath: attemptedWorkspace.path) == protectOldFiles)
+            #expect(reported?.path == (protectOldFiles ? attemptedWorkspace.path : nil))
+            if protectOldFiles {
+                let attributes = try fm.attributesOfItem(atPath: attemptedWorkspace.path)
+                #expect(attributes[.posixPermissions] as? Int == 0o700)
+                #expect(try readBundle(at: attemptedWorkspace.appendingPathComponent("DoorayBoard.app")) == script("old"))
+            }
         }
     }
 

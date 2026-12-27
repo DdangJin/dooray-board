@@ -94,17 +94,20 @@ public struct AppUpdateInstallResult: Equatable, Sendable {
     public let bundlePath: String
     public let requiresRelaunch: Bool
     public let mayNeedTCCRegrant: Bool
+    public let retainedWorkspacePath: String?
 
     public init(
         installedVersion: String,
         bundlePath: String,
         requiresRelaunch: Bool = true,
-        mayNeedTCCRegrant: Bool = true
+        mayNeedTCCRegrant: Bool = true,
+        retainedWorkspacePath: String? = nil
     ) {
         self.installedVersion = installedVersion
         self.bundlePath = bundlePath
         self.requiresRelaunch = requiresRelaunch
         self.mayNeedTCCRegrant = mayNeedTCCRegrant
+        self.retainedWorkspacePath = retainedWorkspacePath
     }
 }
 

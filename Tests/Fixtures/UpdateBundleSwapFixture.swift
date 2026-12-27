@@ -9,7 +9,7 @@ struct UpdateBundleSwapFixture {
         let staged = parent.appendingPathComponent("staged.app")
         switch CommandLine.arguments[2] {
         case "before":
-            try UpdateBundleSwap.install(at: target, validateExisting: { _ in }) { destination in
+            _ = try UpdateBundleSwap.install(at: target, validateExisting: { _ in }) { destination in
                 try FileManager.default.copyItem(at: staged, to: destination)
                 _exit(75)
             }

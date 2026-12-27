@@ -226,7 +226,8 @@ try writeBundle(fixture.artifact, version: payloadVersion)
 try writeBundle(target, version: fixture.currentVersion)
 let control = fixture.install(release: release(payloadVersion))
 let controlVersion = try bundleField(target)
-guard case .success(let result) = control, result.installedVersion == payloadVersion, controlVersion == payloadVersion else {
+guard case .success(let result) = control, result.installedVersion == payloadVersion, controlVersion == payloadVersion,
+      result.retainedWorkspacePath == nil else {
     print("Matching-label control failed: \(control); bundle \(controlVersion)")
     exit(2)
 }
@@ -237,6 +238,34 @@ var regressionFailures = 0
     if !condition {
         regressionFailures += 1
         print("Assertion failed: \(diagnostic)")
+    }
+}
+
+do {
+    let fm = FileManager.default
+    let parent = target.deletingLastPathComponent()
+    let protectedSubpath = "Contents/MacOS"
+    let protectedDirectory = target.appendingPathComponent(protectedSubpath)
+    try writeBundle(target, version: fixture.currentVersion)
+    try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: protectedDirectory.path)
+    let installed = fixture.install(release: release(payloadVersion))
+    let workspaces = try fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+        .filter { $0.lastPathComponent.hasPrefix(".DoorayBoard.update.") }
+    defer {
+        for directory in [target] + workspaces.map({ $0.appendingPathComponent("DoorayBoard.app") }) {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.appendingPathComponent(protectedSubpath).path)
+        }
+        for workspace in workspaces { try? fm.removeItem(at: workspace) }
+    }
+    let version = try bundleField(target)
+    expect(version == payloadVersion, "cleanup failure should not change the installed version")
+    if case .success(let result) = installed {
+        expect(result.requiresRelaunch && result.bundlePath == target.path, "cleanup warning should retain the restart target")
+        let retainedPath = result.retainedWorkspacePath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+        expect(workspaces.count == 1 && retainedPath == workspaces.first?.resolvingSymlinksInPath().path,
+               "installation should report the actual retained directory (reported \(retainedPath ?? "none"), found \(workspaces.map(\.path)))")
+    } else {
+        expect(false, "cleanup failure should not fail the installation")
     }
 }
 

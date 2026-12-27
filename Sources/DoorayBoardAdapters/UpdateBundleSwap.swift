@@ -2,23 +2,36 @@ import Darwin
 import Foundation
 
 enum UpdateBundleSwap {
+    /// Returns the private workspace if publication succeeded but cleanup left it behind.
     static func install(
         at target: URL,
         validateExisting: (URL) throws -> Void,
         prepare: (URL) throws -> Void
-    ) throws {
+    ) throws -> URL? {
         let workspace = target.deletingLastPathComponent()
             .appendingPathComponent(".DoorayBoard.update.\(UUID().uuidString)", isDirectory: true)
         guard mkdir(workspace.path, 0o700) == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
-        // Only this attempt's workspace is ours to delete. It holds the displaced
-        // bundle after exchange, and cannot collide with an earlier recovery copy.
-        defer { try? FileManager.default.removeItem(at: workspace) }
-
         let staged = workspace.appendingPathComponent(target.lastPathComponent, isDirectory: true)
-        try prepare(staged)
-        try publish(staged, at: target, validateExisting: validateExisting)
+        let fm = FileManager.default
+        do {
+            try prepare(staged)
+            try publish(staged, at: target, validateExisting: validateExisting)
+        } catch {
+            try? fm.removeItem(at: workspace)
+            throw error
+        }
+
+        // Cleanup may delete only part of the displaced bundle. After publication,
+        // report the enclosing workspace without turning success into a failure.
+        do {
+            try fm.removeItem(at: workspace)
+            return nil
+        } catch {
+            var entry = stat()
+            return lstat(workspace.path, &entry) == -1 && errno == ENOENT ? nil : workspace
+        }
     }
 
     static func publish(_ staged: URL, at target: URL, validateExisting: (URL) throws -> Void) throws {

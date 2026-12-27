@@ -261,6 +261,10 @@ extension AppDelegate {
         } else {
             done.addButton(withTitle: "확인")
         }
+        if let retainedPath = installed.retainedWorkspacePath {
+            let separator = done.informativeText.isEmpty ? "" : "\n\n"
+            done.informativeText += "\(separator)이전 앱 파일 일부를 삭제하지 못했습니다. 새 버전이 정상적으로 열리면 다음 폴더를 삭제해도 됩니다.\n\(retainedPath)"
+        }
         done.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
         guard done.runModal() == .alertFirstButtonReturn, installed.requiresRelaunch else { return }
         do {

@@ -421,7 +421,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             let mayNeedTCCRegrant = AppUpdatePolicy.isAdHocSignature(codesignOutput: infoRes.stderr)
 
             // Prepare a private sibling copy and detach before replacing the installed app.
-            try UpdateBundleSwap.install(at: URL(fileURLWithPath: bundlePath), validateExisting: { installedApp in
+            let retainedWorkspace = try UpdateBundleSwap.install(at: URL(fileURLWithPath: bundlePath), validateExisting: { installedApp in
                 guard let plist = Self.bundleInfo(at: installedApp),
                       (plist["CFBundleIdentifier"] as? String) == AppConstants.bundleID,
                       let installedVersion = plist["CFBundleShortVersionString"] as? String,
@@ -447,12 +447,16 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                 try detachImage()
             }
 
-            logger?.log("updater", "installed", fields: ["mayNeedTCCRegrant": .bool(mayNeedTCCRegrant)])
+            logger?.log("updater", "installed", fields: [
+                "mayNeedTCCRegrant": .bool(mayNeedTCCRegrant),
+                "retainedWorkspace": .bool(retainedWorkspace != nil),
+            ])
             return .success(AppUpdateInstallResult(
                 installedVersion: release.version,
                 bundlePath: bundlePath,
                 requiresRelaunch: true,
-                mayNeedTCCRegrant: mayNeedTCCRegrant
+                mayNeedTCCRegrant: mayNeedTCCRegrant,
+                retainedWorkspacePath: retainedWorkspace?.path
             ))
         } catch {
             if imageState == .attached {
