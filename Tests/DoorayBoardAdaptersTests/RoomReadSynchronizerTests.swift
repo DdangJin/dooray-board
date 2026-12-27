@@ -1495,9 +1495,13 @@ struct RoomReadSynchronizerTests {
         }
     }
 
+    enum DirectoryRecovery: CaseIterable, Sendable {
+        case retry, reconnect, distinctActivity
+    }
+
     @Test("A live message from an unlisted room blocks the stale link until its shared title is verified",
-          arguments: [false, true], [false, true])
-    func liveUnlistedRoomCannotOpenPreviouslyUniqueRoom(retryFindsRoom: Bool, beforeAccountAdoption: Bool) throws {
+          arguments: DirectoryRecovery.allCases, [false, true])
+    func liveUnlistedRoomCannotOpenPreviouslyUniqueRoom(recovery: DirectoryRecovery, beforeAccountAdoption: Bool) throws {
         final class LinkResolver: DeepLinkResolverPort, @unchecked Sendable {
             var apiHost: String? { RoomReadSynchronizerTests.host }
             func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
@@ -1617,25 +1621,99 @@ struct RoomReadSynchronizerTests {
             #expect(board.activateCard(cardId: oldCard.id).contains(.executeActivation(.openDeepLink(oldLink))))
             #expect(fetcher.logRequests.elements.isEmpty)
 
-            if retryFindsRoom { fetcher.directory.value = [room("101"), room("202")] }
+            var expectedLogRequests = ["101", "202"]
+            if recovery == .retry { fetcher.directory.value = [room("101"), room("202")] }
             scheduler.advance(by: 60) { flush() }
             #expect(fetcher.requests.elements == ["all", "all", "all"])
-            if !retryFindsRoom {
+            if recovery != .retry {
                 try receive("202")
                 try receive("202")
                 scheduler.advance(by: 60) { flush() }
                 #expect(fetcher.requests.elements == ["all", "all", "all"])
                 #expect(board.activateCard(cardId: card.id).contains(.executeActivation(.activateMessenger)))
-                fetcher.directory.value = [room("101"), room("202")]
-                connect()
+                let recovered = [room("101"), room("202")]
+                if recovery == .distinctActivity {
+                    let another = DoorayRoomSummary(
+                        channelId: "404", title: "Another room", seq: 5, readSeq: 0, unreadCount: 5, updatedAt: at
+                    )
+                    fetcher.directory.value = recovered + [another]
+                    fetcher.pages.withLock { $0["404"] = page(entry(5, room: "404", at: at, text: "Another message")) }
+                    expectedLogRequests.append("404")
+                    try receive("404")
+                } else {
+                    fetcher.directory.value = recovered
+                    connect()
+                }
                 flush()
                 #expect(fetcher.requests.elements == ["all", "all", "all", "all"])
             }
+            scheduler.advance(by: 120) { flush() }
+            #expect(fetcher.requests.elements.count == (recovery == .retry ? 3 : 4))
             #expect(watcher.isTitleMappingAmbiguous("Ops"))
-            #expect(fetcher.logRequests.elements == ["101", "202"])
+            #expect(fetcher.logRequests.elements == expectedLogRequests)
             let resolved = try #require(board.snapshot.cards.first { $0.channelId == "202" })
             let link = try #require(URL(string: "dooray-messenger-pubo://\(Self.host)/messenger/channel/202"))
             #expect(board.activateCard(cardId: resolved.id).contains(.executeActivation(.openDeepLink(link))))
+        }
+    }
+
+    @Test("New room observations coalesce with an outstanding membership retry", arguments: [false, true])
+    func membershipRetryCoalescesNewRoomObservations(overflow: Bool) throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil, apiHostProvider: { Self.host }
+            )
+            watcher.start()
+            watcher.syncForTesting()
+            let harness = Harness(clock: clock, scheduler: scheduler, directoryWatcher: watcher, publish: { rooms, update, _, done in
+                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, update: update, published: done)
+            })
+            let fetcher = harness.fetcher
+            func flush() {
+                harness.sync.flushForTesting()
+                watcher.syncForTesting()
+                harness.sync.flushForTesting()
+            }
+            let original = harness.room("101", title: "Ops", seq: 5, read: 0)
+            fetcher.directory.value = [original]
+            harness.send(.connected)
+            flush()
+            #expect(watcher.lookupChannelId(forTitle: "Ops") == "101")
+            harness.send(.message(channelId: "202", seq: 5))
+            flush()
+            #expect(fetcher.requests.elements.count == 2)
+
+            fetcher.holdsDirectory.value = true
+            let newRooms = (300..<(overflow ? 600 : 302)).map {
+                harness.room(String($0), title: "Room \($0)", seq: 5, read: 0)
+            }
+            if !overflow { fetcher.directory.value = [original] + newRooms }
+            scheduler.advance(by: 60) { flush() }
+            let release = try #require(fetcher.heldDirectory.withLock { held in defer { held = nil }; return held })
+            for room in newRooms {
+                harness.sync.handle(.message(channelId: room.channelId, seq: 5), tenantHost: Self.host, connectedAccountGeneration: 0)
+            }
+            flush()
+            #expect(fetcher.requests.elements.count == 3)
+            fetcher.holdsDirectory.value = false
+            release()
+            flush()
+            #expect(fetcher.requests.elements.count == 3)
+            #expect(!watcher.hasUsableTitleDirectory)
+
+            if overflow {
+                // The next list accounts for every retained ID, but not the overflow.
+                fetcher.directory.value = [original, harness.room("202", title: "Other", seq: 5, read: 0)]
+                    + Array(newRooms.prefix(255))
+            }
+            scheduler.advance(by: 60) { flush() }
+            #expect(fetcher.requests.elements.count == (overflow ? 4 : 3))
+            #expect(watcher.lookupChannelId(forTitle: "Ops") == nil)
+            scheduler.advance(by: 120) { flush() }
+            #expect(fetcher.requests.elements.count == (overflow ? 4 : 3))
         }
     }
 

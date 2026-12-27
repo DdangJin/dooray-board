@@ -157,9 +157,38 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let host: String?
         let account: AccountScope
     }
+    private struct UnlistedRooms {
+        private static let limit = 256
+        private var revisions: [String: UInt64] = [:]
+        // A dropped ID cannot be checked against the directory. Keep titles suspended
+        // for this scope without treating every subsequent unknown ID as new.
+        private var overflowRevision: UInt64?
+        var isEmpty: Bool { revisions.isEmpty && overflowRevision == nil }
+        var newestRevision: UInt64 { max(revisions.values.max() ?? 0, overflowRevision ?? 0) }
+
+        mutating func insert(_ id: String, revision: UInt64) -> Bool {
+            guard revisions[id] == nil else { return false }
+            if revisions.count < Self.limit {
+                revisions[id] = revision
+            } else {
+                guard overflowRevision == nil else { return false }
+                overflowRevision = revision
+            }
+            return true
+        }
+
+        mutating func removeListed(_ listed: Set<String>) {
+            guard !revisions.isEmpty else { return }
+            for id in listed {
+                if revisions.removeValue(forKey: id) != nil, revisions.isEmpty { break }
+            }
+        }
+    }
+
     private var serverDirectoryRoomIDs: Set<String> = []
-    private var unlistedServerRooms: Set<String> = []
-    private var pendingRoomObservations: (scope: RoomObservationScope, rooms: Set<String>)?
+    private var unlistedServerRooms = UnlistedRooms()
+    private var pendingRoomObservations: (scope: RoomObservationScope, rooms: UnlistedRooms)?
+    private var roomObservationRevision: UInt64 = 0
     private var directoryHasMissingNames = false
     // Unique mappings with no independent log or legacy cache evidence.
     private var serverOnlyTitles: Set<String> = []
@@ -396,25 +425,30 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         return mapLock.withLock {
             let account = accountScope(for: tenantHost)
             guard account.generation == accountGeneration, account.session != .awaitingProfile else { return false }
+            let revision = roomObservationRevision &+ 1
             guard appliedHost == tenantHost, appliedAccount == account, !awaitingAccountConfirmation else {
                 // The first directory is already on its way. Keep the observation separate
                 // from the old account's membership until the log watcher adopts this scope.
                 let scope = RoomObservationScope(host: tenantHost, account: account)
                 if pendingRoomObservations?.scope != scope {
-                    pendingRoomObservations = (scope, [])
+                    pendingRoomObservations = (scope, UnlistedRooms())
                 }
-                pendingRoomObservations?.rooms.insert(id)
+                if pendingRoomObservations?.rooms.insert(id, revision: revision) == true {
+                    roomObservationRevision = revision
+                }
                 return false
             }
-            guard !serverDirectoryRoomIDs.contains(id) else { return false }
-            let wasCurrent = unlistedServerRooms.isEmpty
-            unlistedServerRooms.insert(id)
-            return wasCurrent
+            guard !serverDirectoryRoomIDs.contains(id), unlistedServerRooms.insert(id, revision: revision) else { return false }
+            roomObservationRevision = revision
+            return true
         }
     }
 
-    var hasUnlistedServerRooms: Bool {
-        mapLock.withLock { !unlistedServerRooms.isEmpty }
+    func unlistedRoomRevision(after coveredRevision: UInt64) -> UInt64? {
+        mapLock.withLock {
+            let newest = unlistedServerRooms.newestRevision
+            return newest > coveredRevision ? newest : nil
+        }
     }
 
     private var hasUsableTitleDirectoryLocked: Bool {
@@ -623,7 +657,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 if update != .read {
                     self.directoryHasMissingNames = !isCompleteList
                     self.serverDirectoryRoomIDs = Set(rooms.lazy.map(\.receipt.channelId))
-                    self.unlistedServerRooms.subtract(self.serverDirectoryRoomIDs)
+                    self.unlistedServerRooms.removeListed(self.serverDirectoryRoomIDs)
                 }
                 if isCompleteList {
                     // Remove obsolete server-only pairs before a different room can reuse their title.
@@ -1030,7 +1064,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 unlistedServerRooms = pendingRoomObservations.rooms
                 self.pendingRoomObservations = nil
             } else {
-                unlistedServerRooms.removeAll()
+                unlistedServerRooms = UnlistedRooms()
             }
             directoryHasMissingNames = false
             serverOnlyTitles.removeAll()

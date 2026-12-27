@@ -206,7 +206,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var hasDirectory = false
     private var hasCompleteTitles = false
     private var canIdentifyByTitle: Bool { hasCompleteTitles && directoryWatcher?.hasUsableTitleDirectory != false }
-    private var didScheduleMembershipRetry = false
+    private var membershipRetriedThrough: UInt64 = 0
     private var pendingPublications = 0
     private var waitingReads: [(id: String, through: Int64)] = []
     private var waitingCutoffs: ArraySlice<DirectoryCutoff> = []
@@ -313,7 +313,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             } ?? false
             queue.async { [weak self] in
                 guard let self, self.directoryWatcher == nil || self.accountGeneration == connectedAccountGeneration else { return }
-                if needsDirectoryRefresh, self.tenantHost == tenantHost, self.isCurrentConnection {
+                if needsDirectoryRefresh, self.tenantHost == tenantHost, self.isCurrentConnection,
+                   !self.isLoadingDirectory, self.retry == nil,
+                   self.directoryWatcher?.unlistedRoomRevision(after: self.membershipRetriedThrough) != nil {
                     self.directoryReloadDue = true
                     self.lookUpNextRead()
                 }
@@ -426,7 +428,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         isLoadingDirectory = false
         hasDirectory = false
         hasCompleteTitles = false
-        didScheduleMembershipRetry = false
+        membershipRetriedThrough = 0
         pendingPublications = 0
         waitingReads.removeAll()
         waitingCutoffs = []
@@ -572,15 +574,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 sync.failedReads = pendingFailures
                 sync.hasDirectory = true
                 sync.hasCompleteTitles = update == .complete
-                if sync.directoryWatcher?.hasUnlistedServerRooms == true {
-                    // A response may have been built before the observed activity. Coalesce the retry,
-                    // and do not keep reloading a successful directory that still lacks the room.
-                    if !sync.didScheduleMembershipRetry {
-                        sync.didScheduleMembershipRetry = true
-                        sync.scheduleDirectoryReload()
-                    }
-                } else {
-                    sync.didScheduleMembershipRetry = false
+                if let revision = sync.directoryWatcher?.unlistedRoomRevision(after: sync.membershipRetriedThrough) {
+                    // Coalesce still-missing observations into one delayed retry. An older
+                    // missing room cannot keep the directory reloading on its own.
+                    sync.membershipRetriedThrough = revision
+                    sync.scheduleDirectoryReload()
                 }
                 if sync.hasCompleteTitles {
                     sync.titledRooms = Set(served.lazy.filter(\.hasTitle).map(\.receipt.channelId))
