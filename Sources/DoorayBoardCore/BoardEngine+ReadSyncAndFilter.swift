@@ -44,19 +44,24 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         let key = ThreadAccountChannelKey(tenantHost: tenantHost, channelId: channelId, accountGeneration: accountGeneration)
-        let advancesRead = seq > threadReadThrough[key, default: 0]
+        let advancesRead = seq > (threadReadThrough[key]?.through ?? 0)
         if advancesRead {
-            threadReadThrough[key] = seq
+            sequenceReadRevision += 1
+            threadReadThrough[key] = SequenceReadCursor(through: seq, revision: sequenceReadRevision)
             threadReadThroughOrder.removeAll { $0 == key }
             threadReadThroughOrder.append(key)
             if threadReadThroughOrder.count > 500 {
                 threadReadThrough.removeValue(forKey: threadReadThroughOrder.removeFirst())
             }
         }
+        let cursor = threadReadThrough[key]
         let settings = settingsStore.load()
         return markReadLocked(reason: "threadRead") { item in
             guard !item.isTest, item.receipt.tenantHost == tenantHost,
                   item.receipt.roomReadAccountGeneration == accountGeneration else { return false }
+            if let revision = item.receipt.replayReadRevision {
+                guard let cursor, cursor.through == seq, cursor.revision > revision else { return false }
+            }
             let itemChannel = item.channelId
             if let itemSeq = item.channelSeq {
                 return advancesRead && itemChannel == channelId && itemSeq <= seq
@@ -84,8 +89,12 @@ extension BoardEngine {
             let key = TenantChannelKey(tenantHost: tenantHost, channelId: receipt.channelId)
             if let previous = roomReadThrough[key],
                previous.accountGeneration > accountGeneration
-                || (previous.accountGeneration == accountGeneration && previous.through >= receipt.through) { continue }
-            roomReadThrough[key] = RoomReadCursor(accountGeneration: accountGeneration, through: receipt.through)
+                || (previous.accountGeneration == accountGeneration && previous.sequence.through >= receipt.through) { continue }
+            sequenceReadRevision += 1
+            roomReadThrough[key] = RoomReadCursor(
+                accountGeneration: accountGeneration,
+                sequence: SequenceReadCursor(through: receipt.through, revision: sequenceReadRevision)
+            )
         }
         let settings = settingsStore.load()
         var roomsByTitle: [String: String?] = [:]
@@ -101,15 +110,23 @@ extension BoardEngine {
             guard !item.isTest, item.receipt.tenantHost == tenantHost,
                   item.receipt.roomReadAccountGeneration == accountGeneration,
                   let id = room(of: item), let receipt = receiptsByRoom[id] else { return false }
+            if let revision = item.receipt.replayReadRevision {
+                let key = TenantChannelKey(tenantHost: tenantHost, channelId: id)
+                guard let cursor = roomReadThrough[key], cursor.accountGeneration == accountGeneration,
+                      cursor.sequence.through == receipt.through, cursor.sequence.revision > revision else { return false }
+            }
             if let seq = item.channelSeq { return seq <= receipt.through }
             return receipt.unsequencedThrough.map { item.receipt.date <= $0 } ?? false
         }
     }
 
-    // A receipt can precede the server metadata on an OS delivery. Retire only
-    // the newly resolved copy, not messages the user has already chosen to replay.
-    func retireResolvedReadsLocked(_ ids: Set<UUID>, reason: LogValue) -> [BoardEffect] {
-        markReadLocked(reason: reason, retryRecoveries: false) { ids.contains($0.receipt.id) }
+    // A receipt can precede the server metadata on an OS delivery. Only a later
+    // read can retire an explicitly replayed copy of the same delivery.
+    func retireResolvedReadsLocked(_ reads: [UUID: UInt64], reason: LogValue) -> [BoardEffect] {
+        markReadLocked(reason: reason, retryRecoveries: false) { item in
+            guard let revision = reads[item.receipt.id] else { return false }
+            return item.receipt.replayReadRevision.map { $0 < revision } ?? true
+        }
     }
 
     @discardableResult

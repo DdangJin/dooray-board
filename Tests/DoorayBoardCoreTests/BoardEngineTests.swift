@@ -187,6 +187,74 @@ struct BoardEngineTests {
         #expect(visible() == Set(deliveries.map(\.id)))
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
+    func explicitReplaySurvivesLateReadCorrelation(mode: DisplayMode, threadReply: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .priorityAll))
+        let now = h.clock.now()
+        let title = threadReply ? "Room | Topic" : "Room"
+        let thread = threadReply ? ThreadIdentity(channelId: "201", parentRoom: "Room", topic: "Topic") : nil
+        func item(_ number: Int64, sequence: Int64? = nil) -> DoorayNotification {
+            var notification = DoorayNotification(
+                recId: sequence == nil ? number : 0, title: title, subtitle: nil, body: "Message \(number)",
+                deliveredDate: now.addingTimeInterval(TimeInterval(number)), isTest: false,
+                channelId: sequence == nil ? nil : "201", thread: sequence == nil ? nil : thread, channelSeq: sequence
+            )
+            notification.roomReadAccountGeneration = 0
+            return notification
+        }
+        func markRead(through sequence: Int64) {
+            if threadReply {
+                h.engine.markThreadRead(channelId: "201", through: sequence, accountGeneration: 0)
+            } else {
+                h.engine.markRoomsRead([RoomReadReceipt(channelId: "201", through: sequence, unsequencedThrough: nil)],
+                                       tenantHost: nil, accountGeneration: 0)
+            }
+        }
+        func visible() -> [DoorayNotification] {
+            mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)
+        }
+
+        let replayed = item(1)
+        let readLater = item(2)
+        h.engine.showBatch([replayed, readLater])
+        h.engine.dismissAll()
+        markRead(through: 5)
+        h.engine.replayNotification(id: replayed.id)
+        h.engine.replayNotification(id: readLater.id)
+        try #require(Set(visible().map(\.id)) == [replayed.id, readLater.id])
+
+        _ = h.engine.correlateReply(item(1, sequence: 5), with: replayed.id)
+        #expect(visible().first { $0.id == replayed.id }?.channelSeq == 5)
+        markRead(through: 5)
+        #expect(Set(visible().map(\.id)) == [replayed.id, readLater.id])
+
+        // An advancing read still applies, including if its target is not yet correlated.
+        markRead(through: 6)
+        #expect(visible().map(\.id) == [readLater.id])
+        _ = h.engine.correlateReply(item(2, sequence: 6), with: readLater.id)
+        #expect(visible().isEmpty)
+    }
+
+    @Test
+    func delayedThreadReadCutoffPreservesUnsequencedReplay() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, filterMode: .priorityAll))
+        let now = h.clock.now()
+        let thread = ThreadIdentity(channelId: "201", parentRoom: "Room", topic: "Topic")
+        let replayed = DoorayNotification(
+            recId: 1, title: "Room | Topic", subtitle: nil, body: "Replayed",
+            deliveredDate: now, isTest: false, channelId: thread.channelId, thread: thread
+        )
+        h.engine.show(replayed)
+        h.engine.dismissBanner(notificationId: replayed.id)
+        h.engine.markThreadRead(channelId: thread.channelId, through: 5)
+        h.engine.replayNotification(id: replayed.id)
+
+        h.engine.markThreadRead(channelId: thread.channelId, through: 5, unsequencedThrough: now)
+        #expect(h.engine.bannerNotifications.map(\.id) == [replayed.id])
+        h.engine.markThreadRead(channelId: thread.channelId, through: 6, unsequencedThrough: now)
+        #expect(h.engine.bannerNotifications.isEmpty)
+    }
+
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
     func roomReadReceiptsAndCorrelationsKeepTheirProfile(mode: DisplayMode) {
         let watcher = StubReadSyncWatcher()

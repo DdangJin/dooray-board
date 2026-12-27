@@ -308,7 +308,7 @@ extension BoardEngine {
         let boardCountBeforeMerge = _snapshot.cards.count
         var matched = false
         var mergedForLog: DoorayNotification?
-        var resolvedReadIDs: Set<UUID> = []
+        var resolvedReads: [UUID: UInt64] = [:]
         var correctedAttachmentRequest: DoorayNotification?
         func room(of message: DoorayNotification) -> String? {
             message.thread?.channelId ?? message.channelId
@@ -323,24 +323,29 @@ extension BoardEngine {
                 correctedAttachmentRequest = message
             }
         }
-        func alreadyRead(_ message: DoorayNotification) -> Bool {
+        func readRevision(_ message: DoorayNotification) -> UInt64? {
             if let channel = message.conversationChannelId, let seq = message.channelSeq, seq > 0 {
                 let key = TenantChannelKey(tenantHost: message.tenantHost, channelId: channel)
                 if isRoomCorrelation && !message.isThread && !message.channelIdInferredFromTitle {
                     // A verified sequence takes precedence over the OS delivery time.
                     if let cursor = roomReadThrough[key], cursor.accountGeneration == message.roomReadAccountGeneration {
-                        return seq <= cursor.through
+                        return seq <= cursor.sequence.through ? cursor.sequence.revision : nil
                     }
-                } else if let through = threadReadThrough[ThreadAccountChannelKey(
+                } else if let cursor = threadReadThrough[ThreadAccountChannelKey(
                     tenantHost: message.tenantHost, channelId: channel, accountGeneration: message.roomReadAccountGeneration
-                )], seq <= through {
-                    return true
+                )], seq <= cursor.through {
+                    return cursor.revision
                 }
             }
+            // A cached time match has no new sequence event. Direct log reads still apply independently.
             return isRoomCorrelation && readSyncWatcher?.isAlreadyRead(
                 channelId: item.channelId, title: message.title, deliveredDate: message.deliveredDate,
                 tenantHost: message.tenantHost, accountGeneration: message.roomReadAccountGeneration
-            ) == true
+            ) == true ? 0 : nil
+        }
+        func isResolvedRead(_ message: DoorayNotification) -> Bool {
+            guard let revision = resolvedReads[message.id] else { return false }
+            return message.replayReadRevision.map { $0 < revision } ?? true
         }
         func mergeMessage(_ original: DoorayNotification) -> DoorayNotification {
             let rule = settings.mentionRule
@@ -360,8 +365,8 @@ extension BoardEngine {
                 }
             }
             if (original.channelSeq != merged.channelSeq || room(of: original) != room(of: merged)),
-               alreadyRead(merged) {
-                resolvedReadIDs.insert(merged.id)
+               let revision = readRevision(merged) {
+                resolvedReads[merged.id] = revision
             }
             return merged
         }
@@ -432,7 +437,7 @@ extension BoardEngine {
                 countChanged = true
             }
             let message = bannerNotifications[index]
-            if !resolvedReadIDs.contains(message.id) {
+            if !isResolvedRead(message) {
                 if excluded(message, category: "toast") {
                     bannerNotifications.remove(at: index)
                     effects.append(.dismissBanner(message.id))
@@ -451,7 +456,7 @@ extension BoardEngine {
                 pausedArrivals.remove(at: index)
             } else if let (mergedIndex, changed, previousRoom, _) = merge(&pausedArrivals), changed {
                 let message = pausedArrivals[mergedIndex]
-                if !resolvedReadIDs.contains(message.id) {
+                if !isResolvedRead(message) {
                     if excluded(message, category: "app") {
                         pausedArrivals.remove(at: mergedIndex)
                     } else {
@@ -472,7 +477,7 @@ extension BoardEngine {
                   changed else { continue }
             let card = _snapshot.snoozedCards[index].card
             let message = card.retainedMessages[messageIndex]
-            if resolvedReadIDs.contains(message.id) {
+            if isResolvedRead(message) {
                 // The read pass removes the resolved row before applying retention limits.
                 if split != nil { _snapshot.snoozedCards[index].card.retainedMessages.sort { $0.precedesOnCard($1) } }
                 continue
@@ -512,7 +517,7 @@ extension BoardEngine {
             let message = _snapshot.cards[index].retainedMessages[messageIndex]
             let previous = before.retainedMessages[messageIndex]
             routingChanged = routingChanged || previous.channelId != message.channelId || previous.thread != message.thread
-            if resolvedReadIDs.contains(message.id) {
+            if isResolvedRead(message) {
                 cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
                 _snapshot.cards[index].isSummarizing = false
                 if split != nil { _snapshot.cards[index].retainedMessages.sort { $0.precedesOnCard($1) } }
@@ -552,8 +557,8 @@ extension BoardEngine {
             boardChanged = true
         }
 
-        if !resolvedReadIDs.isEmpty {
-            effects += retireResolvedReadsLocked(resolvedReadIDs, reason: item.isThread ? "threadRead" : "roomRead")
+        if !resolvedReads.isEmpty {
+            effects += retireResolvedReadsLocked(resolvedReads, reason: item.isThread ? "threadRead" : "roomRead")
         }
         if countChanged {
             enforceBannerCapacityLocked(to: &effects)
@@ -608,7 +613,7 @@ extension BoardEngine {
                 channelId: room(of: merged), title: merged.title, deliveredDate: merged.deliveredDate,
                 tenantHost: merged.tenantHost, accountGeneration: merged.roomReadAccountGeneration
             ) == true
-            if alreadyRead(merged) || osReceiptRead || mutedChannel(merged) {
+            if readRevision(merged) != nil || osReceiptRead || mutedChannel(merged) {
                 removePendingEnrichmentLocked(pending.id)
             } else if !matched && !readRecentIDs.contains(pending.id)
                         && !countedHandledMessageIds.contains(pending.id)
@@ -634,7 +639,7 @@ extension BoardEngine {
             matched = true
         }
         if let request = correctedAttachmentRequest, let channelId = request.channelId,
-           !resolvedReadIDs.contains(request.id) {
+           !isResolvedRead(request) {
             effects.append(.requestAttachmentEnrichment(notification: request, channelId: channelId))
         }
         if let mergedForLog {
@@ -643,7 +648,7 @@ extension BoardEngine {
                 reason: matchedID == nil ? "duplicateDelivery" : "explicitCorrelation"
             )
         }
-        if matched || alreadyRead(item) { return true }
+        if matched || readRevision(item) != nil { return true }
         guard let recent else { return false }
         if matchedID != nil {
             logDecisionLocked("app", "deliveryHistoryMerged", item: recent.mergingDelivery(item, rule: settings.mentionRule), reason: "explicitCorrelation")
@@ -736,6 +741,7 @@ extension BoardEngine {
 
     func prepareForReplayLocked(_ raw: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
         var replayed = resolveChannelIdIfMissingLocked(raw, settings: settings)
+        replayed.replayReadRevision = sequenceReadRevision
         if replayed.attachment == nil {
             replayed.attachment = attachmentCache[replayed.id]
         }

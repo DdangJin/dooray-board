@@ -155,11 +155,17 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         let channelId: String
         let accountGeneration: UInt64?
     }
-    var threadReadThrough: [ThreadAccountChannelKey: Int64] = [:]
+    // Sequence reads and explicit replays must be ordered even when the clock does not advance.
+    var sequenceReadRevision: UInt64 = 0
+    struct SequenceReadCursor {
+        let through: Int64
+        let revision: UInt64
+    }
+    var threadReadThrough: [ThreadAccountChannelKey: SequenceReadCursor] = [:]
     var threadReadThroughOrder: [ThreadAccountChannelKey] = []
     struct RoomReadCursor {
         let accountGeneration: UInt64
-        let through: Int64
+        let sequence: SequenceReadCursor
     }
     var roomReadThrough: [TenantChannelKey: RoomReadCursor] = [:]
     var lastSoundDate: Date = .distantPast

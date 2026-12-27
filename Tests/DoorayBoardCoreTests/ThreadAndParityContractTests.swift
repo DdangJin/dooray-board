@@ -902,16 +902,24 @@ struct ThreadAndParityContractTests {
         let now = h.clock.now()
         let clicked = makeMsg(recId: 50, title: ThreadTitles.osBanner, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", deliveredDate: now, confirmed: true)
         let pending = makeMsg(recId: 51, title: ThreadTitles.osBanner, body: "이운영: 저도 확인", sender: "이운영", cleanBody: "저도 확인", deliveredDate: now.addingTimeInterval(1), confirmed: true)
-        _ = h.engine.showBatch([clicked], bypassFilter: false)
+        let grouped = makeMsg(recId: 52, title: ThreadTitles.osBanner, body: "박리드: 결과 첨부", sender: "박리드", cleanBody: "결과 첨부", deliveredDate: now, confirmed: true)
+        _ = h.engine.showBatch([clicked, grouped], bypassFilter: false)
 
         let clickEffects = h.engine.activateCard(cardId: clicked.id, optionPressed: false)
         let threadURL = URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/\(ThreadTitles.threadChannelId)?memberId=123456")!
         #expect(clickEffects.contains(.executeBannerActivation(.openDeepLink(threadURL), notificationId: clicked.id)))
-        _ = h.engine.bannerActivationDidSucceed(notificationId: clicked.id)
+        #expect(h.engine.visibleCount == 1)
+        let dismissed = h.engine.bannerActivationDidSucceed(notificationId: clicked.id)
+        #expect(dismissed.contains(.dismissBanner(clicked.id)))
+        #expect(dismissed.contains(.dismissBanner(grouped.id)))
+        #expect(h.engine.visibleCount == 0)
 
-        // Shown after the click: activating a banner clears its whole coalesced conversation.
+        // Local dismissal is not a read receipt: the original can be explicitly replayed.
+        h.engine.replayNotification(id: grouped.id)
+        #expect(h.engine.visibleCount == 1)
         _ = h.engine.showBatch([pending], bypassFilter: false)
         let readEffects = h.engine.markChannelRead(channelId: ThreadTitles.threadChannelId, knownTitles: [ThreadTitles.feedSnippet])
+        #expect(readEffects.contains(.dismissBanner(grouped.id)))
         #expect(readEffects.contains(.dismissBanner(pending.id)))
     }
 
