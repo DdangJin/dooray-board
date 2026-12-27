@@ -62,28 +62,41 @@ struct ThreadAndAdapterResilienceTests {
         #expect(board.snapshot.cards.isEmpty)
     }
 
-    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
-    func lateVIPConfirmationRecoversMatchedUnreadReply(mode: DisplayMode) throws {
+    enum LateVIPFilter: CaseIterable {
+        case priority, keyword, hiddenParent, read, notVIP
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], LateVIPFilter.allCases)
+    func lateVIPConfirmationRecoversMatchedUnreadReply(mode: DisplayMode, filter: LateVIPFilter) throws {
         let stream = Events()
-        let h = WatcherHarness(stream: stream)
+        let settings = MemSettings(SettingsSnapshot(
+            displayMode: mode, filterMode: .dmAndMentionOnly,
+            hiddenChannelTitles: filter == .hiddenParent ? ["개발팀"] : [],
+            vipChannelTitles: filter == .notVIP ? [] : ["개발팀"],
+            mutedKeywords: filter == .priority ? [] : ["배포"]
+        ))
+        let h = WatcherHarness(stream: stream, settings: settings)
         defer { h.watcher.stop() }
         let engine = BoardEngine(
-            clock: h.clock, calendar: StubCal(),
-            settingsStore: MemSettings(SettingsSnapshot(
-                displayMode: mode, filterMode: .dmAndMentionOnly, vipChannelTitles: ["개발팀"]
-            )),
-            scheduler: h.scheduler
+            clock: h.clock, calendar: StubCal(), settingsStore: settings, scheduler: h.scheduler
         )
         let events = LockedArray<String>()
-        h.watcher.onThreadsConfirmed = { threads, tenantHost, _ in
-            engine.confirmThreads(threads, tenantHost: tenantHost)
+        let shownBanners = LockedArray<UUID>()
+        h.watcher.onThreadsConfirmed = { threads, tenantHost, accountGeneration in
+            for case .showBanner(let item) in engine.confirmThreads(
+                threads, tenantHost: tenantHost, accountGeneration: accountGeneration
+            ) {
+                shownBanners.append(item.id)
+            }
             if threads.contains(where: { $0.channelId == "9101" && $0.parentRoom == "개발팀" && $0.topic == "운영" }) {
                 events.append("confirmed")
             }
         }
         h.watcher.onDeliveryMatched = { reply, id in
             events.append("matched \(reply.channelSeq ?? 0) to \(id)")
-            _ = engine.correlateReply(reply, with: id)
+            for case .showBanner(let item) in engine.correlateReply(reply, with: id) {
+                shownBanners.append(item.id)
+            }
         }
         let emitted = h.emitted
         h.watcher.onNotifications = { items in
@@ -101,8 +114,11 @@ struct ThreadAndAdapterResilienceTests {
             "9101", title: "개발팀 | 운영", body: "김개발: 배포 결과를 공유합니다.", at: now
         )
         engine.show(os)
-        #expect(engine.visibleCount == 0)
+        try #require(engine.visibleCount == 0 && engine.snapshot.recentNotifications.isEmpty)
         h.watcher.recordOSNotificationDelivered(os)
+        if filter == .read {
+            engine.markThreadRead(channelId: "9101", through: 1)
+        }
         let reply = h.entry(1, body: "배포 결과를 공유합니다.", at: now.addingTimeInterval(-0.1))
         h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: 1, readSeq: 0, at: now, topic: "운영", entries: [reply]))
         stream.send(.changed(channelId: "9101"))
@@ -110,10 +126,16 @@ struct ThreadAndAdapterResilienceTests {
 
         try #require(events.elements == ["confirmed", "matched 1 to \(os.id)"])
         #expect(emitted.elements.isEmpty)
-        #expect(engine.visibleCount == 1)
+        let admitted = filter == .priority || filter == .keyword
+        let expectedIDs = admitted ? [os.id] : []
+        let visible = mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+        #expect(visible.map(\.id) == expectedIDs)
+        #expect(shownBanners.elements == (mode == .banner ? expectedIDs : []))
         let history = engine.snapshot.recentNotifications
-        #expect(history.map(\.id) == [os.id])
-        if let delivered = history.first {
+        #expect(history.map(\.id) == expectedIDs)
+        if admitted {
+            let delivered = try #require(history.first)
+            #expect(!delivered.hasDirectMemberMention)
             #expect(delivered.deliveredDate == now)
             #expect(delivered.thread?.parentRoom == "개발팀")
             #expect(delivered.channelSeq == 1)

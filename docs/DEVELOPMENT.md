@@ -41,6 +41,7 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
   - Extract mention IDs before replacing links. Keep files, bots, code samples and unknown formats outside wrapper decoding.
   - Keep the OS record ID, original and parsed result together. Share the result across copies; apply it on thread confirmation, not when changing mention rules. Preserve server filenames and complementary attachment fields.
   - Retain the first delivery ID and timestamp. Check upload uniqueness in both directions, including wrapped placeholders. Keep read suppression scoped to recent history, never to explicit replay.
+  - When a thread reply matches a keyword-excluded macOS receipt, admit the original receipt only if the server reply confirms a direct member mention or a VIP thread or parent room. Hidden and already-read receipts remain suppressed; a match does not reopen a dismissed alert.
   - Late correlation and delayed cutoffs only remove an explicitly replayed receipt when its room or thread read cursor advanced after replay.
   - Keep the last 500 advancing thread read cursors in memory. On late sequence resolution, retire only the matching read delivery, including pending filtered copies. Preserve newer replies sharing its snooze.
   - Collect `messageAnomaly` reasons during candidate selection and emit only on failure. Use fixed codes and receiver-local counts at powers of two; never attach notification fields, identifiers or payloads.

@@ -122,8 +122,8 @@ extension BoardEngine {
     func deferKeywordFilteredDeliveryLocked(_ item: DoorayNotification, origin: BatchOrigin, category: StaticString) {
         logDecisionLocked(category, "filtered", item: item, reason: "mutedKeyword")
         guard origin == .delivery, item.recId > 0, !item.hasUnverifiedTenantOrigin else { return }
-        // Keep the OS receipt out of history unless its server match proves a direct mention.
-        enqueuePendingEnrichmentLocked(item, awaitingAttachment: false, requiresDirectMention: true)
+        // Keep the OS receipt out of history until its server match proves a keyword exception.
+        enqueuePendingEnrichmentLocked(item, awaitingAttachment: false, isKeywordFiltered: true)
     }
 
     func removePendingEnrichmentLocked(_ id: UUID) {
@@ -132,10 +132,10 @@ extension BoardEngine {
     }
 
     func enqueuePendingEnrichmentLocked(
-        _ item: DoorayNotification, awaitingAttachment: Bool, requiresDirectMention: Bool = false
+        _ item: DoorayNotification, awaitingAttachment: Bool, isKeywordFiltered: Bool = false
     ) {
         let pending = PendingFilteredDelivery(
-            item: item, awaitingAttachment: awaitingAttachment, requiresDirectMention: requiresDirectMention
+            item: item, awaitingAttachment: awaitingAttachment, isKeywordFiltered: isKeywordFiltered
         )
         if pendingFilteredForEnrichment[item.id] != nil {
             pendingFilteredForEnrichment[item.id] = pending
@@ -600,10 +600,13 @@ extension BoardEngine {
             retryDueBannerSnoozesLocked(to: &effects)
         }
 
-        let verifiedMention = item.recId == 0 && item.isThread && item.hasDirectMemberMention
+        func hasVerifiedKeywordException() -> Bool {
+            guard item.recId == 0, let thread = item.thread else { return false }
+            return item.hasDirectMemberMention || settings.isVIPChannel(title: item.title, thread: thread)
+        }
         let pendingDelivery: PendingFilteredDelivery?
         if let identity, let pending = pendingFilteredForEnrichment[identity], matchesReceipt(pending.item, id: identity) {
-            if pending.requiresDirectMention && !verifiedMention {
+            if pending.isKeywordFiltered && !hasVerifiedKeywordException() {
                 // An explicit match consumes the OS receipt without proving an exception.
                 if matchedID != nil { removePendingEnrichmentLocked(identity) }
                 pendingDelivery = nil
@@ -611,9 +614,10 @@ extension BoardEngine {
                 pendingDelivery = pending
             }
         } else if identity == nil, !pendingFilteredForEnrichment.isEmpty, item.isThread {
+            let verifiedException = hasVerifiedKeywordException()
             let candidates = pendingFilteredOrder.compactMap { id -> DoorayNotification? in
                 guard let pending = pendingFilteredForEnrichment[id],
-                      verifiedMention || !pending.requiresDirectMention else { return nil }
+                      verifiedException || !pending.isKeywordFiltered else { return nil }
                 return pending.item
             }
             pendingDelivery = match(in: candidates).flatMap { pendingFilteredForEnrichment[candidates[$0].id] }
@@ -623,7 +627,7 @@ extension BoardEngine {
         if let pendingDelivery {
             let pending = pendingDelivery.item
             let merged = mergeMessage(pending)
-            let osReceiptRead = pendingDelivery.requiresDirectMention && pending.channelSeq == nil && readSyncWatcher?.isAlreadyRead(
+            let osReceiptRead = pendingDelivery.isKeywordFiltered && pending.channelSeq == nil && readSyncWatcher?.isAlreadyRead(
                 channelId: room(of: merged), title: merged.title, deliveredDate: merged.deliveredDate,
                 tenantHost: merged.tenantHost, accountGeneration: merged.roomReadAccountGeneration
             ) == true
@@ -640,7 +644,7 @@ extension BoardEngine {
                 } else {
                     effects += showBatchLocked([merged], bypassFilter: false, origin: .correlation)
                 }
-            } else if pendingDelivery.requiresDirectMention {
+            } else if pendingDelivery.isKeywordFiltered {
                 removePendingEnrichmentLocked(pending.id)
             } else {
                 pendingFilteredForEnrichment[pending.id]?.item = merged

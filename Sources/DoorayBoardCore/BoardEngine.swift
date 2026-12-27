@@ -98,7 +98,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     struct PendingFilteredDelivery {
         var item: DoorayNotification
         var awaitingAttachment: Bool
-        let requiresDirectMention: Bool
+        let isKeywordFiltered: Bool
     }
     var pendingFilteredForEnrichment: [UUID: PendingFilteredDelivery] = [:]
     var pendingFilteredOrder: [UUID] = []

@@ -233,7 +233,7 @@ extension BoardEngine {
                 removePendingEnrichmentLocked(id)
                 continue
             }
-            if pending.requiresDirectMention {
+            if pending.isKeywordFiltered {
                 pendingFilteredForEnrichment[id] = pending
                 continue
             }
