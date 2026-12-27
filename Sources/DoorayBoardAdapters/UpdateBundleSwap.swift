@@ -4,7 +4,8 @@ import Foundation
 final class UpdateBundleSwap {
     typealias Rename = (URL, URL, UInt32) throws -> Void
 
-    private static let directoryFlags = O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    // Event-only descriptors can become invalid when another writer removes the directory.
+    private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
     private let target: URL
     private let originalFD: Int32
 
