@@ -386,6 +386,97 @@ struct RoomReadSynchronizerTests {
         #expect(h.identified.elements.compactMap(\.channelId) == (secondPage == "different" ? ["301"] : []))
     }
 
+    @Test("Repeated messages do not crowd out another room's pre-delivery evidence", arguments: [true, false])
+    func unknownTitleRepeatedSocketBurst(sameBody: Bool) {
+        let h = Harness()
+        h.fetcher.directory.withLock { $0 = ["301", "302"].map { h.room($0, seq: 0, read: 0) } }
+        h.send(.connected)
+        let at = h.clock.now()
+        h.fetcher.pages.withLock {
+            $0["301"] = page(entry(7, room: "301", at: at))
+            $0["302"] = page(entry(3, room: "302", at: at, text: sameBody ? "기록" : "다른 말"))
+        }
+        h.send(.message(channelId: "302"))
+        for _ in 0..<256 {
+            h.clock.advance(by: 0.01)
+            h.sync.handle(.message(channelId: "301"), tenantHost: Self.host, connectedAccountGeneration: h.accountGeneration.value)
+        }
+        h.sync.flushForTesting()
+        let delivery = h.delivery(1, "이름 없는 방", "기록", at: h.clock.now())
+        h.resolve(delivery)
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+        h.scheduler.advance(by: 6) { h.sync.flushForTesting() }
+
+        #expect(h.fetcher.logRequests.elements == ["301", "302"])
+        #expect(h.identifiedDeliveries.elements == (sameBody ? [] : [delivery.id]))
+        #expect(h.identified.elements.compactMap(\.channelId) == (sameBody ? [] : ["301"]))
+    }
+
+    @Test("A burst beyond the recent evidence bound cannot resolve a nearby unknown title")
+    func unknownTitleDistinctSocketBurst() {
+        let h = Harness()
+        let laterRooms = (303...557).map(String.init)
+        h.fetcher.directory.withLock { $0 = (["301", "302"] + laterRooms).map { h.room($0, seq: 0, read: 0) } }
+        h.send(.connected)
+        let at = h.clock.now()
+        h.send(.message(channelId: "301"))
+        h.clock.advance(by: 4)
+        let delivered = h.clock.now()
+        h.send(.message(channelId: "302"))
+        h.fetcher.pages.withLock {
+            $0["301"] = page(entry(1, room: "301", at: at))
+            $0["302"] = page(entry(1, room: "302", at: delivered))
+        }
+
+        // Only 301 and 302 are in the matching window, but the delayed OS delivery arrives
+        // after enough later rooms have reported messages to evict the first candidate.
+        h.clock.advance(by: 7)
+        for id in laterRooms {
+            h.sync.handle(.message(channelId: id), tenantHost: Self.host, connectedAccountGeneration: h.accountGeneration.value)
+        }
+        h.sync.flushForTesting()
+        h.resolve(h.delivery(1, "이름 없는 방", "기록", at: delivered))
+
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+        #expect(h.identified.elements.isEmpty)
+
+        // The excess evidence must not suspend correlation outside the affected time range.
+        h.clock.advance(by: 6)
+        let later = h.clock.now()
+        h.fetcher.pages.withLock { $0["557"] = page(entry(2, room: "557", at: later)) }
+        h.send(.message(channelId: "557"))
+        let delivery = h.delivery(2, "이름 없는 방", "기록", at: later)
+        h.resolve(delivery)
+        h.scheduler.advance(by: 6) { h.sync.flushForTesting() }
+
+        #expect(h.fetcher.logRequests.elements == ["557"])
+        #expect(h.identifiedDeliveries.elements == [delivery.id])
+        #expect(h.identified.elements.compactMap(\.channelSeq) == [2])
+    }
+
+    @Test("Separate message windows in one room do not count as continuous activity")
+    func unknownTitleSparseSocketEvents() {
+        let h = Harness()
+        h.fetcher.directory.withLock { $0 = ["301", "302"].map { h.room($0, seq: 0, read: 0) } }
+        h.send(.connected)
+        h.send(.message(channelId: "301"))
+        h.clock.advance(by: 6)
+        let delivered = h.clock.now()
+        h.send(.message(channelId: "302"))
+        h.clock.advance(by: 6)
+        h.send(.message(channelId: "301"))
+        h.fetcher.pages.withLock {
+            $0["301"] = page(entry(1, room: "301", at: delivered))
+            $0["302"] = page(entry(1, room: "302", at: delivered))
+        }
+
+        let delivery = h.delivery(1, "이름 없는 방", "기록", at: delivered)
+        h.resolve(delivery)
+        #expect(h.fetcher.logRequests.elements == ["302"])
+        #expect(h.identifiedDeliveries.elements == [delivery.id])
+        #expect(h.identified.elements.compactMap(\.channelId) == ["302"])
+    }
+
     @Test("Identification waits for the shared titles from a directory to become visible")
     func directoryTitlePublicationWakesIdentification() {
         let titles = LockedBox<Set<String>>([])

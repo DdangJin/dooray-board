@@ -124,7 +124,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private static let matchWindow: TimeInterval = 5
     // Long enough for a notification to be read from the system store after its message arrived.
     private static let messageRetention: TimeInterval = 30
-    private static let maxRecentMessages = 256
+    private static let maxRecentMessageWindows = 256
 
     private struct DirectoryCutoff {
         let room: ServerRoom
@@ -143,13 +143,14 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         let accountGeneration: UInt64
         var rooms: Set<String> = []
         var messageRooms: Set<String> = []
+        var hasIncompleteMessageHistory = false
         var attempts = 0
         var isDue = true
 
-        mutating func recordMessage(in room: String, at date: Date) -> Bool {
+        mutating func recordMessage(in room: String, during window: ClosedRange<Date>) -> Bool {
             // Retain one extra room to distinguish an oversized set from one we can check.
             guard messageRooms.count <= RoomReadSynchronizer.maxCandidates,
-                  abs(date.timeIntervalSince(delivery.deliveredDate)) <= RoomReadSynchronizer.matchWindow else { return false }
+                  window.contains(delivery.deliveredDate) else { return false }
             return messageRooms.insert(room).inserted
         }
     }
@@ -203,7 +204,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var isIdentifying = false
     private var deferredIdentification: ((RoomReadSynchronizer) -> Void)?
     private var identifyWake: (at: Date, token: any SchedulerToken)?
-    private var recentMessages: [(room: String, at: Date)] = []
+    private var recentMessageWindows: [(room: String, window: ClosedRange<Date>)] = []
+    private var incompleteMessageHistoryThrough: Date?
 
     public init(
         fetcher: any RoomDirectoryFetching,
@@ -251,8 +253,12 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             sample.attachment = nil
             var item = Unidentified(delivery: sample, accountGeneration: generation)
             if sample.tenantHost == self.tenantHost {
-                for message in self.recentMessages where !self.titledRooms.contains(message.room) {
-                    _ = item.recordMessage(in: message.room, at: message.at)
+                if let incompleteThrough = self.incompleteMessageHistoryThrough, sample.deliveredDate <= incompleteThrough {
+                    item.hasIncompleteMessageHistory = true
+                } else {
+                    for message in self.recentMessageWindows where !self.titledRooms.contains(message.room) {
+                        _ = item.recordMessage(in: message.room, during: message.window)
+                    }
                 }
             }
             self.unidentified.append(item)
@@ -304,17 +310,44 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private func recordMessage(in id: String, at receivedAt: Date, tenantHost: String?) {
         guard isCurrentConnection, self.tenantHost == tenantHost,
               pendingPublications > 0 || !titledRooms.contains(id) else { return }
-        recentMessages.removeAll { receivedAt.timeIntervalSince($0.at) > Self.messageRetention }
-        if recentMessages.count >= Self.maxRecentMessages { recentMessages.removeFirst() }
-        recentMessages.append((id, receivedAt))
+        let window = receivedAt.addingTimeInterval(-Self.matchWindow)...receivedAt.addingTimeInterval(Self.matchWindow)
+        retainMessageWindow(window, for: id, receivedAt: receivedAt)
         var isNewCandidate = false
         for index in unidentified.indices where unidentified[index].delivery.tenantHost == tenantHost {
-            if unidentified[index].recordMessage(in: id, at: receivedAt) {
+            if unidentified[index].recordMessage(in: id, during: window) {
                 unidentified[index].isDue = true
                 isNewCandidate = true
             }
         }
         if isNewCandidate { identifyNext() }
+    }
+
+    private func retainMessageWindow(_ window: ClosedRange<Date>, for room: String, receivedAt: Date) {
+        let expiry = receivedAt.addingTimeInterval(Self.matchWindow - Self.messageRetention)
+        var incompleteThrough = incompleteMessageHistoryThrough
+        recentMessageWindows.removeAll { message in
+            let end = message.window.upperBound
+            guard end < expiry else { return false }
+            incompleteThrough = max(incompleteThrough ?? end, end)
+            return true
+        }
+
+        // Merge only overlapping windows, so a gap in activity cannot produce a candidate.
+        if let index = recentMessageWindows.lastIndex(where: { $0.room == room && $0.window.overlaps(window) }) {
+            let existing = recentMessageWindows[index].window
+            recentMessageWindows[index].window = min(existing.lowerBound, window.lowerBound)...max(existing.upperBound, window.upperBound)
+        } else if recentMessageWindows.count < Self.maxRecentMessageWindows {
+            recentMessageWindows.append((room, window))
+        } else if let oldest = recentMessageWindows.indices.min(by: {
+            recentMessageWindows[$0].window.upperBound < recentMessageWindows[$1].window.upperBound
+        }) {
+            let oldestEnd = recentMessageWindows[oldest].window.upperBound
+            if oldestEnd <= window.upperBound { recentMessageWindows[oldest] = (room, window) }
+            let discardedEnd = min(oldestEnd, window.upperBound)
+            incompleteThrough = max(incompleteThrough ?? discardedEnd, discardedEnd)
+        }
+        // A delivery reaching back into discarded history might be missing a candidate.
+        incompleteMessageHistoryThrough = incompleteThrough
     }
 
     func flushForTesting() {
@@ -356,7 +389,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         identifyWake?.token.cancel()
         identifyWake = nil
         for index in unidentified.indices { unidentified[index].isDue = true }
-        recentMessages.removeAll()
+        recentMessageWindows.removeAll()
+        incompleteMessageHistoryThrough = nil
     }
 
     private func onQueue(for connection: UInt64, _ work: @escaping @Sendable (RoomReadSynchronizer) -> Void) {
@@ -687,6 +721,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private func candidateRooms(for item: Unidentified) -> (Set<String>, Date?) {
         let titled = candidates(item.delivery.title, tenantHost)
         if !titled.isEmpty { return (titled, nil) }
+        guard !item.hasIncompleteMessageHistory else { return ([], nil) }
         // Once full, the retained set cannot prove completeness even if a room now has a title.
         let rooms = item.messageRooms.count > Self.maxCandidates ? item.messageRooms : item.messageRooms.subtracting(titledRooms)
         return (rooms, item.delivery.deliveredDate.addingTimeInterval(Self.matchWindow))
