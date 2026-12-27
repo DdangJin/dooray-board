@@ -45,6 +45,7 @@ public final class AppSessionCoordinator {
     }
 
     private var lastFocusActiveLogState: Bool = false
+    private var lastFocusDeactivationCount: UInt64 = 0
     private var boardSummaryRequests: [UUID: UUID] = [:]
 
     public init(
@@ -257,11 +258,10 @@ public final class AppSessionCoordinator {
             }
         }
 
-        focusWatcher.onFocusStateChanged = { [weak self] isActive in
+        focusWatcher.onFocusStateChanged = { [weak self] _ in
             Self.dispatchToMain { [weak self] in
-                // A synchronous refresh can overtake a queued notification.
-                guard let self, self.focusWatcher.isFocusActive == isActive else { return }
-                self.handleFocusStateChanged(isActive)
+                guard let self, self.reconcileObservedFocusState() else { return }
+                self.handlePauseStateTransition()
             }
         }
 
@@ -321,6 +321,8 @@ public final class AppSessionCoordinator {
     }
 
     private func applyNotificationEffects(_ update: () -> [BoardEffect]) {
+        // Deliveries can reach the main queue before the watcher's callback.
+        if reconcileObservedFocusState() { handlePauseStateTransition(refreshStatus: false) }
         let effects = update()
         // Already-read and paused deliveries can change the recall control without changing any card.
         if overlayCoordinator.isBoardPresented, !effects.contains(where: {
@@ -532,23 +534,26 @@ public final class AppSessionCoordinator {
         }
     }
 
-    public func handleFocusStateChanged(_ isActive: Bool) {
-        updateFocusState(isActive)
-        handlePauseStateTransition()
-    }
-
-    private func updateFocusState(_ isActive: Bool) {
+    @discardableResult
+    private func reconcileObservedFocusState() -> Bool {
+        let settings = settingsStore.load()
+        guard settings.syncWithMacOSFocus else { return false }
+        // Use the latest state without losing an intervening deactivation.
+        let observation = focusWatcher.focusObservation
+        let isActive = observation.isActive
+        let focusChanged = settings.isMacOSFocusActive != isActive
+        let endedFocus = observation.deactivationCount != lastFocusDeactivationCount || (focusChanged && !isActive)
+        lastFocusDeactivationCount = observation.deactivationCount
+        guard focusChanged || (endedFocus && settings.focusSyncOverrideUntil != nil) else { return false }
         settingsStore.update { settings in
             settings.isMacOSFocusActive = isActive
-            if !isActive {
-                settings.focusSyncOverrideUntil = nil
-            }
+            if endedFocus { settings.focusSyncOverrideUntil = nil }
         }
         if lastFocusActiveLogState != isActive {
             lastFocusActiveLogState = isActive
-            let syncEnabled = settingsStore.load().syncWithMacOSFocus
-            logger?.log("app", "focusChanged", fields: ["active": .bool(isActive), "syncEnabled": .bool(syncEnabled)])
+            logger?.log("app", "focusChanged", fields: ["active": .bool(isActive), "syncEnabled": .bool(settings.syncWithMacOSFocus)])
         }
+        return true
     }
 
     public func handleHotKeyAction(_ action: HotKeyAction) {
@@ -648,10 +653,9 @@ public final class AppSessionCoordinator {
     }
 
     private func refreshSyncedFocusState() {
-        let settings = settingsStore.load()
-        guard settings.syncWithMacOSFocus else { return }
-        let isActive = focusWatcher.refreshFocusState()
-        if isActive != settings.isMacOSFocusActive { updateFocusState(isActive) }
+        guard settingsStore.load().syncWithMacOSFocus else { return }
+        _ = focusWatcher.refreshFocusState()
+        reconcileObservedFocusState()
     }
 
     public func handleTimeZoneChanged() {
@@ -1186,6 +1190,7 @@ public final class AppSessionCoordinator {
     }
 
     public func togglePause() {
+        reconcileObservedFocusState()
         let now = clock.now()
         let cal = calendar.calendar
         let updated = settingsStore.update { settings in
@@ -1201,6 +1206,7 @@ public final class AppSessionCoordinator {
     }
 
     public func resumePause() {
+        reconcileObservedFocusState()
         let now = clock.now()
         let cal = calendar.calendar
         settingsStore.update { settings in

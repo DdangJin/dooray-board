@@ -44,13 +44,13 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
     }
 
     private let stateLock = NSLock()
-    private var _isFocusActive = false
+    private var observation = FocusModeObservation(isActive: false, deactivationCount: 0)
     private var _onFocusStateChanged: (@Sendable (Bool) -> Void)?
 
-    public var isFocusActive: Bool {
+    public var focusObservation: FocusModeObservation {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return _isFocusActive
+        return observation
     }
 
     public var onFocusStateChanged: (@Sendable (Bool) -> Void)? {
@@ -356,8 +356,12 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
         }
 
         stateLock.lock()
-        let changed = (_isFocusActive != active)
-        _isFocusActive = active
+        let changed = observation.isActive != active
+        if changed || isFirstConfirmedInactive {
+            observation = FocusModeObservation(
+                isActive: active, deactivationCount: observation.deactivationCount &+ (active ? 0 : 1)
+            )
+        }
         let handler = _onFocusStateChanged
         stateLock.unlock()
 

@@ -208,8 +208,19 @@ public protocol RoomResolverPort: AnyObject {
     func resolve(_ delivery: DoorayNotification)
 }
 
+public struct FocusModeObservation: Sendable {
+    public let isActive: Bool
+    /// Advances when an active observation ends or the first read confirms Focus is inactive.
+    public let deactivationCount: UInt64
+
+    public init(isActive: Bool, deactivationCount: UInt64) {
+        self.isActive = isActive
+        self.deactivationCount = deactivationCount
+    }
+}
+
 public protocol FocusModeWatcherPort: AnyObject {
-    var isFocusActive: Bool { get }
+    var focusObservation: FocusModeObservation { get }
     var onFocusStateChanged: (@Sendable (Bool) -> Void)? { get set }
 
     /// Takes the initial snapshot before returning; change callbacks may arrive later.
@@ -224,6 +235,8 @@ public protocol FocusModeWatcherPort: AnyObject {
 }
 
 public extension FocusModeWatcherPort {
+    var isFocusActive: Bool { focusObservation.isActive }
+
     func checkIfChanged() {
         checkNow()
     }

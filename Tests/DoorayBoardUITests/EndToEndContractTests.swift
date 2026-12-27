@@ -243,7 +243,7 @@ final class EndToEndContractTests: XCTestCase {
     }
 
     private final class FakeFocusWatcher: @unchecked Sendable, FocusModeWatcherPort {
-        var isFocusActive = false
+        var focusObservation = FocusModeObservation(isActive: false, deactivationCount: 0)
         var onFocusStateChanged: (@Sendable (Bool) -> Void)?
         var syncEnabledCalls: [Bool] = []
         func start() {}
@@ -2114,7 +2114,7 @@ final class EndToEndContractTests: XCTestCase {
             enableOnDeviceSummary: true
         ))
         let focus = FakeFocusWatcher()
-        focus.isFocusActive = true
+        focus.focusObservation = FocusModeObservation(isActive: true, deactivationCount: 0)
         let summarizer = FakeMessageSummarizer()
         summarizer.isThrottled = true
         let engine = BoardEngine(

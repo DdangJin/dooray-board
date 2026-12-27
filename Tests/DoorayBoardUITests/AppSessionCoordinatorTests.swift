@@ -556,7 +556,15 @@ final class AppSessionCoordinatorTests: XCTestCase {
     }
 
     private final class FakeFocusWatcher: @unchecked Sendable, FocusModeWatcherPort {
-        var isFocusActive = false
+        private var deactivationCount: UInt64 = 0
+        private var isFocusActive = false {
+            didSet {
+                if oldValue && !isFocusActive { deactivationCount &+= 1 }
+            }
+        }
+        var focusObservation: FocusModeObservation {
+            FocusModeObservation(isActive: isFocusActive, deactivationCount: deactivationCount)
+        }
         var onFocusStateChanged: (@Sendable (Bool) -> Void)?
         var checkNowCount = 0
         var focusAtStartup = false
@@ -2148,6 +2156,71 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testFocusReactivationWhileMainIsBlockedExpiresOnlyThePreviousOverride() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let assertions = directory.appendingPathComponent("Assertions.json")
+        let active = Data(#"{"data":[{"storeAssertionRecords":[{}]}]}"#.utf8)
+        let inactive = Data(#"{"data":[]}"#.utf8)
+
+        for resumesAgain in [false, true] {
+            try active.write(to: assertions)
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .banner, toastDuration: 0, syncWithMacOSFocus: true
+            ), makeFocusWatcher: { clock in
+                FocusModeWatcher(dndDirPath: directory.path, assertionsPath: assertions.path,
+                                 clock: clock, scheduler: InlineScheduler())
+            })
+            defer {
+                h.coordinator.focusWatcher.stop()
+                h.overlay.stop()
+            }
+            h.coordinator.initializeFocusState()
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+            h.coordinator.resumePause()
+            let previousOverride = try XCTUnwrap(h.settings.load().focusSyncOverrideUntil)
+            XCTAssertFalse(h.coordinator.lastEffectivePauseState)
+
+            let deliver = try XCTUnwrap(h.watcher.onEvent)
+            let note = bannerNote(1, "Arrived in the next Focus session", room: "101")
+            var publishedFocusStates: [Bool] = []
+            h.coordinator.onStatusIconNeedsUpdate = {
+                publishedFocusStates.append(h.settings.load().isMacOSFocusActive)
+            }
+
+            try inactive.write(to: assertions)
+            XCTAssertFalse(h.coordinator.focusWatcher.refreshFocusState())
+            // No suspension until both observations have been made, but deliver between their callbacks.
+            DispatchQueue.main.async { deliver(.notifications([note])) }
+            try active.write(to: assertions)
+            XCTAssertTrue(h.coordinator.focusWatcher.refreshFocusState())
+            if resumesAgain {
+                h.clock.current = h.clock.now().addingTimeInterval(1)
+                h.coordinator.resumePause()
+            }
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+
+            XCTAssertFalse(publishedFocusStates.isEmpty)
+            XCTAssertTrue(publishedFocusStates.allSatisfy { $0 }, "Do not present obsolete inactive Focus")
+            XCTAssertTrue(h.settings.load().isMacOSFocusActive)
+            XCTAssertEqual(h.coordinator.lastEffectivePauseState, !resumesAgain)
+            if resumesAgain {
+                XCTAssertGreaterThan(try XCTUnwrap(h.settings.load().focusSyncOverrideUntil), previousOverride)
+                XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [note.id])
+                XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 0)
+            } else {
+                XCTAssertNil(h.settings.load().focusSyncOverrideUntil)
+                XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
+                XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
+            }
+        }
+    }
+
     func testClockJumpPastTimedFocusExpiryResumesBannerDelivery() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -3599,7 +3672,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.onRescheduleSnoozeTimer = { rescheduleCount += 1 }
 
         // Focus turning off clears focusSyncOverrideUntil, and expired timers are cleared
-        h.coordinator.handleFocusStateChanged(false)
+        h.focusWatcher.publishFocusState(false)
         let updated = h.settings.load()
         XCTAssertFalse(updated.isMacOSFocusActive)
         XCTAssertNil(updated.pausedUntil)
