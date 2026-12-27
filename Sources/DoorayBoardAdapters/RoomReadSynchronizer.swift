@@ -176,10 +176,18 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private let accountGenerationProvider: @Sendable (String?) -> UInt64?
     private let readClockGeneration: @Sendable () -> UInt64
     private let callbackQueue: DispatchQueue?
-    private let apply: @Sendable ([ServerRoom], RoomDirectoryUpdate, String?, UInt64, UInt64, @escaping @Sendable (Bool) -> Void) -> Void
+    private let apply: @Sendable (
+        [ServerRoom], RoomDirectoryUpdate, String?, UInt64, UInt64, @escaping @Sendable () -> Bool,
+        @escaping @Sendable (Bool) -> Void
+    ) -> Void
     private let queue = DispatchQueue(label: "io.github.ddangjin.dooray-board.room-read-sync", qos: .utility)
     private let handlerLock = NSLock()
     private var _onResolved: (@Sendable (DoorayNotification, UUID) -> Void)?
+
+    // Invalidate queued publications as soon as the socket changes, without having the
+    // log or delivery queue wait for this queue (which can itself consult the log watcher).
+    private let connectionLock = NSLock()
+    private var latestConnection: UInt64 = 0
 
     // A connection owns everything below. Results from an earlier one are dropped.
     private var connection: UInt64 = 0
@@ -187,8 +195,13 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var tenantHost: String?
     private var isCurrentConnection: Bool {
         guard let accountGeneration else { return false }
-        return accountGenerationProvider(tenantHost) == accountGeneration
+        return accountGenerationProvider(tenantHost) == accountGeneration && isLatestConnection(connection)
     }
+
+    private func isLatestConnection(_ connection: UInt64) -> Bool {
+        connectionLock.withLock { latestConnection == connection }
+    }
+
     private var isLoadingDirectory = false
     private var hasDirectory = false
     private var hasCompleteTitles = false
@@ -234,7 +247,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         candidates: @escaping @Sendable (_ title: String, _ tenantHost: String?) -> Set<String> = { _, _ in [] },
         apply: @escaping @Sendable (
             _ rooms: [ServerRoom], _ update: RoomDirectoryUpdate, _ tenantHost: String?, _ accountGeneration: UInt64,
-            _ clockGeneration: UInt64, _ published: @escaping @Sendable (Bool) -> Void
+            _ clockGeneration: UInt64, _ isCurrent: @escaping @Sendable () -> Bool,
+            _ published: @escaping @Sendable (Bool) -> Void
         ) -> Void
     ) {
         self.fetcher = fetcher
@@ -291,7 +305,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     }
 
     public func handle(_ signal: RoomSyncSignal, tenantHost: String?, connectedAccountGeneration: UInt64? = nil) {
-        if case .message(let id, let seq) = signal {
+        switch signal {
+        case .message(let id, let seq):
             let receivedAt = clock.now()
             let needsDirectoryRefresh = connectedAccountGeneration.map {
                 directoryWatcher?.observeServerRoomMessage(id, tenantHost: tenantHost, accountGeneration: $0) == true
@@ -304,19 +319,25 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 }
                 self.recordMessage(in: id, seq: seq, at: receivedAt, tenantHost: tenantHost)
             }
-            return
-        }
-        queue.async { [weak self] in
-            guard let self else { return }
-            switch signal {
-            case .connected:
-                self.reset(tenantHost: tenantHost, accountGeneration: connectedAccountGeneration)
+        case .connected, .disconnected:
+            let connection = connectionLock.withLock {
+                latestConnection &+= 1
+                return latestConnection
+            }
+            queue.async { [weak self] in
+                guard let self else { return }
+                if case .disconnected = signal {
+                    self.reset(connection: connection, tenantHost: nil, accountGeneration: nil)
+                    return
+                }
+                self.reset(connection: connection, tenantHost: tenantHost, accountGeneration: connectedAccountGeneration)
                 guard let connectedAccountGeneration, self.isCurrentConnection else { return }
                 self.retainDeliveries(tenantHost: tenantHost, accountGeneration: connectedAccountGeneration)
                 self.loadDirectory()
-            case .disconnected:
-                self.reset(tenantHost: nil, accountGeneration: nil)
-            case .read(let id, let through):
+            }
+        case .read(let id, let through):
+            queue.async { [weak self] in
+                guard let self else { return }
                 guard self.tenantHost == tenantHost, self.isCurrentConnection else { return }
                 if let index = self.waitingReads.firstIndex(where: { $0.id == id }) {
                     self.waitingReads[index].through = max(self.waitingReads[index].through, through)
@@ -325,8 +346,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 }
                 self.waitingCutoffs.removeAll { $0.room.receipt.channelId == id }
                 self.lookUpNextRead()
-            case .message:
-                break // Stamped before the hop to this queue.
             }
         }
     }
@@ -387,7 +406,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         unidentified.removeAll { $0.accountGeneration != accountGeneration || $0.delivery.tenantHost != tenantHost }
     }
 
-    private func reset(tenantHost: String?, accountGeneration: UInt64?) {
+    private func reset(connection: UInt64, tenantHost: String?, accountGeneration: UInt64?) {
         if verifiesAccountOwnedTitles, let observingMessagesSince {
             let now = clock.now()
             for index in unidentified.indices {
@@ -401,7 +420,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         }
         observingMessagesSince = accountGeneration == nil ? nil : clock.now()
         smallDirectory = nil
-        connection &+= 1
+        self.connection = connection
         self.accountGeneration = accountGeneration
         self.tenantHost = tenantHost
         isLoadingDirectory = false
@@ -587,7 +606,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         guard let accountGeneration, isCurrentConnection else { return }
         pendingPublications += 1
         let connection = connection
-        apply(rooms, update, tenantHost, accountGeneration, clockGeneration) { [weak self] published in
+        let tenantHost = tenantHost
+        apply(rooms, update, tenantHost, accountGeneration, clockGeneration, { [weak self] in
+            guard let self, self.isLatestConnection(connection) else { return false }
+            return self.accountGenerationProvider(tenantHost) == accountGeneration && self.isLatestConnection(connection)
+        }) { [weak self] published in
             self?.onQueue(for: connection) { sync in
                 sync.pendingPublications -= 1
                 completion(sync, published)
@@ -666,26 +689,28 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         }
         fetcher.fetchRecentChannelLogs(channelId: receipt.channelId, limit: limit, bypassLogCache: true) { [weak self] page in
             self?.onQueue(for: connection) { sync in
-                if page == nil, retryOnFailure {
-                    sync.recordFailedRead(receipt.channelId)
-                } else {
-                    sync.finishCutoffWork(
-                        receipt.channelId, through: receipt.through,
-                        failure: page == nil ? .exhausted(connection: connection) : nil
-                    )
-                }
                 guard let firstUnread = page.flatMap({ Self.firstUnreadDate(in: $0, after: receipt.through) }) else {
+                    if page == nil, retryOnFailure {
+                        sync.recordFailedRead(receipt.channelId)
+                    } else {
+                        sync.finishCutoffWork(
+                            receipt.channelId, through: receipt.through,
+                            failure: page == nil ? .exhausted(connection: connection) : nil
+                        )
+                    }
                     // The directory already applied the sequence without a time cutoff.
                     sync.finishLookup(fromDirectory ? nil : room, clockGeneration: clockGeneration)
                     return
                 }
+                // A reconnect must still recover this cutoff if delivery never consumes it.
+                sync.failedReads[receipt.channelId] = .pending
                 sync.finishLookup(ServerRoom(
                     title: room.title, updatedAt: room.updatedAt,
                     receipt: RoomReadReceipt(
                         channelId: receipt.channelId, through: receipt.through,
                         unsequencedThrough: firstUnread.addingTimeInterval(-Self.clockTolerance)
                     )
-                ), clockGeneration: clockGeneration)
+                ), clockGeneration: clockGeneration, completesCutoffWork: true)
             }
         }
     }
@@ -696,13 +721,16 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         identifyNext()
     }
 
-    private func finishLookup(_ room: ServerRoom?, clockGeneration: UInt64) {
+    private func finishLookup(_ room: ServerRoom?, clockGeneration: UInt64, completesCutoffWork: Bool = false) {
         if let room {
             logger?.log("read-sync", "roomRead", level: .debug, fields: [
                 "channelId": .id(room.receipt.channelId), "readSeq": .number(room.receipt.through),
                 "hasCutoff": .bool(room.receipt.unsequencedThrough != nil), "hasTitle": .bool(room.hasTitle),
             ])
             publish([room], update: .read, clockGeneration: clockGeneration) { sync, published in
+                if published, completesCutoffWork {
+                    sync.finishCutoffWork(room.receipt.channelId, through: room.receipt.through)
+                }
                 if published, sync.hasCompleteTitles {
                     let id = room.receipt.channelId
                     if room.hasTitle { sync.titledRooms.insert(id) } else { sync.titledRooms.remove(id) }

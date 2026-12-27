@@ -99,7 +99,7 @@ struct RoomReadSynchronizerTests {
                 candidates: { title, host in
                     host == RoomReadSynchronizerTests.host ? candidates?(title) ?? sharedTitles[title] ?? [] : []
                 }
-            ) { rooms, update, host, _, clockGeneration, published in
+            ) { rooms, update, host, _, clockGeneration, _, published in
                 #expect(host == RoomReadSynchronizerTests.host)
                 applied.append(contentsOf: rooms)
                 completeLists.append(update == .complete)
@@ -1536,9 +1536,9 @@ struct RoomReadSynchronizerTests {
                 directoryWatcher: watcher, accountGenerationProvider: { _ in generation.value },
                 readClockGeneration: { watcher.captureReadClockGeneration() },
                 candidates: { title, host in watcher.candidateChannelIds(forTitle: title, tenantHost: host) }
-            ) { rooms, update, host, owner, generation, published in
+            ) { rooms, update, host, owner, generation, isCurrent, published in
                 watcher.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner, update: update,
-                                          originatingClockGeneration: generation, published: published)
+                                          isCurrent: isCurrent, originatingClockGeneration: generation, published: published)
             }
             sync.onResolved = { reply, id in _ = board.correlateReply(reply, with: id) }
             func flush() {
@@ -1842,9 +1842,10 @@ struct RoomReadSynchronizerTests {
             let synchronizer = RoomReadSynchronizer(
                 fetcher: fetcher, clock: clock, callbackQueue: nil, accountGenerationProvider: { _ in generation.value },
                 readClockGeneration: { watcher.captureReadClockGeneration() }
-            ) { rooms, update, host, owner, clockGeneration, published in
+            ) { rooms, update, host, owner, clockGeneration, isCurrent, published in
                 watcher.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner,
-                                          update: update, originatingClockGeneration: clockGeneration, published: published)
+                                          update: update, isCurrent: isCurrent,
+                                          originatingClockGeneration: clockGeneration, published: published)
             }
             func enqueueDirectory(_ id: String, _ title: String) {
                 fetcher.directory.value = [
@@ -1877,6 +1878,146 @@ struct RoomReadSynchronizerTests {
                 .roomsRead([first.receipt], tenantHost: Self.host, accountGeneration: 0),
                 .roomsRead([current.receipt], tenantHost: Self.host, accountGeneration: 1),
             ])
+        }
+    }
+
+    @Test("Only the current connection can publish queued room evidence",
+          arguments: [false, true], ["unchanged", "disconnect", "lowPower", "reconnect", "partial"])
+    func queuedRoomEvidenceKeepsItsConnection(holdDelivery: Bool, transition: String) throws {
+        try withTempDirectory { dir in
+            final class Stream: ThreadEventStreaming, @unchecked Sendable {
+                let receiver = LockedBox<(@Sendable (ThreadSocketEvent) -> Void)?>(nil)
+                func start(_ receive: @escaping @Sendable (ThreadSocketEvent) -> Void) { receiver.value = receive }
+                func stop() { receiver.value = nil }
+            }
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let settings = InMemorySettingsStore(initial: SettingsSnapshot())
+            let callbacks = DispatchQueue(label: "test.queued-room-read")
+            let log = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, scheduler: scheduler, settingsStore: settings, callbackQueue: holdDelivery ? callbacks : nil,
+                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
+            )
+            log.seedForTesting()
+            let entered = DispatchSemaphore(value: 0)
+            let resume = DispatchSemaphore(value: 0)
+            let received = LockedArray<RoomReadReceipt>()
+            log.onEvent = { event in
+                guard case .roomsRead(let receipts, _, _) = event else { return }
+                received.append(contentsOf: receipts)
+                if !holdDelivery, receipts.first?.channelId == "100" {
+                    entered.signal()
+                    _ = resume.wait(timeout: .now() + 5)
+                }
+            }
+            let fetcher = StubFetcher()
+            let sync = RoomReadSynchronizer(
+                fetcher: fetcher, clock: clock, scheduler: scheduler, callbackQueue: nil, directoryWatcher: log,
+                accountGenerationProvider: { _ in 0 }, readClockGeneration: log.captureReadClockGeneration
+            ) { rooms, update, host, owner, clockGeneration, isCurrent, published in
+                log.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner, update: update,
+                                      isCurrent: isCurrent, originatingClockGeneration: clockGeneration,
+                                      published: published)
+            }
+            let stream = Stream()
+            let thread = DoorayThreadReplyWatcher(
+                logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil }, activeChannelIdProvider: { nil },
+                clock: clock, scheduler: scheduler, callbackQueue: nil, initialLowPowerMode: false,
+                eventStream: stream, apiHostProvider: { Self.host }
+            )
+            thread.onRoomSyncSignal = { signal, host, _ in
+                sync.handle(signal, tenantHost: host, connectedAccountGeneration: 0)
+            }
+            thread.start()
+            thread.flushForTesting()
+            defer { thread.stop() }
+            func send(_ event: ThreadSocketEvent) {
+                stream.receiver.value?(event)
+                thread.flushForTesting()
+                sync.flushForTesting()
+            }
+            func drain() {
+                log.syncForTesting()
+                sync.flushForTesting()
+            }
+
+            let partial = transition == "partial"
+            if partial {
+                fetcher.directory.value = [
+                    DoorayRoomSummary(channelId: "101", title: "Queued read", seq: 6, readSeq: 4, unreadCount: 2, updatedAt: clock.now()),
+                ]
+            }
+            send(.connected(memberId: "42"))
+            drain()
+            callbacks.sync {}
+            received.removeAll()
+            let room = DoorayRoomSummary(
+                channelId: "101", title: "Queued read", seq: partial ? 6 : 5, readSeq: 5,
+                unreadCount: partial ? 1 : 0, updatedAt: clock.now()
+            )
+            let unreadAt = clock.now().addingTimeInterval(2)
+            if partial {
+                fetcher.pages.value["101"] = page(entry(6, room: "101", at: unreadAt))
+            }
+            fetcher.details.value = ["101": room]
+            if holdDelivery {
+                callbacks.suspend()
+            } else {
+                let barrier = RoomReadReceipt(channelId: "100", through: 0, unsequencedThrough: nil)
+                log.recordServerRooms([ServerRoom(title: nil, updatedAt: clock.now(), receipt: barrier)],
+                                      tenantHost: Self.host, accountGeneration: 0)
+            }
+            if !holdDelivery {
+                #expect(entered.wait(timeout: .now() + 5) == .success)
+            }
+
+            send(.read(channelId: "101", through: 5))
+            if holdDelivery { drain() }
+            switch transition {
+            case "lowPower":
+                thread.setLowPowerMode(true)
+                thread.flushForTesting()
+                sync.flushForTesting()
+            case "disconnect", "reconnect", "partial":
+                send(.disconnected)
+                if transition == "reconnect" { send(.connected(memberId: "42")) }
+            default:
+                break
+            }
+
+            if holdDelivery { callbacks.resume() } else { resume.signal() }
+            drain()
+            callbacks.sync {}
+            #expect(received.elements.filter { $0.channelId == "101" }.map(\.through) == (transition == "unchanged" ? [5] : []))
+            if !holdDelivery {
+                #expect(log.isAlreadyRead(channelId: "101", title: "Queued read", deliveredDate: clock.now(),
+                                          tenantHost: Self.host, accountGeneration: 0) == (transition == "unchanged"))
+            }
+            #expect(fetcher.requests.elements == (transition == "reconnect" ? ["all", "101", "all"] : ["all", "101"]))
+
+            if transition == "lowPower" || transition == "disconnect" || partial {
+                fetcher.directory.value = [room]
+                if transition == "lowPower" {
+                    thread.setLowPowerMode(false)
+                    thread.flushForTesting()
+                }
+                send(.connected(memberId: "42"))
+                drain()
+                callbacks.sync {}
+                if partial {
+                    sync.flushForTesting()
+                    drain()
+                    callbacks.sync {}
+                    #expect(received.elements.filter { $0.channelId == "101" }.last ==
+                            RoomReadReceipt(channelId: "101", through: 5, unsequencedThrough: unreadAt.addingTimeInterval(-1)))
+                    #expect(fetcher.logRequests.elements == ["101", "101"])
+                } else {
+                    #expect(received.elements.filter { $0.channelId == "101" }.map(\.through) == [5])
+                    #expect(fetcher.logRequests.elements.isEmpty)
+                }
+                #expect(fetcher.requests.elements == ["all", "101", "all"])
+            }
         }
     }
 

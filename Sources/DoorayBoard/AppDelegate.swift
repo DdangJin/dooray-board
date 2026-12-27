@@ -126,12 +126,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             candidates: { [weak doorayLogWatcher] title, tenantHost in
                 doorayLogWatcher?.candidateChannelIds(forTitle: title, tenantHost: tenantHost) ?? []
             }
-        ) { [weak doorayLogWatcher] rooms, update, tenantHost, accountGeneration, clockGeneration, published in
+        ) { [weak doorayLogWatcher] rooms, update, tenantHost, accountGeneration, clockGeneration, isCurrent, published in
             guard let doorayLogWatcher else { published(false); return }
             doorayLogWatcher.recordServerRooms(
                 rooms, tenantHost: tenantHost, accountGeneration: accountGeneration, update: update,
-                isAccountCurrent: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: tenantHost) == accountGeneration },
-                originatingClockGeneration: clockGeneration, published: published
+                isCurrent: isCurrent, originatingClockGeneration: clockGeneration, published: published
             )
         }
         threadReplyWatcher.onRoomSyncSignal = { signal, tenantHost, socketMemberId in

@@ -590,21 +590,21 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     /// Adopts titles and read positions confirmed by the server, so read sync works without the Messenger log.
+    /// Publication finishes after any queued read event is delivered, or is rejected with it.
     public func recordServerRooms(
         _ rooms: [ServerRoom], tenantHost: String?, accountGeneration: UInt64, update: RoomDirectoryUpdate = .read,
-        isAccountCurrent: @escaping @Sendable () -> Bool = { true },
+        isCurrent: @escaping @Sendable () -> Bool = { true },
         originatingClockGeneration: UInt64? = nil, published: @escaping @Sendable (Bool) -> Void = { _ in }
     ) {
         let clockGeneration = originatingClockGeneration ?? captureReadClockGeneration()
         watchQueue.async { [weak self] in
-            var accepted = false
-            defer { published(accepted) }
-            guard let self, isAccountCurrent() else { return }
+            var enqueued = false
+            defer { if !enqueued { published(false) } }
+            guard let self, isCurrent() else { return }
             // Adopt only the account that produced the result, not whichever account is current now.
             if self.currentHost == tenantHost, self.accountScope(for: tenantHost).generation == accountGeneration {
                 self.readNewBytes(emitEvents: true)
             }
-            guard isAccountCurrent() else { return }
             let host = self.currentHost
             guard self.mapLock.withLock({
                 self.appliedHost == tenantHost && self.appliedAccount.generation == accountGeneration
@@ -617,6 +617,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 guard let title = room.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
                 return (title, room)
             }
+            guard isCurrent() else { return }
             self.mapLock.withLock {
                 let isCompleteList = update == .complete
                 if update != .read {
@@ -663,9 +664,9 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 }
             }
             self.scheduleMappingPersistLocked()
+            enqueued = true
             self.emit(.roomsRead(rooms.map(\.receipt), tenantHost: tenantHost, accountGeneration: accountGeneration),
-                      clockGeneration: clockGeneration, isAccountCurrent: isAccountCurrent)
-            accepted = true
+                      clockGeneration: clockGeneration, isCurrent: isCurrent, published: published)
         }
     }
 
@@ -676,33 +677,37 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func emit(
-        _ event: ReadSyncEvent, clockGeneration: UInt64? = nil, isAccountCurrent: (@Sendable () -> Bool)? = nil
+        _ event: ReadSyncEvent, clockGeneration: UInt64? = nil, isCurrent: (@Sendable () -> Bool)? = nil,
+        published: (@Sendable (Bool) -> Void)? = nil
     ) {
-        guard let handler = onEvent else { return }
-        deliver { [weak self] in
-            guard let self, isAccountCurrent?() != false else { return }
-            if let clockGeneration,
-               self.mapLock.withLock({ self.observeReadClockLocked().generation != clockGeneration }) {
-                if case .roomsRead(let receipts, let tenantHost, let accountGeneration) = event {
-                    // A clock rollback invalidates dates, not the server's read sequence.
-                    handler(.roomsRead(receipts.map {
-                        RoomReadReceipt(channelId: $0.channelId, through: $0.through, unsequencedThrough: nil)
-                    }, tenantHost: tenantHost, accountGeneration: accountGeneration))
-                }
-                return
+        guard let handler = onEvent else { published?(true); return }
+        deliver(onDiscard: published) { [weak self] in
+            guard let self else { published?(false); return }
+            let clockChanged = clockGeneration.map { expected in
+                self.mapLock.withLock { self.observeReadClockLocked().generation != expected }
+            } ?? false
+            guard isCurrent?() != false else { published?(false); return }
+            if clockChanged {
+                guard case .roomsRead(let receipts, let tenantHost, let accountGeneration) = event else { return }
+                // A clock rollback invalidates dates, not the server's read sequence.
+                handler(.roomsRead(receipts.map {
+                    RoomReadReceipt(channelId: $0.channelId, through: $0.through, unsequencedThrough: nil)
+                }, tenantHost: tenantHost, accountGeneration: accountGeneration))
+            } else {
+                handler(event)
             }
-            handler(event)
+            published?(true)
         }
     }
 
-    private func deliver(_ action: @escaping @Sendable () -> Void) {
+    private func deliver(onDiscard: (@Sendable (Bool) -> Void)? = nil, _ action: @escaping @Sendable () -> Void) {
         let generation = mapLock.withLock { tenantGeneration }
         let callback: @Sendable () -> Void = { [weak self] in
-            guard let self else { return }
+            guard let self else { onDiscard?(false); return }
             let host = self.currentHost
             guard self.mapLock.withLock({
                 self.tenantGeneration == generation && self.hasCurrentTenantLocked(host: host)
-            }) else { return }
+            }) else { onDiscard?(false); return }
             action()
         }
         if let callbackQueue { callbackQueue.async(execute: callback) } else { callback() }

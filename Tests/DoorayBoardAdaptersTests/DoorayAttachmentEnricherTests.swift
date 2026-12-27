@@ -3655,7 +3655,7 @@ struct DoorayAttachmentEnricherTests {
             // passive account generation still identifies the old socket's member.
             callbacks.async { _ = resume.wait(timeout: .now() + 5) }
             let serverRoom = ServerRoom(
-                title: "Room", updatedAt: clock.now(),
+                title: "Verified room", updatedAt: clock.now(),
                 receipt: RoomReadReceipt(channelId: "101", through: 2, unsequencedThrough: nil)
             )
             let checked = LockedArray<Bool>()
@@ -3663,9 +3663,10 @@ struct DoorayAttachmentEnricherTests {
                 enricher.confirmedRoomAccountGeneration(forHost: host) == oldGeneration
             }
             watcher.recordServerRooms([serverRoom], tenantHost: host, accountGeneration: oldGeneration,
-                                      isAccountCurrent: isAccountCurrent) { checked.append($0) }
+                                      isCurrent: isAccountCurrent) { checked.append($0) }
             watcher.syncForTesting()
-            #expect(checked.elements == [true])
+            #expect(watcher.lookupChannelId(forTitle: "Verified room") == "101")
+            #expect(checked.elements.isEmpty)
             try FileManager.default.removeItem(at: db)
             try FileManager.default.moveItem(at: replacement, to: db)
             #expect(engine.activateCard(cardId: cardId) == openMessenger)
@@ -3673,12 +3674,13 @@ struct DoorayAttachmentEnricherTests {
             resume.signal()
             callbacks.sync {}
             #expect(receipts.elements.isEmpty)
+            #expect(checked.elements == [false])
 
             let blocked = ServerRoom(title: "Unverified", updatedAt: clock.now(), receipt: serverRoom.receipt)
             watcher.recordServerRooms([blocked], tenantHost: host, accountGeneration: oldGeneration,
-                                      isAccountCurrent: isAccountCurrent) { checked.append($0) }
+                                      isCurrent: isAccountCurrent) { checked.append($0) }
             watcher.syncForTesting()
-            #expect(checked.elements == [true, false])
+            #expect(checked.elements == [false, false])
             #expect(watcher.lookupChannelId(forTitle: "Unverified") == nil)
 
             #expect(enricher.confirmedRoomAccountGeneration(forHost: host) == nil)
