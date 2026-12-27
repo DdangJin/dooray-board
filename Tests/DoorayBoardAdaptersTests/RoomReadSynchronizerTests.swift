@@ -1930,7 +1930,9 @@ struct RoomReadSynchronizerTests {
         #expect(DoorayRoomSummary.decode(Data(#"{"result":{}}"#.utf8)) == nil)
     }
 
-    private func decodedLogPages(_ rowsByRoom: [String: [String]]) async throws -> [String: DoorayChannelLogsPage] {
+    private func decodedLogPages(
+        _ rowsByRoom: [String: [String]], pagination: [String: String] = [:]
+    ) async throws -> [String: DoorayChannelLogsPage] {
         var pages: [String: DoorayChannelLogsPage] = [:]
         try await withTempDirectoryAsync { dir in
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -1945,7 +1947,8 @@ struct RoomReadSynchronizerTests {
                 let id = try #require(parts.dropLast().last)
                 #expect(url.path == "/messenger/v1/api/channel/\(id)/logs")
                 let rows = try #require(rowsByRoom[id]).joined(separator: ",")
-                let body = #"{"result":{"content":{"logs":[\#(rows)],"hasPrev":false}}}"#
+                let paging = pagination[id, default: #","hasPrev":false"#]
+                let body = #"{"result":{"content":{"logs":[\#(rows)]\#(paging)}}}"#
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
             }
             defer { StubURLProtocol.unregister(host: host) }
@@ -1989,8 +1992,149 @@ struct RoomReadSynchronizerTests {
         #expect(h.identified.elements.compactMap(\.channelId) == (evidence == "different body" ? ["201"] : []))
     }
 
-    @Test("HTTP logs with a missing first unread timestamp still publish the read sequence", arguments: [false, true])
-    func decodedLogUnreadCutoff(complete: Bool) async throws {
+    enum LogProof: CaseIterable {
+        case twoPhotos, twoPhotosAndCompetingRoom, namedPhoto, duplicateText, complete, truncated, missing,
+             missingWithCoverage, null, string, number
+    }
+
+    @Test("Decoded logs only route and auto-read a delivery with sufficient evidence", arguments: LogProof.allCases)
+    func decodedLogProofControlsActivationAndReads(proof: LogProof) async throws {
+        final class LinkResolver: DeepLinkResolverPort, @unchecked Sendable {
+            var apiHost: String? { RoomReadSynchronizerTests.host }
+            func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
+                channelId.flatMap { URL(string: "dooray-messenger-pubo://\(RoomReadSynchronizerTests.host)/messenger/channel/\($0)") }
+            }
+        }
+
+        try await withTempDirectoryAsync { dir in
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let at = clock.now()
+            let ms = Int64(at.timeIntervalSince1970 * 1000)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil,
+                apiHostProvider: { Self.host }, accountGenerationProvider: { 0 }
+            )
+            watcher.seedForTesting()
+            let h = Harness(
+                clock: clock, scheduler: scheduler, directoryWatcher: watcher,
+                readClockGeneration: watcher.captureReadClockGeneration,
+                candidates: { watcher.candidateChannelIds(forTitle: $0, tenantHost: Self.host) }
+            ) { rooms, update, generation, published in
+                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0,
+                                          update: update, originatingClockGeneration: generation, published: published)
+                watcher.syncForTesting()
+            }
+            h.fetcher.directory.value = ["201", "202"].map { h.room($0, title: "Ops", seq: 9, read: 0) }
+            let links = LinkResolver()
+            let board = BoardEngine(
+                clock: h.clock, calendar: SystemCalendar(), settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(
+                    displayMode: .dedicatedBoard, useDeepLinkOnCardClick: true
+                )), scheduler: h.scheduler, deepLinkResolver: links, readSyncWatcher: watcher
+            )
+            let enrichment = LockedArray<BoardEffect>()
+            h.sync.onResolved = { message, id in
+                enrichment.append(contentsOf: board.correlateReply(message, with: id).filter {
+                    if case .requestAttachmentEnrichment = $0 { return true }
+                    return false
+                })
+            }
+
+            let photos = proof == .twoPhotos || proof == .twoPhotosAndCompetingRoom || proof == .namedPhoto
+            let body = photos ? (proof == .namedPhoto ? "[사진] a.png" : "[사진]") : "검토했습니다"
+            func row(_ seq: Int, _ body: String, file: String? = nil) -> String {
+                let fields = file.map { #","file":{"fileName":"\#($0)","mimeType":"image/png"}"# } ?? ""
+                return #"{"seq":\#(seq),"sentAt":\#(ms + Int64(seq - 8) * 1000),"senderName":"홍길동","text":"\#(body)"\#(fields)}"#
+            }
+            let roomRows = photos ? [row(8, "", file: "a.png"), row(9, "", file: "b.png")] :
+                [row(8, body), row(9, proof == .duplicateText ? body : "다음 메시지")]
+            let paging: String = switch proof {
+            case .missing, .missingWithCoverage: ""
+            case .null: #","hasPrev":null"#
+            case .string: #","hasPrev":"false""#
+            case .number: #","hasPrev":0"#
+            case .truncated: #","hasPrev":true"#
+            case .twoPhotos, .twoPhotosAndCompetingRoom, .namedPhoto, .duplicateText, .complete: #","hasPrev":false"#
+            }
+            let competingRows: [String] = switch proof {
+            case .twoPhotosAndCompetingRoom: [row(9, "", file: "c.png")]
+            case .missingWithCoverage: [row(1, body), row(9, "다른 메시지")]
+            default: [row(9, "다른 메시지")]
+            }
+            h.fetcher.pages.value = try await decodedLogPages(
+                ["201": roomRows, "202": competingRows], pagination: ["202": paging]
+            )
+            let delivery = h.delivery(1, "Ops", "홍길동: \(body)", at: at)
+            var thread = h.delivery(2, "Replies", "A confirmed thread reply", at: at)
+            thread.channelId = "301"
+            thread.channelSeq = 5
+            thread.thread = ThreadIdentity(channelId: "301", parentRoom: "Another room", topic: "Replies")
+            func card(for id: UUID) -> ChannelCard? {
+                board.snapshot.cards.first { $0.messages.contains { $0.id == id } }
+            }
+
+            h.send(.connected)
+            _ = board.showBatch([delivery, thread], bypassFilter: true)
+            h.resolve(delivery)
+            scheduler.advance(by: 5.01, drain: h.sync.flushForTesting)
+            #expect(h.fetcher.logRequests.elements == ["201", "202"])
+
+            let expectedSequence: Int64? = switch proof {
+            case .namedPhoto, .complete, .missingWithCoverage: 8
+            case .duplicateText: 9
+            default: nil
+            }
+            let current = try #require(card(for: delivery.id))
+            #expect(current.channelId == (expectedSequence == nil ? nil : "201"))
+            #expect(current.messages.first?.channelSeq == expectedSequence)
+            if proof == .namedPhoto {
+                #expect(enrichment.elements.count == 1)
+                if case .requestAttachmentEnrichment(let upload, let room)? = enrichment.elements.first {
+                    #expect(room == "201" && upload.channelSeq == 8)
+                }
+            } else if expectedSequence == nil {
+                #expect(enrichment.elements.isEmpty)
+            }
+            let link = try #require(links.buildChannelURL(channelId: "201", memberId: nil))
+            let activation: ActivationAction = expectedSequence == nil ? .activateMessenger : .openDeepLink(link)
+            #expect(board.activateCard(cardId: current.id).contains(.executeActivation(activation)))
+
+            let threadCard = try #require(card(for: thread.id))
+            let threadLink = try #require(links.buildChannelURL(channelId: "301", memberId: nil))
+            #expect(board.activateCard(cardId: threadCard.id).contains(.executeActivation(.openDeepLink(threadLink))))
+            board.markThreadRead(channelId: "301", through: 5, tenantHost: Self.host, accountGeneration: 0)
+            #expect(card(for: thread.id) == nil)
+
+            h.fetcher.details.value["201"] = h.room("201", seq: 9, read: 8)
+            h.send(.read(channelId: "201", through: 8))
+            let partial = try #require(h.applied.elements.last?.receipt)
+            #expect(partial.channelId == "201" && partial.through == 8)
+            board.markRoomsRead([partial], tenantHost: Self.host, accountGeneration: 0)
+            #expect((card(for: delivery.id) == nil) == (expectedSequence == 8))
+
+            h.fetcher.details.value["201"] = h.room("201", seq: 9, read: 9)
+            h.send(.read(channelId: "201", through: 9))
+            let full = try #require(h.applied.elements.last?.receipt)
+            #expect(full.channelId == "201" && full.through == 9)
+            board.markRoomsRead([full], tenantHost: Self.host, accountGeneration: 0)
+            if expectedSequence == nil {
+                let unresolved = try #require(card(for: delivery.id))
+                _ = board.dismissCard(cardId: unresolved.id)
+                #expect(card(for: delivery.id) == nil)
+                _ = board.replayNotification(id: delivery.id)
+                let recalled = try #require(card(for: delivery.id))
+                #expect(recalled.channelId == nil)
+                #expect(board.activateCard(cardId: recalled.id).contains(.executeActivation(.activateMessenger)))
+            } else {
+                #expect(card(for: delivery.id) == nil)
+            }
+        }
+    }
+
+    @Test("HTTP logs without a proven first unread timestamp still publish the read sequence",
+          arguments: [false, true], ["false", "true", "0", nil] as [String?])
+    func decodedLogUnreadCutoff(complete: Bool, hasPrev: String?) async throws {
         let h = Harness()
         let unreadAt = h.clock.now().addingTimeInterval(-15)
         let ms = Int64(unreadAt.timeIntervalSince1970 * 1000)
@@ -1998,14 +2142,16 @@ struct RoomReadSynchronizerTests {
             ? #"{"seq":9,"sentAt":\#(ms),"text":"첫 미읽음"}"#
             : #"{"seq":9,"text":"첫 미읽음"}"#
         let next = #"{"seq":10,"sentAt":\#(ms + 10_000),"text":"둘째 미읽음"}"#
-        h.fetcher.pages.value = try await decodedLogPages(["101": [head, next]])
+        let paging = hasPrev.map { #","hasPrev":\#($0)"# } ?? ""
+        h.fetcher.pages.value = try await decodedLogPages(["101": [head, next]], pagination: ["101": paging])
         h.send(.connected)
         h.fetcher.details.value["101"] = h.room("101", seq: 10, read: 8)
         h.send(.read(channelId: "101", through: 8))
 
         #expect(h.fetcher.logRequests.elements == ["101"])
+        let cutoff = complete && hasPrev == "false" ? unreadAt.addingTimeInterval(-1) : nil
         #expect(h.applied.elements.map(\.receipt) == [
-            RoomReadReceipt(channelId: "101", through: 8, unsequencedThrough: complete ? unreadAt.addingTimeInterval(-1) : nil),
+            RoomReadReceipt(channelId: "101", through: 8, unsequencedThrough: cutoff),
         ])
     }
 

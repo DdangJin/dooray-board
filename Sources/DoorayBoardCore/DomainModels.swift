@@ -817,7 +817,7 @@ extension DoorayNotification {
         body.hasPrefix("[사진] ") || body.hasPrefix("[파일] ")
     }
 
-    private func isUpload(against other: Self) -> Bool {
+    package func isUpload(against other: Self) -> Bool {
         let body = comparisonBody(against: other)
         return isCaptionedPhoto || other.isCaptionedPhoto
             || MediaKind(body: body) == .photo || Self.isFile(body)

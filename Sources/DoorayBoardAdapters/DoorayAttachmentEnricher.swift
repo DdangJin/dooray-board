@@ -153,6 +153,7 @@ public struct DoorayThreadChannelsSnapshot: Equatable, Sendable {
 
 public struct DoorayChannelLogsPage: Equatable, Sendable {
     public let entries: [DoorayChannelLogEntry]
+    /// True if earlier rows exist or the server did not say whether they exist.
     public let hasPrev: Bool
     let hasUndecodableRows: Bool
 
@@ -2110,7 +2111,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
               let logs = content["logs"] as? [[String: Any]] else {
             return nil
         }
-        let hasPrev = content["hasPrev"] as? Bool ?? false
+        // Keep usable entries even when paging is unknown. JSON numbers can
+        // bridge to Bool, but only an explicit JSON false rules out earlier rows.
+        let flag = content["hasPrev"] as? NSNumber
+        let hasPrev = flag.map { CFGetTypeID($0) != CFBooleanGetTypeID() || $0.boolValue } ?? true
         return (logs: logs, hasPrev: hasPrev)
     }
 

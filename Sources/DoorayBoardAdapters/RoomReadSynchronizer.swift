@@ -824,14 +824,31 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 }
                 continue
             }
-            let matches = rooms.sorted().compactMap { room in
-                // Of identical messages in one room, the newest keeps the delivery until all of them are read.
-                pages[room]?.entries.lazy.compactMap { Self.message($0, in: room, matching: item.delivery) }
-                    .max { ($0.channelSeq ?? 0) < ($1.channelSeq ?? 0) }
+            var matches: [DoorayNotification] = []
+            var ambiguousUpload = false
+            for room in rooms {
+                guard let page = pages[room] else { continue }
+                var newest: DoorayNotification?
+                for entry in page.entries {
+                    guard let message = Self.message(entry, in: room, matching: item.delivery) else { continue }
+                    if let previous = newest {
+                        if previous.channelSeq != message.channelSeq,
+                           item.delivery.isUpload(against: previous) || item.delivery.isUpload(against: message) {
+                            ambiguousUpload = true
+                            break
+                        }
+                        // Repeated text stays until its newest match is read.
+                        guard entry.seq > (previous.channelSeq ?? 0) else { continue }
+                    }
+                    newest = message
+                }
+                if ambiguousUpload { break }
+                if let newest { matches.append(newest) }
             }
             // A failed, incomplete, or truncated log could hide a second match.
             let earliestMatch = item.delivery.deliveredDate.addingTimeInterval(-Self.matchWindow)
-            let reason: LogValue? = rooms.contains(where: { pages[$0] == nil }) ? "fetchFailed"
+            let reason: LogValue? = ambiguousUpload ? "ambiguousUpload"
+                : rooms.contains(where: { pages[$0] == nil }) ? "fetchFailed"
                 : matches.count > 1 ? "sharedBody"
                 : rooms.contains(where: { pages[$0]?.hasUndecodableRows == true }) ? "incompleteLogs"
                 : rooms.contains(where: { pages[$0].map { !Self.coversMatchWindow($0, startingAt: earliestMatch) } == true }) ? "truncatedLogs"
@@ -867,8 +884,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             logger?.log("read-sync", "roomUnidentified", fields: [
                 "reason": reason, "candidates": .number(rooms.count), "attempt": .number(item.attempts),
             ])
-            // The same words in two rooms stay the same however often the logs are read.
-            if matches.count <= 1, item.attempts < Self.maxIdentifyAttempts { remaining.append(item) }
+            // Confirmed competing matches cannot become unique by rereading the logs.
+            if !ambiguousUpload, matches.count <= 1, item.attempts < Self.maxIdentifyAttempts { remaining.append(item) }
         }
         unidentified = remaining
         isIdentifying = false
