@@ -11,7 +11,7 @@ sandbox=$(mktemp -d)
 sandbox=$(cd "$sandbox" && pwd -P)
 trap '/bin/rm -rf "$sandbox"' EXIT
 export sandbox HOME="$sandbox/home" PATH="$sandbox/bin:/usr/bin:/bin" SIGN_IDENTITY=-
-unset CDPATH
+unset CDPATH SWIFTPM_BUILD_DIR
 cd "$sandbox"
 mkdir -p bin home first second caller search
 source_with_newline="$sandbox/source with space"$'\n'
@@ -27,19 +27,53 @@ cat > bin/swift <<'STUB'
 #!/bin/bash
 set -eu
 [[ $1 == build && $2 == --package-path && $3 == "$sandbox/"* && -d $3/Sources ]]
-if [[ ${!#} == --show-bin-path ]]; then
-    printf '%s\n' "${fixture_release:-$sandbox/$writer}"
+source=$3
+shift 3
+scratch=
+show=false
+while [[ $# != 0 ]]; do
+    case $1 in
+        --scratch-path) scratch=$2; shift ;;
+        --show-bin-path) show=true ;;
+    esac
+    shift
+done
+release=${SWIFTPM_BUILD_DIR:-${fixture_release:-$sandbox/$writer}}
+if [[ -n $scratch && -z ${SWIFTPM_BUILD_DIR:-} ]]; then
+    [[ $scratch == "$sandbox/"* ]] || exit 90
+    release="$scratch/Products/Release${fixture_bin_suffix:-}"
+fi
+if $show; then
+    if [[ $scenario == shared-artifact* && $writer == first ]]; then
+        # A second build of the same package finishes after the first build's
+        # SwiftPM lock is released and before the first copies its outputs.
+        writer=second scenario=shared-artifact-competitor swift build --package-path "$source" -c release
+    fi
+    printf '%s\n' "$release"
 else
-    file="$3/Sources/DoorayBoardCore/DomainModels.swift"
+    file="$source/Sources/DoorayBoardCore/DomainModels.swift"
     if [[ $scenario == drift ]]; then
         sed -i '' '/appVersion[[:space:]]*=/s/"[0-9.]*"/"2.0.0"/' "$file"
     fi
     version=$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$file")
-    binary="${fixture_release:-$sandbox/$writer}/DoorayBoard"
+    mkdir -p "$release"
+    binary="$release/DoorayBoard"
     printf '#!/bin/bash\n[[ "$1" == --version ]] && printf "DoorayBoard %%s\\\\n" %s\n# %s\n' \
         "$version" "$writer" > "$binary"
     chmod +x "$binary"
+    if [[ $scenario == shared-artifact* ]]; then
+        icon_generator="$release/DoorayBoardScreenshots"
+        printf '#!/bin/bash\n[[ $1 == --generate-icon && $2 == "$sandbox/"* ]] || exit 90\nmkdir -p "$2"\nprintf "%%s\\\\n" %s > "$2/icon"\n' \
+            "$writer" > "$icon_generator"
+        chmod +x "$icon_generator"
+    fi
 fi
+STUB
+cat > bin/iconutil <<'STUB'
+#!/bin/bash
+set -eu
+[[ $# == 5 && $1 == -c && $2 == icns && $3 == "$sandbox/"* && $4 == -o && $5 == "$sandbox/"* ]]
+cp "$3/icon" "$5"
 STUB
 cat > bin/security <<'STUB'
 #!/bin/bash
@@ -214,6 +248,7 @@ prepare_previous() {
 
 cases=(foreign-bundle foreign-bundle-newline linked-bundle linked-contents linked-metadata linked-macos linked-executable
        staged-identifier-newline staged-version-newline staged-build-version-type drift verification cleanup race mixed-writers lost-ownership competing-uninstall absolute cdpath newline source-and-release-newline
+       shared-artifact shared-artifact-environment registration-interrupt registration-interrupt-fresh registration-failure
        changed-before-backup occupied-before-publish changed-after-publish rollback-exchange
        signer-login signer-explicit-login signer-ambiguous-login signer-repeated-login signer-no-login signer-unique-external signer-ambiguous signer-unavailable signer-duplicate signer-fingerprint
        signer-custom-login signer-ambiguous-custom-login signer-fingerprint-login
@@ -368,6 +403,61 @@ for case_name in "${cases[@]}"; do
                 prepare_previous "$case_name"
                 /bin/bash source-a/build.sh > build.log 2>&1 || status=$?
                 [[ $status == 1 && $(<"$binary") == previous ]] || fail 'failed verification did not restore the previous app'
+                ;;
+            shared-artifact*)
+                prepare_previous "$case_name"
+                export writer=first fixture_release="$sandbox/shared-output"
+                if [[ $case_name == shared-artifact-environment ]]; then
+                    export SWIFTPM_BUILD_DIR="$fixture_release"
+                fi
+                /bin/bash source-a/build.sh > build.log 2>&1 || status=$?
+                cmp -s "$fixture_release/DoorayBoard" second/DoorayBoard &&
+                    "$fixture_release/DoorayBoardScreenshots" --generate-icon "$sandbox/shared-icon" &&
+                    [[ $(<"$sandbox/shared-icon/icon") == second ]] ||
+                    fail 'competing build did not replace both shared products'
+                [[ $status == 0 ]] && cmp -s "$binary" first/DoorayBoard &&
+                    [[ $(<"$app/Contents/Resources/AppIcon.icns") == first ]] ||
+                    fail "build did not install its own same-version executable and icon (exit=$status)"
+                ;;
+            registration-*)
+                prepare_previous "$case_name"
+                if [[ $case_name == registration-interrupt-fresh ]]; then /bin/rm -rf "$app"; fi
+                # Redirect both the directory guard and the command in the
+                # fixture copy. Execute the installed TERM handler in this
+                # shell, at the registration boundary, without sending a signal.
+                sed -e 's|^LSREGISTER=.*|LSREGISTER="$sandbox/bin/swift"|' \
+                    -e 's|"\$APP_PARENT" == /Applications|"$APP_PARENT" == "$sandbox/$scenario"|' \
+                    -e 's|"\$LSREGISTER" -f |fixture_register -f |' \
+                    source-a/build.sh > source-a/build-registration.sh
+                cat > registration-env <<'STUB'
+fixture_register() {
+    [[ $# == 2 && $1 == -f && $2 == "$APP_PARENT/DoorayBoard.app" && $APP_PARENT == "$sandbox/"* ]] || exit 90
+    cmp -s "$2/Contents/MacOS/DoorayBoard" "$sandbox/second/DoorayBoard" || exit 90
+    touch "$sandbox/attempted-$scenario"
+    if [[ $scenario == registration-failure ]]; then return 73; fi
+    run_trap() { eval "$3"; }
+    eval "run_trap $(trap -p TERM)"
+    exit 90
+}
+STUB
+                (
+                    BASH_ENV="$sandbox/registration-env" /bin/bash source-a/build-registration.sh &&
+                        touch "$sandbox/restarted-$scenario"
+                ) > build.log 2>&1 || status=$?
+                [[ -f attempted-$scenario ]] || fail 'fixture did not reach registration with the verified app'
+                if [[ $case_name == registration-failure ]]; then
+                    [[ $status == 0 && -f restarted-$scenario ]] && cmp -s "$binary" second/DoorayBoard &&
+                        grep -Fq 'Built and signed:' build.log ||
+                        fail "optional registration failure blocked restart (exit=$status)"
+                else
+                    [[ $status == 143 && ! -e restarted-$scenario ]] && ! grep -Fq 'Built and signed:' build.log ||
+                        fail "registration interrupt did not report interruption (exit=$status)"
+                    if [[ $case_name == registration-interrupt-fresh ]]; then
+                        [[ ! -e $app ]] || fail 'registration interrupt left a new app installed'
+                    else
+                        [[ $(<"$binary") == previous ]] || fail 'registration interrupt did not restore the previous app'
+                    fi
+                fi
                 ;;
             changed-before-backup|occupied-before-publish|changed-after-publish|rollback-exchange)
                 prepare_previous "$case_name"
@@ -579,7 +669,7 @@ STUB
                     newline) wrong="$PWD/newline output"; expected="$wrong"$'\n'; input=$expected ;;
                     source-and-release-newline)
                         source_script="$source_with_newline/build.sh"
-                        export fixture_release="$sandbox/release with space"$'\n'
+                        export fixture_release="$sandbox/release with space"$'\n' fixture_bin_suffix=$'\n'
                         mkdir "$fixture_release"
                         cp ../second/DoorayBoard "$fixture_release/"
                         input="$PWD/source and release"; expected=$input; wrong="$sandbox/search/$name"

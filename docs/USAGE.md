@@ -57,6 +57,8 @@ cd dooray-board
 >
 > 기존 앱의 번들 식별자가 `io.github.ddangjin.dooray-board`와 정확히 일치하지 않거나 `Info.plist`가 심볼릭 링크이면 앱을 교체하거나 LaunchAgent를 등록하지 않습니다.
 >
+> `build.sh`가 완료 전에 중단되면 이전 앱을 복원합니다. 다른 파일이 설치 위치를 차지해 복원할 수 없으면 이전 앱의 보관 위치를 출력합니다.
+>
 > 기존 LaunchAgent에 별도로 지정한 환경 변수가 남아 있으면 `install-launchagent.sh`는 기존 등록을 해제하지 않습니다.
 > 설정 파일에서 환경 변수를 삭제해도 이미 등록된 설정은 바뀌지 않습니다.
 >

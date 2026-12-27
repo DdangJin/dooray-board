@@ -1400,8 +1400,9 @@ SH
 # Build through both slice entry points; old output must not become a new release.
 (
     work="$tmp/slice-versions"
-    mkdir -p "$work"/{bin,payload,A/Sources/DoorayBoardCore,B/Sources/DoorayBoardCore,C/Sources/DoorayBoardCore}
-    export PATH="$work/bin:$PATH" SLICE_FIXTURE="$work" SIGN_IDENTITY=- NOTARY_PROFILE=''
+    mkdir -p "$work"/{bin,payload,stage,A/Sources/DoorayBoardCore,B/Sources/DoorayBoardCore,C/Sources/DoorayBoardCore}
+    export PATH="$work/bin:$PATH" SLICE_FIXTURE="$work" SIGN_IDENTITY=- NOTARY_PROFILE='' TMPDIR="$work/stage"
+    unset SWIFTPM_BUILD_DIR
     for snapshot in A B C; do
         copy_package_fixture "$work/$snapshot"
         version=1.15.0
@@ -1417,23 +1418,54 @@ case "${0##*/}" in
     swift)
         [[ "$1" == build && "$2" == --package-path ]] || exit 1
         source="$3"
-        arch=arm64
+        arch="${SLICE_HOST_ARCH:-arm64}"
+        scratch=
+        show=false
         while [[ $# -gt 0 ]]; do
             case "$1" in
                 --triple) arch="${2%%-*}"; shift ;;
-                --show-bin-path) echo "$SLICE_FIXTURE/payload"; exit ;;
+                --scratch-path) scratch=$2; shift ;;
+                --show-bin-path) show=true ;;
             esac
             shift
         done
+        release="${SWIFTPM_BUILD_DIR:-$scratch}/release"
+        [[ $release == "$SLICE_FIXTURE/"* ]] || exit 90
+        if $show; then
+            if [[ -n ${RACE_SWIFTPM_DIR:-} ]]; then
+                shared="$RACE_SWIFTPM_DIR/release"
+                [[ $shared == "$SLICE_FIXTURE/"* ]]
+                mkdir -p "$shared"
+                version=$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$source/Sources/DoorayBoardCore/DomainModels.swift")
+                printf '%s %s other revision\n' "$arch" "$version" > "$shared/DoorayBoard"
+                cat > "$shared/DoorayBoardScreenshots" <<'ICON'
+#!/bin/bash
+set -eu
+[[ $1 == --generate-icon && $2 == "$TMPDIR/dooray-board-dmg."* ]]
+mkdir -p "$2"
+printf 'other revision icon\n' > "$2/fixture-icon"
+ICON
+                chmod +x "$shared/DoorayBoardScreenshots"
+            fi
+            printf '%s\n' "$release"
+            exit
+        fi
         if [[ -n ${ABA_SOURCE:-} ]]; then
             cp "$ABA_SOURCE" "$SLICE_FIXTURE/previous-version"
             printf 'static let appVersion = "2.0.0"\n' > "$ABA_SOURCE"
         fi
         version=$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$source/Sources/DoorayBoardCore/DomainModels.swift")
         if [[ -n ${ABA_SOURCE:-} ]]; then cp "$SLICE_FIXTURE/previous-version" "$ABA_SOURCE"; fi
-        printf '%s %s\n' "$arch" "$version" > "$SLICE_FIXTURE/payload/DoorayBoard"
+        mkdir -p "$release"
+        printf '%s %s\n' "$arch" "$version" > "$release/DoorayBoard"
+        cp "$SLICE_FIXTURE/payload/DoorayBoardScreenshots" "$release/"
         ;;
-    iconutil) printf '%s\n' "${SLICE_ICON:-fixture icon}" > "${!#}" ;;
+    iconutil)
+        if [[ -f $3/fixture-icon ]]; then
+            cp "$3/fixture-icon" "${!#}"
+        else
+            printf '%s\n' "${SLICE_ICON:-fixture icon}" > "${!#}"
+        fi ;;
     codesign) [[ -d "${!#}" ]] ;;
     lipo)
         case "$1" in
@@ -1511,6 +1543,20 @@ exec /bin/mv "$@"
 SH
     ln -s mv "$work/bin/ruby"
     chmod +x "$work/bin/"{awk,shasum,mv}
+
+    shared="$work/shared-swiftpm"
+    export_output="$work/isolated-slice"
+    SWIFTPM_BUILD_DIR="$shared" RACE_SWIFTPM_DIR="$shared" \
+        /bin/bash "$work/A/package-dmg.sh" --build-slice arm64 "$export_output" > "$work/isolated.log" 2>&1 ||
+        { cat "$work/isolated.log" >&2; exit 1; }
+    [[ $(<"$shared/release/DoorayBoard") == 'arm64 1.15.0 other revision' ]] ||
+        { echo 'Fixture did not replace both shared SwiftPM products.' >&2; exit 1; }
+    if [[ $(<"$export_output/DoorayBoard.arm64") != 'arm64 1.15.0' ||
+          $(<"$export_output/AppIcon.arm64.icns") != 'fixture icon' ]]; then
+        echo 'Slice export recorded provenance for another build’s same-version products.' >&2
+        exit 1
+    fi
+    (cd "$export_output" && tail -n +2 DoorayBoard.arm64.manifest | shasum -a 256 -c -)
 
     # A collision at any export path must leave the whole existing directory alone.
     collision_failures=0
@@ -1729,7 +1775,7 @@ SH
     fi
     (cd "$work/raced" && shasum -a 256 -c SHA256SUMS.txt)
     [[ "$failed" == 0 ]] || exit 1
-    printf 'DMG slice exports, source provenance and script paths: 17 cases passed.\n'
+    printf 'DMG slice exports, source provenance and script paths: 18 cases passed.\n'
 )
 
 # Run the checker itself without compiling or running Swift code.

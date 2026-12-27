@@ -185,7 +185,9 @@ SOURCE_ID="$(source_fingerprint)"
 HOST_ARCH="$(uname -m)"
 build_slice() {
     local arch="$1" dir="$2" bin
-    # Separate triples and keep all compiler outputs inside the private tree.
+    # Keep each triple's outputs in the private tree; the environment can
+    # otherwise override the scratch path and break slice provenance.
+    unset SWIFTPM_BUILD_DIR
     local build=(swift build --package-path "$PACKAGE_DIR" -c release --scratch-path "$PACKAGE_DIR/.build/$arch")
     echo "Building ${arch} Binary v${VERSION}..."
     if [[ "$arch" == "$HOST_ARCH" ]]; then

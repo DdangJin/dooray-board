@@ -91,7 +91,6 @@ MACOS_DIR="$STAGED_APP/Contents/MacOS"
 RES_DIR="$STAGED_APP/Contents/Resources"
 TMP_ICONSET_DIR="$WORK_DIR/AppIcon.iconset"
 installing=false
-installed=false
 staged_identity=
 previous_identity=
 
@@ -100,7 +99,9 @@ cleanup_install() {
     trap - EXIT
     trap '' HUP INT TERM
 
-    if $installed; then
+    # Successful exit commits the replacement. An interruption before then,
+    # including during optional LaunchServices registration, rolls it back.
+    if [[ $status == 0 ]]; then
         if { [[ -n $previous_identity ]] &&
              ! path_matches_identity "$BACKUP_APP" "$previous_identity"; } ||
             ! path_matches_identity "$APP_DIR" "$staged_identity"; then
@@ -132,7 +133,7 @@ cleanup_install() {
     if ! rm -rf "$WORK_DIR"; then
         echo "Warning: Could not clean up the installation workspace at $WORK_DIR." >&2
     fi
-    if $installed && [[ $status == 0 ]]; then echo "Built and signed: $APP_DIR"; fi
+    if [[ $status == 0 ]]; then echo "Built and signed: $APP_DIR"; fi
     exit "$status"
 }
 trap cleanup_install EXIT
@@ -143,8 +144,12 @@ trap 'exit 143' TERM
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 echo "Compiling DoorayBoard (SwiftPM release)..."
-swift build --package-path "$SCRIPT_DIR" -c release -Xswiftc -warnings-as-errors
-RELEASE_BIN_DIR="$(swift build --package-path "$SCRIPT_DIR" -c release --show-bin-path && printf '.')"
+# SwiftPM releases its build lock before we copy the products. Use a private
+# scratch path, and clear the environment setting that can override that path.
+unset SWIFTPM_BUILD_DIR
+build=(swift build --package-path "$SCRIPT_DIR" -c release --scratch-path "$WORK_DIR/swiftpm")
+"${build[@]}" -Xswiftc -warnings-as-errors
+RELEASE_BIN_DIR="$("${build[@]}" --show-bin-path && printf '.')"
 RELEASE_BIN_DIR="${RELEASE_BIN_DIR%.}"
 RELEASE_BIN_DIR="${RELEASE_BIN_DIR%$'\n'}"
 cp "$RELEASE_BIN_DIR/DoorayBoard" "$MACOS_DIR/DoorayBoard"
@@ -206,7 +211,7 @@ if ! plist_string_matches "$staged_plist" CFBundleIdentifier "$BUNDLE_ID" ||
     echo "Error: The staged bundle identifier or version does not match the build. The installed app was not replaced." >&2
     exit 1
 fi
-# Validate the executable we will install, not the replaceable SwiftPM output.
+# Validate the executable we will install.
 if ! built_version="$("$MACOS_DIR/DoorayBoard" --version)" || [[ "$built_version" != "DoorayBoard $VERSION" ]]; then
     echo "Error: The built executable does not match the source version $VERSION. Rebuild before installing." >&2
     exit 1
@@ -240,7 +245,6 @@ if ! path_matches_identity "$APP_DIR" "$staged_identity"; then
     echo "Error: The installed bundle changed during verification." >&2
     exit 1
 fi
-installed=true
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 if [[ "$APP_PARENT" == /Applications && -x "$LSREGISTER" ]]; then
