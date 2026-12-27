@@ -168,6 +168,9 @@ strip_swift_comments() {
                               die "Cannot read Swift source: $!\n" if $!;
                               $text // "" };
             close $file or die "Cannot close Swift source: $!\n";
+            # Use the same Swift line boundaries for comment spans and the
+            # apparent line-comment cutoff, including CR-only source files.
+            $source =~ s/\r\n?/\n/g;
             my @comments = swift_comments(\$source);
             my $masked = $source;
             for my $comment (@comments) {

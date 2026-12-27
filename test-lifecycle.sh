@@ -2090,7 +2090,54 @@ SWIFT
         'func setSharing(_ panel: NSPanel) { panel.sharingType = .none }' \
         'func show(_ panel: NSPanel) { panel.makeKeyAndOrderFront(nil) }' > "$panel"
     expect_static_rejection 'Forbidden makeKeyAndOrderFront' || failed=1
-    cp "$panel_source" "$panel"
+
+    expect_for_ending() {
+        expect_static_rejection "$1" || { printf 'Line ending: %s\n' "$ending" >&2; failed=1; }
+    }
+    sharing_assignment='func setSharing(_ panel: NSPanel) { panel.sharingType = .none }'
+    sharing_diagnostic='QuickControlPanel.swift must enforce window sharingType'
+    for ending in LF CRLF CR; do
+        case $ending in
+            LF) newline=$'\n' ;;
+            CRLF) newline=$'\r\n' ;;
+            CR) newline=$'\r' ;;
+        esac
+
+        cp "$panel_source" "$panel"
+        printf '%s' 'import Foundation' "$newline" '// Create a timestamp.' "$newline" \
+            'let value = Date()' "$newline" > "$fixture"
+        expect_for_ending 'DoorayBoardCore purity invariant violated'
+
+        printf '%s' '// Date() is forbidden.' "$newline" '// Date() is still forbidden.' "$newline" > "$fixture"
+        printf '%s' 'import AppKit' "$newline" "$sharing_assignment" "$newline" \
+            '// Do not steal focus.' "$newline" \
+            'func show(_ panel: NSPanel) { panel.makeKeyAndOrderFront(nil) }' "$newline" > "$panel"
+        expect_for_ending 'Forbidden makeKeyAndOrderFront'
+
+        printf '%s' 'import AppKit' "$newline" "$sharing_assignment" "$newline" \
+            '// Do not call makeKeyAndOrderFront.' "$newline" > "$panel"
+        if ! run_scanner > "$work/line-ending.log" 2>&1; then
+            printf 'Comment-only forbidden tokens must be ignored with %s line endings.\n' "$ending" >&2
+            cat "$work/line-ending.log" >&2
+            failed=1
+        fi
+
+        printf '%s' 'import AppKit' "$newline" 'let url = "https://example.com"' "$newline" \
+            "$sharing_assignment" "$newline" > "$panel"
+        if ! run_scanner > "$work/line-ending.log" 2>&1; then
+            printf 'A required token on the next %s line after a URL must be accepted.\n' "$ending" >&2
+            cat "$work/line-ending.log" >&2
+            failed=1
+        fi
+
+        printf '%s' 'import AppKit' "$newline" \
+            'let url = "https://example.com" // sharingType = .none' "$newline" > "$panel"
+        expect_for_ending "$sharing_diagnostic"
+
+        printf '%s' 'import AppKit' "$newline" \
+            'let url = "https://example.com"; '"$sharing_assignment" "$newline" > "$panel"
+        expect_for_ending "$sharing_diagnostic"
+    done
 
     slash_operator=$'infix operator /?!\nfunc /?!(lhs: Int, rhs: Int) -> Int { lhs / rhs }\nprefix operator /+\nprefix func /+(value: Int) -> Int { value }'
     for slash_expression in \
@@ -2156,7 +2203,7 @@ SWIFT
     fi
     [[ $failed == 0 ]] || exit 1
     printf 'Shell lint: malformed signing fixture rejected before compilation.\n'
-    printf 'Static scanner: 73 compiler-free cases passed.\n'
+    printf 'Static scanner: 91 compiler-free cases passed.\n'
 )
 
 # Exercise the actual publish verification shell and both onboarding surfaces.
