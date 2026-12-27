@@ -278,6 +278,58 @@ struct RoomReadSynchronizerTests {
         #expect(reads.map { $0.contains("hasTitle=true") } == [false, true])
     }
 
+    @Test("A direct room without an opponent ID does not block the directory or subsequent reads")
+    func missingOpponentDoesNotBlockDirectory() throws {
+        let h = Harness()
+        let rooms = try #require(DoorayRoomSummary.decode(Data(#"""
+        {"result":{"contents":[
+          {"channelId":"101","type":"private","title":"배포 알림","seq":9,"readSeq":9},
+          {"channelId":"102","type":"direct","title":"확인되지 않은 이름","seq":5,"readSeq":3,"unreadCount":2}
+        ]}}
+        """#.utf8)))
+        h.fetcher.directory.withLock { $0 = rooms }
+        h.fetcher.details.withLock { $0 = ["101": h.room("101", title: "배포 알림", seq: 10, read: 10)] }
+
+        let now = h.clock.now()
+        h.send(.connected)
+
+        #expect(h.completeLists.elements == [true])
+        #expect(h.applied.elements.map(\.title) == ["배포 알림", nil])
+        #expect(h.applied.elements.map(\.receipt) == [
+            RoomReadReceipt(channelId: "101", through: 9, unsequencedThrough: now),
+            RoomReadReceipt(channelId: "102", through: 3, unsequencedThrough: nil),
+        ])
+        #expect(h.logger.messages.contains { $0.contains("event=directoryLoaded") && $0.contains("unnamedDirect=1") })
+
+        h.send(.read(channelId: "101", through: 10))
+        #expect(h.applied.elements.last?.receipt == RoomReadReceipt(channelId: "101", through: 10, unsequencedThrough: now))
+        h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
+        #expect(h.fetcher.requests.elements == ["all", "101"])
+        #expect(h.completeLists.elements == [true, false])
+    }
+
+    @Test("A directory with opponent IDs retries when the member lookup resolves no names")
+    func unresolvedOpponentLookupStillRetries() {
+        let h = Harness()
+        h.fetcher.directory.withLock {
+            $0 = [
+                h.room("101", title: "배포 알림", seq: 9, read: 9),
+                h.room("102", opponent: "901", seq: 5, read: 3),
+            ]
+        }
+
+        h.send(.connected)
+        #expect(h.fetcher.requests.elements == ["all"])
+        #expect(h.completeLists.elements.isEmpty)
+        #expect(h.applied.elements.isEmpty)
+
+        h.fetcher.names.withLock { $0 = ["901": "홍길동"] }
+        h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
+        #expect(h.fetcher.requests.elements == ["all", "all"])
+        #expect(h.completeLists.elements == [true])
+        #expect(h.applied.elements.map(\.title) == ["배포 알림", "홍길동"])
+    }
+
     @Test("Connecting loads titles, direct-message names and read positions for every room")
     func connectReconcilesDirectory() {
         let h = Harness()

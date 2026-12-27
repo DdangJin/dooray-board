@@ -266,8 +266,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         let requestedAt = clock.now()
         fetch(nil) { sync, rooms, names in
             sync.isLoadingDirectory = false
-            // Without names, a direct message could match another room of the same title.
-            guard let rooms, !names.isEmpty || !rooms.contains(where: \.isDirect) else {
+            // Retry a member lookup that resolved nothing, but keep rooms without an opponent ID untitled.
+            guard let rooms, !names.isEmpty || !rooms.contains(where: { $0.isDirect && $0.opponentId != nil }) else {
                 sync.logger?.log("read-sync", "directoryFailed", level: .warning)
                 sync.scheduleDirectoryReload()
                 return
