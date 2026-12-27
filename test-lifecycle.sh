@@ -45,6 +45,12 @@ cat > bin/stub <<'STUB'
 #!/bin/bash
 cd -- "$sandbox" || exit 90
 echo "${0##*/} $*" >> "$sandbox/events"
+exchange_install_plist() {
+    local path=$1 saved=$2
+    [[ $path == "$HOME/Library/LaunchAgents/io.github.ddangjin.dooray-board.plist" ]] || exit 90
+    /bin/mv -h "$path" "$HOME/Library/LaunchAgents/$saved"
+    /bin/mv -h "$HOME/Library/LaunchAgents/foreign.plist" "$path"
+}
 case ${0##*/} in
     launchctl)
         case $1 in
@@ -78,7 +84,7 @@ case ${0##*/} in
                             printf '\tproperties = %s\n' "$(<registered-properties)"
                         fi
                     else
-                        printf '\targuments = {\n\t\t%s\n\t}\n\tproperties = keepalive | runatload | inferred program\n' "$applications/DoorayBoard.app/Contents/MacOS/DoorayBoard"
+                        printf '\targuments = {\n\t\t%s\n\t}\n\tproperties = keepalive | runatload | inferred program\n\tminimum runtime = 5\n\tspawn type = interactive (4)\n' "$applications/DoorayBoard.app/Contents/MacOS/DoorayBoard"
                     fi
                     printf '}\n'
                 fi ;;
@@ -89,6 +95,11 @@ case ${0##*/} in
                 rm -f "$sandbox/registered" "$sandbox/registered-arguments" "$sandbox/registered-properties" \
                     "$sandbox/registered-policy-evidence" "$sandbox/registered-runtime" \
                     "$sandbox/registered-directory" "$sandbox/registered-spawn-type" "$sandbox/registered-environment"
+                if [[ $SCENARIO == install-plist-after-stop || $SCENARIO == install-plist-same-bytes ]]; then
+                    exchange_install_plist "$(<registered-path)" displaced.plist
+                elif [[ $SCENARIO == install-plist-in-place ]]; then
+                    cat original-foreign.plist > "$(<registered-path)"
+                fi
                 if [[ $SCENARIO == signal-bootout* ]]; then
                     [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
                     /bin/kill -HUP "$PPID"
@@ -98,7 +109,14 @@ case ${0##*/} in
                 if [[ -e disabled ]]; then printf '\t"%s" => disabled\n' io.github.ddangjin.dooray-board; fi ;;
             enable|disable)
                 [[ $2 == "gui/$(id -u)/io.github.ddangjin.dooray-board" ]] || exit 90
-                if [[ $1 == enable ]]; then rm -f "$sandbox/disabled"; else touch disabled; fi ;;
+                if [[ $1 == enable ]]; then
+                    rm -f "$sandbox/disabled"
+                    if [[ $SCENARIO == install-plist-enable ]]; then
+                        exchange_install_plist "$(<registered-path)" displaced-replacement.plist
+                    fi
+                else
+                    touch disabled
+                fi ;;
             bootstrap)
                 [[ $2 == "gui/$(id -u)" && $3 == "$HOME/Library/LaunchAgents/"* ]] || exit 90
                 if [[ $SCENARIO == concurrent ]]; then
@@ -114,6 +132,33 @@ case ${0##*/} in
                     [[ ! -e registered ]] || exit 5
                 fi
                 if [[ $SCENARIO == slow-bootout && -e registered ]]; then exit 5; fi
+                case $SCENARIO in
+                    install-plist-bootstrap-*)
+                        if [[ ! -e install-exchanged ]]; then
+                            touch install-exchanged
+                            exchange_install_plist "$3" displaced-replacement.plist
+                            case $SCENARIO in
+                                install-plist-bootstrap-rejected) exit 5 ;;
+                                install-plist-bootstrap-foreign-job)
+                                    printf '%s\n' "$sandbox/foreign" > registered-program
+                                    printf 'original\n' > registered
+                                    exit 5 ;;
+                                install-plist-bootstrap-signal)
+                                    printf 'replacement\n' > registered
+                                    [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
+                                    /bin/kill -TERM "$PPID"
+                                    exit 5 ;;
+                            esac
+                            printf 'replacement\n' > registered
+                            exit 0
+                        fi ;;
+                    install-plist-rollback-bootstrap)
+                        if ! cmp -s "$3" original.plist; then exit 5; fi
+                        exchange_install_plist "$3" displaced.plist
+                        printf '%s\n' "$sandbox/foreign" > registered-program
+                        printf 'original\n' > registered
+                        exit 0 ;;
+                esac
                 if cmp -s "$3" "$sandbox/original.plist"; then
                     printf 'original\n' > "$sandbox/registered"
                     runtime=$(plutil -extract ThrottleInterval raw -expect integer -o - "$3" 2>/dev/null) || runtime=10
@@ -146,7 +191,7 @@ case ${0##*/} in
                 else
                     case $SCENARIO in
                         bootstrap-query) touch lookup-error; exit 5 ;;
-                        bootstrap*) exit 5 ;;
+                        bootstrap*|install-plist-rollback-target|install-plist-rollback-withdraw) exit 5 ;;
                         signal)
                             printf 'replacement\n' > "$sandbox/registered"
                             [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
@@ -198,6 +243,16 @@ case ${0##*/} in
             uninstall-app-exchange:"$applications/DoorayBoard.app":*/bundle)
                 /bin/mv -h "$source" "$applications/displaced.app"
                 /bin/mv -h "$applications/foreign.app" "$source"
+                ;;
+            install-plist-move:"$HOME/Library/LaunchAgents/"*.plist:*/previous.plist)
+                exchange_install_plist "$source" displaced.plist
+                ;;
+            install-plist-publish:*/io.github.ddangjin.dooray-board.plist:"$HOME/Library/LaunchAgents/io.github.ddangjin.dooray-board.plist"|\
+            install-plist-rollback-target:*/previous.plist:"$HOME/Library/LaunchAgents/io.github.ddangjin.dooray-board.plist")
+                /bin/mv -h "$HOME/Library/LaunchAgents/foreign.plist" "$destination"
+                ;;
+            install-plist-rollback-withdraw:"$HOME/Library/LaunchAgents/io.github.ddangjin.dooray-board.plist":*/withdrawn.plist)
+                exchange_install_plist "$source" displaced-replacement.plist
                 ;;
             uninstall-plist-exchange:"$HOME/Library/LaunchAgents/"*.plist:*/job.plist)
                 /bin/mv -h "$source" "$HOME/Library/LaunchAgents/displaced.plist"
@@ -252,7 +307,9 @@ app="$applications/DoorayBoard.app"
 lock="$sandbox/dooray-board-$(id -u).lock"
 touch "$lock" "$sandbox/.DoorayBoard.app.old.other"
 seed_launch_case() {
-    /bin/rm -rf "$app"
+    # A prior fault injection must neither suppress this exchange nor supply its recovery copy.
+    /bin/rm -f install-exchanged "${plist%/*}/displaced.plist" "${plist%/*}/displaced-replacement.plist"
+    /bin/rm -rf "$app" "$plist".??????
     mkdir -p "$app/Contents/MacOS"
     printf 'synthetic executable\n' > "$app/Contents/MacOS/DoorayBoard"
     chmod +x "$app/Contents/MacOS/DoorayBoard"
@@ -406,11 +463,18 @@ run_case() {
             cp -R "$app" "$foreign_app"
             plutil -replace CFBundleIdentifier -string other "$foreign_app/Contents/Info.plist"
             printf 'foreign executable\n' > "$foreign_app/Contents/MacOS/DoorayBoard" ;;
-        uninstall-plist-exchange)
+        uninstall-plist-exchange|install-plist-*)
             foreign_plist="$HOME/Library/LaunchAgents/foreign.plist"
             cp "$plist" "$foreign_plist"
-            plutil -replace Program -string "$sandbox/foreign" "$foreign_plist"
-            cp "$foreign_plist" original-foreign.plist ;;
+            if [[ $SCENARIO != install-plist-same-bytes ]]; then
+                plutil -replace Program -string "$sandbox/foreign" "$foreign_plist"
+            fi
+            cp "$foreign_plist" original-foreign.plist
+            foreign_identity=$(stat -f '%d:%i' "$foreign_plist")
+            if [[ $SCENARIO == install-plist-bootstrap-* || $SCENARIO == install-plist-in-place ||
+                $SCENARIO == install-plist-enable ]]; then
+                touch disabled
+            fi ;;
         foreign|foreign-bundle-newline|linked-metadata)
             local info="$app/Contents/Info.plist"
             case $SCENARIO in
@@ -525,6 +589,41 @@ run_case() {
                     cat output events >&2
                     exit 1
                 fi ;;
+            install-plist-*)
+                if ! cmp -s "$plist" original-foreign.plist; then
+                    echo "$SCENARIO: intervening plist was not preserved" >&2
+                    cat output events >&2
+                    exit 1
+                fi
+                if [[ $SCENARIO != install-plist-in-place && $(stat -f '%d:%i' "$plist") != "$foreign_identity" ]]; then
+                    echo "$SCENARIO: intervening plist inode changed" >&2
+                    exit 1
+                fi
+                if [[ $SCENARIO == install-plist-bootstrap-foreign-job || $SCENARIO == install-plist-rollback-bootstrap ]]; then
+                    [[ -e registered && $(<registered-program) == "$sandbox/foreign" ]] || exit 1
+                    [[ $(grep -c '^launchctl bootout ' events) == 1 ]] || exit 1
+                else
+                    [[ ! -e registered ]] || exit 1
+                fi
+                case $SCENARIO in
+                    install-plist-bootstrap-*)
+                        [[ $(grep -c '^launchctl bootstrap ' events) == 1 && -f disabled ]] || exit 1 ;;
+                    install-plist-enable)
+                        ! grep -q '^launchctl bootstrap ' events && [[ -f disabled ]] || exit 1 ;;
+                    install-plist-rollback-*) ;;
+                    *)
+                        ! grep -Eq '^launchctl (bootstrap|enable|disable) ' events || exit 1
+                        if [[ $SCENARIO == install-plist-in-place ]]; then [[ -f disabled ]] || exit 1; fi ;;
+                esac
+                local preserved=no candidate
+                for candidate in "${plist%/*}/displaced.plist" "$plist".*/{previous.plist,verified.plist}; do
+                    if cmp -s "$candidate" original.plist; then
+                        preserved=yes
+                        case $candidate in "$plist".*/*) grep -Fq "${candidate%/*}" output || exit 1 ;; esac
+                        break
+                    fi
+                done
+                [[ $preserved == yes ]] || exit 1 ;;
             bootstrap|signal|signal-bootout) cmp "$plist" original.plist && [[ $(<registered) == original ]] || exit 1 ;;
             bootstrap-arguments-*)
                 if ! cmp -s "$plist" original.plist || [[ ! -f $app/Contents/MacOS/DoorayBoard || ! -f registered ]] ||
@@ -746,6 +845,19 @@ run_case install-launchagent signal 143
 run_case install-launchagent signal-bootout 129
 run_case install-launchagent signal-bootout-stuck 1
 run_case install-launchagent bootstrap-query 1
+run_case install-launchagent install-plist-after-stop 1
+run_case install-launchagent install-plist-same-bytes 1
+run_case install-launchagent install-plist-in-place 1
+run_case install-launchagent install-plist-move 1
+run_case install-launchagent install-plist-publish 1
+run_case install-launchagent install-plist-bootstrap-rejected 1
+run_case install-launchagent install-plist-bootstrap-success 1
+run_case install-launchagent install-plist-bootstrap-foreign-job 1
+run_case install-launchagent install-plist-bootstrap-signal 1
+run_case install-launchagent install-plist-rollback-target 1
+run_case install-launchagent install-plist-rollback-withdraw 1
+run_case install-launchagent install-plist-enable 1
+run_case install-launchagent install-plist-rollback-bootstrap 1
 
 if [[ -n $selected_command ]]; then
     if [[ $matched == yes ]]; then exit 0; fi

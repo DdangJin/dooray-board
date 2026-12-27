@@ -24,36 +24,76 @@ mkdir -p "$HOME/Library/Logs"
 stage=$(mktemp -d "$PLIST_PATH.XXXXXX")
 staged="$stage/$LABEL.plist"
 backup="$stage/previous.plist"
+verified="$stage/verified.plist"
+replacement="$stage/replacement.plist"
 previously_registered=0
-publishing=0
+replacement_identity=
+stop_started=0
+stopped=0
+bootstrap_started=0
 restore_disabled=0
 committed=0
 interrupted=0
+
+matches_plist() {
+    [[ -f $1 ]] && path_matches_identity "$1" "$2" && cmp -s "$1" "$3" &&
+        path_matches_identity "$1" "$2"
+}
+
+matches_original() {
+    if [[ -z $plist_identity ]]; then ! path_exists "$PLIST_PATH"; return; fi
+    matches_plist "$PLIST_PATH" "$plist_identity" "$verified"
+}
+
+require_plist() {
+    if ! "$@"; then
+        echo "Error: The LaunchAgent plist at $PLIST_PATH changed during installation." >&2
+        return 1
+    fi
+}
+
+restore_plist() {
+    local withdrawn="$stage/withdrawn.plist"
+    if matches_plist "$PLIST_PATH" "$replacement_identity" "$replacement"; then
+        # Inspect the file actually moved before allowing staging cleanup.
+        rename_exclusively "$PLIST_PATH" "$withdrawn" || return 1
+        if ! matches_plist "$withdrawn" "$replacement_identity" "$replacement"; then
+            rename_exclusively "$withdrawn" "$PLIST_PATH"
+            return 1
+        fi
+    fi
+    if path_exists "$backup"; then
+        rename_exclusively "$backup" "$PLIST_PATH" || return 1
+    fi
+    require_plist matches_original
+}
 
 cleanup_install() {
     local result=$? rollback_failed=0
     trap - EXIT
     trap '' HUP INT TERM
     if (( ! committed )); then
-        if (( publishing )); then
-            # A signal can arrive after launchd registers the job but before bootstrap returns.
-            if read_service_registration; then
-                if (( registered )); then unregister_dooray_board || rollback_failed=1; fi
-            else
+        if (( bootstrap_started )); then
+            # Bootstrap may register a job even on error or interruption.
+            # Do not boot out an intervening job just because it uses our label.
+            if ! read_service_registration "$replacement" ||
+                { (( registered )) && ! unregister_dooray_board; }; then
                 rollback_failed=1
             fi
-            if [[ -e $backup ]]; then
-                # Keep the backup until the old registration has also been restored.
-                cp -p "$backup" "$staged" && mv -h "$staged" "$PLIST_PATH" || rollback_failed=1
-            else
-                rm -f "$PLIST_PATH" || rollback_failed=1
-            fi
         fi
-        if (( previously_registered && (publishing || interrupted) && ! rollback_failed )); then
-            if read_service_registration; then
+        if (( stopped || (stop_started && interrupted) )); then
+            restore_plist || rollback_failed=1
+        fi
+        if (( previously_registered && ! rollback_failed && (stopped || (stop_started && interrupted)) )); then
+            if read_service_registration "$verified"; then
                 if (( ! registered )); then
                     if confirm_dooray_board_stopped; then
-                        launchctl bootstrap "$DOMAIN" "$PLIST_PATH" || rollback_failed=1
+                        if require_plist matches_original; then
+                            launchctl bootstrap "$DOMAIN" "$PLIST_PATH" || rollback_failed=1
+                            require_plist matches_original || rollback_failed=1
+                        else
+                            rollback_failed=1
+                        fi
                     else
                         report_stop_failure 1
                         rollback_failed=1
@@ -103,21 +143,47 @@ cat > "$staged" <<EOF
 EOF
 
 plutil -lint "$staged" >/dev/null
-if [[ -f $PLIST_PATH ]]; then cp -p "$PLIST_PATH" "$backup"; fi
+replacement_identity=$(path_identity "$staged")
+cp -p "$staged" "$replacement"
+if [[ -n $plist_identity ]]; then
+    require_plist path_matches_identity "$PLIST_PATH" "$plist_identity"
+    cp -Pp "$PLIST_PATH" "$verified"
+    if [[ ! -f $verified || -L $verified ]] || ! launchagent_is_ours "$verified"; then
+        echo "Error: Refusing to replace a changed LaunchAgent plist at $PLIST_PATH." >&2
+        exit 1
+    fi
+fi
 disabled=$(launchctl print-disabled "$DOMAIN")
-stop_dooray_board "$backup"
-publishing=1
-mv -h "$staged" "$PLIST_PATH"
+require_plist matches_original
+stop_started=1
+stop_dooray_board "$verified"
+stopped=1
+require_plist matches_original
+if [[ -n $plist_identity ]]; then
+    rename_exclusively "$PLIST_PATH" "$backup"
+    require_plist matches_plist "$backup" "$plist_identity" "$verified"
+fi
+rename_exclusively "$staged" "$PLIST_PATH"
+require_plist matches_plist "$PLIST_PATH" "$replacement_identity" "$replacement"
 if grep -Eq '^[[:space:]]*"io\.github\.ddangjin\.dooray-board" => (disabled|true)[[:space:]]*$' <<< "$disabled"; then
     restore_disabled=1
     launchctl enable "$SERVICE"
 fi
 for attempt in 1 2 3; do
+    read_service_registration
+    if (( registered )); then break; fi
+    require_plist matches_plist "$PLIST_PATH" "$replacement_identity" "$replacement"
+    bootstrap_started=1
     if launchctl bootstrap "$DOMAIN" "$PLIST_PATH"; then
+        if [[ -n $plist_identity ]]; then
+            require_plist matches_plist "$backup" "$plist_identity" "$verified"
+        fi
+        require_plist matches_plist "$PLIST_PATH" "$replacement_identity" "$replacement"
         committed=1
         echo "Installed and registered LaunchAgent: $PLIST_PATH"
         exit 0
     fi
+    require_plist matches_plist "$PLIST_PATH" "$replacement_identity" "$replacement"
     sleep 0.5
 done
 echo "Error: Could not register $SERVICE." >&2
