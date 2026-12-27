@@ -971,7 +971,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                     self.pendingAllReadToken = nil
                     self.dueAllRead = (observedAt, clockGeneration)
                     // Catch a rebound already on disk but still inside the file-event debounce.
-                    self.readNewBytes(emitEvents: true, allowDirWatch: false, atAllReadDeadline: true)
+                    self.readNewBytes(emitEvents: true, allowDirWatch: false)
                 }
                 if DispatchQueue.getSpecific(key: self.watchQueueKey) == true {
                     confirm()
@@ -1360,9 +1360,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             || lineData.range(of: Self.markerErrorBytes) != nil
     }
 
-    private func readNewBytes(
-        emitEvents: Bool, allowDirWatch: Bool = true, atAllReadDeadline: Bool = false
-    ) {
+    private func readNewBytes(emitEvents: Bool, allowDirWatch: Bool = true) {
         guard !emitEvents || !allowDirWatch || isRunning else { return }
         let host = currentHost
         let account = accountScope(for: host)
@@ -1383,13 +1381,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             if hasKqueue != isUsingKqueueMode { schedulePollTimerLocked() }
         }
 
-        // Skip descriptor I/O when the live log is unchanged and fully consumed.
-        if lastLogStat == pathStat {
-            if atAllReadDeadline { confirmDueAllRead() }
-            return
-        }
+        // An open descriptor survives chmod, and the cached content stat cannot show lost access.
+        let requireReadablePath = pendingAllReadToken != nil || dueAllRead != nil
+        if lastLogStat == pathStat, !requireReadablePath { return }
         do {
-            switch try readLiveSnapshot(pathStat, emitEvents: emitEvents, requireStableSnapshot: dueAllRead != nil) {
+            switch try readLiveSnapshot(pathStat, emitEvents: emitEvents, requireReadablePath: requireReadablePath) {
             case .consumed:
                 confirmDueAllRead()
                 return
@@ -1416,10 +1412,12 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func readLiveSnapshot(
-        _ pathStat: StatSnapshot, emitEvents: Bool, requireStableSnapshot: Bool
+        _ pathStat: StatSnapshot, emitEvents: Bool, requireReadablePath: Bool
     ) throws -> LiveSnapshotResult {
+        let requireStableSnapshot = dueAllRead != nil
+        let reuseDescriptor = !requireReadablePath && lastLogStat != nil && pathStat.inode == currentInode
         guard pathStat.exists,
-              let fh = (pathStat.inode == currentInode ? currentLog : nil) ?? Self.openRegularLog(atPath: logFilePath)
+              let fh = (reuseDescriptor ? currentLog : nil) ?? Self.openRegularLog(atPath: logFilePath)
         else { return .unavailable }
         let fdStat = StatSnapshot.capture(fileDescriptor: fh.fileDescriptor)
         guard fdStat.exists else { return .unavailable }
@@ -1434,11 +1432,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         currentLog = fh
         currentInode = fdStat.inode
 
-        if try fileSize < currentOffset || !cursorMatches(fh) {
-            mapLock.withLock { isAwaitingPostReloadChannelSync = false }
-            resetLiveEpoch(emitEvents: emitEvents)
+        if fdStat != lastLogStat {
+            if try fileSize < currentOffset || !cursorMatches(fh) {
+                mapLock.withLock { isAwaitingPostReloadChannelSync = false }
+                resetLiveEpoch(emitEvents: emitEvents)
+            }
+            guard try ingestThrough(fileSize, from: fh, emitEvents: emitEvents) else { return .unavailable }
         }
-        guard try ingestThrough(fileSize, from: fh, emitEvents: emitEvents) else { return .unavailable }
         if requireStableSnapshot {
             let latest = StatSnapshot.capture(path: logFilePath)
             if latest != fdStat {

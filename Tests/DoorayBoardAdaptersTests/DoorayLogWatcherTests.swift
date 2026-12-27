@@ -290,6 +290,74 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test("Aggregate legacy decrement cannot override the active room's known unread sequence")
+    func legacyUnreadDecrementRespectsRoomSequence() throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let host = "sequence-test.example.invalid"
+            let room = "201"
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
+                callbackQueue: nil, apiHostProvider: { host }, accountScopeProvider: { _ in .init(generation: 0) }
+            )
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(),
+                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+                scheduler: scheduler, readSyncWatcher: watcher
+            )
+            watcher.onEvent = { event in
+                switch event {
+                case .roomsRead(let receipts, let tenantHost, let generation, let replacesDirectory):
+                    engine.markRoomsRead(receipts, tenantHost: tenantHost, accountGeneration: generation,
+                                         replacesDirectory: replacesDirectory)
+                case .channelRead(let id, let titles, let observedAt, let tenantHost, let generation, _):
+                    engine.markChannelRead(channelId: id, knownTitles: titles,
+                                           before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
+                                           tenantHost: tenantHost, accountGeneration: generation)
+                default:
+                    break
+                }
+            }
+            watcher.seedForTesting()
+            try append("[info] ViewUrlStore.data :: Set\n[info] TenantDataStore.data :: Set\n\"\" -> \"201\"\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            try #require(watcher.activeChannelId == room)
+
+            func delivery(_ id: Int64, sequence: Int64?) -> DoorayNotification {
+                var item = DoorayNotification(recId: id, title: "Room", subtitle: nil, body: "Message \(id)",
+                                              deliveredDate: clock.now(), isTest: false, channelId: room, channelSeq: sequence)
+                item.tenantHost = host
+                item.roomReadAccountGeneration = 0
+                return item
+            }
+            let unread = delivery(1, sequence: 5)
+            let legacy = delivery(2, sequence: nil)
+            engine.showBatch([unread, legacy], bypassFilter: true)
+            func visible() -> Set<UUID> { Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) }
+            try #require(visible() == [unread.id, legacy.id])
+
+            func publishRoomRead(through sequence: Int64) {
+                watcher.recordServerRooms([
+                    ServerRoom(title: "Room", updatedAt: clock.now(),
+                               receipt: RoomReadReceipt(channelId: room, through: sequence, unsequencedThrough: nil)),
+                ], tenantHost: host, accountGeneration: 0)
+                watcher.syncForTesting()
+            }
+            publishRoomRead(through: 4)
+            try #require(visible() == [unread.id, legacy.id])
+
+            try append("[info] CountStore.data :: Set\n3 -> 2\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            #expect(visible() == [unread.id])
+
+            publishRoomRead(through: 5)
+            #expect(visible().isEmpty)
+        }
+    }
+
     @Test
     func queuedServerReadAcrossClockRollbackKeepsSequenceEvidence() throws {
         try withTempDirectory { dir in
@@ -1933,6 +2001,58 @@ struct DoorayLogWatcherTests {
             watcher.readIncrementalForTesting()
             scheduler.advance(to: newZeroTime.addingTimeInterval(1.2), drain: watcher.syncForTesting)
             #expect(confirmations.elements.last == newZeroTime)
+        }
+    }
+
+    @Test("All-read confirmation requires the same live inode to remain readable", arguments: [false, true])
+    func permissionLossCannotConfirmOldZero(revokeReadPermission: Bool) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let confirmations = LockedArray<Date>()
+            watcher.onEvent = { event in
+                if case .allReadBefore(let observedAt, _, _, _) = event { confirmations.append(observedAt) }
+            }
+            watcher.seedForTesting()
+
+            let oldZero = clock.now()
+            try append("[info] CountStore.data :: Set\n107 -> 0\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            let snapshot = StatSnapshot.capture(path: log.path)
+            scheduler.advance(by: 1.17, drain: watcher.syncForTesting)
+            try #require(confirmations.elements.isEmpty)
+            if revokeReadPermission {
+                try #require(chmod(log.path, 0) == 0)
+                let fd = open(log.path, O_RDONLY)
+                let openError = errno
+                if fd >= 0 { close(fd) }
+                try #require(fd == -1 && openError == EACCES)
+            }
+            #expect(StatSnapshot.capture(path: log.path).inode == snapshot.inode)
+            scheduler.advance(to: oldZero.addingTimeInterval(1.2), drain: watcher.syncForTesting)
+            let expected = revokeReadPermission ? [] : [oldZero]
+            #expect(confirmations.elements == expected)
+            #expect(watcher.isAlreadyRead(channelId: "55599", title: "Fixture room", deliveredDate: oldZero)
+                    == !revokeReadPermission)
+
+            try #require(chmod(log.path, 0o600) == 0)
+            try FileHandle(forReadingFrom: log).close()
+            watcher.readIncrementalForTesting()
+            scheduler.advance(by: 2, drain: watcher.syncForTesting)
+            #expect(confirmations.elements == expected)
+            #expect(watcher.isAlreadyRead(channelId: "55599", title: "Fixture room", deliveredDate: oldZero)
+                    == !revokeReadPermission)
+
+            let newZero = clock.now()
+            try append("[info] CountStore.data :: Set\n0 -> 107\n[info] CountStore.data :: Set\n107 -> 0\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            scheduler.advance(to: newZero.addingTimeInterval(1.2), drain: watcher.syncForTesting)
+            #expect(confirmations.elements == expected + [newZero])
         }
     }
 

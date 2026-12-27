@@ -7,6 +7,14 @@ extension BoardEngine {
         readDeliveryRevisionLocked(item) != nil
     }
 
+    private func roomReadCursorLocked(
+        channelId: String, tenantHost: String?, accountGeneration: UInt64?
+    ) -> SequenceReadCursor? {
+        guard let scope = roomReadScope, scope.tenantHost == tenantHost,
+              scope.accountGeneration == accountGeneration else { return nil }
+        return roomReadThrough[channelId]
+    }
+
     func readDeliveryRevisionLocked(_ item: DoorayNotification, afterRoomCorrelation: Bool = false) -> UInt64? {
         // A missing host on an unverified OS row is not permission to use the active tenant's read state.
         guard !item.hasUnverifiedTenantOrigin else { return nil }
@@ -14,8 +22,8 @@ extension BoardEngine {
             // Sequenced thread reads are handled by the thread watcher and correlation.
             guard !item.isThread, !item.isTest, !item.channelIdInferredFromTitle,
                   let channelId = item.channelId, seq > 0 else { return nil }
-            if let scope = roomReadScope, scope.tenantHost == item.tenantHost,
-               scope.accountGeneration == item.roomReadAccountGeneration, let cursor = roomReadThrough[channelId] {
+            if let cursor = roomReadCursorLocked(channelId: channelId, tenantHost: item.tenantHost,
+                                                 accountGeneration: item.roomReadAccountGeneration) {
                 return seq <= cursor.through ? cursor.revision : nil
             }
             // Late identity lets us apply a local read that could not match the unresolved receipt.
@@ -42,9 +50,17 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         let settings = settingsStore.load()
+        let readThrough = cutoffDate == nil ? nil
+            : roomReadCursorLocked(channelId: channelId, tenantHost: tenantHost, accountGeneration: accountGeneration)?.through
         return markReadLocked(reason: "channelRead") { item in
             if let tenantHost, item.receipt.tenantHost != tenantHost { return false }
             if let cutoffDate, item.receipt.roomReadAccountGeneration != accountGeneration || item.receipt.date > cutoffDate {
+                return false
+            }
+            // An automatic log cutoff does not advance the server's confirmed position.
+            if let readThrough, let seq = item.channelSeq, seq > readThrough,
+               item.receipt.tenantHost == tenantHost, item.channelId == channelId,
+               !item.isTest, !item.channelIdInferredFromTitle {
                 return false
             }
             if requiresVerifiedRoomIdentity { return !item.channelIdInferredFromTitle && item.channelId == channelId }
