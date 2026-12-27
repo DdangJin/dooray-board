@@ -718,9 +718,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
-                    if canPresent {
-                        deferFilteredDeliveryLocked(item, settings: settings, category: "toast", requests: &enrichmentRequests)
-                    }
+                    // Retain a locked OS receipt for server correlation without starting a media request.
+                    deferFilteredDeliveryLocked(item, settings: settings, category: "toast",
+                                                allowAttachmentRequest: canPresent, requests: &enrichmentRequests)
                     continue
                 }
             }

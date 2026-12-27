@@ -2169,7 +2169,7 @@ struct BoardEngineTests {
         #expect(visible().first?.attachment?.previewData == preview)
     }
 
-    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], ["unread", "read", "blocked"])
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], ["unread", "read", "blocked", "locked arrival"])
     func correlatedPendingAttachmentWakesSameThreadSnooze(mode: DisplayMode, outcome: String) throws {
         let rule = MentionRule(keywords: ["@담당"])
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .dmAndMentionOnly,
@@ -2203,7 +2203,26 @@ struct BoardEngineTests {
         }
         try #require(os.priority == .group && reply.priority == .mention)
         try #require(reply.deliverySelection(in: [os], batch: [reply], within: 5, diagnose: true).index == 0)
-        try #require(engine.show(os).contains(.requestAttachmentEnrichment(notification: os, channelId: thread.channelId)))
+        if outcome == "locked arrival" {
+            engine.setScreenLocked(true)
+            for index in 0...engine.maxPendingFiltered {
+                let recId = Int64(1000 + index)
+                engine.show(makeNotif(recId: recId, title: "Room \(recId)", body: "Sender: 일반 알림",
+                                      deliveredDate: h.clock.now(), channelId: String(recId), rule: rule))
+            }
+        }
+        let arrival = engine.show(os)
+        #expect(presented(arrival).isEmpty)
+        #expect(!arrival.contains(.playHighPrioritySound))
+        if outcome == "locked arrival" {
+            #expect(arrival.contains(.requestAttachmentEnrichment(notification: os, channelId: thread.channelId))
+                    == (mode == .dedicatedBoard))
+            #expect(engine.pendingFilteredForEnrichment.count == engine.maxPendingFiltered)
+            #expect(engine.pendingFilteredOrder.count == engine.maxPendingFiltered)
+            #expect(engine.pendingFilteredOrder.last == os.id)
+        } else {
+            try #require(arrival.contains(.requestAttachmentEnrichment(notification: os, channelId: thread.channelId)))
+        }
         try #require(visible().isEmpty)
 
         var blocker: UUID?
@@ -2249,7 +2268,13 @@ struct BoardEngineTests {
             #expect(visible().isEmpty)
             #expect(engine.snapshot.snoozedCards.first?.wakeAt == original.wakeAt)
             h.clock.advance(by: 59)
-            engine.wakeDueSnoozedCards()
+            let wake = engine.wakeDueSnoozedCards()
+            if mode == .banner && outcome == "locked arrival" {
+                #expect(Set(presented(wake)) == [first.id, os.id])
+                #expect(presented(wake).count == 2)
+                #expect(presented(engine.wakeDueSnoozedCards()).isEmpty)
+                #expect(presented(engine.correlateReply(reply, with: os.id)).isEmpty)
+            }
         }
         #expect(engine.snapshot.snoozedCards.isEmpty)
         let rows = visible()

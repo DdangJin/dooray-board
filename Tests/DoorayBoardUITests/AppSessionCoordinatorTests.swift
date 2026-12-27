@@ -1999,6 +1999,80 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testServerMentionCorrelatesWithBannerReceiptReceivedAfterLock() throws {
+        for allReadBeforeCorrelation in [false, true] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .banner, filterMode: .dmAndMentionOnly, mentionKeywords: ["@담당"],
+                toastDuration: 0, playSoundOnHighPriority: true
+            ))
+            defer { h.overlay.stop() }
+            let rule = h.settings.load().mentionRule
+            let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+            let first = NotificationClassifier.makeNotification(
+                recId: 1, title: "Example | Topic", subtitle: nil, body: "@담당 이전 답글",
+                deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId,
+                rule: rule, explicitSender: "Sender", inferSenderFromBody: false, thread: thread
+            )
+            h.watcher.onEvent?(.notifications([first]))
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [first.id])
+            h.coordinator.applyEffects(h.engine.snoozeCard(cardId: first.id, duration: 60))
+            let original = try XCTUnwrap(h.engine.snapshot.snoozedCards.first)
+            let soundCount = h.workspace.soundCount
+            h.coordinator.handleScreenLocked()
+
+            h.clock.current = h.clock.now().addingTimeInterval(5)
+            h.clock.elapsedTime += .seconds(5)
+            let os = NotificationClassifier.makeNotification(
+                recId: 2, title: first.title, subtitle: nil, body: "Sender: 사진을 보냈습니다.",
+                deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId, rule: rule
+            )
+            let attachment = NotificationAttachment(title: "검토.png", text: "@담당 확인", titleLink: nil, colorHex: nil)
+            let reply = NotificationClassifier.makeNotification(
+                recId: 0, title: os.title, subtitle: nil, body: "[사진] 검토.png",
+                deliveredDate: os.deliveredDate.addingTimeInterval(-0.2), isTest: false, channelId: thread.channelId,
+                attachment: attachment, rule: rule, explicitSender: "Sender", inferSenderFromBody: false,
+                thread: thread, channelLogId: "900", channelSeq: 3
+            )
+            XCTAssertEqual(os.priority, .group)
+            XCTAssertEqual(reply.priority, .mention)
+            h.watcher.onEvent?(.notifications([os]))
+            XCTAssertEqual(h.threadReplyWatcher.deliveredOSNotifications.last?.id, os.id)
+            XCTAssertEqual(h.engine.snapshot.snoozedCards, [original])
+            if allReadBeforeCorrelation {
+                h.readSyncWatcher.onEvent?(.allRead)
+                XCTAssertTrue(h.engine.snapshot.snoozedCards.isEmpty)
+            }
+
+            h.threadReplyWatcher.onDeliveryMatched?(reply, os.id)
+            h.threadReplyWatcher.onDeliveryMatched?(reply, os.id)
+            XCTAssertEqual(h.engine.visibleCount, 0)
+            XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
+            XCTAssertEqual(h.workspace.soundCount, soundCount)
+            if allReadBeforeCorrelation {
+                XCTAssertTrue(h.engine.snapshot.snoozedCards.isEmpty)
+            } else {
+                let retained = try XCTUnwrap(h.engine.snapshot.snoozedCards.first)
+                XCTAssertEqual(retained.id, original.id)
+                XCTAssertEqual(retained.wakeAt, original.wakeAt)
+                XCTAssertEqual(retained.card.messages.map(\.id), [os.id, first.id])
+                XCTAssertEqual(retained.card.messages.first?.attachment, attachment)
+            }
+
+            h.coordinator.handleScreenUnlocked()
+            XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
+            h.clock.current = original.wakeAt
+            h.coordinator.applyEffects(h.engine.wakeDueSnoozedCards())
+            XCTAssertTrue(h.engine.snapshot.snoozedCards.isEmpty)
+            let expected: Set<UUID> = allReadBeforeCorrelation ? [] : [first.id, os.id]
+            XCTAssertEqual(Set(h.overlay.presentedBannerDeliveries.map(\.id)), expected)
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.count, expected.count)
+            h.threadReplyWatcher.onDeliveryMatched?(reply, os.id)
+            XCTAssertTrue(h.engine.wakeDueSnoozedCards().isEmpty)
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.count, expected.count)
+            XCTAssertEqual(h.workspace.soundCount, soundCount)
+        }
+    }
+
     func testInitiallyLockedBoardStaysHiddenUntilUnlock() {
         let h = makeHarness()
         defer { h.overlay.stop() }

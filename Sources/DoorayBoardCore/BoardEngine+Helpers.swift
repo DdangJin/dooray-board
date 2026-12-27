@@ -103,11 +103,11 @@ extension BoardEngine {
 
     func deferFilteredDeliveryLocked(
         _ item: DoorayNotification, settings: SettingsSnapshot, category: StaticString,
-        requests: inout [(DoorayNotification, String)]
+        allowAttachmentRequest: Bool = true, requests: inout [(DoorayNotification, String)]
     ) {
         // The server may later supply metadata even for an OS item that has
         // nothing to fetch now.
-        let canEnrich = canQueueForMentionPromotionLocked(item, settings: settings)
+        let canEnrich = allowAttachmentRequest && canQueueForMentionPromotionLocked(item, settings: settings)
         if (item.recId > 0 && !item.isTest) || canEnrich {
             enqueuePendingEnrichmentLocked(item, awaitingAttachment: canEnrich)
         }
