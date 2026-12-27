@@ -69,7 +69,7 @@ restore_plist() {
 }
 
 cleanup_install() {
-    local result=$? rollback_failed=0
+    local result=$? rollback_failed=0 expected_job="$replacement"
     trap - EXIT
     trap '' HUP INT TERM
     if (( ! committed )); then
@@ -85,6 +85,7 @@ cleanup_install() {
             restore_plist || rollback_failed=1
         fi
         if (( previously_registered && ! rollback_failed && (stopped || (stop_started && interrupted)) )); then
+            expected_job=$verified
             if read_service_registration "$verified"; then
                 if (( ! registered )); then
                     if confirm_dooray_board_stopped; then
@@ -103,7 +104,11 @@ cleanup_install() {
                 rollback_failed=1
             fi
         fi
-        if (( restore_disabled )); then launchctl disable "$SERVICE" || rollback_failed=1; fi
+        # Disabling the label affects whichever job is registered now.
+        if (( restore_disabled )) &&
+            { ! read_service_registration "$expected_job" || ! launchctl disable "$SERVICE"; }; then
+            rollback_failed=1
+        fi
     fi
     if (( rollback_failed )); then
         echo "Error: Could not restore the previous LaunchAgent state. Recovery files retained in $stage." >&2

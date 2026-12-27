@@ -184,6 +184,7 @@ case ${0##*/} in
                         printf '%s\n' "$directory" > registered-directory
                     fi
                     case $SCENARIO in
+                        bootstrap-registered-disabled) : > registered-properties ;;
                         bootstrap-arguments-*)
                             count=$(plutil -extract ProgramArguments raw -expect array -o - "$3")
                             for ((index=0; index<count; index++)); do
@@ -382,6 +383,7 @@ run_case() {
         uninstall-hup-unverified) printf '\tminimum runtime = 5\n' > registered-runtime ;;
         bootstrap-fresh) /bin/rm -f registered "$plist" ;;
         bootstrap-disabled) /bin/rm -f registered; touch disabled ;;
+        bootstrap-registered-disabled) touch disabled ;;
         bootstrap-arguments-*)
             live_display='Synthetic live display'
             disk_display=$live_display
@@ -661,8 +663,19 @@ run_case() {
                     [[ ! -e registered ]] || exit 1
                 fi
                 case $SCENARIO in
+                    install-plist-bootstrap-foreign-job)
+                        if [[ -e disabled ||
+                              $(awk '$1 == "launchctl" && $2 !~ /^(print|print-disabled)$/ { print $2 }
+                                     $1 ~ /^(kill|pkill)$/ { print $1 }' events) != $'bootout\nenable\nbootstrap' ]] ||
+                           ! grep -Fq "Refusing to modify gui/$(id -u)/$label: expected a loaded program" output ||
+                           ! grep -Fq 'Recovery files retained' output; then
+                            echo "$SCENARIO: expected refusal and recovery guidance without mutating the intervening job" >&2
+                            cat output events >&2
+                            exit 1
+                        fi ;;
                     install-plist-bootstrap-*)
-                        [[ $(grep -c '^launchctl bootstrap ' events) == 1 && -f disabled ]] || exit 1 ;;
+                        [[ $(grep -c '^launchctl bootstrap ' events) == 1 &&
+                           $(grep -c '^launchctl disable ' events) == 1 && -f disabled ]] || exit 1 ;;
                     install-plist-enable)
                         ! grep -q '^launchctl bootstrap ' events && [[ -f disabled ]] || exit 1 ;;
                     install-plist-rollback-*) ;;
@@ -764,9 +777,18 @@ run_case() {
                     cat output events >&2
                     exit 1
                 fi ;;
-            bootstrap-disabled)
-                cmp "$plist" original.plist && [[ ! -e registered && -e disabled ]] || exit 1
-                grep -q '^launchctl disable ' events ;;
+            bootstrap-disabled|bootstrap-registered-disabled)
+                if ! cmp -s "$plist" original.plist || [[ ! -e disabled ]] ||
+                   [[ $(grep -c '^launchctl disable ' events) != 1 ]]; then
+                    echo "$SCENARIO: expected the original plist and disabled policy to be restored" >&2
+                    cat output events >&2
+                    exit 1
+                fi
+                if [[ $SCENARIO == bootstrap-disabled ]]; then
+                    [[ ! -e registered ]] || exit 1
+                else
+                    [[ -e registered && $(<registered) == original ]] || exit 1
+                fi ;;
             bootstrap-unloaded) cmp "$plist" original.plist && [[ ! -e registered ]] || exit 1 ;;
             bootstrap-query|signal-bootout-stuck)
                 if ! cmp -s "$plist" original.plist || [[ -e registered ]] || ! grep -q 'Recovery files retained' output; then
@@ -936,6 +958,7 @@ done
 run_case install-launchagent bootstrap-unloaded 1
 run_case install-launchagent bootstrap-fresh 1
 run_case install-launchagent bootstrap-disabled 1
+run_case install-launchagent bootstrap-registered-disabled 1
 run_case install-launchagent signal 143
 run_case install-launchagent signal-bootout 129
 run_case install-launchagent signal-bootout-stuck 1
