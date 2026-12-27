@@ -489,6 +489,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
         dismissAllBanners(animated: false)
 
+        // The sleep snapshot may arrive before the separate sleep callback.
+        // Cancel an interrupted gesture before reading the panel's frame or interaction state.
+        boardPanel?.setDisplaySleeping(isDisplaySleeping || snapshot.isDisplaySleeping)
+
         let placement = settings.boardPlacement
         let boardRect: NSRect
         var placedFrameToPersist: DisplayRect?
@@ -552,7 +556,6 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
         let wasVisible = boardPanel?.isVisible == true
         if let existing = boardPanel {
-            existing.setDisplaySleeping(isDisplaySleeping || snapshot.isDisplaySleeping)
             existing.applyPlacement(placement, alwaysOnTop: settings.boardWindowAlwaysOnTop)
             existing.updateSharingType(hideFromScreenSharing: settings.hideFromScreenSharing)
             existing.update(

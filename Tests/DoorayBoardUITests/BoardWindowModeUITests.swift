@@ -639,6 +639,112 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(commitCount, 1, "Temporary display fitting never rewrites the saved frame")
     }
 
+    func testSleepDuringResizeFitsOnWakeAndRestoresLastCommittedFrame() throws {
+        let saved = DisplayRect(x: -5100, y: -4730, width: 900, height: 500)
+        let smallerArea = DisplayRect(x: -5000, y: -5000, width: 1280, height: 700)
+        let smaller = DisplayDescriptor(
+            displayId: displayA.displayId, name: displayA.name,
+            frame: smallerArea, visibleFrame: smallerArea, isPrimary: true
+        )
+        var settings = windowSettings(target: displayA, saved: saved)
+        settings.boardWindowReferenceVisibleFrame = displayA.visibleFrame
+        let box = DisplaysBox([displayA])
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { box.displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        defer { coordinator.stop() }
+
+        var commits: [DisplayRect] = []
+        coordinator.onBoardWindowFrameCommitted = { frame, reference, _ in
+            commits.append(frame)
+            settings.boardWindowFrame = frame
+            settings.boardWindowReferenceVisibleFrame = reference
+        }
+        var snapshot = boardSnapshot(cardCount: 1)
+        coordinator.apply([.renderBoard(snapshot)])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertFalse(panel.occlusionState.contains(.visible))
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved)
+
+        panel.simulateWindowInteractionForTesting(
+            resizeEdges: .right, mouseFrom: .zero, to: NSPoint(x: 50, y: 0), finish: false
+        )
+        XCTAssertEqual(panel.frame.width, 950)
+        snapshot = boardSnapshot(cardCount: 2)
+        coordinator.apply([.renderBoard(snapshot)])
+        XCTAssertEqual(panel.cardViewsForTesting.count, 1, "A running resize defers card layout")
+
+        box.displays = [smaller]
+        snapshot.isDisplaySleeping = true
+        coordinator.apply([.renderBoard(snapshot)])
+        XCTAssertFalse(panel.isWindowInteractionActive, "The engine's sleep snapshot must cancel resize")
+        XCTAssertEqual(panel.cardViewsForTesting.count, 2, "Cancellation releases deferred card layout")
+        let fitted = DisplayRect(x: -5000, y: -4800, width: 900, height: 500)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "Resolve the fit after cancelling the resize")
+        coordinator.setDisplaySleeping(true)
+
+        coordinator.setDisplaySleeping(false)
+        snapshot.isDisplaySleeping = false
+        coordinator.apply([.renderBoard(snapshot)])
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted)
+        panel.finishWindowInteractionForTesting()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "A delayed mouse-up must not change the fit")
+        XCTAssertTrue(commits.isEmpty, "The interrupted resize and display fit must not persist")
+
+        box.displays = [displayA]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved)
+        coordinator.resetBoardWindowFrame()
+        XCTAssertEqual(commits.count, 1, "Window commands work again after the interrupted resize")
+    }
+
+    func testSleepDuringMoveRestoresDragStartAndKeepsSavedOverhang() throws {
+        let saved = DisplayRect(x: -5100, y: -4900, width: 900, height: 500)
+        let smallerArea = DisplayRect(x: -5000, y: -5000, width: 1280, height: 510)
+        let smaller = DisplayDescriptor(
+            displayId: displayA.displayId, name: displayA.name,
+            frame: smallerArea, visibleFrame: smallerArea, isPrimary: true
+        )
+        var settings = windowSettings(target: displayA, saved: saved)
+        settings.boardWindowReferenceVisibleFrame = displayA.visibleFrame
+        let box = DisplaysBox([displayA, displayB])
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { box.displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        defer { coordinator.stop() }
+
+        coordinator.onBoardWindowFrameCommitted = { _, _, _ in XCTFail("An interrupted move must not save or switch displays") }
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertFalse(panel.occlusionState.contains(.visible))
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved)
+
+        box.displays = [smaller, displayB]
+        coordinator.relayoutIfNeeded()
+        let fitted = DisplayRect(x: -5000, y: -4990, width: 900, height: 500)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted)
+        panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: 1400, y: 20), finish: false)
+        XCTAssertEqual(panel.frame.minX, -3600)
+        coordinator.setDisplaySleeping(true)
+        XCTAssertFalse(panel.isWindowInteractionActive)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "Undo the uncommitted drag at sleep, even before a relayout")
+
+        panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: 1200, y: 0))
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "Do not start a fresh drag during sleep")
+
+        coordinator.setDisplaySleeping(false)
+        box.displays = [displayA, displayB]
+        coordinator.relayoutIfNeeded()
+        panel.finishWindowInteractionForTesting()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Restore the saved geometry, not the temporary fit")
+    }
+
     func testSelectingDifferentMonitorWithReusedIDDoesNotRestoreOldFrame() throws {
         let large = DisplayRect(x: -5000, y: -5000, width: 1280, height: 1440)
         let small = DisplayRect(x: -5000, y: -5000, width: 1280, height: 920)

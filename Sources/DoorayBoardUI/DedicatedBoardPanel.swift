@@ -382,6 +382,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public func setDisplaySleeping(_ sleeping: Bool) {
         guard isDisplaySleeping != sleeping else { return }
         isDisplaySleeping = sleeping
+        // Mouse-up can be lost during sleep. Restore the frame without committing the gesture.
+        if sleeping { endWindowInteraction(cancelled: true) }
         syncWindowActivity()
     }
 
@@ -537,7 +539,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     private func beginWindowInteraction(_ kind: WindowInteraction.Kind, mouse: NSPoint) {
-        guard placement == .window else { return }
+        guard placement == .window, !isDisplaySleeping else { return }
         let resizeVisibleFrame: DisplayRect?
         if case .resize = kind {
             resizeVisibleFrame = BoardWindowGeometry.holdingDisplay(
@@ -580,12 +582,20 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
     }
 
-    private func endWindowInteraction() {
+    private func endWindowInteraction(cancelled: Bool = false) {
         guard let interaction = windowInteraction else { return }
         windowInteraction = nil
         let wasMove = switch interaction.kind {
         case .move: true
         case .resize: false
+        }
+        if cancelled {
+            if frame != interaction.startFrame {
+                setFrame(interaction.startFrame, display: true)
+            }
+            if !wasMove, isOcclusionVisible {
+                NSCursor.arrow.set()
+            }
         }
         let resized = !wasMove && interaction.hasMoved
         if resized {
@@ -596,7 +606,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
         guard interaction.hasMoved else { return }
         invalidateShadow()
-        onWindowFrameCommitted?(frame, wasMove)
+        if !cancelled {
+            onWindowFrameCommitted?(frame, wasMove)
+        }
     }
 
     private func syncResizeHandles() {
