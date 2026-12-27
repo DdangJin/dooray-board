@@ -38,6 +38,14 @@ case "$1" in
             -noout)
                 [[ $(sed -n '2p' "${!#}") == first ]]
                 echo 'SHA1 Fingerprint=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' ;;
+            -subject)
+                entry=$(sed -n '2p' "${!#}")
+                case "$entry" in
+                    archive) printf 'subject=O=Fixture\\,CN=%s,CN=%s Archive\n' "$SIGN_IDENTITY" "$SIGN_IDENTITY" ;;
+                    keyless) printf 'subject=O=Fixture+CN=%s,C=US\n' "$SIGN_IDENTITY" ;;
+                    unreadable) exit 1 ;;
+                    *) exit 90 ;;
+                esac ;;
             -checkend) ;;
             *) exit 90 ;;
         esac ;;
@@ -84,7 +92,7 @@ case "$*" in
             certificate-lookup-error) exit 12 ;;
             certificate-not-found) exit 44 ;;
         esac
-        for entry in first second; do
+        for entry in archive keyless unreadable first second; do
             [[ -f "$TMPDIR/imported-$entry" ]] || continue
             printf '%s\n' '-----BEGIN CERTIFICATE-----' "$entry" '-----END CERTIFICATE-----'
         done ;;
@@ -111,7 +119,7 @@ chmod +x "$sandbox/bin/"{mktemp,openssl,security}
 export PATH="$sandbox/bin:/usr/bin:/bin"
 
 failed=0
-for scenario in identity-lookup-error certificate-lookup-error certificate-not-found verify-ambiguous recover-ambiguous; do
+for scenario in identity-lookup-error certificate-lookup-error certificate-not-found similar-certificate exact-keyless unreadable-certificate verify-ambiguous recover-ambiguous; do
     if ! (
         export scenario caller=first pause_at=never HOME="$sandbox/$scenario/home" TMPDIR="$sandbox/$scenario"
         mkdir -p "$HOME/Library/Keychains" || exit
@@ -124,6 +132,14 @@ for scenario in identity-lookup-error certificate-lookup-error certificate-not-f
                 caller=second
                 touch "$TMPDIR/imported-first" || exit
                 diagnostic='Could not look up certificate' ;;
+            similar-certificate)
+                touch "$TMPDIR/imported-archive" || exit ;;
+            exact-keyless)
+                touch "$TMPDIR/"{imported-archive,imported-keyless} || exit
+                diagnostic='without a matching private key' ;;
+            unreadable-certificate)
+                touch "$TMPDIR/imported-unreadable" || exit
+                diagnostic='Could not inspect' ;;
             verify-ambiguous|recover-ambiguous)
                 if [[ $scenario == recover-ambiguous ]]; then touch "$TMPDIR/imported-first" || exit; fi
                 diagnostic='ambiguous' ;;
@@ -131,11 +147,15 @@ for scenario in identity-lookup-error certificate-lookup-error certificate-not-f
         status=0
         /bin/bash "$sandbox/copy-a/setup.sh" > "$TMPDIR/setup.log" 2>&1 || status=$?
         case "$scenario" in
-            *-lookup-error)
+            *-lookup-error|exact-keyless|unreadable-certificate)
                 [[ $status != 0 && ! -e "$TMPDIR/generated" && ! -e "$TMPDIR/events" ]] &&
                     grep -Fq "$diagnostic" "$TMPDIR/setup.log" && ! grep -q '^Done\.' "$TMPDIR/setup.log" ;;
             certificate-not-found)
                 [[ $status == 0 && -f "$TMPDIR/trusted-first" ]] && grep -q '^Done\.' "$TMPDIR/setup.log" ;;
+            similar-certificate)
+                [[ $status == 0 && -f "$TMPDIR/trusted-first" && -f "$TMPDIR/imported-archive" &&
+                   $(<"$TMPDIR/events") == $'first import\nfirst trust first' ]] &&
+                    grep -q '^Done\.' "$TMPDIR/setup.log" ;;
             *-ambiguous)
                 [[ $status != 0 ]] && grep -Fq "$diagnostic" "$TMPDIR/setup.log" &&
                     ! grep -Eq '^Done\.|^[[:space:]]*[12]\)' "$TMPDIR/setup.log" ;;

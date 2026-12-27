@@ -45,6 +45,7 @@ cd dooray-board
 > `setup-signing-cert.sh`, `install-launchagent.sh`, `uninstall.sh`는 현재 로그인 사용자의 키체인과 `LaunchAgents`를 사용하므로 **`sudo`로 실행하지 마세요.**
 > 서명 설정을 시작할 때 로그인 키체인 조회에 실패하면 새 인증서를 만들지 않습니다.
 > 로그인 키체인에 접근할 수 있는 상태에서 `./setup-signing-cert.sh`를 다시 실행하세요.
+> 비슷한 이름의 인증서는 그대로 두고 새 서명 인증서를 만듭니다. 이름이 정확히 같은 인증서에 개인 키가 없으면 새로 만들지 않습니다.
 
 > [!NOTE]
 > `LaunchAgent`와 앱 설정의 **`로그인 시 자동 시작`(`SMAppService.mainApp`)**을 동시에 켜 두면 중복 관리되므로 둘 중 하나만 사용하세요.

@@ -77,8 +77,9 @@ if [[ -n "$EXISTING_FINGERPRINTS" ]]; then
     exit 0
 fi
 
-# A successful empty search or errSecItemNotFound (-25300, shell exit 44)
-# without any results establishes absence; other failures leave it unknown.
+# Find-certificate returns partial common-name matches. An unsuccessful search
+# only establishes absence for errSecItemNotFound (-25300, shell exit 44)
+# with no results; other failures leave it unknown.
 CERT_LOOKUP_STATUS=0
 EXISTING_CERT_PEM="$(security find-certificate -a -c "$CERT_NAME" -p "$KEYCHAIN" 2>/dev/null)" || CERT_LOOKUP_STATUS=$?
 if [[ "$CERT_LOOKUP_STATUS" != 0 && ( "$CERT_LOOKUP_STATUS" != 44 || -n "$EXISTING_CERT_PEM" ) ]]; then
@@ -89,30 +90,61 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# Find the certificate belonging to the key-backed identity, not the first
-# certificate returned by the common-name search.
+RECOVERY_FINGERPRINT=
 if [[ -n "$EXISTING_CERT_PEM" ]]; then
     if ! ALL_CODESIGN_IDS="$(security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null)"; then
         echo "Error: Could not list signing identities in $KEYCHAIN." >&2
         exit 1
     fi
     RECOVERY_FINGERPRINT="$(matching_signing_fingerprints 1 <<<"$ALL_CODESIGN_IDS")"
-    if [[ -z "$RECOVERY_FINGERPRINT" ]]; then
-        echo "Error: Found certificate '$CERT_NAME' in $KEYCHAIN without a matching private key." >&2
-        echo "Remove the stale certificate in Keychain Access (or run: security delete-certificate -c \"$CERT_NAME\" \"$KEYCHAIN\") and re-run ./setup-signing-cert.sh." >&2
-        exit 1
-    fi
     if [[ "$RECOVERY_FINGERPRINT" == *$'\n'* ]]; then
         echo "Error: Signing identity '$CERT_NAME' is ambiguous in $KEYCHAIN." >&2
         exit 1
     fi
 
-    # Hash each PEM separately; x509 would otherwise read only the first.
-    (cd "$TMP_DIR" && awk '
-        /^-----BEGIN CERTIFICATE-----$/ { file = "candidate-" ++n ".pem" }
+    # Split the PEM stream; x509 would otherwise read only the first certificate.
+    if ! (cd "$TMP_DIR" && awk '
+        /^-----BEGIN CERTIFICATE-----$/ {
+            if (file != "") exit 1
+            file = "candidate-" ++n ".pem"
+        }
         file != "" { print > file }
         /^-----END CERTIFICATE-----$/ && file != "" { close(file); file = "" }
-    ' <<<"$EXISTING_CERT_PEM")
+        END { if (!n || file != "") exit 1 }
+    ' <<<"$EXISTING_CERT_PEM"); then
+        echo "Error: Could not inspect certificates returned for '$CERT_NAME' in $KEYCHAIN." >&2
+        exit 1
+    fi
+
+    if [[ -z "$RECOVERY_FINGERPRINT" ]]; then
+        for candidate in "$TMP_DIR"/candidate-*.pem; do
+            # RFC2253 separates attributes with unescaped commas and plus signs.
+            # Decode escapes before comparing the common name as literal text.
+            if ! subject="$("$OPENSSL_BIN" x509 -subject -nameopt RFC2253 -noout -in "$candidate" 2>/dev/null)" ||
+               ! exact_match="$(CERT_NAME="$CERT_NAME" /usr/bin/perl -ne '
+                    s/^subject=[ \t]*// or exit 1;
+                    chomp;
+                    while (/(?:\\.|[^\\,+])+/g) {
+                        my $attribute = $&;
+                        next unless $attribute =~ s/^CN=//;
+                        $attribute =~ s/\\(?:([[:xdigit:]]{2})|(.))/defined($1) ? chr(hex($1)) : $2/ge;
+                        if ($attribute eq $ENV{CERT_NAME}) { print "match\n"; last }
+                    }
+               ' <<<"$subject")"; then
+                echo "Error: Could not inspect certificates returned for '$CERT_NAME' in $KEYCHAIN." >&2
+                exit 1
+            fi
+            if [[ -n "$exact_match" ]]; then
+                echo "Error: Found certificate '$CERT_NAME' in $KEYCHAIN without a matching private key." >&2
+                echo "Remove the exact-name stale certificate in Keychain Access and re-run ./setup-signing-cert.sh." >&2
+                exit 1
+            fi
+        done
+    fi
+fi
+
+# Recover the certificate by the key-backed identity's fingerprint.
+if [[ -n "$RECOVERY_FINGERPRINT" ]]; then
     RECOVERY_CERT=
     for candidate in "$TMP_DIR"/candidate-*.pem; do
         [[ -f "$candidate" ]] || break
