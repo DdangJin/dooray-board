@@ -1081,6 +1081,72 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
+    enum QueuedReplyChange: CaseIterable {
+        case unchanged, unfollowed, refollowed, disconnected, accountChanged
+    }
+
+    @Test("Queued replies and OS matches honor follow changes but preserve exact mentions",
+          arguments: QueuedReplyChange.allCases)
+    func queuedRepliesHonorFollowChanges(change: QueuedReplyChange) {
+        let callbacks = DispatchQueue(label: "thread-follow-test")
+        let stream = Events()
+        let account = LockedBox(UInt64(0))
+        let h = WatcherHarness(stream: stream, accountGenerationProvider: { account.value }, callbackQueue: callbacks)
+        defer { h.watcher.stop() }
+        let matched = LockedArray<Int64>()
+        h.watcher.onDeliveryMatched = { reply, _ in
+            if let seq = reply.channelSeq { matched.append(seq) }
+        }
+        h.setFeed(1, read: 1, viewerId: "42")
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        callbacks.sync {}
+
+        callbacks.suspend()
+        let replies = (2...5).map { (seq: Int64) in
+            DoorayChannelLogEntry(id: "m\(seq)", channelId: "9101", seq: seq, type: 0, senderId: "12",
+                                  senderName: "Sender", sentAt: h.clock.now(), text: "Reply \(seq)",
+                                  isBotMessage: false, attachment: nil, mentionedMemberIds: seq >= 4 ? ["42"] : [])
+        }
+        for reply in replies where reply.seq == 3 || reply.seq == 5 {
+            var receipt = threadWatcherOSNotification(
+                "9101", title: "개발팀 | 첫 댓글", body: "Sender: \(reply.text)", at: reply.sentAt, recId: reply.seq
+            )
+            receipt.roomReadAccountGeneration = account.value
+            h.watcher.recordOSNotificationDelivered(receipt)
+        }
+        h.setFeed(5, read: 1, entries: replies, viewerId: "42")
+        stream.send(.changed(channelId: "9101", seq: 5))
+        h.watcher.flushForTesting()
+        if change == .disconnected { stream.send(.disconnected) }
+        if change == .unfollowed || change == .refollowed || change == .disconnected {
+            stream.send(.unfollowed(channelId: "9101"))
+            h.watcher.flushForTesting()
+        }
+        if change == .refollowed {
+            h.setFeed(6, read: 1, entries: [h.entry(6)], viewerId: "42")
+            stream.send(.changed(channelId: "9101", seq: 6))
+            h.watcher.flushForTesting()
+        }
+        if change == .accountChanged { account.withLock { $0 += 1 } }
+        callbacks.resume()
+        callbacks.sync {}
+
+        let delivered: [Int64]
+        let correlated: [Int64]
+        switch change {
+        case .unchanged, .disconnected: (delivered, correlated) = ([2, 4], [3, 5])
+        case .unfollowed: (delivered, correlated) = ([4], [5])
+        case .refollowed: (delivered, correlated) = ([4, 6], [5])
+        case .accountChanged: (delivered, correlated) = ([], [])
+        }
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == delivered)
+        #expect(h.emitted.elements.filter(\.hasDirectMemberMention).compactMap(\.channelSeq) ==
+                (change == .accountChanged ? [] : [4]))
+        #expect(matched.elements == correlated)
+    }
+
     @Test("An unfollow while resolving a name or a missing page suppresses both late deliveries")
     func unfollowDuringLookup() {
         let stream = Events()
