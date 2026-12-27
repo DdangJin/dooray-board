@@ -682,7 +682,9 @@ run_case() {
                 echo "$SCENARIO: expected a warning naming the remaining staged bundle" >&2
                 cat output events >&2
                 exit 1
-            fi ;;
+            fi
+            # Do not let a later rollback case mistake this deliberate leftover for its own backup.
+            /bin/rm -rf "${retained[0]%/bundle/*}" ;;
         query)
             if [[ $(<registered) != original ]] || ! grep -Fq 'No registration changes were made' output; then
                 printf '%s %s: expected preflight failure guidance and original registration\n' "$command" "$SCENARIO" >&2
