@@ -196,6 +196,7 @@ Otherwise, GitHub selects the latest release by creation date and version instea
 
 ## 4. Runtime Verification & Gotchas
 - Universal packages use `SHA256SUMS.txt`. With `DMG_UNIVERSAL=0`, verify the native image against `SHA256SUMS-arm64.txt` or `SHA256SUMS-x86_64.txt` in the same output directory.
+  Packaging and slice export refuse non-regular artifacts and never overwrite an item that appears during publication or recovery. If recovery is blocked, the script reports where it kept the previous artifacts. Wait for the script to finish before consuming the output: the files are not replaced as a group.
 - Run `/bin/bash Tests/Fixtures/test-updater-bundle-version.sh` to verify that an older Universal DMG does not hide a matching native DMG and that incompatible minimum macOS requirements leave the existing app in place. The fixture inspects synthetic thin and universal executables without signing or launching them.
 
 Run `./test-lifecycle.sh` on macOS to test installation and removal in an isolated home with simulated launchd and process control.

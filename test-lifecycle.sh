@@ -958,13 +958,19 @@ done
 )
 if [[ $# != 0 ]]; then exit 0; fi
 
+# Intercept either the old mv call or the exclusive rename in these synthetic fixtures.
+copy_package_fixture() {
+    cp "$ROOT/"{package-dmg.sh,Package.swift} "$1/"
+    sed 's|/usr/bin/ruby|ruby|' "$ROOT/lifecycle-paths.sh" > "$1/lifecycle-paths.sh"
+}
+
 # DMG publication tests (synthetic slices, no signing or image creation on the host).
 (
     set -euo pipefail
     work="$tmp/dmg publication"
     export TMPDIR="$work/stage"
     mkdir -p "$work"/{bin,checkout/Sources/DoorayBoardCore,payload,slices,stage}
-    cp "$ROOT/"{package-dmg.sh,Package.swift} "$work/checkout/"
+    copy_package_fixture "$work/checkout"
     cp "$ROOT/Sources/DoorayBoardCore/DomainModels.swift" "$work/checkout/Sources/DoorayBoardCore/"
     version=$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$work/checkout/Sources/DoorayBoardCore/DomainModels.swift")
     dmg="DoorayBoard-$version-universal.dmg"
@@ -1057,16 +1063,42 @@ SH
     cat > "$work/bin/mv" <<'SH'
 #!/bin/bash
 set -eu
-[[ -n ${OUTPUT_DIR:-} ]] || exec /bin/mv "$@"
+if [[ ${0##*/} == ruby ]]; then command=/usr/bin/ruby; else command=/bin/mv; fi
+[[ -n ${OUTPUT_DIR:-} ]] || exec "$command" "$@"
 destination=${!#}
 source=${@:(($# - 1)):1}
+case "$FAIL_PHASE:${source%/*}:${destination%/*}:${source##*/}" in
+    publish-directory:*/backup:*|publish-checksum:*/backup:*|withdraw-directory:*:*/backup:*) ;;
+    publish-directory:"$OUTPUT_DIR"/.dooray-board-package.*:"$OUTPUT_DIR":"$DMG_NAME")
+        mkdir "$destination"
+        printf 'unrelated child\n' > "$destination/keep"
+        ;;
+    publish-checksum:"$OUTPUT_DIR"/.dooray-board-package.*:"$OUTPUT_DIR":SHA256SUMS.txt)
+        printf 'other checksum\n' > "$destination"
+        ;;
+    restore-directory:*/backup:"$OUTPUT_DIR":"$DMG_NAME")
+        mkdir "$destination"
+        printf 'unrelated child\n' > "$destination/keep"
+        ;;
+    backup-directory:"$OUTPUT_DIR":*/backup:"$DMG_NAME"|\
+    withdraw-directory:"$OUTPUT_DIR":"$OUTPUT_DIR"/.dooray-board-package.*:"$DMG_NAME")
+        /bin/mv -h "$source" "$OUTPUT_DIR/displaced"
+        mkdir "$source"
+        printf 'unrelated child\n' > "$source/keep"
+        ;;
+esac
 if [[ "$destination" == "$OUTPUT_DIR/SHA256SUMS.txt" && "$source" != */backup/* ]]; then
     case "$FAIL_PHASE" in
         replaced-by-other)
             printf 'other writer\n' > "$OUTPUT_DIR/new-image"
             /bin/mv -f "$OUTPUT_DIR/new-image" "$OUTPUT_DIR/$DMG_NAME"
             exit 1 ;;
-        replace) exit 1 ;;
+        late-directory)
+            /bin/mv -h "$OUTPUT_DIR/$DMG_NAME" "$OUTPUT_DIR/displaced"
+            mkdir "$OUTPUT_DIR/$DMG_NAME"
+            printf 'unrelated child\n' > "$OUTPUT_DIR/$DMG_NAME/keep"
+            ;;
+        replace|restore-directory|withdraw-directory) exit 1 ;;
         signal)
             [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
             /bin/kill -TERM "$PPID"
@@ -1086,8 +1118,9 @@ fi
 if [[ "$FAIL_PHASE" == restore && "$destination" == "$OUTPUT_DIR/SHA256SUMS.txt" && "$source" != */backup/* ]]; then
     exit 1
 fi
-exec /bin/mv "$@"
+exec "$command" "$@"
 SH
+    ln -s mv "$work/bin/ruby"
     chmod +x "$work/bin/"* "$work/payload/DoorayBoardScreenshots"
     mv "$work/payload" "$work/payload"$'\n'
     for arch in arm64 x86_64; do
@@ -1180,6 +1213,31 @@ SH
         fail 'previous image was not retained for recovery'
     (cd "${backups[0]%/*}" && shasum -a 256 -c "$output/SHA256SUMS.txt" >/dev/null) ||
         fail 'previous checksum was not restored'
+
+    for case_name in publish-directory publish-checksum restore-directory backup-directory withdraw-directory late-directory; do
+        seed_pair
+        cp "$output/SHA256SUMS.txt" "$work/expected-checksum"
+        package "$case_name" 1
+        ! grep -q '^Created verified DMG:' "$work/log" || fail 'reported successful publication'
+        if [[ "$case_name" == publish-checksum ]]; then
+            [[ $(<"$output/SHA256SUMS.txt") == 'other checksum' ]] || fail 'intervening checksum was replaced'
+            [[ $(<"$output/$dmg") == 'previous synthetic image' ]] || fail 'previous image was not restored'
+            backups=("$output"/.dooray-board-package.*/backup/SHA256SUMS.txt)
+            cmp -s "$work/expected-checksum" "${backups[0]}" || fail 'previous checksum was not retained'
+        else
+            [[ -d "$output/$dmg" && $(<"$output/$dmg/keep") == 'unrelated child' &&
+                ! -e "$output/$dmg/$dmg" ]] || fail 'intervening directory was moved, removed or modified'
+            cmp -s "$work/expected-checksum" "$output/SHA256SUMS.txt" || fail 'previous checksum was not restored'
+            if [[ "$case_name" == backup-directory ]]; then
+                [[ $(<"$output/displaced") == 'previous synthetic image' ]] || fail 'previous image was lost'
+            else
+                backups=("$output"/.dooray-board-package.*/backup/"$dmg")
+                [[ -f "${backups[0]}" && $(<"${backups[0]}") == 'previous synthetic image' ]] ||
+                    fail 'previous image was not retained'
+            fi
+        fi
+        printf 'PASS DMG intervening occupant: %s\n' "$case_name"
+    done
 
     case_name=physical-output
     mkdir -p "$work/logical/out" "$work/physical/sub"
@@ -1301,7 +1359,7 @@ SH
     package none 0
     [[ $(wc -c < "$output/$dmg") -eq "$bytes" ]] || fail 'wrong size at updater limit'
     (cd "$output" && shasum -a 256 -c SHA256SUMS.txt >/dev/null) || fail 'image and checksum do not match'
-    printf 'DMG publication: 21 cases passed (including separate native and Universal checksums).\n'
+    printf 'DMG publication: 27 cases passed (including separate native and Universal checksums).\n'
 )
 
 # Build through both slice entry points; old output must not become a new release.
@@ -1310,7 +1368,7 @@ SH
     mkdir -p "$work"/{bin,payload,A/Sources/DoorayBoardCore,B/Sources/DoorayBoardCore,C/Sources/DoorayBoardCore}
     export PATH="$work/bin:$PATH" SLICE_FIXTURE="$work" SIGN_IDENTITY=- NOTARY_PROFILE=''
     for snapshot in A B C; do
-        cp "$ROOT/"{package-dmg.sh,Package.swift} "$work/$snapshot/"
+        copy_package_fixture "$work/$snapshot"
         version=1.15.0
         [[ "$snapshot" == A ]] || version=1.15.1
         printf 'static let appVersion = "%s"\n' "$version" > "$work/$snapshot/Sources/DoorayBoardCore/DomainModels.swift"
@@ -1400,14 +1458,23 @@ SH
     cat > "$work/bin/mv" <<'SH'
 #!/bin/bash
 set -euo pipefail
-if [[ -n ${FAIL_SLICE_MANIFEST:-} && $# == 3 && "$1" == -h &&
-      "$2" == "${FAIL_SLICE_MANIFEST%/*}"/.dooray-board-slice.*/DoorayBoard.arm64.manifest &&
-      "$3" == "$FAIL_SLICE_MANIFEST" ]]; then
-    echo 'Injected final slice manifest move failure' >&2
-    exit 47
+source=${@: -2:1}
+destination=${!#}
+if [[ -n ${FAIL_SLICE_MANIFEST:-} && "${source%/*}" != */backup &&
+      "$source" == "${FAIL_SLICE_MANIFEST%/*}"/.dooray-board-slice.*/DoorayBoard.arm64.manifest &&
+      "$destination" == "$FAIL_SLICE_MANIFEST" ]]; then
+    if [[ ${SLICE_OCCUPANT:-} == directory ]]; then
+        mkdir "$destination"
+        printf 'unrelated child\n' > "$destination/keep"
+    else
+        echo 'Injected final slice manifest move failure' >&2
+        exit 47
+    fi
 fi
+if [[ ${0##*/} == ruby ]]; then exec /usr/bin/ruby "$@"; fi
 exec /bin/mv "$@"
 SH
+    ln -s mv "$work/bin/ruby"
     chmod +x "$work/bin/"{awk,shasum,mv}
 
     # A collision at any export path must leave the whole existing directory alone.
@@ -1489,6 +1556,24 @@ SH
         fi
     done
     [[ "$interrupted_failures" == 0 ]] || exit 1
+
+    output="$work/occupied-slices"
+    cp -R "$original" "$output"
+    status=0
+    SLICE_OCCUPANT=directory FAIL_SLICE_MANIFEST="$output/DoorayBoard.arm64.manifest" \
+        /bin/bash "$work/B/package-dmg.sh" --build-slice arm64 "$output" > "$work/occupied.log" 2>&1 || status=$?
+    blocked="$output/DoorayBoard.arm64.manifest"
+    backups=("$output"/.dooray-board-slice.*/backup/DoorayBoard.arm64.manifest)
+    if [[ "$status" != 1 || ! -d "$blocked" || $(<"$blocked/keep") != 'unrelated child' ||
+        -e "$blocked/DoorayBoard.arm64.manifest" ]] ||
+        ! cmp -s "$original/DoorayBoard.arm64.manifest" "${backups[0]}" ||
+        ! cmp -s "$original/DoorayBoard.arm64" "$output/DoorayBoard.arm64" ||
+        ! cmp -s "$original/AppIcon.arm64.icns" "$output/AppIcon.arm64.icns"; then
+        echo 'Slice export did not preserve the intervening directory and previous artifacts.' >&2
+        cat "$work/occupied.log" >&2
+        exit 1
+    fi
+    printf 'PASS slice export preserves an intervening directory and previous artifacts.\n'
 
     ABA_SOURCE="$work/A/Sources/DoorayBoardCore/DomainModels.swift" OUTPUT_DIR="$work/aba" \
         /bin/bash "$work/A/package-dmg.sh" > "$work/aba.log" 2>&1 || { cat "$work/aba.log" >&2; exit 1; }
@@ -1609,7 +1694,7 @@ SH
     fi
     (cd "$work/raced" && shasum -a 256 -c SHA256SUMS.txt)
     [[ "$failed" == 0 ]] || exit 1
-    printf 'DMG slice exports, source provenance and script paths: 16 cases passed.\n'
+    printf 'DMG slice exports, source provenance and script paths: 17 cases passed.\n'
 )
 
 # Run the checker itself without compiling or running Swift code.

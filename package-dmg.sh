@@ -17,6 +17,7 @@ script="${BASH_SOURCE[0]}"
 [[ "$script" == */* ]] || script="./$script"
 SCRIPT_DIR="$(physical_dir "${script%/*}/")"
 SCRIPT_DIR="${SCRIPT_DIR%.}"
+source "$SCRIPT_DIR/lifecycle-paths.sh"
 OUTPUT_DIR="${OUTPUT_DIR:-$SCRIPT_DIR/dist}"
 DMG_UNIVERSAL="${DMG_UNIVERSAL:-1}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
@@ -39,21 +40,57 @@ lock_publish_output() {
 }
 
 replace_artifacts() {
-    local name i target
+    local i name target backup
+    local -a previous_identities
+    for ((i=0; i<${#artifact_names[@]}; i++)); do
+        target="$PUBLISH_OUTPUT/${artifact_names[i]}"
+        previous_identities[i]=
+        if path_exists "$target"; then
+            if [[ -L "$target" || ! -f "$target" ]] ||
+                ! previous_identities[i]="$(path_identity "$target")"; then
+                echo "Error: Will not replace a non-regular or unavailable artifact: $target." >&2
+                return 1
+            fi
+        fi
+    done
+
     mkdir "$PUBLISH_DIR/backup"
     replacing=true
     # These same-filesystem moves are individually atomic, not a group rename.
-    for name in "${artifact_names[@]}"; do
-        target="$PUBLISH_OUTPUT/$name"
-        if [[ -e "$target" || -L "$target" ]]; then
-            mv -h "$target" "$PUBLISH_DIR/backup/$name"
+    for ((i=0; i<${#artifact_names[@]}; i++)); do
+        if [[ -n "${previous_identities[i]}" ]]; then
+            name="${artifact_names[i]}"
+            target="$PUBLISH_OUTPUT/$name"
+            backup="$PUBLISH_DIR/backup/$name"
+            if ! path_matches_identity "$target" "${previous_identities[i]}"; then
+                echo "Error: Artifact changed before backup at $target." >&2
+                return 1
+            fi
+            rename_exclusively "$target" "$backup"
+            if [[ ! -f "$backup" ]] || ! path_matches_identity "$backup" "${previous_identities[i]}"; then
+                echo "Error: A different item was moved from $target; publication aborted." >&2
+                return 1
+            fi
         fi
     done
     for ((i=0; i<${#artifact_names[@]}; i++)); do
         # No staged identity means remove the old optional artifact.
         if [[ -n "${artifact_identities[i]}" ]]; then
             name="${artifact_names[i]}"
-            mv -h "$PUBLISH_DIR/$name" "$PUBLISH_OUTPUT/$name"
+            rename_exclusively "$PUBLISH_DIR/$name" "$PUBLISH_OUTPUT/$name"
+        fi
+    done
+}
+
+verify_artifact_paths() {
+    local i target identity
+    for ((i=0; i<${#artifact_names[@]}; i++)); do
+        target="$PUBLISH_OUTPUT/${artifact_names[i]}"
+        identity="${artifact_identities[i]}"
+        if { [[ -n "$identity" ]] && ! path_matches_identity "$target" "$identity"; } ||
+            { [[ -z "$identity" ]] && path_exists "$target"; }; then
+            echo "Error: Published artifact path changed at $target." >&2
+            return 1
         fi
     done
 }
@@ -62,36 +99,22 @@ restore_artifact() {
     local target="$PUBLISH_OUTPUT/$1" backup="$PUBLISH_DIR/backup/$1"
     local staged="$PUBLISH_DIR/$1" identity="$2"
     # A signal may arrive between a successful move and the next shell command.
-    if [[ -n "$identity" && ! -e "$staged" && ( -e "$target" || -L "$target" ) ]]; then
-        if [[ -L "$target" || "$(stat -f '%d:%i' -- "$target" 2>/dev/null)" != "$identity" ]]; then
-            echo "Error: Refusing to roll back a different item at $target." >&2
-            if [[ -e "$backup" || -L "$backup" ]]; then
-                echo "Backup preserved at $backup." >&2
-            fi
+    if [[ -n "$identity" ]] && ! path_exists "$staged" && path_exists "$target"; then
+        # Move aside rather than unlink, and check what actually moved.
+        if ! path_matches_identity "$target" "$identity" ||
+            ! rename_exclusively "$target" "$staged"; then
+            echo "Error: Could not safely withdraw the incomplete publication at $target." >&2
             return 1
         fi
-        # Move aside rather than unlink. A writer that ignores the directory
-        # lock can race the check; in that case preserve what was moved.
-        if ! mv -h "$target" "$staged"; then
-            echo "Error: Could not move the incomplete publication at $target." >&2
-            if [[ -e "$backup" || -L "$backup" ]]; then
-                echo "Backup preserved at $backup." >&2
-            fi
-            return 1
-        fi
-        if [[ -L "$staged" || "$(stat -f '%d:%i' -- "$staged" 2>/dev/null)" != "$identity" ]]; then
-            echo "Error: Item changed during rollback at $target. Preserved at $staged." >&2
-            if [[ -e "$backup" || -L "$backup" ]]; then
-                echo "Backup preserved at $backup." >&2
-            fi
+        if ! path_matches_identity "$staged" "$identity"; then
+            echo "Error: A different item was moved from $target during rollback." >&2
+            rename_exclusively "$staged" "$target" || :
             return 1
         fi
     fi
-    if [[ -e "$backup" || -L "$backup" ]]; then
-        if [[ -e "$target" || -L "$target" ]] || ! mv -hn "$backup" "$target" || [[ -e "$backup" || -L "$backup" ]]; then
-            echo "Error: Could not restore $target. Backup preserved at $backup." >&2
-            return 1
-        fi
+    if path_exists "$backup" && ! rename_exclusively "$backup" "$target"; then
+        echo "Error: Could not restore $target." >&2
+        return 1
     fi
 }
 
@@ -101,10 +124,16 @@ cleanup() {
     trap '' HUP INT TERM
     if $replacing && ! $published; then
         for ((i=0; i<${#artifact_names[@]}; i++)); do
-            restore_artifact "${artifact_names[i]}" "${artifact_identities[i]}" || restored=false
+            if ! restore_artifact "${artifact_names[i]}" "${artifact_identities[i]}"; then
+                restored=false
+                if path_exists "$PUBLISH_DIR/backup/${artifact_names[i]}"; then
+                    echo "Backup preserved at $PUBLISH_DIR/backup/${artifact_names[i]}." >&2
+                fi
+            fi
         done
     fi
     if ! $restored; then
+        echo "Artifact workspace preserved at $PUBLISH_DIR." >&2
         status=1
     elif [[ -n "$PUBLISH_DIR" ]]; then
         rm -rf "$PUBLISH_DIR" || status=1
@@ -192,26 +221,18 @@ case "${1:-}" in
         PUBLISH_DIR="$(mktemp -d "$PUBLISH_OUTPUT/.dooray-board-slice.XXXXXX")"
         build_slice "$arch" "$PUBLISH_DIR"
         lock_publish_output
-        # mv -h still moves into a real directory. Check every destination
-        # before changing any of them, including an icon we would remove.
         artifact_names=("DoorayBoard.$arch" "AppIcon.$arch.icns" "DoorayBoard.$arch.manifest")
-        for name in "${artifact_names[@]}"; do
-            target="$PUBLISH_OUTPUT/$name"
-            if [[ ! -L "$target" && -d "$target" ]]; then
-                echo "Error: Will not replace a directory with a slice artifact: $target." >&2
-                exit 1
-            fi
-        done
         # Hold staged files open so a different item cannot reuse their inodes.
         exec 3< "$PUBLISH_DIR/DoorayBoard.$arch" 4< "$PUBLISH_DIR/DoorayBoard.$arch.manifest"
-        artifact_identities[0]="$(stat -f '%d:%i' -- "$PUBLISH_DIR/DoorayBoard.$arch")"
+        artifact_identities[0]="$(path_identity "$PUBLISH_DIR/DoorayBoard.$arch")"
         artifact_identities[1]=
         if [[ -f "$PUBLISH_DIR/AppIcon.$arch.icns" ]]; then
             exec 5< "$PUBLISH_DIR/AppIcon.$arch.icns"
-            artifact_identities[1]="$(stat -f '%d:%i' -- "$PUBLISH_DIR/AppIcon.$arch.icns")"
+            artifact_identities[1]="$(path_identity "$PUBLISH_DIR/AppIcon.$arch.icns")"
         fi
-        artifact_identities[2]="$(stat -f '%d:%i' -- "$PUBLISH_DIR/DoorayBoard.$arch.manifest")"
+        artifact_identities[2]="$(path_identity "$PUBLISH_DIR/DoorayBoard.$arch.manifest")"
         replace_artifacts
+        verify_artifact_paths
         published=true
         exit 0
         ;;
@@ -439,22 +460,16 @@ PUBLISH_OUTPUT="$OUTPUT_DIR"
 lock_publish_output
 
 artifact_names=("$DMG_FILENAME" "$CHECKSUM_FILENAME")
-for name in "${artifact_names[@]}"; do
-    target="$OUTPUT_DIR/$name"
-    if [[ -L "$target" || ( -e "$target" && ! -f "$target" ) ]]; then
-        echo "Error: Will not replace a non-regular artifact: $target." >&2
-        exit 1
-    fi
-done
 
 # Keep both files open until cleanup so a replacement cannot reuse either inode.
 exec 3< "$STAGED_DMG" 4< "$PUBLISH_DIR/$CHECKSUM_FILENAME"
-artifact_identities[0]="$(stat -f '%d:%i' -- "$STAGED_DMG")"
-artifact_identities[1]="$(stat -f '%d:%i' -- "$PUBLISH_DIR/$CHECKSUM_FILENAME")"
+artifact_identities[0]="$(path_identity "$STAGED_DMG")"
+artifact_identities[1]="$(path_identity "$PUBLISH_DIR/$CHECKSUM_FILENAME")"
 replace_artifacts
 
 lipo -info "$MACOS_DIR/DoorayBoard"
-ls -lh "$OUTPUT_DIR/$DMG_FILENAME"
-cat "$OUTPUT_DIR/$CHECKSUM_FILENAME"
-echo "Created verified DMG: $OUTPUT_DIR/$DMG_FILENAME"
+ls -ldh "$OUTPUT_DIR/$DMG_FILENAME"
+cat <&4
+verify_artifact_paths
 published=true
+echo "Created verified DMG: $OUTPUT_DIR/$DMG_FILENAME"
