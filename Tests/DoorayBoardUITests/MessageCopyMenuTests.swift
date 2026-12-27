@@ -215,6 +215,111 @@ final class MessageCopyMenuTests: XCTestCase {
         }
     }
 
+    func testMaskingBlocksCurrentAndPreviouslyOfferedCopies() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let thread = ThreadIdentity(channelId: "77", parentRoom: "Review Room", topic: "Draft Approval")
+        func reply(_ id: Int64, body: String) -> DoorayNotification {
+            DoorayNotification(
+                recId: id, title: "Review Room > Draft Approval", subtitle: nil, body: body,
+                sender: "Taylor", cleanBody: body, priority: .group,
+                deliveredDate: Date(timeIntervalSince1970: Double(id)), isTest: true, channelId: thread.channelId,
+                attachment: NotificationAttachment(title: "Draft", text: "Revision two", titleLink: link, colorHex: nil),
+                thread: thread
+            )
+        }
+        let first = reply(77, body: "Read the original draft.")
+        let latest = reply(78, body: "Review the new draft.")
+        let channel = ChannelCard(channelId: thread.channelId, title: latest.title,
+                                  messages: [latest, first], summaryText: "Needs review")
+        let frame = NSRect(x: 0, y: 0, width: 420, height: 260)
+        let board = BoardCardView(
+            frame: frame, card: channel, isHighlighted: false, scale: .medium,
+            onActivate: { _ in }, onDismiss: {}, onMute: { _ in }, onTogglePin: {}, onSnooze: { _ in },
+            onOpenAttachmentLink: { _ in }, onToggleExpand: {}
+        )
+        let panel = BannerPanel(notification: first, settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { panel.close() }
+        panel.coalesce(latest)
+        let banner = try XCTUnwrap(panel.contentView as? BannerCardView)
+        let surfaces: [(view: NSView, menu: () -> NSMenu, buttons: () -> [NSView], copyTitles: [String])] = [
+            (board, board.contextMenuForTesting, { board.actionButtonsForTesting },
+             ["메시지 복사", "전체 대화 복사", "첨부 링크 복사", "AI 요약 복사"]),
+            (banner, panel.contextMenuForTesting, { banner.actionButtons },
+             ["메시지 복사", "묶인 메시지 모두 복사 (2건)", "첨부 링크 복사"]),
+        ]
+        func apply(_ settings: SettingsSnapshot) {
+            board.configure(
+                frame: frame, card: channel, isHighlighted: false, scale: .medium, isDense: false,
+                isExpanded: false, fontMultiplier: 1, useDeepLinkOnCardClick: true,
+                privacyModeEnabled: settings.masksNotificationContent,
+                mentionMatcher: DefaultMentionRangeMatcher(), mentionRule: MentionRule()
+            )
+            panel.updateSettings(settings)
+        }
+
+        try Self.withPasteboardDouble { pasteboard in
+            let clear = SettingsSnapshot(displayMode: .banner, toastDuration: 0)
+            let sentinel = "Existing clipboard entry"
+            for setting in [\SettingsSnapshot.privacyModeEnabled, \.hideFromScreenSharing] {
+                apply(clear)
+                let offered = try surfaces.map { surface in
+                    let menu = surface.menu()
+                    let items = try surface.copyTitles.map { title in
+                        let item = try XCTUnwrap(menu.items.first { $0.title == title })
+                        XCTAssertNotNil(try perform(title, in: menu, capturing: pasteboard), title)
+                        return item
+                    }
+                    let voiceOver = try XCTUnwrap(surface.view.accessibilityCustomActions()?.first { $0.name == "메시지 복사" })
+                    let toolbar = try XCTUnwrap(surface.buttons().compactMap { $0 as? PillActionButton }
+                        .first { $0.toolTip == "첨부 링크 복사" && !$0.isHidden })
+                    XCTAssertTrue(toolbar.accessibilityPerformPress())
+                    XCTAssertEqual(pasteboard.text, link)
+                    return (items: items, voiceOver: voiceOver, toolbar: toolbar)
+                }
+
+                var masked = clear
+                masked[keyPath: setting] = true
+                apply(masked)
+
+                for (surface, stale) in zip(surfaces, offered) {
+                    let menu = surface.menu()
+                    XCTAssertTrue(menu.items.contains { $0.title.hasSuffix("열기") && $0.action != nil },
+                                  "Opening the original remains supported")
+                    for title in surface.copyTitles {
+                        let item = try XCTUnwrap(menu.items.first { $0.title == title })
+                        XCTAssertFalse(item.isEnabled, title)
+                        pasteboard.text = sentinel
+                        menu.performActionForItem(at: menu.index(of: item))
+                        XCTAssertEqual(pasteboard.text, sentinel, title)
+                    }
+                    XCTAssertFalse(surface.view.accessibilityCustomActions()?.contains { $0.name == "메시지 복사" } == true)
+                    let toolbar = try XCTUnwrap(surface.buttons().compactMap { $0 as? PillActionButton }
+                        .first { $0.toolTip == "첨부 링크 복사" })
+                    XCTAssertFalse(toolbar.accessibilityPerformPress())
+
+                    for item in stale.items {
+                        pasteboard.text = sentinel
+                        let action = try XCTUnwrap(item.action)
+                        let target = try XCTUnwrap(item.target)
+                        XCTAssertTrue(NSApp.sendAction(action, to: target, from: item))
+                        XCTAssertEqual(pasteboard.text, sentinel, item.title)
+                    }
+                    pasteboard.text = sentinel
+                    XCTAssertEqual(stale.voiceOver.handler?(), false)
+                    XCTAssertEqual(pasteboard.text, sentinel, "VoiceOver action captured before masking")
+                    _ = stale.toolbar.accessibilityPerformPress()
+                    XCTAssertEqual(pasteboard.text, sentinel, "Copy button captured before masking")
+                }
+
+                apply(clear)
+                for surface in surfaces {
+                    let copied = try perform("메시지 복사", in: surface.menu(), capturing: pasteboard)
+                    XCTAssertTrue(copied?.contains("Review the new draft.") == true)
+                }
+            }
+        }
+    }
+
     func testBannerCopyFeedbackRestoresAfterNotificationUpdate() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let note = notification(link: link)

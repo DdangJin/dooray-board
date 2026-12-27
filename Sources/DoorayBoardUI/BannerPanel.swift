@@ -860,9 +860,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 guard let self, !self.isClosing else { return }
                 self.onDismissRequested?(self)
             }
-            created.onCopy = { [weak self] in
-                self?.contextCopyPayload()
-            }
             created.makeVIPAccessibilityAction = { [weak self] in self?.makeVIPAccessibilityAction() }
             created.onHoverChanged = { [weak self] hovered in
                 self?.handleHoverChanged(hovered)
@@ -1278,8 +1275,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(11 * mult), weight: .regular)
             timeLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.88 : 0.65)
         }
+        cardView.onCopy = canCopyContent ? { [weak self] in self?.contextCopyPayload() } : nil
         if let copyButton {
             copyButton.toolTip = notification.attachment?.validLinkURL != nil ? "첨부 링크 복사" : "메시지 복사"
+            copyButton.isEnabled = canCopyContent
         }
         var actionBtns: [PillActionButton] = []
         if let copyButton { actionBtns.append(copyButton) }
@@ -1707,7 +1706,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         return min(max(contentHeight, Self.minCardHeight), limit) + stackInset
     }
 
+    private var canCopyContent: Bool { !isClosing && !settings.masksNotificationContent }
+
     private func copyNotificationPayload(preferAttachmentLink: Bool = true) {
+        guard canCopyContent else { return }
         let item = latestDisplayed
         let link = preferAttachmentLink ? item.attachment?.validLinkURL : nil
         let payload = link?.absoluteString ?? MessageCopy.text(for: item, conversationTitle: item.title)
@@ -1801,25 +1803,20 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         openItem.target = self
         menu.addItem(openItem)
 
-        let copyItem = NSMenuItem(title: "메시지 복사", action: #selector(contextCopyPayload), keyEquivalent: "")
-        copyItem.target = self
-        menu.addItem(copyItem)
-
-        let mergedCount = coalescedMessageCount
-        if mergedCount > 1 {
-            let copyAllItem = NSMenuItem(
-                title: "묶인 메시지 모두 복사 (\(mergedCount)건)",
-                action: #selector(contextCopyCoalescedConversation),
-                keyEquivalent: ""
-            )
-            copyAllItem.target = self
-            menu.addItem(copyAllItem)
+        func addCopyItem(_ title: String, action: Selector) {
+            let item = NSMenuItem(title: title, action: canCopyContent ? action : nil, keyEquivalent: "")
+            item.target = self
+            item.isEnabled = canCopyContent
+            menu.addItem(item)
         }
 
+        addCopyItem("메시지 복사", action: #selector(contextCopyPayload))
+        let mergedCount = coalescedMessageCount
+        if mergedCount > 1 {
+            addCopyItem("묶인 메시지 모두 복사 (\(mergedCount)건)", action: #selector(contextCopyCoalescedConversation))
+        }
         if latestDisplayed.attachment?.validLinkURL != nil {
-            let copyLinkItem = NSMenuItem(title: "첨부 링크 복사", action: #selector(contextCopyAttachmentLink), keyEquivalent: "")
-            copyLinkItem.target = self
-            menu.addItem(copyLinkItem)
+            addCopyItem("첨부 링크 복사", action: #selector(contextCopyAttachmentLink))
         }
 
         if onToggleVIPRequested != nil {
@@ -1926,12 +1923,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     @objc private func contextCopyPayload() {
-        guard !isClosing else { return }
         copyNotificationPayload(preferAttachmentLink: false)
     }
 
     @objc private func contextCopyCoalescedConversation() {
-        guard !isClosing else { return }
+        guard canCopyContent else { return }
         let text = MessageCopy.conversation(displayMessages, title: notification.title, calendar: calendar)
         let pb = NSPasteboard.general
         pb.clearContents()
@@ -1940,7 +1936,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     @objc private func contextCopyAttachmentLink() {
-        guard !isClosing, let url = latestDisplayed.attachment?.validLinkURL else { return }
+        guard canCopyContent, let url = latestDisplayed.attachment?.validLinkURL else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(url.absoluteString, forType: .string)

@@ -537,7 +537,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     private func copyLatestPayload(preferAttachmentLink: Bool = true) {
-        guard let latest = card.messages.first else { return }
+        guard !privacyModeEnabled, let latest = card.messages.first else { return }
         let link = preferAttachmentLink ? latest.attachment?.validLinkURL : nil
         let payload = link?.absoluteString ?? MessageCopy.text(for: latest, conversationTitle: card.title)
 
@@ -1190,6 +1190,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                 self?.copyLatestPayload()
             }
         )
+        copyButton.isEnabled = !privacyModeEnabled
 
         snoozeButton = PillActionButton(
             leadingSymbol: "clock",
@@ -1925,13 +1926,15 @@ public final class BoardCardView: AccessibleCardContainerView {
                 }
             )
         }
-        actions.append(
-            NSAccessibilityCustomAction(name: "메시지 복사") { [weak self] in
-                guard let self else { return false }
-                self.contextCopyPayload()
-                return true
-            }
-        )
+        if !privacyModeEnabled {
+            actions.append(
+                NSAccessibilityCustomAction(name: "메시지 복사") { [weak self] in
+                    guard let self, !self.privacyModeEnabled else { return false }
+                    self.contextCopyPayload()
+                    return true
+                }
+            )
+        }
         if let mute = roomMuteAction {
             actions.append(
                 NSAccessibilityCustomAction(name: mute.target.actionTitle(isThread: card.isThread)) { [weak self] in
@@ -2156,40 +2159,20 @@ public final class BoardCardView: AccessibleCardContainerView {
         openItem.target = self
         menu.addItem(openItem)
 
-        let copyItem = NSMenuItem(
-            title: "메시지 복사",
-            action: #selector(contextCopyPayload),
-            keyEquivalent: ""
-        )
-        copyItem.target = self
-        menu.addItem(copyItem)
-
-        let copyAllItem = NSMenuItem(
-            title: "전체 대화 복사",
-            action: #selector(contextCopyFullConversation),
-            keyEquivalent: ""
-        )
-        copyAllItem.target = self
-        menu.addItem(copyAllItem)
-
-        if card.messages.contains(where: { $0.attachment?.validLinkURL != nil }) {
-            let copyLinkItem = NSMenuItem(
-                title: "첨부 링크 복사",
-                action: #selector(contextCopyAttachmentLink),
-                keyEquivalent: ""
-            )
-            copyLinkItem.target = self
-            menu.addItem(copyLinkItem)
+        func addCopyItem(_ title: String, action: Selector) {
+            let item = NSMenuItem(title: title, action: privacyModeEnabled ? nil : action, keyEquivalent: "")
+            item.target = self
+            item.isEnabled = !privacyModeEnabled
+            menu.addItem(item)
         }
 
+        addCopyItem("메시지 복사", action: #selector(contextCopyPayload))
+        addCopyItem("전체 대화 복사", action: #selector(contextCopyFullConversation))
+        if card.messages.contains(where: { $0.attachment?.validLinkURL != nil }) {
+            addCopyItem("첨부 링크 복사", action: #selector(contextCopyAttachmentLink))
+        }
         if let summary = card.summaryText, !summary.isEmpty {
-            let copySummaryItem = NSMenuItem(
-                title: "AI 요약 복사",
-                action: #selector(contextCopySummary),
-                keyEquivalent: ""
-            )
-            copySummaryItem.target = self
-            menu.addItem(copySummaryItem)
+            addCopyItem("AI 요약 복사", action: #selector(contextCopySummary))
         }
 
         if onToggleVIP != nil {
@@ -2277,6 +2260,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     @objc private func contextCopyFullConversation() {
+        guard !privacyModeEnabled else { return }
         let text = MessageCopy.conversation(card.retainedMessagesChronologically, title: card.title, calendar: calendar)
         let pb = NSPasteboard.general
         pb.clearContents()
@@ -2284,14 +2268,14 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     @objc private func contextCopyAttachmentLink() {
-        guard let url = card.messages.compactMap({ $0.attachment?.validLinkURL }).first else { return }
+        guard !privacyModeEnabled, let url = card.messages.compactMap({ $0.attachment?.validLinkURL }).first else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(url.absoluteString, forType: .string)
     }
 
     @objc private func contextCopySummary() {
-        guard let summary = card.summaryText, !summary.isEmpty else { return }
+        guard !privacyModeEnabled, let summary = card.summaryText, !summary.isEmpty else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(summary, forType: .string)
