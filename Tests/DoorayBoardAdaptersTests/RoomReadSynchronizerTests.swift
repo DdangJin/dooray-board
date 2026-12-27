@@ -1831,6 +1831,32 @@ struct RoomReadSynchronizerTests {
         ])
     }
 
+    @Test("HTTP logs with an unknown message sequence cannot establish the first unread time",
+          arguments: [nil, "null", "true", "0", "-1", "6.5", #""unknown""#, #""6""#] as [String?])
+    func decodedLogUnreadCutoffWithUnknownSequence(wireSequence: String?) async throws {
+        let h = Harness()
+        let unreadAt = h.clock.now().addingTimeInterval(-15)
+        let ms = Int64(unreadAt.timeIntervalSince1970 * 1000)
+        let prefix = #"{"id":"501","seq":5,"sentAt":\#(ms - 10_000),"text":"읽은 메시지"}"#
+        let field = wireSequence.map { #""seq":\#($0),"# } ?? ""
+        let head = #"{\#(field)"id":"502","sentAt":\#(ms),"text":"첫 미읽음"}"#
+        let next = #"{"id":"503","seq":7,"sentAt":\#(ms + 10_000),"text":"둘째 미읽음"}"#
+        let pages = try await decodedLogPages(["101": [prefix, head, next]])
+        let decoded = try #require(pages["101"])
+        #expect(decoded.entries.map(\.id) == ["501", "502", "503"])
+        #expect(decoded.entries.map(\.text) == ["읽은 메시지", "첫 미읽음", "둘째 미읽음"])
+        h.fetcher.pages.value = pages
+        h.send(.connected)
+        h.fetcher.details.value["101"] = h.room("101", seq: 7, read: 5)
+        h.send(.read(channelId: "101", through: 5))
+
+        let cutoff = wireSequence == #""6""# ? unreadAt.addingTimeInterval(-1) : nil
+        #expect(h.fetcher.logRequests.elements == ["101"])
+        #expect(h.applied.elements.map(\.receipt) == [
+            RoomReadReceipt(channelId: "101", through: 5, unsequencedThrough: cutoff),
+        ])
+    }
+
     @Test("Room requests use the list and single-room endpoints of the current tenant")
     func roomEndpoints() async throws {
         try await withTempDirectoryAsync { dir in

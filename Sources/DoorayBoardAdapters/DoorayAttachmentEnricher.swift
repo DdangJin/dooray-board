@@ -1534,9 +1534,15 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     }
                     return
                 }
-                let entries = logs.compactMap { self.parseChannelLogEntry($0, fallbackChannelId: channelId) }
+                var hasUndecodableRows = false
+                let entries = logs.compactMap { log -> DoorayChannelLogEntry? in
+                    let entry = self.parseChannelLogEntry(log, fallbackChannelId: channelId)
+                    // Keep the row's usable fields without treating its unknown sequence as read evidence.
+                    if entry == nil || entry?.seq == 0 { hasUndecodableRows = true }
+                    return entry
+                }
                 let page = DoorayChannelLogsPage(
-                    entries: entries, hasPrev: hasPrev, hasUndecodableRows: entries.count != logs.count
+                    entries: entries, hasPrev: hasPrev, hasUndecodableRows: hasUndecodableRows
                 )
                 self.deliverTenantResult(page, fallback: nil, tenant: tenant, completion: completion)
             }
