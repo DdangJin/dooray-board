@@ -1759,6 +1759,27 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(failed.badgeTint, .warning)
     }
 
+    func testStatusIconPermissionWarningRetainsPauseContext() {
+        let now = Date(timeIntervalSince1970: 0)
+        let calendar = FixedCalendar().calendar
+        let manual = SettingsSnapshot(displayMode: .dedicatedBoard, isPaused: true)
+        let focus = SettingsSnapshot(displayMode: .banner, syncWithMacOSFocus: true, isMacOSFocusActive: true)
+
+        for (settings, visibleCount, pauseText) in [
+            (manual, 2, "⏸ 일시정지됨 · 대화방 2개 · 도착 3건"),
+            (focus, 0, "🌙 macOS 집중 모드 · 도착 3건"),
+        ] {
+            let icon = StatusIconPresenter.build(
+                settings: settings, watcherStatus: .permissionDenied(rc: 14), visibleCount: visibleCount,
+                visibleHighPriorityCount: 0, pausedArrivalCount: 3, now: now, calendar: calendar,
+                availableUpdateVersion: "2.0.0"
+            )
+            XCTAssertEqual(icon.symbolName, "exclamationmark.triangle")
+            XCTAssertEqual(icon.badgeTint, .warning)
+            XCTAssertEqual(icon.tooltip, "DoorayBoard (전체 디스크 접근 권한 필요 · \(pauseText))\n새 버전 v2.0.0 사용 가능")
+        }
+    }
+
     func testStatusIconPresenterMatrix() {
         let cal = FixedCalendar().calendar
         let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 10, minute: 0))!

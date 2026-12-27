@@ -57,6 +57,10 @@ struct AppLifecycleTests {
         try runFixture("AccessibilityStatusIcon", alongsideDelegate: true)
     }
 
+    @Test func pausedStatusIconAnnouncesPermissionDenial() throws {
+        try runFixture("AccessibilityStatusIcon", alongsideDelegate: true, fixtureArguments: ["--paused-permission"])
+    }
+
     private func runFixture(
         _ name: String,
         alongsideDelegate: Bool = false,

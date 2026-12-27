@@ -78,35 +78,36 @@ public enum StatusIconPresenter {
     ) -> StatusIconViewState {
         let isBoardMode = settings.displayMode == .dedicatedBoard
 
-        if settings.isEffectivelyPaused(at: now, calendar: calendar) {
-            let onlyQuietOrFocus = !settings.isPaused
-                && (settings.pausedUntil.map { $0 <= now } ?? true)
-                && (settings.isQuietHoursActive(at: now, calendar: calendar) || settings.isFocusSyncPauseActive(at: now))
-            let symbolName = onlyQuietOrFocus ? "moon.zzz" : "bell.slash"
-            let baseText = settings.pauseStatusText(at: now, calendar: calendar) ?? "일시정지됨"
-            let arrivalSuffix = pausedArrivalCount > 0 ? " · 도착 \(pausedArrivalCount)건" : ""
+        let pauseDetails = settings.pauseStatusText(at: now, calendar: calendar).map { pauseText in
+            var details = pauseText
             if visibleCount > 0 {
-                let countTitle = " \(visibleCount)"
                 let countDesc = isBoardMode ? "대화방 \(visibleCount)개" : "미확인 \(visibleCount)건"
-                return StatusIconViewState(
-                    symbolName: symbolName,
-                    countTitle: countTitle,
-                    tooltip: "DoorayBoard (\(baseText) · \(countDesc)\(arrivalSuffix))"
-                )
+                details += " · \(countDesc)"
             }
+            if pausedArrivalCount > 0 {
+                details += " · 도착 \(pausedArrivalCount)건"
+            }
+            return details
+        }
+        let pausedCount = visibleCount > 0 ? visibleCount : pausedArrivalCount
+        let pausedCountTitle = pauseDetails != nil && pausedCount > 0 ? " \(pausedCount)" : ""
+
+        if watcherStatus.isPermissionDenied {
+            let pauseSuffix = pauseDetails.map { " · \($0)" } ?? ""
             return StatusIconViewState(
-                symbolName: symbolName,
-                countTitle: pausedArrivalCount > 0 ? " \(pausedArrivalCount)" : "",
-                tooltip: "DoorayBoard (\(baseText)\(arrivalSuffix))"
+                symbolName: "exclamationmark.triangle",
+                countTitle: pausedCountTitle,
+                tooltip: "DoorayBoard (전체 디스크 접근 권한 필요\(pauseSuffix))",
+                badgeTint: .warning
             )
         }
 
-        if watcherStatus.isPermissionDenied {
+        if let pauseDetails {
+            let isManualOrTimed = settings.isPaused || settings.pausedUntil.map { $0 > now } == true
             return StatusIconViewState(
-                symbolName: "exclamationmark.triangle",
-                countTitle: "",
-                tooltip: "DoorayBoard (전체 디스크 접근 권한 필요)",
-                badgeTint: .warning
+                symbolName: isManualOrTimed ? "bell.slash" : "moon.zzz",
+                countTitle: pausedCountTitle,
+                tooltip: "DoorayBoard (\(pauseDetails))"
             )
         }
 

@@ -23,6 +23,24 @@ struct AccessibilityStatusIconFixture {
         app.statusItem = item
         let button = item.button!
 
+        if CommandLine.arguments.contains("--paused-permission") {
+            app.settingsStore.save(SettingsSnapshot(displayMode: .dedicatedBoard, isPaused: true))
+            app.engine.updateWatcherStatus(.permissionDenied(rc: 14))
+            app.updateStatusIcon()
+            let label = button.accessibilityLabel() ?? ""
+            guard label.contains("전체 디스크 접근 권한 필요"), label.contains("일시정지됨"), label == button.toolTip else {
+                print("Expected VoiceOver and tooltip to report both permission denial and pause; got: \(label)")
+                exit(1)
+            }
+            app.engine.updateWatcherStatus(.watching(appId: 1, lastRecId: 1))
+            app.updateStatusIcon()
+            guard button.accessibilityLabel() == "DoorayBoard (⏸ 일시정지됨)" else {
+                print("Expected only pause to remain after permission recovery")
+                exit(1)
+            }
+            return
+        }
+
         // Stub only the process-local AppKit getter; never change accessibility preferences.
         let getter = class_getInstanceMethod(NSWorkspace.self,
             #selector(getter: NSWorkspace.accessibilityDisplayShouldDifferentiateWithoutColor))!
