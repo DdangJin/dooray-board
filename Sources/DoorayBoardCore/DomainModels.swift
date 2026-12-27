@@ -560,10 +560,11 @@ extension DoorayNotification {
     }
 
     private func comparisonBody(against other: Self) -> String {
-        if !isThread, other.isThread, other.recId == 0, let decoded = sourceBody.envelope.text {
-            return decoded
-        }
-        return cleanBody
+        guard other.isThread, other.recId == 0,
+              case .inspected(_, .decoded(let text), let literal) = sourceBody else { return cleanBody }
+        // A server row knows whether the sender typed this JSON; the notification text alone does not.
+        if other.cleanBody == literal { return literal }
+        return isThread ? cleanBody : text
     }
 
     var conversationChannelId: String? {

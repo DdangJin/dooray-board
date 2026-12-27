@@ -780,11 +780,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             self.fetchChannelLogsOnQueue(channelId: channelId, limit: 5, bypassLogCache: true, tenant: tenant) { [weak self] logs, _ in
                 if let self, let logs {
                     for log in logs.reversed() {
-                        let rawText = log["text"] as? String
                         guard (log["channelId"] as? String ?? channelId) == channelId,
-                              !MessageEnvelope.isChannelEvent(rawText),
-                              let att = self.extractAttachment(from: log) else { continue }
-                        let summary = self.cleanAttachmentText(rawText) ?? ""
+                              case .message(let content) = ServerLogContent.resolve(log),
+                              let att = self.extractAttachment(from: content) else { continue }
+                        let summary = self.cleanAttachmentText(content["text"] as? String) ?? ""
                         box.lock.lock()
                         box.result = (summary, att)
                         box.lock.unlock()
@@ -1174,8 +1173,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             let sentAt = sentMs / 1000.0
             let delta = abs(sentAt - deliveredAt)
             let recent = sentAt <= deliveredAt && delta <= Self.attachmentBurstWindow
-            let rawText = log["text"] as? String
-            guard delta <= 120.0, scope != .recentExact || recent, !MessageEnvelope.isChannelEvent(rawText) else { continue }
+            guard delta <= 120.0, scope != .recentExact || recent,
+                  case .message(let content) = ServerLogContent.resolve(log) else { continue }
             // The timestamp floor protects inferred matches; for an explicit identity,
             // distinguish an old claimed row from an unseen row with the same timestamp.
             if owned == nil, let channel, let retired = retiredAttachmentSentAt[channel], sentAt <= retired {
@@ -1190,7 +1189,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             let logSender = Self.normalizedAttachmentSender(logSenderName(log, sender: sender, bot: bot))
             if let targetSender, let logSender, logSender != targetSender { continue }
 
-            let logText = cleanAttachmentText(rawText)
+            let logText = cleanAttachmentText(content["text"] as? String)
             let matchText = logText
                 ?? cleanAttachmentText(bot?["name"] as? String)
                 ?? cleanAttachmentText(senderBot?["name"] as? String)
@@ -1198,7 +1197,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 ?? ""
             let wholeMatch = !matchText.isEmpty && matchText.caseInsensitiveCompare(targetClean) == .orderedSame
             let exact = logText != nil && wholeMatch
-            guard scope == .fresh || exact, let attachment = extractAttachment(from: log) else { continue }
+            guard scope == .fresh || exact, let attachment = extractAttachment(from: content) else { continue }
             let matches = wholeMatch
                 || (matchText.count >= 3 && normalizedTargetRaw.range(of: matchText, options: .caseInsensitive) != nil)
                 || (hasSubstringTarget && (
@@ -1992,13 +1991,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             return nil
         }
         let seq = DoorayChannelLogEntry.wireSequence(log["seq"]) ?? 0
-        // Missing types occur on ordinary replies. A new wire type is not evidence of plain text.
-        let logType: Int?
-        if let value = log["type"] {
-            logType = (value as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : $0 as? Int }
-        } else {
-            logType = 0
-        }
+        let logType = ServerLogContent.integer(log["type"])
         let type = logType ?? 0
         let senderDict = log["sender"] as? [String: Any]
         let senderMember = senderDict?["member"] as? [String: Any]
@@ -2014,22 +2007,25 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let isBotMessage = (type == 2 || botDict != nil || senderBot != nil)
         let rawText = log["text"] as? String
         // Keep the sequence number even when a page contains only system events.
-        let envelope = MessageEnvelope.inspect(
-            rawText ?? "", source: .server(logType: logType, isBot: isBotMessage, hasFile: log["file"] is [String: Any])
-        )
-        let isEvent = envelope.isEvent
-        if case .skipped(let issue) = envelope {
+        var isEvent = false
+        var content = log
+        switch ServerLogContent.resolve(log) {
+        case .event: isEvent = true
+        case .message(let row): content = row
+        case .unsupported(let issue):
             envelopeAnomalies.record(issue, source: "server", logType: logType, logger: logger)
+            content["text"] = ServerLogContent.unsupportedText
         }
-        let messageText = envelope.text ?? rawText
-        let text = isEvent ? "" : (type == 5 ? "[스티커]" : MessageParser.prepareServerLogText(
+        let messageText = content["text"] as? String
+        let isSticker = ServerLogContent.integer(content["type"]) == ServerLogContent.sticker
+        let text = isEvent ? "" : (isSticker ? "[스티커]" : MessageParser.prepareServerLogText(
             messageText ?? "", normalizeMentions: mentionNormalizer
         ))
         let embeddedID = log["id"] as? String
         let channelLogId = embeddedID?.isEmpty == false ? embeddedID : referencedLogId
         let id = channelLogId ?? "\(fallbackChannelId):\(seq)"
 
-        let fileDict = isEvent ? nil : log["file"] as? [String: Any]
+        let fileDict = isEvent ? nil : content["file"] as? [String: Any]
         let mimeType = (fileDict?["mimeType"] as? String)?.lowercased() ?? ""
         let isImageFile = mimeType.hasPrefix("image/")
         let parsedFileName = DoorayChannelLogEntry.fileName(in: fileDict)
@@ -2045,11 +2041,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             sentAt: Date(timeIntervalSince1970: sentMs / 1000.0),
             text: parsedFileName != nil && messageText == parsedFileName ? "" : text,
             isBotMessage: isBotMessage,
-            attachment: isEvent ? nil : extractAttachment(from: log),
+            attachment: isEvent ? nil : extractAttachment(from: content),
             fileName: parsedFileName,
             isImageFile: isImageFile,
             channelLogId: channelLogId,
-            mentionedMemberIds: isEvent ? [] : Self.mentionedMembers(in: messageText)
+            // A forwarded mention was addressed in another conversation.
+            mentionedMemberIds: isEvent || type == ServerLogContent.forward ? [] : Self.mentionedMembers(in: messageText)
         )
         if !isEvent { entry.rawText = rawText }
         return entry

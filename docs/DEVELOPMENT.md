@@ -25,8 +25,9 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
 - **`DoorayThreadReplyWatcher`**: WebSocket events and local log hints identify candidates. Confirm thread and parent IDs via individual channel details (four concurrent requests). Never fetch the thread overview: visiting it can clear the menu indicator.
   - Reconcile known IDs on reconnect. Unknown threads created while offline need a local hint or a later event. Use `/logs` for sequence gaps (five concurrent requests, up to 100 entries each), keeping the contiguous cursor on partial failure.
   - Use only the authenticated member’s read events and channel `readSeq`, not `threadStatusUpdate`. Preserve sender resolution, attachment classification and one-to-one OS delivery matching within five seconds.
-  - Let Core's `MessageEnvelope` inspect only the original transport text. Outer log types 0 and 10 can carry a numeric type-0 wrapper. Preserve the original separately; never decode a display body again or use raw text as a UI fallback.
-  - Extract mention IDs before replacing links. Keep files, bots, code samples and unknown formats outside wrapper decoding.
+  - Read server rows through Core's `ServerLogContent.resolve`. The outer `type` decides whether `text` is a payload (`9` forward, `10` reply); never infer it from the text. Add a new type only after seeing its real shape.
+  - Use `MessageEnvelope` only for macOS notification text, which has no row type. Preserve the original separately; never decode a display body again or use raw text as a UI fallback.
+  - Extract mention IDs before replacing links. Take ID, sequence, sender and time from the original row, not from a forwarded one.
   - Keep the OS record ID, original and parsed result together. Share the result across copies; apply it on thread confirmation, not when changing mention rules. Preserve server filenames and complementary attachment fields.
   - Retain the first delivery ID and timestamp. Check upload uniqueness in both directions, including wrapped placeholders. Keep read suppression scoped to recent history, never to explicit replay.
   - Keep the last 500 advancing channel read cursors in memory. On late sequence resolution, retire only the matching read delivery, including pending filtered copies. Preserve newer replies sharing its snooze.

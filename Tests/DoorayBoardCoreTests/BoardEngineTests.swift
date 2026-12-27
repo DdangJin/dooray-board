@@ -2975,6 +2975,25 @@ struct BoardEngineTests {
         #expect(merged.cleanBody == "확인했습니다.")
     }
 
+    @Test("JSON that a person typed stays literal and merges in either order", arguments: [true, false], [true, false])
+    func typedJSONMergesWithServerRow(osFirst: Bool, late: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let typed = #"{"type":0,"text":"예시 요청"}"#
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let os = makeNotif(recId: 47, title: "Example | Topic", body: "Sender: " + typed,
+                           deliveredDate: h.clock.now(), channelId: "123")
+        let server = DoorayNotification(
+            recId: 0, title: os.title, subtitle: nil, body: typed, sender: "Sender", deliveredDate: os.deliveredDate,
+            isTest: false, channelId: "123", thread: thread, channelLogId: "900", channelSeq: 3
+        )
+        if !late { h.engine.confirmThreads([thread]) }
+        h.engine.show(osFirst ? os : server)
+        h.engine.show(osFirst ? server : os)
+        if late { h.engine.confirmThreads([thread]) }
+        h.engine.reclassifyAll()
+        #expect(h.engine.snapshot.recentNotifications.map(\.cleanBody) == [typed])
+    }
+
     @Test func dismissedServerReplyDoesNotReappearOnOSDelivery() throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let e = h.engine
