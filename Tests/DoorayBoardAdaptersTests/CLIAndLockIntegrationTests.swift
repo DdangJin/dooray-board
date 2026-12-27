@@ -758,6 +758,41 @@ struct CLIAndLockIntegrationTests {
                 }
 
                 let lockPath = CommandLine.arguments[1]
+                let persistentPath = CommandLine.arguments[2]
+                let makeCurrent = {
+                    SingleInstanceLock(lockPath: lockPath, persistentLockPath: persistentPath)
+                }
+                if CommandLine.arguments.count == 4 {
+                    let result: LockAcquireResult
+                    switch CommandLine.arguments[3] {
+                    case "legacy":
+                        result = SingleInstanceLock(lockPath: lockPath).acquire()
+                    case "independent":
+                        result = SingleInstanceLock(
+                            lockPath: lockPath + ".other", persistentLockPath: persistentPath + ".other"
+                        ).acquire()
+                    default:
+                        result = makeCurrent().acquire()
+                    }
+                    switch result {
+                    case .acquired: exit(0)
+                    case .alreadyRunning: exit(2)
+                    case .failed(let error):
+                        check(false, "child lock failure: \\(error)")
+                        exit(1)
+                    }
+                }
+
+                func childStatus(_ mode: String) throws -> Int32 {
+                    let child = Process()
+                    child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+                    child.arguments = [lockPath, persistentPath, mode]
+                    try child.run()
+                    child.waitUntilExit()
+                    check(child.terminationReason == .exit, "child exited normally")
+                    return child.terminationStatus
+                }
+
                 let first = SingleInstanceLock(lockPath: lockPath)
                 let second = SingleInstanceLock(lockPath: lockPath)
                 check(first.acquire() == .acquired, "first acquisition")
@@ -788,6 +823,21 @@ struct CLIAndLockIntegrationTests {
                     "hard link target permissions changed"
                 )
                 check(linkedLockResult == .failed(EPERM), "hard link rejection")
+
+                try check(childStatus("current") == 2, "new process contends with legacy holder")
+                second.release()
+
+                let current = makeCurrent()
+                check(current.acquire() == .acquired, "new process after legacy release")
+                try check(childStatus("legacy") == 2, "legacy process contends with new holder")
+                try check(childStatus("current") == 2, "new process contends before cleanup")
+                try check(childStatus("independent") == 0, "unrelated lock remains available")
+                check(unlink(lockPath) == 0, "temporary cleanup fixture")
+                try check(childStatus("current") == 2, "new process contends after temporary path deletion")
+                check(access(lockPath, F_OK) != 0 && errno == ENOENT, "contender does not recreate temporary path")
+                current.release()
+                try check(childStatus("current") == 0, "new process acquires after release despite cleanup")
+                try check(childStatus("legacy") == 0, "legacy process acquires after release")
                 """.write(to: main, atomically: true, encoding: .utf8)
 
             let compile = Process()
@@ -803,7 +853,10 @@ struct CLIAndLockIntegrationTests {
 
             let run = Process()
             run.executableURL = executable
-            run.arguments = [dir.appendingPathComponent("dooray-board-test.lock").path]
+            run.arguments = [
+                dir.appendingPathComponent("dooray-board-test.lock").path,
+                dir.appendingPathComponent("dooray-board-persistent-test.lock").path,
+            ]
             try run.run()
             run.waitUntilExit()
             #expect(run.terminationStatus == 0)

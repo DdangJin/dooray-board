@@ -265,7 +265,8 @@ LaunchAgent 조회가 끝나면 재시작 요청 이후 다른 설치가 시작�
 - **절대 포커스 비탈취**: `DedicatedBoardPanel`, `BannerPanel`, `QuickControlPanel` 모두 `NonActivatingOverlayPanel`(`.borderless`, `.nonactivatingPanel`, `canBecomeKey/Main = false`, `orderFrontRegardless()`)과 `.darkAqua` 외관을 사용하며 `makeKeyAndOrderFront` 및 UI 타깃 내 `NSApp.activate`를 금지합니다.
 - **중요 알림 바로 이동**: 배너와 보관 중인 보드 카드가 같은 조직·계정의 같은 대화방일 때만 한 항목으로 표시합니다. 수신 조직을 확인하지 못한 별개 알림은 이름이 같아도 한 항목으로 합치지 않습니다.
 - **제로 티어다운 렌더링 & 일관된 컨트롤 표면**: `BoardCardView`(동적 제목 조회·우선순위/시간대 포함 `MessageTextCacheKey`), `BannerPanel`(`subtitle != nil` 시에도 `글타래` 배지 유지, GPU 2pt 진행률 바), `QuickControlPanel`(영속 글래스 표면, 20건 최근 서랍, `wasPressed` 타일 가드, 스크롤 높이 재측정), `SettingsWindowController`(`.preference` 4탭, 탭 1 프라이버시·탭 2 `bell.slash.fill`·VIP 멱등 추가)가 [`AppSessionCoordinator+ControlSurfaces.swift`](../Sources/DoorayBoardUI/AppSessionCoordinator+ControlSurfaces.swift) 단일 팩토리로 배선됩니다.
-- **손쉬운 사용, 화면 공유 보호 & 프로세스 수명**: `Reduce Motion`, `Increase Contrast`, `Reduce Transparency`, `Differentiate Without Color`, `VoiceOver`(장식 아이콘 제외·8종 카드 액션·`SegmentItemView.accessibilityHelp`)를 실시간 준수합니다. 화면 잠금 시 즉시 숨기고 화면 공유 보호 시 창 공유 제한과 프라이버시 모드의 내용 가림을 함께 적용하며, `/tmp/dooray-board-<uid>.lock`(`O_NOFOLLOW | 0o600`) 및 `-psn_*` 무시를 유지합니다.
+- **손쉬운 사용, 화면 공유 보호 & 프로세스 수명**: `Reduce Motion`, `Increase Contrast`, `Reduce Transparency`, `Differentiate Without Color`, `VoiceOver`(장식 아이콘 제외·8종 카드 액션·`SegmentItemView.accessibilityHelp`)를 실시간 준수합니다. 화면 잠금 시 즉시 숨기고 화면 공유 보호 시 창 공유 제한과 프라이버시 모드의 내용 가림을 함께 적용하며, `-psn_*` 인자를 무시합니다.
+  - 단일 실행을 위해 홈 디렉터리의 `~/.io.github.ddangjin.dooray-board.lock`과 이전 버전이 쓰는 `/tmp/dooray-board-<uid>.lock`을 함께 잠급니다. 임시 경로의 파일이 사라져도 홈 디렉터리의 잠금이 새 버전의 중복 시작을 막습니다. 이전 버전과의 중복 실행 방지는 이전 버전이 쓰는 임시 경로가 유지되는 동안에만 적용됩니다.
 
 ---
 
