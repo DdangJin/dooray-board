@@ -236,17 +236,28 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         return !_snapshot.recentNotifications.isEmpty
     }
 
-    private enum HighPriorityRoomKey: Hashable {
-        case channel(tenantHost: String?, id: String)
-        case title(tenantHost: String?, normalized: String)
+    private struct HighPriorityRoomKey: Hashable {
+        enum Room: Hashable {
+            case channel(String)
+            case title(String)
+        }
+
+        let tenantHost: String?
+        let accountGeneration: UInt64?
+        let isTest: Bool
+        let room: Room
 
         init?(anchor: DoorayNotification, channelId: String?, title: String) {
+            guard !anchor.hasUnverifiedTenantOrigin else { return nil }
+            tenantHost = anchor.tenantHost
+            accountGeneration = anchor.roomReadAccountGeneration
+            isTest = anchor.isTest
             if let channelId {
-                self = .channel(tenantHost: anchor.tenantHost, id: channelId)
+                room = .channel(channelId)
             } else {
                 // An ambiguous title cannot identify a room across separate banner groups or cards.
                 guard !anchor.hasAmbiguousConversationTitle else { return nil }
-                self = .title(tenantHost: anchor.tenantHost, normalized: ChannelTitleMatcher.normalize(title))
+                room = .title(ChannelTitleMatcher.normalize(title))
             }
         }
     }

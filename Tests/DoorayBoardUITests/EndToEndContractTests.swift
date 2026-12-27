@@ -839,6 +839,84 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertEqual(status.tooltip, "DoorayBoard (미확인 \(messageCount)건 · 중요 \(highPriorityCount)건)")
     }
 
+    func testImportantShortcutRowsKeepSameRoomIDSeparateAcrossAccountGenerations() throws {
+        for sameGeneration in [true, false] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard, toastDuration: 0, enableGlobalHotKeys: false
+            ))
+            defer { h.overlay.stop() }
+            var retained = DoorayNotification(
+                recId: 1, title: "Example Room", subtitle: nil, body: "Earlier message",
+                priority: .dm, deliveredDate: h.clock.now(), isTest: false, channelId: "110"
+            )
+            retained.tenantHost = "example.dooray.com"
+            retained.roomReadAccountGeneration = 1
+            h.coordinator.handleWatcherEvent(.notifications([retained]))
+            XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [retained.id])
+
+            h.coordinator.selectDisplayMode(.banner)
+            var banner = DoorayNotification(
+                recId: 2, title: retained.title, subtitle: nil, body: "Later message",
+                priority: .dm, deliveredDate: h.clock.now().addingTimeInterval(1), isTest: false, channelId: "110"
+            )
+            banner.tenantHost = retained.tenantHost
+            banner.roomReadAccountGeneration = sameGeneration ? 1 : 2
+            h.coordinator.handleWatcherEvent(.notifications([banner]))
+            XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [retained.id])
+            XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.id), [banner.id])
+
+            let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
+            defer { panel.dismiss() }
+            panel.show(
+                anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
+                state: h.coordinator.buildQuickControlState(displays: [h.display]),
+                visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+            )
+            let expected = sameGeneration ? ["Example Room — Later message"]
+                : ["Example Room — Later message", "Example Room — Earlier message"]
+            XCTAssertEqual(panel.highPriorityRowLabelsListForTesting, expected)
+            if !sameGeneration {
+                panel.simulateHighPriorityTapForTesting(index: 1)
+                XCTAssertEqual(h.workspace.activateCount, 1)
+                XCTAssertTrue(h.workspace.openedURLs.isEmpty)
+                XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.id), [banner.id])
+            }
+        }
+    }
+
+    func testImportantShortcutRowsKeepUnverifiedSameTitleRecordsSeparate() {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner, toastDuration: 0, enableGlobalHotKeys: false
+        ))
+        defer { h.overlay.stop() }
+        var first = DoorayNotification(
+            recId: 1, title: "Example Room", subtitle: nil, body: "Earlier message",
+            priority: .dm, deliveredDate: h.clock.now(), isTest: false
+        )
+        first.hasUnverifiedTenantOrigin = true
+        var second = DoorayNotification(
+            recId: 2, title: first.title, subtitle: nil, body: "Later message",
+            priority: .dm, deliveredDate: h.clock.now().addingTimeInterval(1), isTest: false
+        )
+        second.hasUnverifiedTenantOrigin = true
+        h.coordinator.handleWatcherEvent(.notifications([first, second]))
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.id), [first.id, second.id])
+
+        let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
+        defer { panel.dismiss() }
+        panel.show(
+            anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
+            state: h.coordinator.buildQuickControlState(displays: [h.display]),
+            visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+        )
+        XCTAssertEqual(panel.highPriorityRowLabelsListForTesting, [
+            "Example Room — Later message", "Example Room — Earlier message",
+        ])
+        panel.simulateHighPriorityTapForTesting(index: 1)
+        XCTAssertEqual(h.workspace.activateCount, 1)
+        XCTAssertTrue(h.workspace.openedURLs.isEmpty)
+    }
+
     func testImportantRoomCountIsNotLimitedToJumpCandidates() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .dedicatedBoard, filterMode: .priorityAll, enableGlobalHotKeys: false
