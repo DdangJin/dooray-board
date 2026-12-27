@@ -77,7 +77,8 @@ struct UpdateBundleSwapTests {
         }
     }
 
-    @Test func updateRefusesToDeleteBundleReplacedAfterValidation() throws {
+    @Test(arguments: [false, true])
+    func updateRefusesToDeleteBundleReplacedDuringValidation(replaceDuringStagedValidation: Bool) throws {
         try withTempDirectory { parent in
             let target = parent.appendingPathComponent("DoorayBoard.app")
             let replacement = parent.appendingPathComponent("Replacement.app")
@@ -85,9 +86,11 @@ struct UpdateBundleSwapTests {
             try writeBundle("unrelated", at: replacement)
             var workspace: URL?
             do {
-                _ = try UpdateBundleSwap(at: target).install(validateExisting: { existing in
+                _ = try UpdateBundleSwap(at: target).install(validateStaged: { _, _ in
+                    if replaceDuringStagedValidation { try exchange(target, replacement) }
+                }, validateExisting: { existing in
                     try #require(try readBundle(at: existing) == script("validated"))
-                    try exchange(existing, replacement)
+                    if !replaceDuringStagedValidation { try exchange(existing, replacement) }
                 }) { staged in
                     workspace = staged.deletingLastPathComponent()
                     try writeBundle("update", at: staged)
@@ -103,10 +106,8 @@ struct UpdateBundleSwapTests {
         }
     }
 
-    enum ArrivalPoint: CaseIterable { case afterExchange, beforeWithdrawal, beforeRestore }
-
-    @Test(arguments: ArrivalPoint.allCases)
-    func updateKeepsDisplacedBundleWhenAnotherOccupantAppearsDuringRecovery(arrival: ArrivalPoint) throws {
+    @Test(arguments: [false, true])
+    func exchangeConflictRetainsDisplacedBundleAndLeavesLivePathAlone(arrivalAfterExchange: Bool) throws {
         try withTempDirectory { parent in
             let target = parent.appendingPathComponent("DoorayBoard.app")
             let replacement = parent.appendingPathComponent("Replacement.app")
@@ -115,25 +116,20 @@ struct UpdateBundleSwapTests {
             try writeBundle("displaced", at: replacement)
             try writeBundle("arrival", at: arrivalBundle)
             var staged: URL?
-            var withdrawn: URL?
             var conflict: UpdateBundleSwap.Conflict?
 
             do {
                 _ = try UpdateBundleSwap(at: target).install(rename: { from, to, flags in
-                    if flags == UInt32(RENAME_SWAP) {
+                    if flags == UInt32(RENAME_SWAP) && from == staged {
+                        // The other installer replaces the target after our last identity check.
+                        try exchange(target, replacement)
                         try rename(from, to, flags)
-                        if arrival == .afterExchange { try exchange(target, arrivalBundle) }
-                    } else if from == target {
-                        withdrawn = to
-                        if arrival == .beforeWithdrawal { try exchange(target, arrivalBundle) }
-                        try rename(from, to, flags)
+                        if arrivalAfterExchange { try exchange(target, arrivalBundle) }
                     } else {
-                        if arrival == .beforeRestore { try rename(arrivalBundle, target, UInt32(RENAME_EXCL)) }
                         try rename(from, to, flags)
                     }
                 }, validateExisting: { existing in
                     try #require(try readBundle(at: existing) == script("validated"))
-                    try exchange(existing, replacement)
                 }) { destination in
                     staged = destination
                     try writeBundle("update", at: destination)
@@ -146,15 +142,11 @@ struct UpdateBundleSwapTests {
             let recovery = try #require(conflict?.recoveryDirectory)
             #expect(recovery.path == displaced.deletingLastPathComponent().path)
             #expect(conflict?.localizedDescription.contains(recovery.path) == true)
-            #expect(try readBundle(at: target) == script("arrival"))
+            #expect(conflict?.localizedDescription.contains(target.path) == true)
+            #expect(try readBundle(at: target) == script(arrivalAfterExchange ? "arrival" : "update"))
             #expect(try readBundle(at: displaced) == script("displaced"))
             #expect(try readBundle(at: replacement) == script("validated"))
-            if arrival == .beforeRestore {
-                let savedUpdate = try #require(withdrawn)
-                #expect(try readBundle(at: savedUpdate) == script("update"))
-            } else {
-                #expect(try readBundle(at: arrivalBundle) == script("update"))
-            }
+            #expect(try readBundle(at: arrivalBundle) == script(arrivalAfterExchange ? "update" : "arrival"))
         }
     }
 
@@ -210,12 +202,14 @@ struct UpdateBundleSwapTests {
             compile.waitUntilExit()
             try #require(compile.terminationStatus == 0)
 
-            for point in ["before", "after"] {
+            for point in ["before", "after", "recovery"] {
                 let parent = directory.appendingPathComponent(point)
                 let target = parent.appendingPathComponent("DoorayBoard.app")
                 let staged = parent.appendingPathComponent("staged.app")
                 try writeBundle("old", at: target)
                 try writeBundle("new", at: staged)
+                let replacement = parent.appendingPathComponent("replacement.app")
+                if point == "recovery" { try writeBundle("displaced", at: replacement) }
                 let swap = Process()
                 swap.executableURL = runner
                 swap.arguments = [parent.path, point]
@@ -223,8 +217,10 @@ struct UpdateBundleSwapTests {
                 swap.waitUntilExit()
                 try #require(swap.terminationStatus == 75)
 
+                let installedExecutable = executable(in: target)
+                try #require(FileManager.default.isExecutableFile(atPath: installedExecutable.path))
                 let launch = Process()
-                launch.executableURL = executable(in: target)
+                launch.executableURL = installedExecutable
                 let stdout = Pipe()
                 launch.standardOutput = stdout
                 try launch.run()
@@ -234,6 +230,9 @@ struct UpdateBundleSwapTests {
                 #expect(launchedVersion == (point == "before" ? "old\n" : "new\n"))
                 if point == "after" {
                     #expect(try readBundle(at: staged) == script("old"))
+                } else if point == "recovery" {
+                    #expect(try readBundle(at: staged) == script("displaced"))
+                    #expect(try readBundle(at: replacement) == script("old"))
                 }
             }
         }

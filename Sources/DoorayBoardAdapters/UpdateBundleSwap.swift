@@ -65,12 +65,13 @@ final class UpdateBundleSwap {
     }
 
     struct Conflict: LocalizedError {
+        let target: URL
         let recoveryDirectory: URL?
 
         var errorDescription: String? {
             let message = "업데이트 중 설치 경로의 항목이 바뀌어 설치를 중단했습니다."
             guard let recoveryDirectory else { return message }
-            return "\(message) 보관한 파일은 \(recoveryDirectory.path) 폴더에서 확인하세요."
+            return "\(message) 설치 위치 \(target.path)와 보관 폴더 \(recoveryDirectory.path)를 모두 확인하세요. 보관된 항목을 복원하려면 설치 위치에 남은 항목을 먼저 다른 곳에 보관하세요."
         }
     }
 
@@ -171,46 +172,26 @@ final class UpdateBundleSwap {
             do {
                 try rename(staged, target, UInt32(RENAME_EXCL))
             } catch let failure as NSError where failure.domain == NSPOSIXErrorDomain && failure.code == Int(EEXIST) {
-                throw Conflict(recoveryDirectory: nil)
+                throw Conflict(target: target, recoveryDirectory: nil)
             }
-            guard Identity(at: target) == update else { throw Conflict(recoveryDirectory: nil) }
+            guard Identity(at: target) == update else { throw Conflict(target: target, recoveryDirectory: nil) }
             return update.restartToken
         }
         let existing = try Self.identity(of: originalFD)
-        guard Identity(at: target) == existing else { throw Conflict(recoveryDirectory: nil) }
+        guard Identity(at: target) == existing else { throw Conflict(target: target, recoveryDirectory: nil) }
 
         try validateExisting(target)
         try validateStaged?()
+        guard Identity(at: target) == existing else { throw Conflict(target: target, recoveryDirectory: nil) }
         try rename(staged, target, UInt32(RENAME_SWAP))
 
-        let workspace = staged.deletingLastPathComponent()
-        guard let displaced = Identity(at: staged), Identity(at: target) == update else {
-            throw Conflict(recoveryDirectory: workspace)
-        }
-        guard displaced == existing else {
-            let restored = Self.restoreDisplaced(staged, at: target, update: update, rename: rename)
-            throw Conflict(recoveryDirectory: restored ? nil : workspace)
+        // Rename cannot check the inode atomically. If the exchange raced, keep
+        // the displaced item: another exchange could move a new arrival, and
+        // withdrawing the live item first would leave no app if interrupted.
+        guard Identity(at: staged) == existing, Identity(at: target) == update else {
+            throw Conflict(target: target, recoveryDirectory: staged.deletingLastPathComponent())
         }
         return update.restartToken
-    }
-
-    private static func restoreDisplaced(_ staged: URL, at target: URL, update: Identity, rename: Rename) -> Bool {
-        let withdrawn = staged.deletingLastPathComponent()
-            .appendingPathComponent(".withdrawn-update.\(UUID().uuidString)", isDirectory: true)
-        let exclusive = UInt32(RENAME_EXCL)
-        do {
-            // A second exchange could silently displace a new arrival. Withdraw
-            // to a private name, check what was moved, then restore exclusively.
-            try rename(target, withdrawn, exclusive)
-            guard Identity(at: withdrawn) == update else {
-                try? rename(withdrawn, target, exclusive)
-                return false
-            }
-            try rename(staged, target, exclusive)
-            return true
-        } catch {
-            return false
-        }
     }
 
     private static func identity(of descriptor: Int32) throws -> Identity {
