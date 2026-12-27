@@ -278,35 +278,53 @@ for (otherApps, matchingPIDs, allPIDs) in [
     }
 }
 
-for (name, host, connected) in [
+let unrelatedDisplay = DisplayDescriptor(displayId: 4, name: "Desk (otherhub:8443)", frame: bounds,
+                                         visibleFrame: bounds, isPrimary: false)
+let displayCases: [(name: String, host: String?, connected: Bool)] = [
     ("monitor.private.example", "monitor.private.example", false),
     ("Desk (OPS.CORP:8443)", "OPS.CORP", true),
     ("http://localhost/screen", "localhost", false),
     ("Desk [2001:db8::2]", "2001:db8::2", true),
-] {
-    let confidential = DisplayDescriptor(displayId: 3, name: name, frame: bounds, visibleFrame: bounds, isPrimary: false)
+    ("Desk (displayhub:8443)", "displayhub:8443", true),
+    ("lab-2:65535", "lab-2:65535", false),
+    ("Desk 12:34", nil, true),
+    ("Desk 16:9", nil, true),
+    ("Monitor: 4", nil, true),
+]
+for (name, host, connected) in displayCases {
+    let display = DisplayDescriptor(displayId: 3, name: name, frame: bounds, visibleFrame: bounds, isPrimary: false)
     let store = UserDefaultsSettingsStore(saved: SettingsSnapshot(targetDisplayName: name))
-    ScreenBridge.connected = connected ? [saved, confidential] : [saved]
+    let disconnectedDisplays = [saved, unrelatedDisplay]
+    ScreenBridge.connected = connected ? disconnectedDisplays + [display] : disconnectedDisplays
+    let label = host == nil ? name : "(name hidden)"
 
     Probe.lines.removeAll()
     printStatus(settingsStore: store, jsonOutput: false)
-    expect(!Probe.lines.contains { $0.contains(host) }, "text must not disclose a hostname in a display label")
-    expect(Probe.lines.contains("targetDisplay: (name hidden) -> \(connected ? "(name hidden)" : "disconnected")"),
-           "text reports resolution without disclosing the saved name")
+    if let host {
+        expect(!Probe.lines.contains { $0.contains(host) }, "text must not disclose \(host) in a display label")
+    }
+    expect(Probe.lines.contains("targetDisplay: \(label) -> \(connected ? label : "disconnected")"),
+           "text reports the matching state and safe label for \(name)")
+    if connected {
+        expect(Probe.lines.contains { $0.hasPrefix("connectedDisplays: ") && $0.hasSuffix("; \(label) (800x600, secondary)") },
+               "text retains connected display metadata and a safe label for \(name)")
+    }
 
     Probe.lines.removeAll()
     printStatus(settingsStore: store, jsonOutput: true)
     let output = Probe.lines.joined()
     let payload = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any]
-    expect(!output.contains(host), "JSON must not disclose a hostname in a display label")
-    expect(payload?["targetDisplay"] as? String == "(name hidden)", "JSON retains the target string")
-    expect(connected ? (payload?["resolvedDisplay"] as? String == "(name hidden)") : (payload?["resolvedDisplay"] is NSNull),
-           "JSON retains the resolved string or disconnection null")
+    if let host {
+        expect(!output.contains(host), "JSON must not disclose \(host) in a display label")
+    }
+    expect(payload?["targetDisplay"] as? String == label, "JSON retains a safe target label for \(name)")
+    expect(connected ? (payload?["resolvedDisplay"] as? String == label) : (payload?["resolvedDisplay"] is NSNull),
+           "JSON retains the resolved label or disconnection for \(name)")
     let displays = payload?["connectedDisplays"] as? [[String: Any]]
     expect(displays?.first?["name"] as? String == saved.name, "JSON retains ordinary connected display names")
     if connected {
-        expect(displays?.last?["name"] as? String == "(name hidden)" && displays?.last?["width"] as? Int == 800,
-               "JSON retains connected display metadata without the hostname")
+        expect(displays?.last?["name"] as? String == label && displays?.last?["width"] as? Int == 800,
+               "JSON retains connected display metadata and a safe label for \(name)")
     }
     expect(store.load().targetDisplayName == name, "status does not change the configured name")
 }

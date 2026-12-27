@@ -37,8 +37,10 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     let displayScope = "savedSettingsOnly"
     // Use real labels for matching, but do not echo host-like labels in diagnostics.
     func diagnosticDisplayName(_ name: String) -> String {
+        // Require a letter in a single-label host to leave times and aspect ratios visible.
         if name.contains("://")
             || name.contains(#/[\p{L}\p{N}_-]+(?:[.\u{3002}\u{FF0E}\u{FF61}][\p{L}\p{N}_-]+)+/#)
+            || name.contains(#/(?:^|[^\p{L}\p{N}_-])[\p{N}_-]*\p{L}[\p{L}\p{N}_-]*:[0-9]+(?:$|[^\p{L}\p{N}_-])/#)
             || name.contains(#/(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f]{0,4}/#) {
             return "(name hidden)"
         }
