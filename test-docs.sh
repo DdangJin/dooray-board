@@ -56,8 +56,16 @@ cases=$((cases + 1))
 expect 0 ./check-docs.sh --plan launchagent-common.sh
 contains $'usage\tdocs/USAGE.md'
 contains $'development\tdocs/DEVELOPMENT.md'
+expect 0 ./check-docs.sh --plan lifecycle-paths.sh
+contains $'usage\tdocs/USAGE.md'
+contains $'development\tdocs/DEVELOPMENT.md'
+rejects $'readme\t'
+rejects $'architecture\t'
+rejects $'glossary\t'
+rejects $'images\t'
 expect 0 ./check-docs.sh --plan test-lifecycle.sh
 contains $'development\tdocs/DEVELOPMENT.md'
+rejects $'usage\t'
 
 expect 2 ./check-docs.sh --plan
 expect 2 ./check-docs.sh --bogus
@@ -105,6 +113,36 @@ expect 0 ./check-docs.sh --commit "$root"
 message 'Initial change'
 expect 0 check
 git update-ref HEAD "$root"
+
+put lifecycle-paths.sh changed
+message 'Change shared lifecycle paths'
+expect 1 ./check-docs.sh --commit-msg "$msg"
+contains 'staged: missing usage (docs/USAGE.md)'
+contains 'staged: missing development (docs/DEVELOPMENT.md)'
+helper_uncovered=$(make_commit 'Change shared lifecycle paths' -p "$root")
+expect 1 ./check-docs.sh --range "$root" "$helper_uncovered"
+contains "$helper_uncovered: missing usage (docs/USAGE.md)"
+contains "$helper_uncovered: missing development (docs/DEVELOPMENT.md)"
+
+put docs/DEVELOPMENT.md 'Explain the shared lifecycle change'
+expect 1 ./check-docs.sh --commit-msg "$msg"
+contains 'staged: missing usage (docs/USAGE.md)'
+rejects 'staged: missing development'
+put docs/USAGE.md 'Explain the lifecycle behavior for users'
+expect 0 ./check-docs.sh --commit-msg "$msg"
+helper_covered=$(make_commit 'Document the shared lifecycle change' -p "$root")
+expect 0 ./check-docs.sh --range "$root" "$helper_covered"
+
+git read-tree "$root"
+put test-lifecycle.sh changed
+message 'Change the lifecycle test'
+expect 1 ./check-docs.sh --commit-msg "$msg"
+contains 'staged: missing development (docs/DEVELOPMENT.md)'
+rejects 'staged: missing usage'
+put docs/DEVELOPMENT.md 'Explain the lifecycle test'
+expect 0 ./check-docs.sh --commit-msg "$msg"
+
+git read-tree "$root"
 put "$banner" changed
 put docs/USAGE.md changed
 message 'Partial documentation'

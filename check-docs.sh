@@ -51,7 +51,7 @@ collect() {
         Sources/DoorayBoardAdapters/*.swift) required+=' architecture development usage ' ;;
         Sources/DoorayBoardScreenshots/*.swift) required+=' images development ' ;;
         Sources/*.swift|Package.swift) required+=' architecture development ' ;;
-        build.sh|install-launchagent.sh|launchagent-common.sh|uninstall.sh|setup-signing-cert.sh|package-dmg.sh|bump-version.sh|.github/workflows/release.yml)
+        build.sh|install-launchagent.sh|launchagent-common.sh|lifecycle-paths.sh|uninstall.sh|setup-signing-cert.sh|package-dmg.sh|bump-version.sh|.github/workflows/release.yml)
             required+=' usage development ' ;;
         test.sh|test-*.sh|.github/workflows/ci.yml|check-docs.sh|.githooks/commit-msg)
             required+=' development ' ;;
