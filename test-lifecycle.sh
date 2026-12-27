@@ -1834,19 +1834,40 @@ SH
     work="$tmp/static-scanner"
     mkdir -p "$work/bin"
     cp -R "$ROOT/"{Sources,Tests,docs,.github,.githooks,Package.swift,README.md,AGENTS.md,GLOSSARY.md,*.sh} "$work/"
-    cat > "$work/bin/swift" <<'SH'
+    export compiler_calls="$work/compiler-calls"
+    cat > "$work/bin/unexpected-compiler" <<'SH'
 #!/bin/bash
-[[ "$1" == build || "$1" == test ]]
+printf '%s\n' "${0##*/}" >> "$compiler_calls"
+exit 97
 SH
-    chmod +x "$work/bin/swift"
+    chmod +x "$work/bin/unexpected-compiler"
+    for tool in swift swiftc clang lipo; do ln -s unexpected-compiler "$work/bin/$tool"; done
     export PATH="$work/bin:$PATH"
+
+    signing_fixture="$work/Tests/test-signing-setup-race.sh"
+    cp "$signing_fixture" "$work/signing-fixture.original"
+    printf '\nif\n' >> "$signing_fixture"
+    status=0
+    /bin/bash "$work/test.sh" > "$work/lint.log" 2>&1 || status=$?
+    if [[ $status != 2 || -e $compiler_calls ]] ||
+        ! grep -Fq 'Tests/test-signing-setup-race.sh:' "$work/lint.log"; then
+        printf 'Expected the malformed signing fixture to fail lint before compilation; got exit %s.\n' "$status" >&2
+        cat "$work/lint.log" >&2
+        exit 1
+    fi
+    mv "$work/signing-fixture.original" "$signing_fixture"
+
+    run_scanner() {
+        /bin/bash "$work/test-checks.sh" invariants
+    }
+
     fixture="$work/Sources/DoorayBoardCore/ScannerFixture.swift"
     printf '%s\n' 'let url = "https://example.com" // Date() is forbidden in this module.' > "$fixture"
-    /bin/bash "$work/test.sh" > "$work/clean.log" 2>&1 || { cat "$work/clean.log" >&2; exit 1; }
+    run_scanner > "$work/clean.log" 2>&1 || { cat "$work/clean.log" >&2; exit 1; }
 
     expect_static_rejection() {
         local diagnostic=$1 status=0
-        /bin/bash "$work/test.sh" > "$work/rejected.log" 2>&1 || status=$?
+        run_scanner > "$work/rejected.log" 2>&1 || status=$?
         if [[ $status != 1 ]] || ! grep -Fq "$diagnostic" "$work/rejected.log"; then
             printf 'Expected exit 1 and %s; got exit %s\n' "$diagnostic" "$status" >&2
             cat "$work/rejected.log" >&2
@@ -1867,7 +1888,7 @@ let multiline = """
     )
     """ // Interpolation example: \(Date())
 SWIFT
-    if ! /bin/bash "$work/test.sh" > "$work/line-comment.log" 2>&1; then
+    if ! run_scanner > "$work/line-comment.log" 2>&1; then
         echo 'Line comments that show interpolation must not violate Core purity.' >&2
         cat "$work/line-comment.log" >&2
         failed=1
@@ -1907,7 +1928,7 @@ let value = /* outside
     /* nested */ Date()
     // Date() */ 0
 SWIFT
-    if ! /bin/bash "$work/test.sh" > "$work/block-comment.log" 2>&1; then
+    if ! run_scanner > "$work/block-comment.log" 2>&1; then
         echo 'Block comments that mention forbidden constructs must not violate Core purity.' >&2
         cat "$work/block-comment.log" >&2
         failed=1
@@ -1942,7 +1963,7 @@ SWIFT
         cp "$panel_source" "$panel"
         printf '%s\nfunc slashFixture() { %s /* Date() */; _ = value }\n' \
             "$slash_operator" "$slash_expression" > "$fixture"
-        if ! /bin/bash "$work/test.sh" > "$work/slash-operator.log" 2>&1; then
+        if ! run_scanner > "$work/slash-operator.log" 2>&1; then
             printf 'A block comment after %s must not violate Core purity.\n' "$slash_expression" >&2
             cat "$work/slash-operator.log" >&2
             failed=1
@@ -1960,7 +1981,7 @@ SWIFT
     for regex in ' /fi\/xture/' ' /= "literal/' ' #/fixture/#' $' ##/\n  fixture /# " /* \\/##\n/##' '/"/'; do
         printf 'func fixturePattern() -> Regex<Substring> { return%s /* Date() */ }\n' "$regex" > "$fixture"
         cp "$panel_source" "$panel"
-        if ! /bin/bash "$work/test.sh" > "$work/regex-comment.log" 2>&1; then
+        if ! run_scanner > "$work/regex-comment.log" 2>&1; then
             printf 'A block comment after %s must not violate Core purity.\n' "$regex" >&2
             cat "$work/regex-comment.log" >&2
             failed=1
@@ -1976,15 +1997,21 @@ SWIFT
 
         cp "$panel_source" "$panel"
         printf '\nfunc fixturePattern() -> Regex<Substring> { return%s /* sharingType */ }\n' "$regex" >> "$panel"
-        if ! /bin/bash "$work/test.sh" > "$work/regex-comment.log" 2>&1; then
+        if ! run_scanner > "$work/regex-comment.log" 2>&1; then
             printf 'A real sharingType must still satisfy the check alongside %s.\n' "$regex" >&2
             cat "$work/regex-comment.log" >&2
             failed=1
         fi
     done
 
+    if [[ -e $compiler_calls ]]; then
+        echo 'The static scanner must not invoke Swift or native compilers:' >&2
+        cat "$compiler_calls" >&2
+        failed=1
+    fi
     [[ $failed == 0 ]] || exit 1
-    printf 'Static scanner: 55 cases passed.\n'
+    printf 'Shell lint: malformed signing fixture rejected before compilation.\n'
+    printf 'Static scanner: 55 compiler-free cases passed.\n'
 )
 
 # Exercise the actual publish verification shell and both onboarding surfaces.
