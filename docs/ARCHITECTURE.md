@@ -183,6 +183,8 @@ macOS 알림과 합치면 수신 순서와 관계없이 macOS 원문을 보존�
 | **P2 `그룹`** | 유효 발신자(`"보낸사람: "`, 내부 `/` 포함), 그룹/글타래/기술 토큰 방, 웹훅 발신자 메시지 | 기본 카드 톤 · 발신자 색상 구분 · 시간 경과 시 시각 감쇠 |
 | **P3 `BOT`** | `Dooray! News`, `Dooray!` 접두, 알람/크로스룸 브로드캐스트 봇 (`300s` 반복 시 `×N` 병합) | 미고정 시 하단 `BOT N건` 요약 바로 분리 (`isPinned` 시 상단 유지) |
 
+P1 알림음 간격과 서로 다른 대화방의 동일 본문을 봇으로 판별하는 5분 구간은 시스템 시각이 아닌 경과 시간으로 잽니다.
+
 - **온디바이스 AI 요약 (`AppleIntelligenceSummarizer`)**: `#if canImport(FoundationModels)` + `#available(macOS 26.0, *)`로 격리된 `P1 > P2 > P3` 단일 큐(`4.0s` 디바운스, 15s 비차단 타임아웃 `TimeoutRaceState`, 저전력/스로틀 시 shimmer 루프 억제, 콤팩트 재시도)로 1줄 요약과 행동 태그(`summaryActionTag`)를 생성합니다.
   - 같은 길이의 본문이나 첨부가 바뀌어도 새 요약을 요청합니다. 새 결과가 올 때까지 기존 요약은 유지하되, 이전 요청에서 늦게 도착한 결과는 반영하지 않습니다.
 - **필터·제외·VIP·프라이버시·캐치업 & CLI 원격 제어**: 3단 필터(`.priorityAll`/`.humanOnly`/`.dmAndMentionOnly`), 전 경로 `mutedKeywords` 필터(VIP 예외), 부모방 상속 VIP/숨김/일시숨김, 전 표면 프라이버시 마스킹, `QuietHoursOption.custom`(주말 `00:00` 경계 전환 포함), 일시정지 `pausedArrivals` 버퍼(최대 50건)와 캐치업 요약, `--pause`/`--resume`/`--hide`/`--show`/`--privacy`/`--subtitle`/`--dry-run` 및 확장 `--status --json` 진단을 지원합니다.

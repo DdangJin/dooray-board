@@ -274,7 +274,7 @@ extension BoardEngine {
 
     @discardableResult
     func wakeSnoozedMentionLocked(
-        at index: Int, message: DoorayNotification, settings: SettingsSnapshot, now: Date, to effects: inout [BoardEffect]
+        at index: Int, message: DoorayNotification, settings: SettingsSnapshot, to effects: inout [BoardEffect]
     ) -> Bool {
         guard canPresentBackgroundAlertsLocked,
               let wokenID = restoreSnoozedCardLocked(_snapshot.snoozedCards[index].card,
@@ -296,7 +296,7 @@ extension BoardEngine {
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.notifyPromotedToMention)
-        appendHighPrioritySoundIfNeededLocked(isTest: message.isTest, settings: settings, now: now, to: &effects)
+        appendHighPrioritySoundIfNeededLocked(isTest: message.isTest, settings: settings, to: &effects)
         return true
     }
 

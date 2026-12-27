@@ -7,6 +7,7 @@ import XCTest
 final class IntegrationWiringTests: XCTestCase {
     private final class FixedClock: @unchecked Sendable, ClockPort {
         var current: Date
+        var elapsedTime: Duration = .zero
         init(_ date: Date) { self.current = date }
         func now() -> Date { current }
     }
@@ -215,7 +216,7 @@ final class IntegrationWiringTests: XCTestCase {
             playSoundOnHighPriority: true, enableOnDeviceSummary: false
         ))
         let engine = BoardEngine(clock: clock, calendar: calendar,
-                                 settingsStore: settings, scheduler: InlineScheduler())
+                                 settingsStore: settings, scheduler: InlineScheduler(), elapsedTime: { clock.elapsedTime })
         let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
         let display = DisplayDescriptor(displayId: 1, name: "Test", frame: frame, visibleFrame: frame, isPrimary: true)
         var sounds = 0
@@ -302,6 +303,7 @@ final class IntegrationWiringTests: XCTestCase {
 
         // A now exists only in history; B still exists in the hidden stack.
         clock.current = now.addingTimeInterval(4)
+        clock.elapsedTime = .seconds(4)
         let duplicateA = DoorayNotification(
             recId: 0, title: a.title, subtitle: nil, body: a.body, cleanBody: a.cleanBody,
             priority: .dm, deliveredDate: a.deliveredDate, isTest: false, channelId: a.channelId,
@@ -339,6 +341,7 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertEqual(overlay.activeBannerCount, 0)
 
         clock.current = now.addingTimeInterval(8)
+        clock.elapsedTime = .seconds(8)
         let c = note(6, room: "106", "[스티커]")
         let restoreEffects = engine.show(c)
         let restoredIDs = shown(restoreEffects)
@@ -572,7 +575,7 @@ final class IntegrationWiringTests: XCTestCase {
             playSoundOnHighPriority: true, enableOnDeviceSummary: false
         ))
         let engine = BoardEngine(clock: clock, calendar: calendar,
-                                 settingsStore: settings, scheduler: InlineScheduler())
+                                 settingsStore: settings, scheduler: InlineScheduler(), elapsedTime: { clock.elapsedTime })
         let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
         let display = DisplayDescriptor(displayId: 1, name: "Test", frame: frame, visibleFrame: frame, isPrimary: true)
         var sounds = 0
@@ -609,6 +612,7 @@ final class IntegrationWiringTests: XCTestCase {
 
         // Move past the sound cooldown so throttling cannot mask a duplicate delivery.
         clock.current = now.addingTimeInterval(3)
+        clock.elapsedTime = .seconds(3)
         let duplicateEffects = engine.show(duplicate)
         XCTAssertFalse(duplicateEffects.contains { if case .showBanner = $0 { return true }; return false })
         overlay.apply(duplicateEffects)

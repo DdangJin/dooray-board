@@ -367,7 +367,7 @@ extension BoardEngine {
             effects.append(.notifyPromotedToMention)
             // An automatic attachment update must not spend the sound cooldown during pause.
             if !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
-                appendHighPrioritySoundIfNeededLocked(isTest: isTest, settings: settings, now: now, to: &effects)
+                appendHighPrioritySoundIfNeededLocked(isTest: isTest, settings: settings, to: &effects)
             }
         }
 
@@ -506,7 +506,7 @@ extension BoardEngine {
                     boundCardRetentionLocked(&_snapshot.snoozedCards[sIdx].card)
                 }
                 if upgradedToMention, !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar),
-                   !wakeSnoozedMentionLocked(at: sIdx, message: promotedMsg, settings: settings, now: now, to: &effects),
+                   !wakeSnoozedMentionLocked(at: sIdx, message: promotedMsg, settings: settings, to: &effects),
                    settings.displayMode == .dedicatedBoard, !_snapshot.isScreenLocked, !settings.isBoardHidden {
                     effects.append(.renderBoard(_snapshot))
                 }

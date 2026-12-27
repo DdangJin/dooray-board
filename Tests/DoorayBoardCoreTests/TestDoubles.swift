@@ -4,6 +4,7 @@ import Foundation
 final class FakeClock: @unchecked Sendable, ClockPort {
     private let lock = NSLock()
     private var currentDate: Date
+    private var elapsed: Duration = .zero
 
     init(initialDate: Date = Date(timeIntervalSince1970: 1_796_173_200)) {
         self.currentDate = initialDate
@@ -15,14 +16,22 @@ final class FakeClock: @unchecked Sendable, ClockPort {
         return currentDate
     }
 
+    func elapsedTime() -> Duration {
+        lock.lock()
+        defer { lock.unlock() }
+        return elapsed
+    }
+
     func advance(by seconds: TimeInterval) {
         lock.lock()
         currentDate = currentDate.addingTimeInterval(seconds)
+        elapsed += .seconds(max(0, seconds))
         lock.unlock()
     }
 
-    func set(_ date: Date) {
+    func set(_ date: Date, advancingElapsedTime: Bool = false) {
         lock.lock()
+        if advancingElapsedTime { elapsed += .seconds(max(0, date.timeIntervalSince(currentDate))) }
         currentDate = date
         lock.unlock()
     }
@@ -140,10 +149,10 @@ final class FakeScheduler: @unchecked Sendable, SchedulerPort {
             let fireTime = item.fireAt
             lock.unlock()
 
-            clock.set(fireTime)
+            clock.set(fireTime, advancingElapsedTime: true)
             item.action()
         }
-        clock.set(targetDate)
+        clock.set(targetDate, advancingElapsedTime: true)
     }
 
     private func cancel(id: UUID) {

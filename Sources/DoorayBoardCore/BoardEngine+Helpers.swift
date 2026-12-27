@@ -670,7 +670,7 @@ extension BoardEngine {
                 guard let index = _snapshot.snoozedCards.firstIndex(where: {
                     $0.card.retainedMessages.contains { $0.id == message.id }
                 }) else { continue }
-                wakeSnoozedMentionLocked(at: index, message: message, settings: settings, now: now, to: &effects)
+                wakeSnoozedMentionLocked(at: index, message: message, settings: settings, to: &effects)
             }
         }
 
@@ -1416,15 +1416,12 @@ extension BoardEngine {
     func appendHighPrioritySoundIfNeededLocked(
         isTest: Bool,
         settings: SettingsSnapshot,
-        now: Date,
         to effects: inout [BoardEffect]
     ) {
-        guard canPresentBackgroundAlertsLocked, !isTest,
-              settings.playSoundOnHighPriority,
-              now.timeIntervalSince(lastSoundDate) >= 2.0 else {
-            return
-        }
-        lastSoundDate = now
+        guard canPresentBackgroundAlertsLocked, !isTest, settings.playSoundOnHighPriority else { return }
+        let now = elapsedTime()
+        if let lastSoundAt, now - lastSoundAt < .seconds(2) { return }
+        lastSoundAt = now
         effects.append(.playHighPrioritySound)
     }
 
@@ -1695,7 +1692,6 @@ extension BoardEngine {
 
     func detectAndLearnBroadcastBotLocked(
         _ item: inout DoorayNotification,
-        now: Date,
         enrichmentRequests: inout [(DoorayNotification, String)],
         updatedBannerNotifications: inout [DoorayNotification],
         boardDirty: inout Bool,
@@ -1711,7 +1707,9 @@ extension BoardEngine {
         let channelKey = LearnedRoomKey(tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration,
                                         channelId: item.channelId, normalizedTitle: normTitle)
 
-        recentStandaloneBodies.removeAll { now.timeIntervalSince($0.date) > 300.0 }
+        let now = elapsedTime()
+        let cutoff = now - .seconds(300)
+        recentStandaloneBodies.removeAll { $0.observedAt < cutoff }
 
         let matchingPrior = recentStandaloneBodies.filter { obs in
             obs.channelKey.tenantHost == channelKey.tenantHost && obs.channelKey.accountGeneration == channelKey.accountGeneration
@@ -1745,7 +1743,7 @@ extension BoardEngine {
                     channelKey: channelKey,
                     title: item.title,
                     allowsTitleMapping: item.thread == nil && (item.channelId == nil || item.channelIdInferredFromTitle),
-                    date: now,
+                    observedAt: now,
                     notificationId: item.id
                 )
             )

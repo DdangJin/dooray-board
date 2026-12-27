@@ -1560,6 +1560,26 @@ struct BoardEngineTests {
         }
     }
 
+    @Test("Cross-room broadcast evidence expires after five elapsed minutes",
+          arguments: [-3600.0, 0.0, 3600.0], [300.0, 301.0])
+    func broadcastEvidenceUsesElapsedTime(wallAdjustment: TimeInterval, elapsed: TimeInterval) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .humanOnly))
+        let first = makeNotif(recId: 530, title: "Room A", body: "커스텀알람",
+                              deliveredDate: h.clock.now(), channelId: "9101")
+        _ = h.engine.show(first)
+        #expect(h.engine.snapshot.cards.flatMap(\.messages).map(\.id) == [first.id])
+
+        h.clock.advance(by: elapsed)
+        h.clock.set(h.clock.now().addingTimeInterval(wallAdjustment))
+        let second = makeNotif(recId: 531, title: "Room B", body: first.body,
+                               deliveredDate: h.clock.now(), channelId: "9102")
+        _ = h.engine.show(second)
+
+        let matchesBroadcast = elapsed == 300
+        let shown = Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.id))
+        #expect(shown == (matchesBroadcast ? [] : [first.id, second.id]))
+    }
+
     @Test(arguments: DisplayMode.allCases, ["same room", "distinct ID", "unverified title"])
     func broadcastLearningRequiresRoomIdentity(mode: DisplayMode, scenario: String) throws {
         let watcher = StubReadSyncWatcher()
@@ -3493,7 +3513,8 @@ struct BoardEngineTests {
             deepLinkResolver: deepLinkResolver,
             workspace: workspace,
             readSyncWatcher: readSyncWatcher,
-            logger: logger
+            logger: logger,
+            elapsedTime: clock.elapsedTime
         )
         return (engine, clock, cal, store, scheduler, logger)
     }
@@ -4773,6 +4794,27 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.cards.first?.messages.count == 1) // deduped by UUID
         #expect(effects.contains(.playHighPrioritySound))
         #expect(effects.contains(.requestAttachmentEnrichment(notification: bot, channelId: "9001")))
+    }
+
+    @Test("High-priority sound waits two elapsed seconds regardless of system clock changes",
+          arguments: [-3600.0, 0.0, 3600.0])
+    func highPrioritySoundUsesElapsedTime(wallAdjustment: TimeInterval) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, playSoundOnHighPriority: true))
+
+        func presentsWithSound(_ recId: Int64) -> Bool {
+            let notification = makeNotif(recId: recId, title: "사용자\(recId)", body: "DM",
+                                         deliveredDate: h.clock.now(), channelId: "\(recId)")
+            let effects = h.engine.show(notification)
+            #expect(effects.contains { if case .showBanner = $0 { return true }; return false })
+            return effects.contains(.playHighPrioritySound)
+        }
+
+        #expect(presentsWithSound(1))
+        h.clock.advance(by: 1.75)
+        h.clock.set(h.clock.now().addingTimeInterval(wallAdjustment))
+        #expect(!presentsWithSound(2))
+        h.clock.advance(by: 0.25)
+        #expect(presentsWithSound(3))
     }
 
     @Test("FIFO 2000 countedHandledMessageOrder deduplicates daily count and caps at 2000")

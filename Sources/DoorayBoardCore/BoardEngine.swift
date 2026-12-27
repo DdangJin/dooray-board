@@ -71,6 +71,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var _snapshot: BoardSnapshot
 
     let clock: any ClockPort
+    let elapsedTime: @Sendable () -> Duration
     let calendar: any CalendarPort
     let settingsStore: any SettingsStorePort
     let scheduler: any SchedulerPort
@@ -137,7 +138,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var channelKey: LearnedRoomKey
         let title: String
         let allowsTitleMapping: Bool
-        let date: Date
+        let observedAt: Duration
         let notificationId: UUID
     }
 
@@ -173,7 +174,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         let sequence: SequenceReadCursor
     }
     var roomReadThrough: [TenantChannelKey: RoomReadCursor] = [:]
-    var lastSoundDate: Date = .distantPast
+    var lastSoundAt: Duration?
     var snoozeWakeToken: (any SchedulerToken)?
 
     private var _onScheduledEffects: (@Sendable ([BoardEffect]) -> Void)?
@@ -327,9 +328,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         workspace: (any WorkspacePort)? = nil,
         readSyncWatcher: (any ReadSyncWatcherPort)? = nil,
         activationAccountGeneration: (@Sendable (String) -> UInt64?)? = nil,
-        logger: (any LoggerPort)? = nil
+        logger: (any LoggerPort)? = nil,
+        elapsedTime: (@Sendable () -> Duration)? = nil
     ) {
         self.clock = clock
+        let origin = ContinuousClock.now
+        self.elapsedTime = elapsedTime ?? { origin.duration(to: .now) }
         self.calendar = calendar
         self.settingsStore = settingsStore
         self.scheduler = scheduler
@@ -396,7 +400,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 item = applyLearnedNonDMClassificationLocked(item)
                 detectAndLearnBroadcastBotLocked(
                     &item,
-                    now: now,
                     enrichmentRequests: &pausedEnrichmentRequests,
                     updatedBannerNotifications: &dummyBanners,
                     boardDirty: &dummyDirty,
@@ -497,7 +500,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             item = applyLearnedNonDMClassificationLocked(item)
             detectAndLearnBroadcastBotLocked(
                 &item,
-                now: now,
                 enrichmentRequests: &enrichmentRequests,
                 updatedBannerNotifications: &updatedBannerNotifications,
                 boardDirty: &boardDirty,
@@ -633,7 +635,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         if hasNonTestHighPriority && origin != .correlation {
-            appendHighPrioritySoundIfNeededLocked(isTest: false, settings: settings, now: now, to: &effects)
+            appendHighPrioritySoundIfNeededLocked(isTest: false, settings: settings, to: &effects)
         }
         if !_snapshot.isScreenLocked && !_snapshot.isBoardHidden {
             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
@@ -686,7 +688,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             item = applyLearnedNonDMClassificationLocked(item)
             detectAndLearnBroadcastBotLocked(
                 &item,
-                now: now,
                 enrichmentRequests: &enrichmentRequests,
                 updatedBannerNotifications: &updatedBannerNotifications,
                 boardDirty: &boardDirty,
@@ -847,7 +848,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
         if hasNonTestHighPriority && origin != .correlation {
-            appendHighPrioritySoundIfNeededLocked(isTest: false, settings: settings, now: now, to: &effects)
+            appendHighPrioritySoundIfNeededLocked(isTest: false, settings: settings, to: &effects)
         }
         return effects
     }

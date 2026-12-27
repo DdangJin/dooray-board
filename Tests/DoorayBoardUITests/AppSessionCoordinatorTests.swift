@@ -324,6 +324,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     private final class FixedClock: @unchecked Sendable, ClockPort {
         private let lock = NSLock()
+        private var elapsed: Duration = .zero
+        var elapsedTime: Duration {
+            get { lock.withLock { elapsed } }
+            set { lock.withLock { elapsed = newValue } }
+        }
         private var date: Date
         var current: Date {
             get { lock.withLock { date } }
@@ -763,7 +768,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
             scheduler: InlineScheduler(),
             deepLinkResolver: canResolveDeepLink ? FakeDeepLinkResolver() : nil,
             workspace: workspace,
-            readSyncWatcher: readSync
+            readSyncWatcher: readSync,
+            elapsedTime: { clock.elapsedTime }
         )
         let overlay = OverlayCoordinator(
             displaysProvider: { displaysProvider?() ?? [display] + extraDisplays },
@@ -2374,6 +2380,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 h.coordinator.handleWatcherEvent(.notifications([mention(1, channelId: "9001")]))
                 XCTAssertEqual(h.workspace.soundCount, 1, context)
                 h.clock.current = h.clock.now().addingTimeInterval(3)
+                h.clock.elapsedTime = .seconds(3)
 
                 let webhook = NotificationClassifier.makeNotification(
                     recId: 2, title: "Dooray! News", subtitle: nil, body: "build-job",
