@@ -692,7 +692,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     public func scheduleDismiss(after duration: Double) {
-        guard !awaitingPresentation else { return }
+        // A split-off banner already has a lifetime, even before its first presentation.
+        guard !awaitingPresentation || hasDismissLifetime else { return }
         hasDismissLifetime = true
         dismissTimer.invalidate()
         currentDuration = duration

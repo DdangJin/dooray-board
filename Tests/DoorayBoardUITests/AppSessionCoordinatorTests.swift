@@ -1142,6 +1142,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         primaryVisibleFrame: DisplayRect? = nil,
         extraDisplays: [DisplayDescriptor] = [],
         displaysProvider: (() -> [DisplayDescriptor])? = nil,
+        bannerUptimeProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         logger: (any LoggerPort)? = nil,
         bannerCalendar: Calendar? = nil,
         canResolveDeepLink: Bool = true,
@@ -1194,6 +1195,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             mentionMatcher: MentionHighlighter(),
             snoozeOptionsProvider: { ContextualSnoozeHelper.options(now: clock.now(), calendar: cal.calendar) },
             nowProvider: { clock.now() },
+            bannerUptimeProvider: bannerUptimeProvider,
             calendar: bannerCalendar ?? cal.calendar,
             onPlayHighPrioritySound: {
                 workspace.playHighPrioritySound()
@@ -2373,6 +2375,120 @@ final class AppSessionCoordinatorTests: XCTestCase {
             let dismiss = try XCTUnwrap(panel.onDismissRequested)
             dismiss(panel)
             XCTAssertEqual(h.overlay.activeBannerCount, sameRoom ? 0 : 1)
+        }
+    }
+
+    func testDisplayReconnectAppliesDurationToSplitBanner() throws {
+        for (split, manual) in [(true, false), (false, true), (true, true)] {
+            let rect = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+            let display = DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: rect,
+                                            visibleFrame: rect, isPrimary: true)
+            var connected = true
+            var uptime: TimeInterval = 0
+            let resolver = FakeRoomResolver()
+            let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 6),
+                                displaysProvider: { connected ? [display] : [] },
+                                bannerUptimeProvider: { uptime }, roomResolver: resolver)
+            defer { h.overlay.stop() }
+            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+            h.readSyncWatcher.ownsTitleMappingCache = true
+            h.readSyncWatcher.routingAccountGeneration = 7
+
+            let title = "Weekly Updates | Schedule"
+            func note(_ id: Int64, _ body: String) -> DoorayNotification {
+                var item = NotificationClassifier.makeNotification(
+                    recId: id, title: title, subtitle: nil, body: body, deliveredDate: h.clock.now(),
+                    isTest: false, rule: h.settings.load().mentionRule
+                )
+                item.tenantHost = "example.dooray.com"
+                item.roomReadAccountGeneration = 7
+                return item
+            }
+            let first = note(1, "Alex: Schedule posted")
+            let second = note(2, "Blair: Notes published")
+            h.readSyncWatcher.titleToChannelId[title] = "101"
+            h.coordinator.handleWatcherEvent(.notifications([first, second]))
+            XCTAssertEqual(resolver.asked, [first.id, second.id])
+            let unverified = h.overlay.activeBannerPanelsForTesting
+            XCTAssertEqual(Set(unverified.map { $0.groupedNotifications.map(\.id) }), Set([[first.id], [second.id]]))
+            XCTAssertTrue(unverified.allSatisfy { $0.notification.channelId == nil })
+
+            func serverCopy(_ receipt: DoorayNotification, room: String, seq: Int64,
+                            thread: ThreadIdentity? = nil) -> DoorayNotification {
+                var result = NotificationClassifier.makeNotification(
+                    recId: 0, title: title, subtitle: nil, body: receipt.cleanBody, deliveredDate: receipt.deliveredDate,
+                    isTest: false, channelId: room, rule: h.settings.load().mentionRule,
+                    explicitSender: receipt.sender, inferSenderFromBody: false, thread: thread, channelSeq: seq
+                )
+                result.tenantHost = receipt.tenantHost
+                result.roomReadAccountGeneration = receipt.roomReadAccountGeneration
+                return result
+            }
+            for (index, receipt) in [first, second].enumerated() {
+                let reply = serverCopy(receipt, room: "101", seq: Int64(index + 1))
+                XCTAssertTrue(receipt.matchesDelivery(of: reply))
+                resolver.onResolved?(reply, receipt.id)
+            }
+            XCTAssertEqual(h.overlay.activeBannerCount, 1)
+            let original = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+            XCTAssertEqual(Set(original.groupedNotifications.map(\.id)), [first.id, second.id])
+            XCTAssertEqual(original.groupedNotifications.map(\.channelId), ["101", "101"])
+            XCTAssertFalse(original.groupedNotifications.contains(where: \.channelIdInferredFromTitle))
+            XCTAssertTrue(original.isVisible)
+            XCTAssertTrue(original.hasDismissTimerForTesting)
+
+            uptime += 2
+            connected = false
+            h.overlay.relayoutIfNeeded()
+            XCTAssertFalse(original.isVisible)
+            XCTAssertFalse(original.hasDismissTimerForTesting)
+            XCTAssertEqual(original.progressRemainingFractionForTesting, 2.0 / 3, accuracy: 0.001)
+
+            // Another same-title room doesn't undo a verified group.
+            h.readSyncWatcher.titleToChannelId.removeValue(forKey: title)
+            h.readSyncWatcher.ambiguousTitles.insert(title)
+            h.coordinator.handleReadSyncEvent(.channelMappingDiscovered(
+                title: title, channelId: "303", tenantHost: first.tenantHost,
+                accountGeneration: first.roomReadAccountGeneration
+            ))
+            XCTAssertEqual(h.engine.visibleCount, 1)
+            XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.first === original)
+
+            if split {
+                // The thread watcher still holds the original OS samples, independent of room correlation.
+                let thread = ThreadIdentity(channelId: "202", parentRoom: "Weekly Updates", topic: "Schedule")
+                let reply = serverCopy(second, room: "202", seq: 10, thread: thread)
+                let samples = [first, second]
+                let match = try XCTUnwrap(reply.deliverySelection(in: samples, batch: [reply], within: 5, diagnose: true).index)
+                XCTAssertEqual(samples[match].id, second.id)
+                h.threadReplyWatcher.onDeliveryMatched?(reply, samples[match].id)
+            }
+            let panels = h.overlay.activeBannerPanelsForTesting
+            XCTAssertEqual(h.engine.visibleCount, split ? 2 : 1)
+            XCTAssertEqual(Set(panels.flatMap(\.groupedNotifications).map(\.id)), [first.id, second.id])
+            let inherited = split ? try XCTUnwrap(panels.first { $0 !== original }) : nil
+            if let inherited {
+                XCTAssertTrue(inherited.awaitingPresentation)
+                XCTAssertEqual(inherited.groupedNotifications.map(\.id), [first.id])
+                XCTAssertEqual(original.notification.thread?.channelId, "202")
+                XCTAssertEqual(inherited.progressRemainingFractionForTesting, 2.0 / 3, accuracy: 0.001)
+            }
+            XCTAssertTrue(panels.allSatisfy { !$0.isVisible && !$0.hasDismissTimerForTesting })
+
+            if manual { h.coordinator.selectDuration(0) }
+            uptime += 60
+            connected = true
+            h.overlay.relayoutIfNeeded()
+            for panel in panels {
+                let context = "split: \(split), manual: \(manual), record: \(panel.notification.recId)"
+                XCTAssertFalse(panel.awaitingPresentation, context)
+                XCTAssertTrue(panel.isVisible, context)
+                XCTAssertEqual(panel.hasDismissTimerForTesting, !manual, context)
+                XCTAssertEqual(panel.isProgressBarVisibleForTesting, !manual, context)
+                if !manual {
+                    XCTAssertEqual(panel.progressRemainingFractionForTesting, 2.0 / 3, accuracy: 0.001, context)
+                }
+            }
         }
     }
 
