@@ -94,6 +94,93 @@ final class FontScaleLayoutUITests: XCTestCase {
         }
     }
 
+    /// Redrawing large text through a layer's backing store makes Core Animation hold tens of megabytes for a second.
+    func testStandbyClockSuppliesItsOwnBitmap() throws {
+        var now = Date(timeIntervalSince1970: 1_796_173_260)
+        let settings = SettingsSnapshot(fontScalePercent: FontScale.maxPercent)
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 960, height: 540),
+            settings: settings,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            nowProvider: { now }
+        )
+        defer { board.close() }
+        board.update(snapshot: BoardSnapshot(cards: []), settings: settings)
+        board.orderFrontRegardless()
+        let content = try XCTUnwrap(board.contentView)
+        let clock = try XCTUnwrap(board.standbyViewForTesting?.clockViewForTesting)
+
+        func image() throws -> CGImage {
+            content.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            let contents = clock.layer?.contents.map { $0 as CFTypeRef }
+            return try XCTUnwrap(contents.flatMap { CFGetTypeID($0) == CGImage.typeID ? ($0 as! CGImage) : nil })
+        }
+
+        let first = try image()
+        let scale = board.backingScaleFactor
+        XCTAssertEqual(CGFloat(first.width), (clock.bounds.width * scale).rounded(.up))
+        XCTAssertEqual(CGFloat(first.height), (clock.bounds.height * scale).rounded(.up))
+        XCTAssertEqual(clock.accessibilityRole(), .staticText)
+        let firstTime = try XCTUnwrap(clock.accessibilityValue() as? String)
+
+        board.update(snapshot: BoardSnapshot(cards: []), settings: settings)
+        XCTAssertTrue(try image() === first, "an unchanged minute must not redraw")
+
+        now += 60
+        board.update(snapshot: BoardSnapshot(cards: []), settings: settings)
+        XCTAssertFalse(try image() === first)
+        XCTAssertNotEqual(clock.accessibilityValue() as? String, firstTime)
+    }
+
+    func testStandbyClockLooksLikeSystemLabel() throws {
+        let standby = BoardStandbyView(
+            watcherStatus: .watching(appId: 1, lastRecId: 1),
+            snoozedCards: [],
+            settings: SettingsSnapshot(fontScalePercent: FontScale.maxPercent),
+            dailySummary: nil,
+            isDimStandby: false,
+            pixelShiftOffset: DisplayPoint(x: 0, y: 0),
+            motionInput: AccessibilityMotionInput(),
+            now: Date(timeIntervalSince1970: 1_796_173_260)
+        )
+        let clock = standby.clockViewForTesting
+        let label = NSTextField(labelWithString: try XCTUnwrap(clock.accessibilityValue() as? String))
+        label.font = .monospacedDigitSystemFont(ofSize: standby.clockFontSizeForTesting, weight: .light)
+        label.textColor = .white
+        label.sizeToFit()
+        let size = label.frame.size
+        XCTAssertEqual(clock.intrinsicContentSize.width, size.width, accuracy: 1)
+        XCTAssertEqual(clock.intrinsicContentSize.height, size.height, accuracy: 1)
+
+        func ink(_ view: NSView) throws -> [CGFloat] {
+            let window = NSPanel(
+                contentRect: NSRect(origin: NSPoint(x: -5000, y: -5000), size: size),
+                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            let host = NSView(frame: NSRect(origin: .zero, size: size))
+            window.contentView = host
+            view.removeFromSuperview()
+            view.translatesAutoresizingMaskIntoConstraints = true
+            view.frame = host.bounds
+            host.addSubview(view)
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            return (0..<bitmap.pixelsHigh).flatMap { y in
+                (0..<bitmap.pixelsWide).map { bitmap.colorAt(x: $0, y: y)?.alphaComponent ?? 0 }
+            }
+        }
+
+        let expected = try ink(label)
+        let actual = try ink(clock)
+        XCTAssertEqual(actual.count, expected.count)
+        let difference = zip(actual, expected).reduce(0) { $0 + abs($1.0 - $1.1) }
+        XCTAssertGreaterThan(expected.reduce(0, +), 1_000)
+        XCTAssertLessThan(difference / expected.reduce(0, +), 0.05)
+    }
+
     private func bodyFontSize(_ field: NSTextField) -> CGFloat {
         let text = field.attributedStringValue
         var largest: CGFloat = 0

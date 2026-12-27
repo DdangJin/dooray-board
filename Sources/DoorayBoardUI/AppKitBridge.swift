@@ -303,6 +303,100 @@ public enum GlassSurfaceFactory {
     }
 }
 
+// MARK: - Bitmap Text
+
+/// Single-line text that supplies its own bitmap as the layer contents.
+///
+/// When large text changes on a Retina display, Core Animation can redraw the layer's backing store on the GPU and hold
+/// tens of megabytes for about a second. A bitmap drawn here never takes that path. `NSTextField` cannot do this: a
+/// private subview draws its text.
+@MainActor
+final class BitmapTextView: NSView {
+    private let cell = NSTextFieldCell(textCell: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    var stringValue: String {
+        get { cell.stringValue }
+        set {
+            guard cell.stringValue != newValue else { return }
+            cell.stringValue = newValue
+            setAccessibilityValue(newValue)
+            textDidChange()
+        }
+    }
+
+    var font: NSFont? {
+        get { cell.font }
+        set {
+            guard cell.font != newValue else { return }
+            cell.font = newValue
+            textDidChange()
+        }
+    }
+
+    var textColor: NSColor? {
+        get { cell.textColor }
+        set {
+            guard cell.textColor != newValue else { return }
+            cell.textColor = newValue
+            needsDisplay = true
+        }
+    }
+
+    private func textDidChange() {
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let size = cell.cellSize
+        return NSSize(width: size.width.rounded(.up), height: size.height.rounded(.up))
+    }
+    override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
+
+    // The backing scale or the color space of the display changed.
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsDisplay = true
+    }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        let scale = window?.backingScaleFactor ?? 1
+        // Matching the window's color space spares Core Animation a converted copy.
+        let windowSpace = window?.colorSpace?.cgColorSpace
+        let space = windowSpace.flatMap { $0.model == .rgb && $0.supportsOutput ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)
+        guard let space, let context = CGContext(
+            data: nil, width: Int((bounds.width * scale).rounded(.up)), height: Int((bounds.height * scale).rounded(.up)),
+            bitsPerComponent: 8, bytesPerRow: 0, space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else {
+            layer.contents = nil
+            return
+        }
+        context.translateBy(x: 0, y: CGFloat(context.height))
+        context.scaleBy(x: scale, y: -scale)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+        cell.draw(withFrame: bounds, in: self)
+        NSGraphicsContext.restoreGraphicsState()
+        layer.contentsScale = scale
+        layer.contents = context.makeImage()
+    }
+}
+
 // MARK: - Layout Audit (testing hooks)
 
 @MainActor
@@ -317,7 +411,7 @@ enum LayoutAudit {
     private static func visit(_ view: NSView, container: NSView, issues: inout [String]) {
         guard !view.isHidden else { return }
         let name = describe(view)
-        if view is NSTextField || view is PillActionButton || view is NSImageView {
+        if view is NSTextField || view is BitmapTextView || view is PillActionButton || view is NSImageView {
             let rect = view.convert(view.bounds, to: container)
             if rect.minX < -0.5 || rect.minY < -0.5 || rect.maxX > container.bounds.width + 0.5 || rect.maxY > container.bounds.height + 0.5 {
                 issues.append("outside: \(name)")
@@ -336,6 +430,10 @@ enum LayoutAudit {
                     issues.append("cut off: \(name)")
                 }
             }
+            if view is BitmapTextView,
+               view.frame.width + 1 < view.intrinsicContentSize.width || view.frame.height + 0.5 < view.intrinsicContentSize.height {
+                issues.append("cut off: \(name)")
+            }
             if view.frame.width < 0.5 {
                 issues.append("collapsed: \(name)")
             }
@@ -347,6 +445,7 @@ enum LayoutAudit {
 
     private static func describe(_ view: NSView) -> String {
         if let label = view as? NSTextField { return label.stringValue }
+        if let text = view as? BitmapTextView { return text.stringValue }
         if let button = view as? PillActionButton { return "button \(button.toolTip ?? "")" }
         return String(describing: type(of: view))
     }

@@ -796,7 +796,7 @@ final class BannerAndBoardUITests: XCTestCase {
         board.setOcclusionVisible(true)
         let standby = try XCTUnwrap(board.standbyViewForTesting)
         func displayedTimes() -> [String] {
-            collectSubviews(ofType: NSTextField.self, in: standby).map(\.stringValue)
+            [standby.clockViewForTesting.accessibilityValue() as? String].compactMap { $0 }
         }
 
         XCTAssertTrue(displayedTimes().contains("10:00"))
@@ -1398,8 +1398,7 @@ final class BannerAndBoardUITests: XCTestCase {
             now: now
         )
         standbyHost.contentView = standby
-        let standbyLabels = collectSubviews(ofType: NSTextField.self, in: standby)
-        let clockLbl = try XCTUnwrap(standbyLabels.first { ($0.font?.pointSize ?? 0) > 50 })
+        let clockLbl = try XCTUnwrap(standby.clockViewForTesting as? BitmapTextView)
         XCTAssertGreaterThanOrEqual(clockLbl.textColor?.alphaComponent ?? 0, 0.72)
 
         // Clicking inside ClickableAttachmentBox in BoardCardView must not trigger onActivate

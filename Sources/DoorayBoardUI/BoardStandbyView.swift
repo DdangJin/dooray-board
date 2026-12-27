@@ -5,7 +5,7 @@ import Foundation
 @MainActor
 public final class BoardStandbyView: NSView {
     private let iconView = NSImageView()
-    private let clockLabel = NSTextField(labelWithString: "")
+    private let clockLabel = BitmapTextView()
     private let dateLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let summaryLabel = NSTextField(labelWithString: "")
@@ -32,6 +32,7 @@ public final class BoardStandbyView: NSView {
 
     public var subtitleMaximumNumberOfLinesForTesting: Int { subtitleLabel.maximumNumberOfLines }
     public var clockFontSizeForTesting: CGFloat { clockLabel.font?.pointSize ?? 0 }
+    public var clockViewForTesting: NSView { clockLabel }
     public var layoutIssuesForTesting: [String] {
         superview?.layoutSubtreeIfNeeded()
         guard let host = superview else { return ["not installed"] }
