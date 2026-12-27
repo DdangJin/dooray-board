@@ -79,7 +79,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var contextLabel: NSTextField?
     private(set) var collapsedSummary: BannerSummaryView?
     var visibleActionTag: String? { collapsedSummary?.isHidden == false ? summaryResult?.actionTag : nil }
-    private(set) var summaryResult: CardSummaryResult?
+    private var displayedSummary: (result: CardSummaryResult, input: ChannelCard?)?
+    var summaryResult: CardSummaryResult? { displayedSummary?.result }
     let summaryCardID = UUID()
     private(set) var summaryInput: ChannelCard?
     private(set) var summaryLatestID: UUID?
@@ -93,20 +94,26 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
     var contextText: String? { contextLabel?.isHidden == false ? contextLabel?.stringValue : nil }
 
-    func discardSummary(using port: (any MessageSummarizerPort)?, repaint: Bool = true) {
-        let pending = summaryGeneration != nil
+    func cancelSummaryRequest(using port: (any MessageSummarizerPort)?) {
+        guard summaryGeneration != nil else { return }
         summaryGeneration = nil
+        port?.cancelSummary(forCardId: summaryCardID)
+    }
+
+    func discardSummary(using port: (any MessageSummarizerPort)?, repaint: Bool = true) {
+        cancelSummaryRequest(using: port)
         summaryNeedsRefresh = true
         summaryInput = nil
         summaryLatestID = nil
-        if pending { port?.cancelSummary(forCardId: summaryCardID) }
         if repaint && !groupedNotifications.isEmpty { displaySummary(nil) }
-        else { summaryResult = nil }
+        else { displayedSummary = nil }
     }
 
     package func displaySummary(_ result: CardSummaryResult?) {
-        guard !isClosing, summaryResult != result else { return }
-        summaryResult = result
+        guard !isClosing else { return }
+        let previous = summaryResult
+        displayedSummary = result.map { (result: $0, input: summaryInput) }
+        guard previous != result else { return }
         render(applyFrame: onToggleExpansionRequested == nil)
     }
     private var persistentMediaPreview: BannerMediaPreviewView?
@@ -271,7 +278,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         guard let button = persistentCloseButton, let card = persistentCardView else { return }
         // Reparenting the button invalidates the VoiceOver cursor even in the same panel.
         let wasExpanded = isExpanded
-        summaryResult = nil
+        displayedSummary = nil
         contextLabel?.stringValue = ""
         contextLabel?.isHidden = true
         collapsedSummary?.clear()
@@ -563,6 +570,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     private func rebuildDisplayMessages() {
         enum Key: Hashable { case record(Int64), sequence(Int64), log(String) }
+        let previousLatest = displayMessages.last
         var candidates: [Key: [Int]] = [:]
         displayMessages.removeAll(keepingCapacity: true)
         // UUID is already unique in groupedNotifications. Only surviving representatives own keys.
@@ -584,8 +592,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             notification = latest
         }
         summaryNeedsRefresh = true
-        if summaryResult != nil && (summaryLatestID != displayMessages.last?.id || summaryInput != makeSummaryInput()) {
-            summaryResult = nil
+        guard let latest = displayMessages.last, let previousLatest,
+              latest.id == previousLatest.id, latest.isSameBannerConversation(as: previousLatest) else {
+            // Even unchanged prompt text must not accept a result from another conversation.
+            summaryLatestID = nil
+            displayedSummary = nil
+            return
+        }
+        if let displayedSummary, !canKeepSummary(from: displayedSummary.input) {
+            self.displayedSummary = nil
         }
     }
 
@@ -840,7 +855,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     private func buildUI() {
-        if !canExpand { summaryResult = nil }
+        if !canExpand { displayedSummary = nil }
         let rootRect = NSRect(origin: .zero, size: cardSize)
         let viewState = presenter.buildViewState(notification: notification, settings: settings)
         let motionInput = motionInputProvider()

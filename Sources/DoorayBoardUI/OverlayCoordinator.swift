@@ -785,7 +785,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             guard panel.summaryNeedsRefresh else { continue }
             let input = panel.makeSummaryInput()
             let changed = panel.summaryInput != input || panel.summaryLatestID != panel.displayMessages.last?.id
-            if changed { panel.discardSummary(using: port) }
+            if changed { panel.cancelSummaryRequest(using: port) }
             panel.acceptSummaryInput(input)
             guard changed, let card = input else { continue }
             let generation = UUID().uuidString

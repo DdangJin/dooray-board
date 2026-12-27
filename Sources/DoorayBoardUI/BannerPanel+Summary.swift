@@ -27,6 +27,26 @@ extension BannerPanel {
         return CardSummaryPolicy.shouldSummarize(card) ? card : nil
     }
 
+    // Compare against the displayed result's sources, not a newer pending request.
+    func canKeepSummary(from previous: ChannelCard?) -> Bool {
+        guard let previous, let current = makeSummaryInput(),
+              current.channelId == previous.channelId, current.title == previous.title else { return false }
+        let oldMessages = previous.messages
+        let newMessages = current.messages
+        guard oldMessages.count == newMessages.count else { return false }
+
+        func didNotShrink(_ old: String?, _ new: String?) -> Bool {
+            old == new || (old?.count ?? 0) <= (new?.count ?? 0)
+        }
+        return zip(oldMessages, newMessages).allSatisfy { old, new in
+            old.id == new.id && old.channelId == new.channelId
+                && old.title == new.title && old.sender == new.sender && old.priority == new.priority
+                && old.repeatCount <= new.repeatCount && didNotShrink(old.cleanBody, new.cleanBody)
+                && didNotShrink(old.attachment?.title, new.attachment?.title)
+                && didNotShrink(old.attachment?.text, new.attachment?.text)
+        }
+    }
+
     private static func summaryText(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let text = CardSummaryPolicy.sanitizeForPrompt(raw)

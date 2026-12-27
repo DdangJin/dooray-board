@@ -3729,6 +3729,107 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertNil(panel.summaryResult)
     }
 
+    func testBannerKeepsLastSummaryOnlyWhileReplacementIsSafe() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: true))
+        defer { h.overlay.stop() }
+        let ai = h.summarizer
+        ai.deferred = true
+        let first = bannerNote(1, String(repeating: "자료 검토 ", count: 15))
+        var latest = bannerNote(2, String(repeating: "배포 안내 ", count: 15))
+        func attachment(_ text: String, preview: Data? = nil) -> NotificationAttachment {
+            NotificationAttachment(title: "배포", text: text, titleLink: nil, colorHex: nil, previewData: preview)
+        }
+        latest.attachment = attachment("승인 요청")
+        h.overlay.apply([.showBanner(first), .showBanner(latest)])
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        try XCTUnwrap(ai.replies.last)(.success(CardSummaryResult(text: "배포 승인 요청", actionTag: "승인 요청")))
+        await drainSummaryCallbacks()
+        let previousSummary = try XCTUnwrap(panel.summaryResult)
+        XCTAssertEqual(panel.visibleActionTag, "승인 요청")
+
+        latest.attachment = attachment("승인 요청", preview: Data([0]))
+        h.overlay.apply([.updateBanner(latest)])
+        XCTAssertEqual(ai.calls.count, 1)
+        XCTAssertEqual(panel.summaryResult, previousSummary)
+
+        latest.attachment = attachment("보류 요청", preview: Data([0]))
+        h.overlay.apply([.updateBanner(latest)])
+        XCTAssertEqual(ai.calls.count, 2)
+        XCTAssertEqual(panel.summaryResult, previousSummary)
+        XCTAssertEqual(panel.visibleActionTag, "승인 요청")
+        let superseded = try XCTUnwrap(ai.replies.last)
+        latest.attachment = attachment("취소 요청", preview: Data([0]))
+        h.overlay.apply([.updateBanner(latest)])
+        XCTAssertEqual(ai.calls.count, 3)
+        XCTAssertEqual(ai.cancelled, [panel.summaryCardID])
+        XCTAssertEqual(panel.summaryResult, previousSummary)
+        let current = try XCTUnwrap(ai.replies.last)
+        superseded(.success(CardSummaryResult(text: "보류 요청")))
+        await drainSummaryCallbacks()
+        XCTAssertEqual(panel.summaryResult, previousSummary)
+        current(.success(CardSummaryResult(text: "배포 취소 요청", actionTag: "확인 요청")))
+        await drainSummaryCallbacks()
+        XCTAssertEqual(panel.summaryResult?.text, "배포 취소 요청")
+        XCTAssertEqual(panel.visibleActionTag, "확인 요청")
+
+        // The body is still eligible, but keeping the summary would expose the removed attachment.
+        latest.attachment = nil
+        h.overlay.apply([.updateBanner(latest)])
+        XCTAssertEqual(ai.calls.count, 4)
+        XCTAssertNil(panel.summaryResult)
+        XCTAssertNil(panel.visibleActionTag)
+        try XCTUnwrap(ai.replies.last)(.success(CardSummaryResult(text: "배포 안내", actionTag: "확인 요청")))
+        await drainSummaryCallbacks()
+        XCTAssertEqual(panel.summaryResult?.text, "배포 안내")
+
+        latest.cleanBody = String(repeating: "배포 완료 ", count: 15)
+        h.overlay.apply([.updateBanner(latest)])
+        XCTAssertEqual(ai.calls.count, 5)
+        XCTAssertEqual(panel.summaryResult?.text, "배포 안내")
+        h.settings.update { $0.privacyModeEnabled = true }
+        h.overlay.refreshAppearance()
+        XCTAssertNil(panel.summaryResult)
+        XCTAssertNil(panel.visibleActionTag)
+        try XCTUnwrap(ai.replies.last)(.success(CardSummaryResult(text: "가리기 전 내용")))
+        await drainSummaryCallbacks()
+        XCTAssertNil(panel.summaryResult)
+    }
+
+    func testBannerClearsSummaryWhenConversationScopeOrSourceRowsChange() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: true))
+        defer { h.overlay.stop() }
+        let ai = h.summarizer
+        ai.deferred = true
+        var notes = (1...3).map { bannerNote(Int64($0), String(repeating: "자료 \($0) 검토 ", count: 12)) }
+        h.overlay.apply(notes.map(BoardEffect.showBanner))
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        try XCTUnwrap(ai.replies.last)(.success(CardSummaryResult(text: "이전 대화 자료")))
+        await drainSummaryCallbacks()
+        XCTAssertEqual(panel.summaryResult?.text, "이전 대화 자료")
+
+        notes[2].cleanBody = String(repeating: "자료 3 승인 ", count: 12)
+        h.overlay.apply([.updateBanner(notes[2])])
+        let oldReply = try XCTUnwrap(ai.replies.last)
+        // The same displayed text and delivery IDs can be reclassified under a different scope.
+        for i in notes.indices { notes[i].tenantHost = "example.invalid" }
+        h.overlay.apply(notes.map(BoardEffect.updateBanner))
+        XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.first === panel)
+        XCTAssertEqual(ai.calls.count, 3)
+        XCTAssertEqual(ai.cancelled, [panel.summaryCardID])
+        XCTAssertNil(panel.summaryResult)
+        oldReply(.success(CardSummaryResult(text: "이전 범위 결과")))
+        await drainSummaryCallbacks()
+        XCTAssertNil(panel.summaryResult)
+        try XCTUnwrap(ai.replies.last)(.success(CardSummaryResult(text: "자료 1, 2, 3")))
+        await drainSummaryCallbacks()
+        XCTAssertEqual(panel.summaryResult?.text, "자료 1, 2, 3")
+
+        h.overlay.apply([.dismissBanner(notes[0].id)])
+        XCTAssertEqual(ai.calls.count, 4)
+        XCTAssertEqual(panel.coalescedMessageCount, 2)
+        XCTAssertNil(panel.summaryResult)
+    }
+
     func testBannerSummaryExcludesAcknowledgmentWithVariationSelector() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: true))
         defer { h.overlay.stop() }
