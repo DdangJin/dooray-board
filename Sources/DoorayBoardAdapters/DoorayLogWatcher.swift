@@ -401,10 +401,18 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         mapLock.withLock { !unlistedServerRooms.isEmpty }
     }
 
+    private var hasUsableTitleDirectoryLocked: Bool {
+        unlistedServerRooms.isEmpty && !directoryHasMissingNames
+    }
+
+    var hasUsableTitleDirectory: Bool {
+        mapLock.withLock { hasUsableTitleDirectoryLocked && hasCurrentTenantLocked }
+    }
+
     /// Every room the title may refer to. A shared title names more than one.
     public func candidateChannelIds(forTitle title: String, tenantHost: String?) -> Set<String> {
         mapLock.withLock {
-            guard unlistedServerRooms.isEmpty, !directoryHasMissingNames, hasCurrentTenantLocked,
+            guard hasUsableTitleDirectoryLocked, hasCurrentTenantLocked,
                   tenantHost == nil || tenantHost == appliedHost else { return [] }
             var rooms: Set<String> = []
             for key in mappingKeysLocked(for: title) {
@@ -459,10 +467,10 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func titleMappingLocked(for title: String) -> TitleMapping? {
-        // An unlisted room could have any title. Do not group its unidentified notification
-        // into a card that would open another room, even when that card's ID is verified.
-        if !unlistedServerRooms.isEmpty { return .ambiguous }
-        return directoryHasMissingNames ? nil : combinedMappingLocked(for: mappingKeysLocked(for: title))
+        // An unlisted or unnamed room could have any title. Treat titles as unsafe for
+        // grouping, not absent, even when a card already has a verified room ID.
+        guard hasUsableTitleDirectoryLocked else { return .ambiguous }
+        return combinedMappingLocked(for: mappingKeysLocked(for: title))
     }
 
     /// The stored titles a notification title may stand for.

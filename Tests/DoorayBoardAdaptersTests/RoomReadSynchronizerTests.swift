@@ -84,7 +84,7 @@ struct RoomReadSynchronizerTests {
 
         init(
             sharedTitles: [String: Set<String>] = [:], callbackQueue: DispatchQueue? = nil, clock: FakeClock = FakeClock(),
-            readClockGeneration: @escaping @Sendable () -> UInt64 = { 0 },
+            directoryWatcher: DoorayLogWatcher? = nil, readClockGeneration: @escaping @Sendable () -> UInt64 = { 0 },
             candidates: (@Sendable (String) -> Set<String>)? = nil,
             publish: @escaping @Sendable ([ServerRoom], RoomDirectoryUpdate, UInt64, @escaping @Sendable (Bool) -> Void) -> Void = { _, _, _, done in done(true) }
         ) {
@@ -93,7 +93,7 @@ struct RoomReadSynchronizerTests {
             let (applied, completeLists, identified, identifiedDeliveries, order) = (applied, completeLists, identified, identifiedDeliveries, order)
             sync = RoomReadSynchronizer(
                 fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, callbackQueue: callbackQueue,
-                accountGenerationProvider: { [accountGeneration] _ in accountGeneration.value },
+                directoryWatcher: directoryWatcher, accountGenerationProvider: { [accountGeneration] _ in accountGeneration.value },
                 readClockGeneration: readClockGeneration,
                 candidates: { title, host in
                     host == RoomReadSynchronizerTests.host ? candidates?(title) ?? sharedTitles[title] ?? [] : []
@@ -678,11 +678,11 @@ struct RoomReadSynchronizerTests {
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
                 clock: clock, settingsStore: InMemorySettingsStore(initial: SettingsSnapshot()), callbackQueue: nil,
-                apiHostProvider: { Self.host }
+                apiHostProvider: { Self.host }, accountGenerationProvider: { 0 }
             )
             watcher.seedForTesting()
             let h = Harness(
-                clock: clock, readClockGeneration: { watcher.captureReadClockGeneration() },
+                clock: clock, directoryWatcher: watcher, readClockGeneration: { watcher.captureReadClockGeneration() },
                 candidates: { watcher.candidateChannelIds(forTitle: $0, tenantHost: Self.host) }
             ) { rooms, update, generation, done in
                 watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0,
@@ -715,6 +715,19 @@ struct RoomReadSynchronizerTests {
                                            tenantHost: Self.host, accountGeneration: 0))
 
             let at = h.clock.now()
+            let board = BoardEngine(
+                clock: clock, calendar: SystemCalendar(),
+                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+                scheduler: h.scheduler, deepLinkResolver: StubResolver(apiHost: Self.host), readSyncWatcher: watcher
+            )
+            var known = h.delivery(99, "Alex", "Verified room message", at: at.addingTimeInterval(1))
+            known.channelId = "201"
+            known.channelSeq = 9
+            let fresh = h.delivery(100, "Alex", "Unidentified room message", at: at.addingTimeInterval(1))
+            board.showBatch([known, fresh], bypassFilter: false)
+            #expect(board.snapshot.cards.count == 2)
+            #expect(board.snapshot.cards.first { $0.messages.contains { $0.id == fresh.id } }?.messages.map(\.id) == [fresh.id])
+
             let delivery = h.delivery(1, "Alex", "Same message", at: at)
             h.fetcher.pages.value = [
                 "201": page(entry(8, room: "201", at: at, text: "Same message")),
@@ -1577,6 +1590,63 @@ struct RoomReadSynchronizerTests {
         h.resolve(current)
         callbacks.sync {}
         #expect(h.identifiedDeliveries.elements == [current.id])
+    }
+
+    @Test("Queued identification is adopted only with current room candidates", arguments: ["unchanged", "suspended", "refreshed"])
+    func queuedResolutionKeepsCurrentCandidates(state: String) throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let callbacks = DispatchQueue(label: "test.room-membership-callbacks")
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, callbackQueue: nil, apiHostProvider: { Self.host }, accountGenerationProvider: { 0 }
+            )
+            watcher.seedForTesting()
+            let h = Harness(
+                callbackQueue: callbacks, clock: clock, directoryWatcher: watcher,
+                readClockGeneration: { watcher.captureReadClockGeneration() },
+                candidates: { watcher.candidateChannelIds(forTitle: $0, tenantHost: Self.host) }
+            ) { rooms, update, generation, done in
+                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0,
+                                          update: update, originatingClockGeneration: generation, published: done)
+                watcher.syncForTesting()
+            }
+            let at = clock.now()
+            h.fetcher.directory.value = ["201", "202"].map { h.room($0, title: "Shared", seq: 5, read: 0) }
+            h.fetcher.pages.value = ["201": page(entry(5, room: "201", at: at, text: "Same message")), "202": page()]
+            h.send(.connected)
+
+            let delivery = h.delivery(1, "Shared", "Same message", at: at)
+            callbacks.suspend()
+            h.resolve(delivery)
+            #expect(h.fetcher.logRequests.elements == ["201", "202"])
+
+            if state != "unchanged" {
+                h.fetcher.directory.value = [
+                    h.room("202", title: "Shared", seq: 5, read: 0),
+                    h.room("303", title: "Shared", seq: 5, read: 0),
+                ]
+                h.fetcher.pages.value["303"] = page(entry(5, room: "303", at: at, text: "Same message"))
+                h.fetcher.holdsDirectory.value = state == "suspended"
+                h.send(.message(channelId: "303"))
+            }
+            callbacks.resume()
+            callbacks.sync {}
+            h.sync.flushForTesting()
+
+            if state == "suspended" {
+                #expect(h.identified.elements.isEmpty)
+                let release = try #require(h.fetcher.heldDirectory.value)
+                h.fetcher.holdsDirectory.value = false
+                release()
+                h.sync.flushForTesting()
+            }
+            callbacks.sync {}
+            #expect(h.identifiedDeliveries.elements == [delivery.id])
+            #expect(h.identified.elements.map(\.channelId) == [state == "unchanged" ? "201" : "303"])
+            #expect(h.fetcher.logRequests.elements == (state == "unchanged"
+                    ? ["201", "202"] : ["201", "202", "202", "303"]))
+        }
     }
 
     @Test("The socket watcher forwards room reads and connection changes")
