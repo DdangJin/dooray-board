@@ -91,6 +91,7 @@ if [[ $# == 5 ]]; then
             printf '  1) %s "DoorayBoard Local Signer"\n  2) %s "DoorayBoard Local Signer"\n     2 valid identities found\n' "$login_hash" "$other_hash" ;;
         signer-custom-login|signer-fingerprint-login)
             printf '  1) %s "Fixture Signer"\n     1 valid identities found\n' "$login_hash" ;;
+        signer-unknown-fingerprint) printf '     0 valid identities found\n' ;;
         signer-ambiguous-custom-login)
             printf '  1) %s "Fixture Signer"\n  2) %s "Fixture Signer"\n     2 valid identities found\n' "$login_hash" "$other_hash" ;;
         signer-repeated-login)
@@ -115,6 +116,11 @@ case $scenario in
         name='Fixture Signer'; second_hash=$other_hash ;;
     signer-ambiguous|signer-unavailable)
         name='Fixture Signer'; second_hash=$login_hash ;;
+    signer-developer-name|signer-developer-fingerprint|signer-unknown-fingerprint)
+        # Only the second certificate is a Developer ID identity.
+        printf '  1) %s "Fixture Signer"\n  2) %s "Developer ID Application: Fixture"\n     2 valid identities found\n' \
+            "$other_hash" "$login_hash"
+        exit 0 ;;
     signer-fingerprint)
         # A different certificate with a literal name equal to the requested
         # fingerprint must not win.
@@ -175,9 +181,15 @@ elif [[ $1 == --force && $scenario == signer-* ]]; then
         scope=login
         shift 2
     fi
+    protection=ordinary
+    if [[ $3 == --options && $4 == runtime && $5 == --timestamp ]]; then
+        protection=hardened
+        shift 3
+    fi
     [[ $# == 5 && $3 == --sign ]]
     printf '%s\n' "$4" > "$sandbox/signer-used"
     printf '%s\n' "$scope" > "$sandbox/signer-scope"
+    printf '%s\n' "$protection" > "$sandbox/signer-protection"
 fi
 STUB
 mkdir exchange-bin
@@ -252,6 +264,7 @@ cases=(foreign-bundle foreign-bundle-newline linked-bundle linked-contents linke
        changed-before-backup occupied-before-publish changed-after-publish rollback-exchange
        signer-login signer-explicit-login signer-ambiguous-login signer-repeated-login signer-no-login signer-unique-external signer-ambiguous signer-unavailable signer-duplicate signer-fingerprint
        signer-custom-login signer-ambiguous-custom-login signer-fingerprint-login
+       signer-developer-name signer-developer-fingerprint signer-unknown-fingerprint signer-ad-hoc
        setup-ambiguous-login setup-unique-login setup-repeated-fingerprint setup-custom-name setup-hex-name)
 failed=0
 passed=0
@@ -303,25 +316,30 @@ for case_name in "${cases[@]}"; do
                 case $case_name in
                     signer-login|signer-ambiguous-login|signer-repeated-login|signer-no-login|signer-unique-external) identity= ;;
                     signer-explicit-login) identity='DoorayBoard Local Signer' ;;
-                    signer-fingerprint|signer-fingerprint-login) identity=$(printf '%s' "$login_hash" | tr '[:upper:]' '[:lower:]') ;;
+                    signer-fingerprint|signer-fingerprint-login|signer-developer-fingerprint)
+                        identity=$(printf '%s' "$login_hash" | tr '[:upper:]' '[:lower:]') ;;
+                    signer-developer-name) identity='Developer ID Application: Fixture' ;;
+                    signer-unknown-fingerprint) identity=CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC ;;
+                    signer-ad-hoc) identity=- ;;
                 esac
-                /bin/rm -f "$sandbox/signer-used" "$sandbox/signer-scope"
+                /bin/rm -f "$sandbox/signer-used" "$sandbox/signer-scope" "$sandbox/signer-protection"
                 SIGN_IDENTITY="$identity" /bin/bash source-a/build.sh > build.log 2>&1 || status=$?
                 observed=none
                 if [[ -f signer-used ]]; then observed=$(<signer-used); fi
                 case $case_name in
-                    signer-ambiguous*|signer-no-login|signer-unavailable)
+                    signer-ambiguous*|signer-no-login|signer-unavailable|signer-unknown-fingerprint)
                         [[ $status == 1 && $observed == none && $(<"$binary") == previous ]] ||
                             fail "$case_name must reject unresolved signing without replacing the app (exit=$status, signer=$observed)"
-                        if [[ $case_name == signer-unavailable ]]; then
-                            grep -Fiq 'could not list' build.log || fail "$case_name did not report the lookup failure"
-                        else
-                            grep -Fiq 'ambiguous' build.log || fail "$case_name did not report the ambiguity"
-                        fi ;;
+                        case $case_name in
+                            signer-unavailable) grep -Fiq 'could not list' build.log || fail "$case_name did not report the lookup failure" ;;
+                            signer-unknown-fingerprint) grep -Fiq 'not found' build.log || fail "$case_name did not report the missing identity" ;;
+                            *) grep -Fiq 'ambiguous' build.log || fail "$case_name did not report the ambiguity" ;;
+                        esac ;;
                     *)
                         expected=$login_hash
                         case $case_name in
                             signer-duplicate|signer-unique-external) expected=$other_hash ;;
+                            signer-ad-hoc) expected=- ;;
                         esac
                         [[ $status == 0 && $observed == "$expected" ]] &&
                             cmp -s "$binary" second/DoorayBoard ||
@@ -333,6 +351,10 @@ for case_name in "${cases[@]}"; do
                         esac
                         [[ $(<signer-scope) == "$expected_scope" ]] ||
                             fail "$case_name must sign using $expected_scope (scope=$(<signer-scope))"
+                        expected_protection=ordinary
+                        if [[ $case_name == signer-developer-* ]]; then expected_protection=hardened; fi
+                        [[ $(<signer-protection) == "$expected_protection" ]] ||
+                            fail "$case_name must sign with $expected_protection protection (observed=$(<signer-protection))"
                         ;;
                 esac ;;
             foreign-bundle*|staged-*)

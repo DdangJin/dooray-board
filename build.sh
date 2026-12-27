@@ -31,7 +31,7 @@ SIGN_IDENTITY="${SIGN_IDENTITY:-$LOCAL_SIGNER}"
 SIGN_HASH="-"
 SIGN_OPTIONS=(--force --deep)
 
-matching_signing_fingerprints() {
+matching_signing_identities() {
     SIGN_IDENTITY="$SIGN_IDENTITY" awk '
         BEGIN {
             identity = ENVIRON["SIGN_IDENTITY"]
@@ -42,7 +42,7 @@ matching_signing_fingerprints() {
             fingerprint = toupper($2)
             sub(/^[[:space:]]*[0-9]+\)[[:space:]]+[[:xdigit:]]+[[:space:]]+/, "")
             if ((by_hash ? fingerprint == toupper(identity) : $0 == name) && !seen[fingerprint]++)
-                print fingerprint
+                print fingerprint, ($0 ~ /^"Developer ID Application:/ ? "developer-id" : "other")
         }
     '
 }
@@ -62,19 +62,23 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
             echo "Error: Could not list signing identities in the $scope." >&2
             exit 1
         fi
-        SIGN_HASH="$(matching_signing_fingerprints <<<"$CODESIGN_IDS")"
-        if [[ -n "$SIGN_HASH" ]]; then
+        SIGNING_MATCH="$(matching_signing_identities <<<"$CODESIGN_IDS")"
+        if [[ -n "$SIGNING_MATCH" ]]; then
             if [[ -n "$keychain" ]]; then SIGN_OPTIONS+=(--keychain "$keychain"); fi
             break
         fi
     done
-    if [[ -z "$SIGN_HASH" ]]; then
+    if [[ -z "$SIGNING_MATCH" ]]; then
         echo "Error: Signing identity '$SIGN_IDENTITY' not found. Run ./setup-signing-cert.sh for the local signer, or explicitly use SIGN_IDENTITY=- for ad-hoc signing." >&2
         exit 1
     fi
-    if [[ "$SIGN_HASH" == *$'\n'* ]]; then
+    if [[ "$SIGNING_MATCH" == *$'\n'* ]]; then
         echo "Error: Signing identity '$SIGN_IDENTITY' is ambiguous. Specify the intended fingerprint in SIGN_IDENTITY." >&2
         exit 1
+    fi
+    read -r SIGN_HASH SIGN_KIND <<<"$SIGNING_MATCH"
+    if [[ "$SIGN_KIND" == developer-id ]]; then
+        SIGN_OPTIONS+=(--options runtime --timestamp)
     fi
 fi
 
@@ -193,9 +197,6 @@ if [[ -x "$RELEASE_BIN_DIR/DoorayBoardScreenshots" ]]; then
     iconutil -c icns "$TMP_ICONSET_DIR" -o "$RES_DIR/AppIcon.icns"
 fi
 
-if [[ "$SIGN_IDENTITY" == Developer\ ID\ Application* ]]; then
-    SIGN_OPTIONS+=(--options runtime --timestamp)
-fi
 codesign "${SIGN_OPTIONS[@]}" --sign "$SIGN_HASH" "$STAGED_APP"
 if [[ "$SIGN_HASH" == "-" ]]; then
     echo "Signed with ad-hoc identity (run ./setup-signing-cert.sh to preserve TCC across rebuilds)"
