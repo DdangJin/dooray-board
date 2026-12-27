@@ -215,7 +215,7 @@ struct Wave5AdaptersAndCLITests {
             settingsStore: settings,
             memberIdProvider: { "self-1" },
             activeChannelIdProvider: { nil },
-            clock: clock,
+            clock: clock, monotonicClock: clock,
             calendar: StubCalendar(),
             scheduler: scheduler,
             callbackQueue: nil,

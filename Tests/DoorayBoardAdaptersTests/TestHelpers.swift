@@ -82,7 +82,7 @@ func insertTestRecord(
     _ = sqlite3_step(stmt)
 }
 
-final class FakeClock: @unchecked Sendable, ClockPort {
+final class FakeClock: @unchecked Sendable, ClockPort, MonotonicClockPort {
     private let lock = NSLock()
     private var currentDate: Date
     private var elapsedTime: Duration = .zero
@@ -228,13 +228,12 @@ final class FakeScheduler: @unchecked Sendable, SchedulerPort {
             lock.unlock()
 
             // Overdue timers (clock moved without the scheduler) fire late at "now"; never rewind the clock.
-            if fireTime > clock.now() {
-                clock.set(fireTime)
-            }
+            let untilFire = fireTime.timeIntervalSince(clock.now())
+            if untilFire > 0 { clock.advance(by: untilFire) }
             item.action()
             drain?()
         }
-        clock.set(targetDate)
+        clock.advance(by: targetDate.timeIntervalSince(clock.now()))
     }
 
     private func cancel(id: UUID) {

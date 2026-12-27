@@ -547,7 +547,7 @@ struct Wave4AdaptersTests {
             settingsStore: settings,
             memberIdProvider: { "me" },
             activeChannelIdProvider: { "888002" },
-            clock: clock,
+            clock: clock, monotonicClock: clock,
             calendar: StubCalendar(),
             scheduler: scheduler,
             callbackQueue: nil,

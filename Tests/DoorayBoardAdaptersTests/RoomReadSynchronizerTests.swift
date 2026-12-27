@@ -417,7 +417,7 @@ struct RoomReadSynchronizerTests {
         let stream = Stream()
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: h.fetcher, settingsStore: InMemorySettingsStore(initial: SettingsSnapshot()),
-            memberIdProvider: { nil }, activeChannelIdProvider: { nil }, clock: h.clock,
+            memberIdProvider: { nil }, activeChannelIdProvider: { nil }, clock: h.clock, monotonicClock: h.clock,
             scheduler: h.scheduler, callbackQueue: nil, initialLowPowerMode: false,
             eventStream: stream, apiHostProvider: { Self.host }
         )
@@ -2209,7 +2209,7 @@ struct RoomReadSynchronizerTests {
             let stream = Stream()
             let thread = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil }, activeChannelIdProvider: { nil },
-                clock: clock, scheduler: scheduler, callbackQueue: nil, initialLowPowerMode: false,
+                clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: nil, initialLowPowerMode: false,
                 eventStream: stream, apiHostProvider: { Self.host }
             )
             thread.onRoomSyncSignal = { signal, host, _ in
@@ -2700,7 +2700,7 @@ struct RoomReadSynchronizerTests {
         let stream = Stream()
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: StubFetcher(), settingsStore: InMemorySettingsStore(initial: SettingsSnapshot()),
-            memberIdProvider: { nil }, activeChannelIdProvider: { nil }, clock: clock,
+            memberIdProvider: { nil }, activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock,
             scheduler: FakeScheduler(clock: clock), callbackQueue: nil, initialLowPowerMode: false,
             eventStream: stream, apiHostProvider: { Self.host }
         )

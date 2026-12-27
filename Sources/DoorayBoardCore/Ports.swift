@@ -6,6 +6,11 @@ public protocol ClockPort: Sendable {
     func now() -> Date
 }
 
+/// Elapsed time from a fixed, process-local origin; independent of system date corrections.
+public protocol MonotonicClockPort: Sendable {
+    func elapsed() -> Duration
+}
+
 public protocol CalendarPort: Sendable {
     var calendar: Calendar { get }
 }

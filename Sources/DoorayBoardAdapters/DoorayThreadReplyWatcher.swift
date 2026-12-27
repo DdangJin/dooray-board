@@ -6,8 +6,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private struct TrackedThread {
         let channelId: String
-        var lastActivityAt: Date
-        var lastPolledAt: Date = .distantPast
+        var lastActivityAt: Duration
+        var lastPolledAt: Duration?
     }
 
     // A queued callback can check its captured epoch without blocking on watchQueue.
@@ -43,10 +43,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var viewerId: String?
         var needsReadConfirmation = false
         var processedAhead: Set<Int64> = []
-        var gapRetry: (firstMissing: Int64, through: Int64, delay: TimeInterval, due: Date)?
+        var gapRetry: (firstMissing: Int64, through: Int64, delay: Duration, due: Duration)?
         var minimumSentAt: Date?
         var startupHistoryCutoff: Date?
-        var lastActivityAt: Date
+        var lastActivityAt: Duration
 
         var identity: ThreadIdentity {
             let parent = parentTitle ?? resolvedParentName
@@ -59,7 +59,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             )
         }
 
-        func canFillGap(at now: Date) -> Bool {
+        func canFillGap(at now: Duration) -> Bool {
             guard lastSeenSeq < targetSeq else { return false }
             guard let gapRetry else { return true }
             return targetSeq > gapRetry.through || now >= gapRetry.due
@@ -129,9 +129,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var pendingDetails: Set<String> = []
     private var fetchingDetails: Set<String> = []
     private var unfollowedDuringFetch: Set<String> = []
-    private var retryDetails: [String: Date] = [:]
+    private var retryDetails: [String: Duration] = [:]
     private var socketDiscoveryCutoffs: [String: Date] = [:]
-    private var pendingReads: [String: (seq: Int64, observedAt: Date)] = [:]
+    private var pendingReads: [String: (seq: Int64, observedAt: Duration)] = [:]
     private let maxPendingReads = 200
     private var expectedSequences: [String: Int64] = [:]
     private var heldReplies: [PendingReplyCandidate] = []
@@ -139,15 +139,16 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let memberIdProvider: @Sendable () -> String?
     private let activeChannelIdProvider: @Sendable () -> String?
     private let clock: any ClockPort
+    private let monotonicClock: any MonotonicClockPort
     private let readClock: ReadClock
     private let calendar: any CalendarPort
     private let scheduler: any SchedulerPort
     private let logger: (any LoggerPort)?
     private let callbackQueue: DispatchQueue?
     private let unreadCheckDelay: TimeInterval
-    private let minPollCooldown: TimeInterval
+    private let minPollCooldown: Duration
     private let safetyPollInterval: TimeInterval
-    private let threadTTL: TimeInterval
+    private let threadTTL: Duration
     private let maxTrackedThreads: Int
     private let osNotificationSuppressionWindow: TimeInterval
     private var correlationAnomalies = AnomalyCounter()
@@ -176,8 +177,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var watcherStartup: ReadClock.Sample?
     private var feedBaselined = false
     private var feedInFlight = false
-    private var lastFeedPollAt: Date = .distantPast
-    private var lastFeedFailureAt: Date = .distantPast
+    private var lastFeedPollAt: Duration?
+    private var lastFeedFailureAt: Duration?
     private var feedThreads: [String: TrackedFeedThread] = [:]
     private var nextThreadIncarnation: UInt64 = 0
     private var listedThreadIds: Set<String> = []
@@ -190,7 +191,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var pendingUnreadChannelId: String?
     private var pendingUnreadDelta = 0
     private var osDeliveredDuringUnreadWindow = 0
-    private var lastPollAt: Date = .distantPast
+    private var lastPollAt: Duration?
     private var trackedThreads: [String: TrackedThread] = [:]
     private var localReadClockGeneration: UInt64 = 0
     private var lastReadAtByChannel: [String: Date] = [:]
@@ -262,6 +263,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         memberIdProvider: @escaping @Sendable () -> String?,
         activeChannelIdProvider: @escaping @Sendable () -> String?,
         clock: any ClockPort = SystemClock(),
+        monotonicClock: any MonotonicClockPort = SystemMonotonicClock(),
         readClock: ReadClock? = nil,
         calendar: any CalendarPort = SystemCalendar(),
         scheduler: (any SchedulerPort)? = nil,
@@ -289,19 +291,20 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         self.memberIdProvider = memberIdProvider
         self.activeChannelIdProvider = activeChannelIdProvider
         self.clock = clock
-        self.readClock = readClock ?? ReadClock(clock: clock)
+        self.monotonicClock = monotonicClock
+        self.readClock = readClock ?? ReadClock(clock: clock, elapsed: monotonicClock.elapsed)
         self.calendar = calendar
         self.logger = logger
         self.callbackQueue = callbackQueue
         self.unreadCheckDelay = unreadCheckDelay
-        self.minPollCooldown = minPollCooldown
+        self.minPollCooldown = .seconds(minPollCooldown)
         self.safetyPollInterval = safetyPollInterval
-        self.threadTTL = threadTTL
+        self.threadTTL = .seconds(threadTTL)
         self.maxTrackedThreads = maxTrackedThreads
         self.osNotificationSuppressionWindow = osNotificationSuppressionWindow
         self.isLowPowerMode = initialLowPowerMode
         self.watchQueue.setSpecific(key: watchQueueKey, value: true)
-        self.scheduler = scheduler ?? DispatchScheduler(queue: watchQueue)
+        self.scheduler = scheduler ?? DispatchScheduler(queue: watchQueue, longDelaysUseWallClock: false)
     }
 
     deinit {
@@ -360,9 +363,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         pendingOverviewRead = false
         stateLock.withLock { generation &+= 1 }
         feedInFlight = false
-        lastFeedFailureAt = .distantPast
-        lastFeedPollAt = .distantPast
-        lastPollAt = .distantPast
+        lastFeedFailureAt = nil
+        lastFeedPollAt = nil
+        lastPollAt = nil
         resumeFeedAfterRequest = false
         feedThreads.removeAll()
         listedThreadIds.removeAll()
@@ -571,7 +574,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                    let oldest = pendingReads.min(by: { $0.value.observedAt < $1.value.observedAt })?.key {
                     pendingReads.removeValue(forKey: oldest)
                 }
-                pendingReads[id] = (seq, clock.now())
+                pendingReads[id] = (seq, monotonicClock.elapsed())
                 return
             }
             guard seq > thread.lastReadSeq else { return }
@@ -649,15 +652,18 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 return
             }
             self.pendingUnreadChannelId = activeChannelId
-            let now = self.clock.now()
-            self.pendingUnreadObservedAt = now
+            self.pendingUnreadObservedAt = self.clock.now()
             self.osDeliveredDuringUnreadWindow = 0
-            let lastPoll = self.feedThreads.isEmpty ? self.lastPollAt : max(self.lastPollAt, self.lastFeedPollAt)
-            let elapsed = now.timeIntervalSince(lastPoll)
-            let cooldownRemaining = (lastPoll == .distantPast) ? 0 : max(0, self.minPollCooldown - elapsed)
-            let delay = max(self.unreadCheckDelay, cooldownRemaining)
+            var lastPoll = self.lastPollAt
+            if !self.feedThreads.isEmpty, let lastFeedPoll = self.lastFeedPollAt {
+                lastPoll = max(lastPoll ?? lastFeedPoll, lastFeedPoll)
+            }
+            let cooldownRemaining = lastPoll.map { self.minPollCooldown - (self.monotonicClock.elapsed() - $0) } ?? .zero
+            let delay = max(.seconds(self.unreadCheckDelay), cooldownRemaining).components
             let generation = self.generation
-            self.unreadCheckToken = self.scheduler.scheduleOnce(after: delay) { [weak self] in
+            self.unreadCheckToken = self.scheduler.scheduleOnce(
+                after: Double(delay.seconds) + Double(delay.attoseconds) / 1e18
+            ) { [weak self] in
                 guard let self else { return }
                 self.runOnWatchQueue { [weak self] in
                     guard let self, self.generation == generation else { return }
@@ -797,7 +803,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         watchQueue.async { [weak self] in
             guard let self else { return }
             self.recentOSNotifications.removeAll()
-            self.pruneThreadsLocked(now: self.clock.now())
+            self.pruneThreadsLocked(now: self.monotonicClock.elapsed())
             if critical {
                 let cutoff = self.clock.now().addingTimeInterval(-3600)
                 self.lastReadAtByChannel = self.lastReadAtByChannel.filter { $0.value >= cutoff }
@@ -838,7 +844,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             self.runOnWatchQueue { [weak self] in
                 guard let self, self.generation == generation, !self.updateTenantLocked() else { return }
                 if self.socketConnected {
-                    let now = self.clock.now()
+                    let now = self.monotonicClock.elapsed()
                     self.pruneThreadsLocked(now: now, keepActiveId: self.activeChannelIdProvider())
                     self.pendingDetails.formUnion(self.retryDetails.keys)
                     for (id, thread) in self.feedThreads where thread.needsReadConfirmation ||
@@ -859,20 +865,20 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             transition.toKnownTitles.contains(where: { $0.contains(" | ") }) {
             if feedThreads[transition.toChannelId] == nil { enqueueDetailLocked(transition.toChannelId) }
         }
-        let now = clock.now()
+        let now = monotonicClock.elapsed()
         if let fromId = transition.fromChannelId { visitThreadLocked(fromId, now: now) }
         visitThreadLocked(transition.toChannelId, now: now)
         pruneThreadsLocked(now: now, keepActiveId: activeChannelId)
     }
 
-    private func visitThreadLocked(_ id: String, now: Date) {
+    private func visitThreadLocked(_ id: String, now: Duration) {
         guard feedThreads[id] != nil else { return }
-        let lastPolledAt = trackedThreads[id]?.lastPolledAt ?? .distantPast
+        let lastPolledAt = trackedThreads[id]?.lastPolledAt
         trackedThreads[id] = TrackedThread(channelId: id, lastActivityAt: now, lastPolledAt: lastPolledAt)
     }
 
-    private func pruneThreadsLocked(now: Date, keepActiveId: String? = nil) {
-        let ttlCutoff = now.addingTimeInterval(-threadTTL)
+    private func pruneThreadsLocked(now: Duration, keepActiveId: String? = nil) {
+        let ttlCutoff = now - threadTTL
         trackedThreads = trackedThreads.filter { cid, thread in
             cid == keepActiveId || thread.lastActivityAt >= ttlCutoff
         }
@@ -929,10 +935,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     ) {
         guard isRunning, !isDisplaySleeping, requestedReadSync || !isLowPowerMode else { return }
         guard !updateTenantLocked(), !feedInFlight, apiHostProvider == nil || tenantHost != nil else { return }
-        let now = clock.now()
         var readSyncOnly = requestedReadSync
         if !readSyncOnly && !targeted {
-            let paused = !socketConnected && settingsStore.load().isEffectivelyPaused(at: now, calendar: calendar.calendar)
+            let paused = !socketConnected && settingsStore.load().isEffectivelyPaused(at: clock.now(), calendar: calendar.calendar)
             if paused && pendingOverviewRead {
                 readSyncOnly = true
                 resumeFeedAfterRequest = false
@@ -942,7 +947,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     afterPoll?()
                     return
                 }
-                guard !respectCooldown || now.timeIntervalSince(lastFeedPollAt) >= minPollCooldown else {
+                let now = monotonicClock.elapsed()
+                if respectCooldown, let lastFeedPollAt, now - lastFeedPollAt < minPollCooldown {
                     afterPoll?()
                     return
                 }
@@ -978,7 +984,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 for id in attempted where !superseded.contains(id) {
                     if failed.contains(id) {
                         if self.retryDetails[id] == nil {
-                            self.retryDetails[id] = self.clock.now()
+                            self.retryDetails[id] = self.monotonicClock.elapsed()
                             self.logger?.log("thread-watcher", "detailFailed", level: .warning, fields: ["threadId": .id(id)])
                         }
                     } else {
@@ -1060,16 +1066,16 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private func handleThreadChannelsSnapshotLocked(
         _ snapshot: DoorayThreadChannelsSnapshot?, requestedAt: Date, readClockGeneration: UInt64, readSyncOnly: Bool, targeted: Bool
     ) {
-        let now = clock.now()
+        let now = monotonicClock.elapsed()
         if let snapshot { discardNonThreadsLocked(snapshot.nonThreadChannelIds) }
         guard let snapshot, !snapshot.threads.isEmpty || snapshot.failedChannelIds.isEmpty else {
             lastFeedFailureAt = now
             scheduleSafetyTimerLocked()
             return
         }
-        lastFeedFailureAt = .distantPast
+        lastFeedFailureAt = nil
         let activeChannel = activeChannelIdProvider()
-        let startedAt = watcherStartup?.date ?? now
+        let startedAt = watcherStartup?.date ?? clock.now()
         let baseline = !feedBaselined && !readSyncOnly && !targeted
         // REST/local discoveries treat equality as history; an actual socket event
         // can identify a live reply within the same clock tick as startup.
@@ -1134,7 +1140,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             var pendingRead: Int64 = 0
             if let receipt = pendingReads.removeValue(forKey: id),
-               now.timeIntervalSince(receipt.observedAt) <= threadTTL,
+               now - receipt.observedAt <= threadTTL,
                summary.viewerId == nil || summary.viewerId == currentViewerId {
                 pendingRead = receipt.seq
             }
@@ -1258,7 +1264,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             if !gapQueue.isEmpty {
                 id = gapQueue.removeFirst()
                 guard let thread = feedThreads[id], listedThreadIds.contains(id),
-                      thread.canFillGap(at: clock.now()) else { continue }
+                      thread.canFillGap(at: monotonicClock.elapsed()) else { continue }
                 through = thread.targetSeq
             } else if !visitedQueue.isEmpty {
                 id = visitedQueue.removeFirst()
@@ -1270,7 +1276,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             guard let thread = feedThreads[id], logRequestsInFlight.insert(id).inserted else { continue }
             if through == nil {
-                let now = clock.now()
+                let now = monotonicClock.elapsed()
                 lastPollAt = now
                 trackedThreads[id]?.lastPolledAt = now
             }
@@ -1304,7 +1310,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let replies = collectRepliesLocked(page?.entries ?? [], for: &thread, through: upper, fromFeed: true)
         recordGap(&thread, through: upper)
         feedThreads[channelId] = thread
-        if thread.targetSeq > upper, thread.canFillGap(at: clock.now()), !gapQueue.contains(channelId) {
+        if thread.targetSeq > upper, thread.canFillGap(at: monotonicClock.elapsed()), !gapQueue.contains(channelId) {
             gapQueue.append(channelId)
         }
         resolveAndEmitRepliesLocked(replies)
@@ -1314,8 +1320,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         guard upper > thread.lastSeenSeq else { return }
         let first = thread.lastSeenSeq + 1
         let previous = thread.gapRetry
-        let delay = min(900, (previous?.delay ?? 30) * 2)
-        thread.gapRetry = (first, upper, delay, clock.now().addingTimeInterval(delay))
+        let delay = min(.seconds(900), (previous?.delay ?? .seconds(30)) * 2)
+        thread.gapRetry = (first, upper, delay, monotonicClock.elapsed() + delay)
         guard previous == nil, let logger else { return }
         let known = thread.processedAhead.lazy.filter { $0 <= upper }.count
         logger.log("thread-watcher", "gap", level: .warning, fields: [
@@ -1330,13 +1336,13 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private func pollTrackedThreadsLocked(respectCooldown: Bool, forceAllActive: Bool = false) {
         guard isRunning, !isDisplaySleeping, !isLowPowerMode else { return }
-        let now = clock.now()
         let settings = settingsStore.load()
-        guard !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) else { return }
+        guard !settings.isEffectivelyPaused(at: clock.now(), calendar: calendar.calendar) else { return }
 
+        let now = monotonicClock.elapsed()
         pruneThreadsLocked(now: now, keepActiveId: activeChannelIdProvider())
         let shouldRetryFeedBaseline = !feedBaselined
-            && (lastFeedFailureAt == .distantPast || now.timeIntervalSince(lastFeedFailureAt) >= 60)
+            && (lastFeedFailureAt.map { now - $0 >= .seconds(60) } ?? true)
         if feedBaselined || !feedThreads.isEmpty || shouldRetryFeedBaseline {
             pollThreadFeedLocked(respectCooldown: respectCooldown) { [weak self] in
                 self?.pollVisitedThreadsLocked(respectCooldown: respectCooldown, forceAllActive: forceAllActive)
@@ -1348,15 +1354,17 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private func pollVisitedThreadsLocked(respectCooldown: Bool, forceAllActive: Bool) {
         guard isRunning, !isDisplaySleeping, !isLowPowerMode else { return }
-        let now = clock.now()
-        guard !respectCooldown || now.timeIntervalSince(lastPollAt) >= minPollCooldown else { return }
+        let now = monotonicClock.elapsed()
+        if respectCooldown, let lastPollAt, now - lastPollAt < minPollCooldown { return }
         let activeChannel = activeChannelIdProvider()
         for (cid, tracked) in trackedThreads {
             guard cid != activeChannel, !listedThreadIds.contains(cid), retryDetails[cid] == nil,
                   !logRequestsInFlight.contains(cid), !visitedQueue.contains(cid) else { continue }
-            let idleAge = now.timeIntervalSince(tracked.lastActivityAt)
-            let requiredGap: TimeInterval = idleAge < 900 ? 0 : (idleAge < 3600 ? 180 : 600)
-            guard forceAllActive || now.timeIntervalSince(tracked.lastPolledAt) >= requiredGap else { continue }
+            if !forceAllActive, let lastPolledAt = tracked.lastPolledAt {
+                let idleAge = now - tracked.lastActivityAt
+                let requiredGap: Duration = idleAge < .seconds(900) ? .zero : (idleAge < .seconds(3600) ? .seconds(180) : .seconds(600))
+                if now - lastPolledAt < requiredGap { continue }
+            }
             visitedQueue.append(cid)
         }
         drainLogQueueLocked()
@@ -1373,7 +1381,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         recordGap(&thread, through: thread.targetSeq)
         feedThreads[channelId] = thread
         if !replies.isEmpty {
-            trackedThreads[channelId]?.lastActivityAt = clock.now()
+            trackedThreads[channelId]?.lastActivityAt = monotonicClock.elapsed()
         }
         resolveAndEmitRepliesLocked(replies)
     }

@@ -9,6 +9,16 @@ public struct SystemClock: ClockPort {
     }
 }
 
+public struct SystemMonotonicClock: MonotonicClockPort {
+    private let origin = ContinuousClock.now
+
+    public init() {}
+
+    public func elapsed() -> Duration {
+        origin.duration(to: .now)
+    }
+}
+
 public struct SystemCalendar: CalendarPort {
     public var calendar: Calendar { Calendar.autoupdatingCurrent }
 
@@ -42,9 +52,15 @@ private final class DispatchSchedulerToken: @unchecked Sendable, SchedulerToken 
 
 public final class DispatchScheduler: @unchecked Sendable, SchedulerPort {
     private let queue: DispatchQueue
+    private let longDelaysUseWallClock: Bool
 
-    public init(queue: DispatchQueue = .main) {
+    public convenience init(queue: DispatchQueue = .main) {
+        self.init(queue: queue, longDelaysUseWallClock: true)
+    }
+
+    init(queue: DispatchQueue, longDelaysUseWallClock: Bool) {
         self.queue = queue
+        self.longDelaysUseWallClock = longDelaysUseWallClock
     }
 
     @discardableResult
@@ -54,7 +70,7 @@ public final class DispatchScheduler: @unchecked Sendable, SchedulerPort {
     ) -> any SchedulerToken {
         let item = DispatchWorkItem(block: action)
         let clampedDelay = max(0, delay)
-        if clampedDelay >= 30.0 {
+        if longDelaysUseWallClock && clampedDelay >= 30.0 {
             queue.asyncAfter(wallDeadline: .now() + clampedDelay, execute: item)
         } else {
             queue.asyncAfter(deadline: .now() + clampedDelay, execute: item)

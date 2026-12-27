@@ -458,15 +458,16 @@ struct ThreadAndAdapterResilienceTests {
             accountGenerationProvider: (@Sendable () -> UInt64)? = nil,
             callbackQueue: DispatchQueue? = nil,
             activeChannelIdProvider: @escaping @Sendable () -> String? = { nil },
-            clockNotifications: NotificationCenter = NotificationCenter()
+            clockNotifications: NotificationCenter = NotificationCenter(),
+            schedulerClock: FakeClock? = nil, minPollCooldown: TimeInterval = 0
         ) {
-            scheduler = FakeScheduler(clock: clock)
+            scheduler = FakeScheduler(clock: schedulerClock ?? clock)
             readClock = ReadClock(clock: clock, notificationCenter: clockNotifications, elapsed: clock.elapsed)
             watcher = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil },
-                activeChannelIdProvider: activeChannelIdProvider, clock: clock, readClock: readClock,
+                activeChannelIdProvider: activeChannelIdProvider, clock: clock, monotonicClock: clock, readClock: readClock,
                 calendar: StubCal(), scheduler: scheduler,
-                logger: logger, callbackQueue: callbackQueue, minPollCooldown: 0, initialLowPowerMode: lowPower,
+                logger: logger, callbackQueue: callbackQueue, minPollCooldown: minPollCooldown, initialLowPowerMode: lowPower,
                 eventStream: stream, apiHostProvider: apiHostProvider, accountGenerationProvider: accountGenerationProvider
             )
             let emitted = self.emitted
@@ -2104,7 +2105,7 @@ struct ThreadAndAdapterResilienceTests {
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed),
                 settingsStore: MemSettings(), memberIdProvider: { nil }, activeChannelIdProvider: { nil },
-                clock: clock, scheduler: scheduler, callbackQueue: nil, initialLowPowerMode: false, eventStream: stream
+                clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: nil, initialLowPowerMode: false, eventStream: stream
             )
             defer { watcher.stop(); completed.finish() }
 
@@ -2191,7 +2192,7 @@ struct ThreadAndAdapterResilienceTests {
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed),
                 settingsStore: MemSettings(), memberIdProvider: { nil }, activeChannelIdProvider: { nil },
-                clock: clock, scheduler: scheduler, logger: logger, callbackQueue: nil, initialLowPowerMode: false,
+                clock: clock, monotonicClock: clock, scheduler: scheduler, logger: logger, callbackQueue: nil, initialLowPowerMode: false,
                 eventStream: stream
             )
             defer { watcher.stop(); completed.finish() }
@@ -2319,7 +2320,7 @@ struct ThreadAndAdapterResilienceTests {
             }
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: MemSettings(), memberIdProvider: { nil },
-                activeChannelIdProvider: { nil }, clock: clock, calendar: StubCal(), scheduler: scheduler,
+                activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock, calendar: StubCal(), scheduler: scheduler,
                 callbackQueue: nil, unreadCheckDelay: 1, minPollCooldown: 0, initialLowPowerMode: false
             )
             defer { watcher.stop(); completed.finish() }
@@ -2890,7 +2891,7 @@ struct ThreadAndAdapterResilienceTests {
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed, namesCompleted: namesCompleted),
                 settingsStore: MemSettings(), memberIdProvider: { nil }, activeChannelIdProvider: { nil },
-                clock: clock, scheduler: scheduler, callbackQueue: callbackQueue, initialLowPowerMode: false,
+                clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: callbackQueue, initialLowPowerMode: false,
                 eventStream: stream, apiHostProvider: { resolver.apiHost }
             )
             defer { watcher.stop(); completed.finish(); namesCompleted.finish() }
@@ -3432,6 +3433,95 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [2, 3])
     }
 
+    @Test("Disconnected REST keeps its unread and safety deadlines after a wall-clock correction",
+          arguments: [-18_000.0, 18_000.0], [true, false])
+    func disconnectedFallbackAfterClockCorrection(correction: TimeInterval, unreadHint: Bool) throws {
+        let timerClock = FakeClock()
+        let h = WatcherHarness(schedulerClock: timerClock, minPollCooldown: 10)
+        defer { h.watcher.stop() }
+        h.setFeed(1, read: 1)
+        h.start()
+        h.clock.advance(by: 1.5)
+        h.poll() // Establish a regular REST poll, without any socket or OS delivery.
+        let before = h.fetcher.feedPollCount()
+        try #require(before == 2)
+        let reply = h.entry(2, at: h.clock.now().addingTimeInterval(1))
+        h.setFeed(2, read: 1, entries: [reply])
+
+        h.clock.set(h.clock.now().addingTimeInterval(correction))
+        if unreadHint {
+            h.watcher.recordUnreadCountIncreased(activeChannelId: nil)
+            h.watcher.flushForTesting()
+        }
+        let deadline = unreadHint ? 10.0 : 58.5 // 60 seconds from startup for the existing safety timer.
+        h.clock.advance(by: deadline - 1)
+        h.scheduler.advance(by: deadline - 1, drain: h.watcher.flushForTesting)
+        #expect(h.fetcher.feedPollCount() == before)
+        #expect(h.emitted.elements.isEmpty)
+
+        h.clock.advance(by: 1)
+        h.scheduler.advance(by: 1, drain: h.watcher.flushForTesting)
+        #expect(h.fetcher.feedPollCount() == before + 1)
+        #expect(h.fetcher.requestedChannels.elements.last == ["9101"])
+        #expect(h.emitted.elements.map(\.channelSeq) == [2])
+        #expect(h.emitted.elements.first?.deliveredDate == reply.sentAt)
+        #expect(h.scheduler.pendingCount == 1)
+    }
+
+    @Test("Failed fallback baseline retains the candidate and retries at 60 elapsed seconds",
+          arguments: [-18_000.0, 18_000.0])
+    func baselineRetryAfterClockCorrection(correction: TimeInterval) throws {
+        let h = WatcherHarness(schedulerClock: FakeClock())
+        defer { h.watcher.stop() }
+        h.watcher.seedThreadCandidates(["9101"])
+        h.fetcher.setThreadSnapshot(nil, fail: true)
+        h.start()
+        try #require(h.fetcher.requestedChannels.elements == [["9101"]])
+        let reply = h.entry(2, at: h.clock.now().addingTimeInterval(1))
+        h.setFeed(2, read: 1, entries: [reply])
+        h.clock.set(h.clock.now().addingTimeInterval(correction))
+
+        // Wake uses the same baseline retry gate as the existing safety timer.
+        func wake(after seconds: TimeInterval) {
+            h.clock.advance(by: seconds)
+            h.watcher.setDisplaySleeping(true)
+            h.watcher.setDisplaySleeping(false)
+            h.watcher.flushForTesting()
+        }
+        wake(after: 59)
+        #expect(h.fetcher.requestedChannels.elements == [["9101"]])
+        wake(after: 1)
+        #expect(h.fetcher.requestedChannels.elements == [["9101"], ["9101"]])
+        #expect(h.emitted.elements.map(\.channelSeq) == [2])
+    }
+
+    @Test("A missing live sequence retains its elapsed retry deadline across clock corrections",
+          arguments: [-18_000.0, 18_000.0])
+    func gapRetryAfterClockCorrection(correction: TimeInterval) throws {
+        let h = WatcherHarness(schedulerClock: FakeClock())
+        defer { h.watcher.stop() }
+        h.setFeed(1, read: 1)
+        h.start()
+        h.clock.advance(by: 1.5)
+        let third = h.entry(3)
+        h.setFeed(3, read: 1, entries: [third])
+        h.fetcher.setPage(.init(entries: [third], hasPrev: false), for: "9101")
+        h.poll()
+        try #require(h.fetcher.requestedLogChannels.elements == ["9101"])
+        try #require(h.emitted.elements.map(\.channelSeq) == [3])
+        let second = h.entry(2)
+        h.fetcher.setPage(.init(entries: [second, third], hasPrev: false), for: "9101")
+        h.clock.set(h.clock.now().addingTimeInterval(correction))
+
+        h.clock.advance(by: 59)
+        h.poll()
+        #expect(h.fetcher.requestedLogChannels.elements == ["9101"])
+        h.clock.advance(by: 1)
+        h.poll()
+        #expect(h.fetcher.requestedLogChannels.elements == ["9101", "9101"])
+        #expect(h.emitted.elements.map(\.channelSeq) == [3, 2])
+    }
+
     @Test("A missing historical sequence does not keep a new thread polling or mark it read")
     func historicalGap() {
         let stream = Events()
@@ -3914,7 +4004,7 @@ struct ThreadAndAdapterResilienceTests {
             settingsStore: settings,
             memberIdProvider: { "1001" },
             activeChannelIdProvider: { nil },
-            clock: clock,
+            clock: clock, monotonicClock: clock,
             calendar: StubCal(),
             scheduler: scheduler,
             callbackQueue: nil,
@@ -3986,7 +4076,7 @@ struct ThreadAndAdapterResilienceTests {
                 settingsStore: MemSettings(),
                 memberIdProvider: { "1001" },
                 activeChannelIdProvider: { nil },
-                clock: clock,
+                clock: clock, monotonicClock: clock,
                 calendar: StubCal(),
                 scheduler: scheduler,
                 callbackQueue: nil,
@@ -4076,7 +4166,7 @@ struct ThreadAndAdapterResilienceTests {
                 settingsStore: settings,
                 memberIdProvider: { "1001" },
                 activeChannelIdProvider: { nil },
-                clock: clock,
+                clock: clock, monotonicClock: clock,
                 calendar: StubCal(),
                 scheduler: scheduler,
                 callbackQueue: nil,
@@ -4128,7 +4218,7 @@ struct ThreadAndAdapterResilienceTests {
                 settingsStore: MemSettings(),
                 memberIdProvider: { "1001" },
                 activeChannelIdProvider: { nil },
-                clock: clock,
+                clock: clock, monotonicClock: clock,
                 calendar: StubCal(),
                 scheduler: scheduler,
                 callbackQueue: nil,
@@ -4195,7 +4285,7 @@ struct ThreadAndAdapterResilienceTests {
             settingsStore: MemSettings(),
             memberIdProvider: { "1001" },
             activeChannelIdProvider: { nil },
-            clock: clock,
+            clock: clock, monotonicClock: clock,
             calendar: StubCal(),
             scheduler: scheduler,
             callbackQueue: nil,
