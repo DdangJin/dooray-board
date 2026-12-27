@@ -420,6 +420,12 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
     }
 
+    private func sampleCaptureOrigin() -> CaptureOrigin {
+        guard let apiHostProvider else { return .live(host: nil, accountGeneration: nil) }
+        guard let host = apiHostProvider() else { return .unverified }
+        return .live(host: host.lowercased(), accountGeneration: accountGenerationProvider?())
+    }
+
     private func checkNow(force: Bool, afterSignatureCapture: () -> Void = {}) {
         refreshKqueueMonitorsAndTimerIfNeededLocked()
         let sig = FileSignature.capture(dbPath: dbPath, walPath: walPath)
@@ -437,20 +443,11 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             return
         }
 
-        let currentOrigin: CaptureOrigin
-        if let apiHostProvider {
-            currentOrigin = apiHostProvider().map { .live(host: $0.lowercased(), accountGeneration: accountGenerationProvider?()) }
-                ?? .unverified
-        } else {
-            currentOrigin = .live(host: nil, accountGeneration: nil)
-        }
-        let originChanged = lastScannedOrigin.map { $0 != currentOrigin } ?? false
+        let startingOrigin = sampleCaptureOrigin()
+        let originChanged = lastScannedOrigin.map { $0 != startingOrigin } ?? false
         if !force, !originChanged, let lastSignature, sig == lastSignature {
             return
         }
-        // The OS rows carry no host or profile. On a switch, all rows through this scan's
-        // high-water mark may predate the switch, even if their timestamps look new.
-        let captureOrigin = originChanged ? .unverified : currentOrigin
 
         var db: OpaquePointer?
         let openRC = sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil)
@@ -517,7 +514,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         appId = resolvedAppId
         guard let resolvedAppId else {
             shouldEmitOnFirstInit = true
-            finishCheck(signature: sig, origin: currentOrigin)
+            finishCheck(signature: sig, origin: startingOrigin)
             setStatus(.appNotFound)
             return
         }
@@ -531,6 +528,11 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             handleSQLiteError(err)
             return
         }
+
+        // OS rows have no host or profile. Trust their origin only if it remained
+        // stable across the high-water read and matched the preceding scan.
+        let boundaryOrigin = sampleCaptureOrigin()
+        let captureOrigin = originChanged || startingOrigin != boundaryOrigin ? .unverified : boundaryOrigin
 
         if !initialized {
             if !shouldEmitOnFirstInit {
@@ -621,7 +623,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
         rewind = nil
         recordScanBoundary(at: scanStartedAt, rows: [])
-        finishCheck(signature: sig, origin: currentOrigin)
+        finishCheck(signature: sig, origin: boundaryOrigin)
         setStatus(.watching(appId: resolvedAppId, lastRecId: lastSeenRecId))
     }
 

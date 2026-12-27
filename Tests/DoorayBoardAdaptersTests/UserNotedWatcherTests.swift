@@ -1089,6 +1089,74 @@ struct UserNotedWatcherTests {
         }
     }
 
+    @Test("An origin switch before the SQLite high-water read leaves those rows local-only",
+          arguments: [false, true])
+    func pendingDeliveryAcrossInScanOriginChange(changesHost: Bool) throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let clock = FakeClock()
+            let firstHost = "alpha.example"
+            let nextHost = changesHost ? "beta.example" : firstHost
+            let host = LockedBox(firstHost)
+            let generation = LockedBox(UInt64(0))
+            let switchOnSample = LockedBox(false)
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil,
+                apiHostProvider: { host.value },
+                accountGenerationProvider: {
+                    let sampled = generation.value
+                    if switchOnSample.withLock({ pending in
+                        let shouldSwitch = pending
+                        pending = false
+                        return shouldSwitch
+                    }) {
+                        host.value = nextHost
+                        generation.value = 1
+                        // Commit a new-profile row after the old origin fields have been sampled.
+                        withTempSQLiteDB(at: dbPath) { db in
+                            insertTestRecord(db, recId: 2, appId: 1, deliveredDate: clock.now(),
+                                             data: makeNotifPlist(title: "Shared room", subtitle: "", body: "During switch"))
+                        }
+                    }
+                    return sampled
+                }
+            )
+            let deliveries = LockedArray<DoorayNotification>()
+            watcher.onEvent = { event in
+                if case .notifications(let batch) = event { deliveries.append(contentsOf: batch) }
+            }
+
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+            }
+            watcher.pollOnceForTesting()
+            func insert(_ recId: Int64) {
+                withTempSQLiteDB(at: dbPath) { db in
+                    insertTestRecord(db, recId: recId, appId: 1, deliveredDate: clock.now(),
+                                     data: makeNotifPlist(title: "Shared room", subtitle: "", body: "Message \(recId)"))
+                }
+            }
+
+            insert(1)
+            watcher.pollOnceForTesting()
+            switchOnSample.value = true
+            watcher.pollOnceForTesting()
+            insert(3)
+            watcher.pollOnceForTesting()
+
+            let items = deliveries.elements
+            try #require(items.map(\.recId) == [1, 2, 3])
+            #expect(items.map(\.tenantHost) == [firstHost, nil, nextHost])
+            #expect(items.map(\.tenantDiscriminator) == [
+                DoorayDeepLinkResolver.tenantDiscriminator(for: firstHost), nil,
+                DoorayDeepLinkResolver.tenantDiscriminator(for: nextHost),
+            ])
+            #expect(items.map(\.roomReadAccountGeneration) == [0, nil, 1])
+            #expect(items.map(\.hasUnverifiedTenantOrigin) == [false, true, false])
+        }
+    }
+
     @Test("Pending OS notifications keep local history without borrowing a newly observed tenant",
           arguments: [true, false])
     func pendingDeliveryAcrossObservedTenantChange(changesHost: Bool) throws {
