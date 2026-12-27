@@ -209,6 +209,7 @@ case ${0##*/} in
                 else
                     case $SCENARIO in
                         bootstrap-query) touch lookup-error; exit 5 ;;
+                        rollback-registration-program) printf 'replacement\n' > registered; exit 5 ;;
                         bootstrap*|install-plist-rollback-target|install-plist-rollback-withdraw) exit 5 ;;
                         signal)
                             printf 'replacement\n' > "$sandbox/registered"
@@ -224,6 +225,21 @@ case ${0##*/} in
         case $SCENARIO in
             stop-app-before-bootout|stop-metadata-before-bootout)
                 exchange_stop_target
+                exit 1 ;;
+            stop-registration-path)
+                printf '%s\n' "$HOME/Library/LaunchAgents/other.plist" > registered-path
+                exit 1 ;;
+            stop-registration-program)
+                printf '%s\n' "$sandbox/foreign" > registered-program
+                exit 1 ;;
+            stop-registration-appeared)
+                printf 'original\n' > registered
+                exit 1 ;;
+            stop-registration-disappeared)
+                /bin/rm -f "$sandbox/registered"
+                exit 1 ;;
+            stop-registration-arguments)
+                printf '%s\n' "$applications/DoorayBoard.app/Contents/MacOS/DoorayBoard" --quiet > registered-arguments
                 exit 1 ;;
         esac
         if [[ ! -e registered ]]; then
@@ -325,6 +341,17 @@ chmod +x bin/stub
 for name in launchctl pgrep pkill ps lsof kill sleep mv rm ruby; do ln -s stub "bin/$name"; done
 kill() { "$sandbox/bin/kill" "$@"; }
 export -f kill
+# Switch the synthetic job while rollback checks the app after observing the newly loaded job.
+plutil() {
+    if [[ $SCENARIO == rollback-registration-program && $1 == -extract && $2 == CFBundleIdentifier &&
+          ${!#} == "$applications/DoorayBoard.app/Contents/Info.plist" &&
+          -f $sandbox/registered && $(<"$sandbox/registered") == replacement ]]; then
+        printf '%s\n' "$sandbox/foreign" > "$sandbox/registered-program"
+        printf 'original\n' > "$sandbox/registered"
+    fi
+    /usr/bin/plutil "$@"
+}
+export -f plutil
 cat > "$sandbox/uninstall-hup.bash" <<'SH'
 # Run the actual HUP handler in the fixture shell after synthetic bootout,
 # without sending a signal to any process. Do not load this in child shells.
@@ -379,11 +406,12 @@ run_case() {
     export SCENARIO=$2
     seed_launch_case
     case $SCENARIO in
-        absent|bootstrap-unloaded) /bin/rm -f registered ;;
+        absent|bootstrap-unloaded|stop-registration-appeared) /bin/rm -f registered ;;
         uninstall-hup-unverified) printf '\tminimum runtime = 5\n' > registered-runtime ;;
         bootstrap-fresh) /bin/rm -f registered "$plist" ;;
         bootstrap-disabled) /bin/rm -f registered; touch disabled ;;
         bootstrap-registered-disabled) touch disabled ;;
+        rollback-registration-program) touch disabled ;;
         bootstrap-arguments-*)
             live_display='Synthetic live display'
             disk_display=$live_display
@@ -583,6 +611,34 @@ run_case() {
     if [[ $result != 0 ]]; then
         ! grep -Eq 'Installed and (started|registered)|Removed LaunchAgent' output || exit 1
         case $SCENARIO in
+            stop-registration-*)
+                if ! cmp -s "$plist" original.plist || [[ ! -f $app/Contents/MacOS/DoorayBoard ||
+                   $(<"$app/Contents/MacOS/DoorayBoard") != 'synthetic executable' ]] ||
+                   grep -Eq '^launchctl (bootout|bootstrap|enable|disable) |^p?kill ' events; then
+                    echo "$SCENARIO: expected the intervening registration, app, and plist to remain untouched" >&2
+                    cat output events >&2
+                    exit 1
+                fi
+                if [[ $SCENARIO == stop-registration-disappeared ]]; then
+                    [[ ! -e registered ]] || exit 1
+                else
+                    [[ -f registered && $(<registered) == original ]] || exit 1
+                fi
+                case $SCENARIO in
+                    stop-registration-path) [[ $(<registered-path) == "$HOME/Library/LaunchAgents/other.plist" ]] || exit 1 ;;
+                    stop-registration-program) [[ $(<registered-program) == "$sandbox/foreign" ]] || exit 1 ;;
+                    stop-registration-arguments) grep -Fxq -- --quiet registered-arguments || exit 1 ;;
+                esac ;;
+            rollback-registration-program)
+                if ! cmp -s "$plist" original.plist || [[ $(<registered) != original ||
+                   $(<registered-program) != "$sandbox/foreign" || -e disabled ]] ||
+                   [[ $(awk '$1 == "launchctl" && $2 !~ /^(print|print-disabled)$/ { print $2 }
+                            $1 ~ /^(kill|pkill)$/ { print $1 }' events) != $'bootout\nenable\nbootstrap' ]] ||
+                   ! grep -Fq 'Recovery files retained' output; then
+                    echo "$SCENARIO: expected rollback to preserve the intervening job and report the retained files" >&2
+                    cat output events >&2
+                    exit 1
+                fi ;;
             uninstall-unwritable|uninstall-late-failure)
                 if ! cmp -s "$plist" original.plist || [[ ! -f registered || $(<registered) != original ||
                        ! -f $app/Contents/MacOS/DoorayBoard ||
@@ -919,7 +975,8 @@ run_case() {
 }
 for command in install-launchagent uninstall; do
     for scenario in bootout domain stuck relative query query-after foreign foreign-bundle-newline linked-metadata foreign-label foreign-plist foreign-program-with-args bad-program bad-program-arguments link alias other-registration other-registered-program other-registered-arguments; do run_case "$command" "$scenario" 1; done
-    for scenario in stop-app-before-bootout stop-metadata-before-bootout stop-app-before-TERM stop-binary-before-TERM stop-binary-before-KILL; do
+    for scenario in stop-app-before-bootout stop-metadata-before-bootout stop-app-before-TERM stop-binary-before-TERM stop-binary-before-KILL \
+        stop-registration-path stop-registration-program stop-registration-appeared stop-registration-disappeared stop-registration-arguments; do
         run_case "$command" "$scenario" 1
     done
     run_case "$command" stop-stale-mapping 1
@@ -942,6 +999,7 @@ for scenario in uninstall-hup uninstall-hup-stuck uninstall-hup-query uninstall-
     run_case uninstall "$scenario" 129
 done
 run_case install-launchagent bootstrap 1
+run_case install-launchagent rollback-registration-program 1
 run_case install-launchagent bootstrap-arguments-mismatch 1
 run_case install-launchagent bootstrap-arguments-match 1
 for configuration in directory-edited directory-removed custom-key process-edited managed managed-environment managed-path; do

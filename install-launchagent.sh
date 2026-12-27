@@ -77,7 +77,7 @@ cleanup_install() {
             # Bootstrap may register a job even on error or interruption.
             # Do not boot out an intervening job just because it uses our label.
             if ! read_service_registration "$replacement" ||
-                { (( registered )) && ! unregister_dooray_board; }; then
+                { (( registered )) && ! unregister_dooray_board "$replacement"; }; then
                 rollback_failed=1
             fi
         fi

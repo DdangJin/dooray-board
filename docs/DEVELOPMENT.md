@@ -246,6 +246,7 @@ If it reports `Incomplete upload (starter)` for a workflow-owned draft:
 
 Run `./test-lifecycle.sh` on macOS to test installation and removal in an isolated home with simulated launchd and process control.
 The stop fixtures replace the bundle, its metadata, or its executable during process lookup. Installation and removal must reject those changes before unregistering the job or signaling the new occupant. A mapped text file at the installation path with a different inode blocks the operation without authorizing a signal. If launchd identifies that PID as the verified job's own process, let launchd stop it and repeat the process check after unregistering the job.
+The scripts recheck the loaded job after process lookup and just before unregistering it, including when rolling back a failed installation. When a saved definition has been verified for recovery, the loaded configuration must still match it. `launchctl` does not make the check and removal atomic.
 The build, registration, and removal scripts require an exact string bundle identifier before replacing or acting on an existing bundle; linked bundle metadata is rejected. The build also checks that both staged plist version strings match the source version before publication.
 Keep the lock file across removals: unlinking a locked inode would let another process acquire a different lock at the same path.
 After registration, [compare the LaunchAgent's PID with the installation's reported PIDs](USAGE.md#launchagent-실행-확인) rather than using a process-name match as proof that the job is running.

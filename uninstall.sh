@@ -13,8 +13,8 @@ esac
 CDPATH= cd -- "${script_path%/*}/"
 source ./launchagent-common.sh
 
-was_registered=0
-restorable=0
+previously_registered=0
+restorable_plist=
 app_stage=
 plist_stage=
 verified_plist=
@@ -59,11 +59,11 @@ cleanup_uninstall() {
     fi
     # An interruption can arrive after bootout but before stop returns. A normal
     # stop failure must not trigger rollback, and an interrupted stop is unproven.
-    if (( ! committed && was_registered && ! rollback_failed && (stopped || (stop_started && interrupted)) )); then
+    if (( ! committed && previously_registered && ! rollback_failed && (stopped || (stop_started && interrupted)) )); then
         if ! read_service_registration; then
             echo "Error: Could not verify the current LaunchAgent registration; it was not re-registered. Check $PLIST_PATH." >&2
         elif (( ! registered )); then
-            if (( ! restorable )); then
+            if [[ -z $restorable_plist ]]; then
                 echo "Error: The previous LaunchAgent definition could not be verified; it was not re-registered. Check $PLIST_PATH." >&2
             elif ! confirm_dooray_board_stopped; then
                 echo "Error: Could not confirm DoorayBoard has stopped; the LaunchAgent was not re-registered." >&2
@@ -107,12 +107,12 @@ if ! app_matches_original "$APP_DIR" || ! plist_matches_original "$PLIST_PATH"; 
     exit 1
 fi
 read_service_registration
-was_registered=$registered
-if (( was_registered )) && [[ -n $verified_plist ]] && read_service_registration "$verified_plist" 2>/dev/null; then
-    restorable=1
+if (( registered )) && [[ -n $verified_plist ]] && read_service_registration "$verified_plist" 2>/dev/null &&
+    (( registered )); then
+    restorable_plist=$verified_plist
 fi
 stop_started=1
-stop_dooray_board
+stop_dooray_board "$restorable_plist"
 stopped=1
 
 report_removal() {

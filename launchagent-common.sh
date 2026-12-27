@@ -292,8 +292,16 @@ read_service_registration() {
 unregister_dooray_board() {
     # bootout can return before launchd finishes removing the job. Outlast launchd's
     # default 20-second exit timeout, after which it kills an app that has not quit.
-    local attempts=125
+    local attempts=125 expected_registered=$registered
     require_stop_target || return 1
+    # Process and filesystem checks can outlive the job they examined. Recheck
+    # the loaded definition at the point of use; launchctl has no conditional bootout.
+    read_service_registration "${1-}" || return 1
+    if (( registered != expected_registered )); then
+        echo "Error: Registration of $SERVICE changed. No registration changes were made." >&2
+        return 1
+    fi
+    if (( ! registered )); then return 0; fi
     launchctl bootout "$SERVICE" || echo 'Checking registration after bootout failure.' >&2
     while read_service_registration; do
         if (( ! registered )); then return 0; fi
@@ -375,13 +383,13 @@ stop_dooray_board() {
     local -a app_pids
     local signal pid attempts registration_removed=0
     read_service_registration "${1-}" || exit 1
-    # Installation rollback needs the registration observed during this stop's preflight.
-    if [[ -n ${1-} ]]; then previously_registered=$registered; fi
+    # Rollback needs the registration observed during this stop's preflight.
+    previously_registered=$registered
     # Only the verified job's own PID can be left for launchd to stop.
     # After bootout, the same PID must pass the ordinary, unexempted check.
     collect_app_pids "$registered_pid" || { report_stop_failure 0; exit 1; }
-    if (( registered )); then
-        unregister_dooray_board || exit 1
+    unregister_dooray_board "${1-}" || exit 1
+    if (( previously_registered )); then
         registration_removed=1
         # bootout may have removed the process; never signal the preflight PIDs.
         collect_app_pids || { report_stop_failure 1; exit 1; }
