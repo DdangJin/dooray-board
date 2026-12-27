@@ -21,6 +21,8 @@ struct RoomReadSynchronizerTests {
         let requests = LockedArray<String>()
         let logRequests = LockedArray<String>()
         let logLimits = LockedArray<Int>()
+        let heldDirectory = LockedBox<(@Sendable () -> Void)?>(nil)
+        let holdsDirectory = LockedBox(false)
         let heldDetail = LockedBox<(@Sendable () -> Void)?>(nil)
         let holdsDetails = LockedBox(false)
         let heldLog = LockedBox<(@Sendable () -> Void)?>(nil)
@@ -31,7 +33,15 @@ struct RoomReadSynchronizerTests {
             completion: @escaping @Sendable ([DoorayRoomSummary]?) -> Void
         ) {
             requests.append(channelId ?? "all")
-            guard let channelId else { return completion(directory.value) }
+            guard let channelId else {
+                let result = directory.value
+                if holdsDirectory.value {
+                    heldDirectory.withLock { $0 = { completion(result) } }
+                } else {
+                    completion(result)
+                }
+                return
+            }
             let result = details.value[channelId].map { [$0] }
             if holdsDetails.value {
                 heldDetail.withLock { $0 = { completion(result) } }
@@ -1120,8 +1130,8 @@ struct RoomReadSynchronizerTests {
     }
 
     @Test("A live message from an unlisted room blocks the stale link until its shared title is verified",
-          arguments: [false, true])
-    func liveUnlistedRoomCannotOpenPreviouslyUniqueRoom(retryFindsRoom: Bool) throws {
+          arguments: [false, true], [false, true])
+    func liveUnlistedRoomCannotOpenPreviouslyUniqueRoom(retryFindsRoom: Bool, beforeAccountAdoption: Bool) throws {
         final class LinkResolver: DeepLinkResolverPort, @unchecked Sendable {
             var apiHost: String? { RoomReadSynchronizerTests.host }
             func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
@@ -1132,12 +1142,14 @@ struct RoomReadSynchronizerTests {
             let clock = FakeClock()
             let scheduler = FakeScheduler(clock: clock)
             let at = clock.now()
+            let generation = LockedBox(UInt64(0))
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
                 clock: clock, scheduler: scheduler, callbackQueue: nil,
-                apiHostProvider: { Self.host }, accountGenerationProvider: { 0 }
+                apiHostProvider: { Self.host }, accountGenerationProvider: { generation.value }
             )
-            watcher.seedForTesting()
+            watcher.start()
+            watcher.syncForTesting()
             let board = BoardEngine(
                 clock: clock, calendar: SystemCalendar(), settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(
                     displayMode: .dedicatedBoard, useDeepLinkOnCardClick: true
@@ -1152,7 +1164,7 @@ struct RoomReadSynchronizerTests {
             fetcher.pages.value = ["101": page(), "202": page(entry(5, room: "202", at: at, text: "New room message"))]
             let sync = RoomReadSynchronizer(
                 fetcher: fetcher, clock: clock, scheduler: scheduler, callbackQueue: nil,
-                directoryWatcher: watcher, accountGenerationProvider: { _ in 0 },
+                directoryWatcher: watcher, accountGenerationProvider: { _ in generation.value },
                 readClockGeneration: { watcher.captureReadClockGeneration() },
                 candidates: { title, host in watcher.candidateChannelIds(forTitle: title, tenantHost: host) }
             ) { rooms, update, host, owner, generation, published in
@@ -1165,7 +1177,7 @@ struct RoomReadSynchronizerTests {
                 watcher.syncForTesting()
                 sync.flushForTesting()
             }
-            func receive(_ id: String) throws {
+            func receive(_ id: String, from accountGeneration: UInt64? = nil) throws {
                 let frame = #"{"type":"channelLogCreate","content":{"channelId":"\#(id)","seq":5}}"#
                 let events = ThreadSocket.decode(Data(frame.utf8), memberId: "7").events
                 let event = try #require(events.first)
@@ -1173,37 +1185,59 @@ struct RoomReadSynchronizerTests {
                     Issue.record("Expected ordinary-room activity, got \(event)")
                     return
                 }
-                sync.handle(.message(channelId: channelId), tenantHost: Self.host, connectedAccountGeneration: 0)
+                sync.handle(.message(channelId: channelId), tenantHost: Self.host,
+                            connectedAccountGeneration: accountGeneration ?? generation.value)
             }
-            sync.handle(.connected, tenantHost: Self.host, connectedAccountGeneration: 0)
+            func connect() {
+                sync.handle(.connected, tenantHost: Self.host, connectedAccountGeneration: generation.value)
+            }
+            connect()
             flush()
             try receive("101")
             flush()
             #expect(fetcher.requests.elements == ["all"])
             #expect(watcher.lookupChannelId(forTitle: "Ops") == "101")
+
+            if beforeAccountAdoption {
+                generation.value += 1
+                fetcher.holdsDirectory.value = true
+                connect()
+                sync.flushForTesting()
+                let release = try #require(fetcher.heldDirectory.withLock { held in defer { held = nil }; return held })
+                try receive("202")
+                try receive("303", from: 0) // A late event from the previous account must not block recovery.
+                sync.flushForTesting()
+                fetcher.holdsDirectory.value = false
+                release()
+                flush()
+            }
             var old = NotificationClassifier.makeNotification(
                 recId: 0, title: "Ops", subtitle: nil, body: "Previously confirmed room",
                 deliveredDate: at, isTest: false, rule: MentionRule()
             )
             old.tenantHost = Self.host
+            old.roomReadAccountGeneration = generation.value
             old.channelId = "101"
             board.showBatch([old], bypassFilter: false)
             let oldCard = try #require(board.snapshot.cards.first)
 
             // The first refresh still sees the old list. Repeated traffic must neither unmask the
             // old title nor trigger more requests while the directory is catching up.
-            try receive("202")
+            if !beforeAccountAdoption {
+                try receive("202")
+                #expect(watcher.lookupChannelId(forTitle: "Ops") == nil)
+                flush()
+                try receive("202")
+                flush()
+            }
             #expect(watcher.lookupChannelId(forTitle: "Ops") == nil)
-            flush()
-            try receive("202")
-            flush()
             #expect(fetcher.requests.elements == ["all", "all"])
             var delivery = NotificationClassifier.makeNotification(
                 recId: 1, title: "Ops", subtitle: nil, body: "홍길동: New room message",
                 deliveredDate: at, isTest: false, rule: MentionRule()
             )
             delivery.tenantHost = Self.host
-            delivery.roomReadAccountGeneration = 0
+            delivery.roomReadAccountGeneration = generation.value
             board.showBatch([delivery], bypassFilter: false)
             if watcher.lookupChannelId(forTitle: delivery.title) == nil { sync.resolve(delivery) }
             flush()
@@ -1224,7 +1258,7 @@ struct RoomReadSynchronizerTests {
                 #expect(fetcher.requests.elements == ["all", "all", "all"])
                 #expect(board.activateCard(cardId: card.id).contains(.executeActivation(.activateMessenger)))
                 fetcher.directory.value = [room("101"), room("202")]
-                sync.handle(.connected, tenantHost: Self.host, connectedAccountGeneration: 0)
+                connect()
                 flush()
                 #expect(fetcher.requests.elements == ["all", "all", "all", "all"])
             }

@@ -154,8 +154,14 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var channelIdToTitles: [String: Set<String>] = [:]
     private var titleLastSeenAt: [String: Date] = [:]
     private var serverRoomTitles: Set<String> = []
+    private struct RoomObservationScope: Equatable {
+        let host: String?
+        let generation: UInt64
+        let account: String?
+    }
     private var serverDirectoryRoomIDs: Set<String> = []
     private var unlistedServerRooms: Set<String> = []
+    private var pendingRoomObservations: (scope: RoomObservationScope, rooms: Set<String>)?
     private var directoryHasMissingNames = false
     // Unique mappings with no independent log or legacy cache evidence.
     private var serverOnlyTitles: Set<String> = []
@@ -363,8 +369,21 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     // the asynchronous directory refresh so an arriving notification cannot use the stale title.
     func observeServerRoomMessage(_ id: String, tenantHost: String?, accountGeneration: UInt64) -> Bool {
         mapLock.withLock {
-            guard !serverDirectoryRoomIDs.contains(id), appliedHost == tenantHost,
-                  appliedAccountGeneration == accountGeneration, hasCurrentTenantLocked else { return false }
+            guard currentHost == tenantHost, currentAccountGeneration == accountGeneration,
+                  !ownsTitleMappingCache || tenantHost != nil else { return false }
+            let account = accountDiscriminator(for: tenantHost)
+            guard appliedHost == tenantHost, appliedAccountGeneration == accountGeneration,
+                  appliedAccountDiscriminator == account, !awaitingAccountConfirmation else {
+                // The first directory is already on its way. Keep the observation separate
+                // from the old account's membership until the log watcher adopts this scope.
+                let scope = RoomObservationScope(host: tenantHost, generation: accountGeneration, account: account)
+                if pendingRoomObservations?.scope != scope {
+                    pendingRoomObservations = (scope, [])
+                }
+                pendingRoomObservations?.rooms.insert(id)
+                return false
+            }
+            guard !serverDirectoryRoomIDs.contains(id) else { return false }
             let wasCurrent = unlistedServerRooms.isEmpty
             unlistedServerRooms.insert(id)
             return wasCurrent
@@ -963,7 +982,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             titleLastSeenAt.removeAll()
             serverRoomTitles.removeAll()
             serverDirectoryRoomIDs.removeAll()
-            unlistedServerRooms.removeAll()
+            let scope = RoomObservationScope(host: host, generation: accountGeneration, account: account)
+            if let pendingRoomObservations, pendingRoomObservations.scope == scope {
+                unlistedServerRooms = pendingRoomObservations.rooms
+                self.pendingRoomObservations = nil
+            } else {
+                unlistedServerRooms.removeAll()
+            }
             directoryHasMissingNames = false
             serverOnlyTitles.removeAll()
             sharedTitleRooms.removeAll()
