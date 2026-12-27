@@ -414,7 +414,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     public var onDismissRequested: ((BannerPanel) -> Void)?
     public var onActivateRequested: ((BannerPanel, Bool) -> Void)?
     public var onOpenAttachmentLinkRequested: ((BannerPanel, URL) -> Void)?
-    var opensRoomOnActivation: ((UUID) -> Bool)?
+    var cardRoomOpening: ((UUID) -> CardRoomOpening)?
     public var onSnoozeRequested: ((BannerPanel) -> Void)?
     public var onSnoozeScheduleRequested: ((BannerPanel, SnoozeSchedule) -> Void)?
     var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = { .title($0.title) }
@@ -874,7 +874,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         } else {
             let created = BannerCardView(frame: rootRect)
             created.wantsLayer = true
-            created.openActionTitle = { [weak self] in self?.openActionTitle ?? "대화방 열기" }
+            created.cardRoomOpening = { [weak self] in self?.roomOpening ?? CardRoomOpening(click: false, optionClick: false) }
             created.motionInputProvider = { [weak self] in
                 self?.motionInputProvider() ?? AccessibilityMotionInput()
             }
@@ -1589,9 +1589,13 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         if display { displayIfNeeded() }
     }
 
+    private var roomOpening: CardRoomOpening {
+        cardRoomOpening?(notification.id)
+            ?? CardRoomOpening(click: settings.useDeepLinkOnCardClick, optionClick: !settings.useDeepLinkOnCardClick)
+    }
+
     private var openActionTitle: String {
-        (opensRoomOnActivation?(notification.id) ?? settings.useDeepLinkOnCardClick)
-            ? "대화방 열기" : "두레이 메신저 열기"
+        BannerCardView.openActionTitle(for: roomOpening)
     }
 
     func refreshOpenActionTitle() {

@@ -2,7 +2,23 @@ import Foundation
 
 // MARK: - Activation, Deep-Link Policy & Display Lifecycle
 
-package typealias CardRoomOpening = (click: Bool, optionClick: Bool)
+package struct CardRoomOpening {
+    package let click: Bool
+    package let optionClick: Bool
+    private let roomURL: URL?
+
+    package init(click: Bool, optionClick: Bool, roomURL: URL? = nil) {
+        self.click = click
+        self.optionClick = optionClick
+        self.roomURL = roomURL
+    }
+
+    package func matches(_ current: Self, optionPressed: Bool = false) -> Bool {
+        let opensRoom = optionPressed ? optionClick : click
+        let currentlyOpensRoom = optionPressed ? current.optionClick : current.click
+        return opensRoom == currentlyOpensRoom && (!opensRoom || roomURL == current.roomURL)
+    }
+}
 
 public enum DoorayMemberID {
     private static let newsTitles = ["Dooray! News", "Dooray! 뉴스", "두레이! 뉴스"]
@@ -44,15 +60,17 @@ extension BoardEngine {
     }
 
     package func cardRoomOpening(cardId: UUID) -> CardRoomOpening {
-        guard let context = prepareActivationContext(cardId: cardId, backfillCard: false) else { return (false, false) }
+        guard let context = prepareActivationContext(cardId: cardId, backfillCard: false) else {
+            return CardRoomOpening(click: false, optionClick: false)
+        }
         let prefersDeepLink = context.settings.useDeepLinkOnCardClick
         let isRunning = workspace?.isDoorayMessengerRunning() ?? true
         // Resolve only the gesture that asks for a deep link. A stopped Messenger uses the same link for either gesture.
-        guard activationURL(
+        guard let url = activationURL(
             context: context, optionPressed: !prefersDeepLink,
             isRunning: isRunning, activeChannelId: readSyncWatcher?.activeChannelId
-        ) != nil else { return (false, false) }
-        return (click: !isRunning || prefersDeepLink, optionClick: !isRunning || !prefersDeepLink)
+        ) else { return CardRoomOpening(click: false, optionClick: false) }
+        return CardRoomOpening(click: !isRunning || prefersDeepLink, optionClick: !isRunning || !prefersDeepLink, roomURL: url)
     }
 
     private struct ActivationContext {

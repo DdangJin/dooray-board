@@ -64,6 +64,115 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testRetainedVoiceOverOpenActionDoesNotSwitchFromMessengerToRoom() throws {
+        for mode: DisplayMode in [.banner, .dedicatedBoard] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: mode, toastDuration: 0, useDeepLinkOnCardClick: true
+            ))
+            defer { h.overlay.stop() }
+            h.readSyncWatcher.activeChannelId = "42"
+            h.coordinator.handleWatcherEvent(.notifications([bannerNote(1, "Review")]))
+            let view: NSView
+            if mode == .banner {
+                view = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first?.contentView)
+            } else {
+                view = try XCTUnwrap(h.overlay.boardPanelForTesting?.cardViewsForTesting.first)
+            }
+            let retained = try XCTUnwrap(view.accessibilityCustomActions()?.first { $0.name.hasSuffix("메신저 열기") })
+            h.readSyncWatcher.activeChannelId = "99"
+            XCTAssertEqual(retained.handler?(), false)
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), [])
+            XCTAssertEqual(h.workspace.activateCount, 0)
+
+            let current = try XCTUnwrap(view.accessibilityCustomActions()?.first { $0.name == "대화방 열기" })
+            XCTAssertEqual(current.handler?(), true)
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/42"])
+        }
+    }
+
+    func testHeldBannerOpenTracksVerifiedRoomAcrossRepaint() throws {
+        for changesRoom in [false, true] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .banner, toastDuration: 0, useDeepLinkOnCardClick: true
+            ))
+            defer { h.overlay.stop() }
+            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+            var delivery = bannerNote(1, "Review", room: "42")
+            delivery.channelIdInferredFromTitle = true
+            delivery.roomReadAccountGeneration = 0
+            h.readSyncWatcher.routingAccountGeneration = 0
+            h.coordinator.handleWatcherEvent(.notifications([delivery]))
+            let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+            XCTAssertEqual(panel.notification.channelId, "42")
+            XCTAssertTrue(panel.notification.channelIdInferredFromTitle)
+            let view = try XCTUnwrap(panel.contentView as? BannerCardView)
+            view.pointerSource = { _ in nil }
+            let point = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+            func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: point, modifierFlags: [], timestamp: 0,
+                    windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                ))
+            }
+
+            view.mouseDown(with: try mouse(.leftMouseDown))
+            let verifiedRoom = changesRoom ? "43" : "42"
+            var verified = DoorayNotification(
+                recId: 0, title: delivery.title, subtitle: nil, body: delivery.body,
+                deliveredDate: delivery.deliveredDate, isTest: false, channelId: verifiedRoom
+            )
+            verified.roomReadAccountGeneration = delivery.roomReadAccountGeneration
+            verified.channelSeq = 101
+            h.coordinator.applyEffects(h.engine.correlateReply(verified, with: delivery.id))
+            XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.first === panel)
+            XCTAssertTrue(panel.contentView === view)
+            XCTAssertEqual(panel.notification.channelId, verifiedRoom)
+            XCTAssertFalse(panel.notification.channelIdInferredFromTitle)
+            view.mouseUp(with: try mouse(.leftMouseUp))
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), changesRoom ? [] : ["/messenger/channel/42"])
+            XCTAssertEqual(h.workspace.activateCount, 0)
+            if changesRoom, h.workspace.openedURLs.isEmpty {
+                view.mouseDown(with: try mouse(.leftMouseDown))
+                view.mouseUp(with: try mouse(.leftMouseUp))
+                XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/43"])
+            }
+        }
+    }
+
+    func testRetainedBoardAttachmentLinkCannotOpenAfterReplacement() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        defer { h.overlay.stop() }
+        let original = "https://example.invalid/original"
+        let replacement = "https://example.invalid/replacement"
+        var delivery = bannerNote(1, "Review")
+        delivery.attachment = NotificationAttachment(title: "Review", text: nil, titleLink: original, colorHex: nil)
+        h.coordinator.handleWatcherEvent(.notifications([delivery]))
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let card = try XCTUnwrap(panel.cardViewsForTesting.first)
+        func link(in root: NSView) -> ClickableAttachmentBox? {
+            if let box = root as? ClickableAttachmentBox, box.isAccessibilityElement() { return box }
+            return root.subviews.lazy.compactMap { link(in: $0) }.first
+        }
+        let retained = try XCTUnwrap(link(in: card))
+        XCTAssertTrue(retained.accessibilityPerformPress())
+        XCTAssertEqual(h.workspace.openedURLs.map(\.absoluteString), [original])
+        h.workspace.openedURLs.removeAll()
+
+        let result = h.engine.applyAttachment(
+            notificationId: delivery.id, channelId: delivery.channelId,
+            attachment: NotificationAttachment(title: "Review", text: nil, titleLink: replacement, colorHex: nil)
+        )
+        XCTAssertTrue(result.applied)
+        h.coordinator.applyEffects(result.effects)
+        XCTAssertTrue(panel.cardViewsForTesting.first === card)
+        let current = try XCTUnwrap(link(in: card))
+        XCTAssertFalse(current === retained)
+        XCTAssertFalse(retained.accessibilityPerformPress())
+        XCTAssertEqual(h.workspace.openedURLs.map(\.absoluteString), [])
+        XCTAssertTrue(current.accessibilityPerformPress())
+        XCTAssertEqual(h.workspace.openedURLs.map(\.absoluteString), [replacement])
+    }
+
     func testExpandedBannerOpenLabelsFollowPreferenceInPlace() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .banner, toastDuration: 0, useDeepLinkOnCardClick: true

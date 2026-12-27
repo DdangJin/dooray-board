@@ -923,9 +923,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             onSnoozeRequested: snoozeHandler
         )
         panel.logger = logger
-        if let cardRoomOpening {
-            panel.opensRoomOnActivation = { cardRoomOpening($0).click }
-        }
+        panel.cardRoomOpening = cardRoomOpening
         panel.onHideBannerStackRequested = { [weak self, weak panel] in
             guard let self, let panel, self.activeBanners.contains(where: { $0 === panel }) else { return }
             self.onHideBannerStack?()

@@ -46,13 +46,13 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     private var roomOpening: CardRoomOpening {
-        cardRoomOpening?() ?? (useDeepLinkOnCardClick, !useDeepLinkOnCardClick)
+        cardRoomOpening?() ?? CardRoomOpening(click: useDeepLinkOnCardClick, optionClick: !useDeepLinkOnCardClick)
     }
 
     private var roomOpenTitle: String { card.isThread ? "글타래 열기" : "대화방 열기" }
 
-    private var openActionTitle: String {
-        roomOpening.click ? roomOpenTitle : "Dooray 메신저 열기"
+    private func openActionTitle(for opening: CardRoomOpening) -> String {
+        opening.click ? roomOpenTitle : "Dooray 메신저 열기"
     }
     private var privacyModeEnabled: Bool
     var isCopyPresentationActive: (() -> Bool)?
@@ -130,7 +130,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     private var swipeGesture: SwipeGesture?
     private var swipeVisualGeneration: UInt64 = 0
-    private var bodyPressOrigin: NSPoint?
+    private var bodyPress: (origin: NSPoint, opening: CardRoomOpening)?
     private var currentDecayAlpha: CGFloat = 1.0
     private var lastIncreaseContrast = false
     private var lastReduceTransparency = false
@@ -750,6 +750,8 @@ public final class BoardCardView: AccessibleCardContainerView {
         contentRebuildCountForTesting += 1
         openHintLabel = nil
         messageTimeLabels.removeAll(keepingCapacity: true)
+        // A detached link can still receive a press from an accessibility client that retained it.
+        for box in clickableAttachmentBoxes { box.onTap = nil }
         clickableAttachmentBoxes.removeAll()
         mediaViews.forEach { $0.animates = false }
         mediaViews.removeAll(keepingCapacity: true)
@@ -1893,7 +1895,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     override public func viewDidHide() {
         super.viewDidHide()
         isHovered = false
-        bodyPressOrigin = nil
+        bodyPress = nil
         swipeGesture = nil
         applySwipeVisualOffset(0, animated: false)
     }
@@ -1911,9 +1913,11 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     override public func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        let opening = roomOpening
         var actions: [NSAccessibilityCustomAction] = [
-            NSAccessibilityCustomAction(name: openActionTitle) { [weak self] in
-                self?.onActivate(false)
+            NSAccessibilityCustomAction(name: openActionTitle(for: opening)) { [weak self] in
+                guard let self, opening.matches(self.roomOpening) else { return false }
+                self.onActivate(false)
                 return true
             },
             NSAccessibilityCustomAction(name: card.isPinned ? "상단 고정 해제" : "상단 고정") { [weak self] in
@@ -1992,27 +1996,28 @@ public final class BoardCardView: AccessibleCardContainerView {
     override public func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         guard bounds.contains(pt), !isInteractiveSubviewPoint(pt) else { return }
-        bodyPressOrigin = event.locationInWindow
+        bodyPress = (event.locationInWindow, roomOpening)
         if !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
             mainStackView?.alphaValue = currentDecayAlpha * 0.88
         }
     }
 
     override public func mouseDragged(with event: NSEvent) {
-        guard let origin = bodyPressOrigin, movedBeyondClickSlop(from: origin, to: event.locationInWindow) else { return }
-        bodyPressOrigin = nil
+        guard let bodyPress, movedBeyondClickSlop(from: bodyPress.origin, to: event.locationInWindow) else { return }
+        self.bodyPress = nil
         applyVisualDecay(now: nowProvider())
     }
 
     override public func mouseUp(with event: NSEvent) {
-        guard let origin = bodyPressOrigin else { return }
-        bodyPressOrigin = nil
+        guard let bodyPress else { return }
+        self.bodyPress = nil
         applyVisualDecay(now: nowProvider())
         let location = event.locationInWindow
         let pt = convert(location, from: nil)
-        guard !movedBeyondClickSlop(from: origin, to: location), bounds.contains(pt),
-              !isInteractiveSubviewPoint(pt) else { return }
-        onActivate(event.modifierFlags.contains(.option))
+        let optionPressed = event.modifierFlags.contains(.option)
+        guard !movedBeyondClickSlop(from: bodyPress.origin, to: location), bounds.contains(pt),
+              !isInteractiveSubviewPoint(pt), bodyPress.opening.matches(roomOpening, optionPressed: optionPressed) else { return }
+        onActivate(optionPressed)
     }
 
     private func movedBeyondClickSlop(from origin: NSPoint, to point: NSPoint) -> Bool {
@@ -2173,7 +2178,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
         let openItem = NSMenuItem(
-            title: openActionTitle,
+            title: openActionTitle(for: roomOpening),
             action: #selector(contextOpenCard(_:)),
             keyEquivalent: ""
         )

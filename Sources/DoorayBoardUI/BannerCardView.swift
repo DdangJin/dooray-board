@@ -48,11 +48,15 @@ public final class BannerCardView: AccessibleCardContainerView {
     var onHideBannerStack: (() -> Void)? {
         didSet { if onHideBannerStack == nil { cancelGestures() } }
     }
-    var openActionTitle: () -> String = { "대화방 열기" }
+    var cardRoomOpening: () -> CardRoomOpening = { CardRoomOpening(click: true, optionClick: false) }
+
+    static func openActionTitle(for opening: CardRoomOpening) -> String {
+        opening.click ? "대화방 열기" : "두레이 메신저 열기"
+    }
     var messageCount = 1 {
         didSet {
             // A reused banner can switch between opening and expanding while pressed.
-            if pressOrigin != nil && (oldValue > 1) != (messageCount > 1) {
+            if press != nil && (oldValue > 1) != (messageCount > 1) {
                 cancelGestures()
             }
         }
@@ -75,7 +79,7 @@ public final class BannerCardView: AccessibleCardContainerView {
 
     private var trackingArea: NSTrackingArea?
     private var isCursorInside = false
-    private var pressOrigin: NSPoint?
+    private var press: (origin: NSPoint, opening: CardRoomOpening)?
     private var didDrag = false
     private var verticalDrag = false
     private var startedOnHeader = false
@@ -130,7 +134,7 @@ public final class BannerCardView: AccessibleCardContainerView {
                 ? "원문을 스크롤해 읽거나 동작 메뉴에서 메시지를 접을 수 있습니다."
                 : "원문을 읽으려면 동작 메뉴에서 메시지 펼치기를 선택하세요."
         }
-        return "동작 메뉴에서 \(openActionTitle()) 또는 닫기를 선택하세요."
+        return "동작 메뉴에서 \(Self.openActionTitle(for: cardRoomOpening())) 또는 닫기를 선택하세요."
     }
 
     public func applyDragVisualForTesting(deltaX: CGFloat) {
@@ -188,8 +192,9 @@ public final class BannerCardView: AccessibleCardContainerView {
             })
         }
         if onActivate != nil {
-            actions.append(NSAccessibilityCustomAction(name: openActionTitle()) { [weak self] in
-                guard let self, let activate = self.onActivate else { return false }
+            let opening = cardRoomOpening()
+            actions.append(NSAccessibilityCustomAction(name: Self.openActionTitle(for: opening)) { [weak self] in
+                guard let self, let activate = self.onActivate, opening.matches(self.cardRoomOpening()) else { return false }
                 self.logger?.log("activate", "bannerOpenRequested", fields: ["input": "accessibilityAction"])
                 activate(false)
                 return true
@@ -246,14 +251,14 @@ public final class BannerCardView: AccessibleCardContainerView {
         // VO-Space on a non-actionable child can synthesize a click in a new
         // background banner. VoiceOver must use an explicit accessibility action.
         guard pointerSource(event) != "com.apple.VoiceOver" else {
-            pressOrigin = nil
+            press = nil
             resetDragVisual(animated: false)
             logger?.log("activate", "bannerClickIgnored", fields: ["input": "voiceOverPointer"])
             return
         }
         resetScrollGesture()
         resetDragVisual(animated: false)
-        pressOrigin = event.locationInWindow
+        press = (event.locationInWindow, cardRoomOpening())
         startedOnHeader = region.isInsideHeader && onHideBannerStack != nil
         didDrag = false
         alphaValue = 0.88
@@ -264,9 +269,9 @@ public final class BannerCardView: AccessibleCardContainerView {
     }
 
     override public func mouseDragged(with event: NSEvent) {
-        guard let origin = pressOrigin else { return }
+        guard let press else { return }
         let point = event.locationInWindow
-        let dx = point.x - origin.x, dy = point.y - origin.y
+        let dx = point.x - press.origin.x, dy = point.y - press.origin.y
         guard didDrag || max(abs(dx), abs(dy)) >= 5 else { return }
         if !didDrag {
             didDrag = true
@@ -277,11 +282,11 @@ public final class BannerCardView: AccessibleCardContainerView {
     }
 
     override public func mouseUp(with event: NSEvent) {
-        guard let origin = pressOrigin else { return }
-        pressOrigin = nil
+        guard let press else { return }
+        self.press = nil
         defer { startedOnHeader = false }
         let point = event.locationInWindow
-        let dx = point.x - origin.x, dy = point.y - origin.y
+        let dx = point.x - press.origin.x, dy = point.y - press.origin.y
         if didDrag || max(abs(dx), abs(dy)) >= 5 {
             let vertical = didDrag ? verticalDrag : abs(dy) >= abs(dx)
             if vertical && startedOnHeader { finishHeaderSwipe(dx: dx, up: dy, threshold: 24) }
@@ -296,7 +301,7 @@ public final class BannerCardView: AccessibleCardContainerView {
             onToggleExpansion?()
             return
         }
-        guard let onActivate else { return }
+        guard let onActivate, press.opening.matches(cardRoomOpening(), optionPressed: optionPressed) else { return }
         logger?.log("activate", "bannerOpenRequested", fields: ["input": "pointer"])
         onActivate(optionPressed)
     }
@@ -323,7 +328,7 @@ public final class BannerCardView: AccessibleCardContainerView {
     }
 
     func trackSwipe(phase: NSEvent.Phase, dx: CGFloat, dy: CGFloat, event: NSEvent? = nil, inverted: Bool = false) {
-        guard pressOrigin == nil else { return }
+        guard press == nil else { return }
         if phase.contains(.began) {
             resetScrollGesture()
             if let event {
@@ -420,7 +425,7 @@ public final class BannerCardView: AccessibleCardContainerView {
     }
 
     private func cancelGestures() {
-        pressOrigin = nil
+        press = nil
         resetScrollGesture()
         resetDragVisual(animated: false)
     }
