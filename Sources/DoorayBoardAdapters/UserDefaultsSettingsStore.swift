@@ -1,7 +1,7 @@
 import DoorayBoardCore
 import Foundation
 
-/// Preserves 100% round-trip compatibility with the legacy 28 UserDefaults keys (ADR-0005).
+/// Preserves 100% round-trip compatibility with the legacy 27 UserDefaults keys (ADR-0005).
 public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStorePort {
     private static let titleMappingScopeKey = "cachedTitleMappingScope"
     private static let serverOnlyTitlesKey = "cachedServerOnlyTitles"
