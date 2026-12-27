@@ -6,6 +6,7 @@ import Foundation
 struct UpdateRelaunchFixture {
     private struct FixtureUpdater: AppUpdaterPort {
         let installed: AppUpdateInstallResult
+        let failNewerInstall: Bool
         let currentVersion = "1.15.0"
         let inPlaceInstallRefusal: AppUpdateError? = nil
 
@@ -23,7 +24,8 @@ struct UpdateRelaunchFixture {
                 completion(.success(installed))
             } else {
                 precondition(release.version == "1.17.0")
-                // Hold the second install before it modifies the bundle.
+                // Either fail without modifying the bundle or hold the second install.
+                if failNewerInstall { completion(.failure(.installFailed("fixture failure"))) }
             }
         }
     }
@@ -70,9 +72,11 @@ struct UpdateRelaunchFixture {
             bundleFileIdentity: "\(entry.st_dev):\(entry.st_ino):\(entry.st_birthtimespec.tv_sec)",
             executableEvidence: UpdateExecutableEvidence.token(at: executable)!
         )
+        let mode = CommandLine.arguments.last ?? ""
+        let failNewerInstall = mode.hasPrefix("--failed-install-during-")
         let app = AppDelegate(settingsStore: UserDefaultsSettingsStore(defaults: defaults),
                               logger: ConsoleLogger(filePath: directory.appendingPathComponent("app.log").path),
-                              updater: FixtureUpdater(installed: installed))
+                              updater: FixtureUpdater(installed: installed, failNewerInstall: failNewerInstall))
         func replaceBundle() throws {
             try FileManager.default.moveItem(at: bundleURL, to: bundleURL.appendingPathExtension("moved"))
             try createBundle()
@@ -134,19 +138,23 @@ struct UpdateRelaunchFixture {
         }
 
         let unrelated = ""
-        func launchdJob(pid: Int32, properties: String) -> String {
-            """
+        func launchdJob(pid: Int32, properties: String, program: String? = nil, argumentsOnly: Bool = false) -> String {
+            let declaredProgram = argumentsOnly ? "" : "\tprogram = \(program ?? executable.path)\n"
+            return """
             gui/\(getuid())/\(AppConstants.bundleID) = {
-                pid = \(pid)
-                properties = \(properties)
+            \(declaredProgram)\targuments = {
+            \t\t\(executable.path)
+            \t}
+            \tpid = \(pid)
+            \tproperties = \(properties)
             }
             """
         }
         let otherPID = launchdJob(pid: pid + 1, properties: "keepalive | runatload")
         let terminate = { calls.append("terminate") }
         let current = launchdJob(pid: pid, properties: "keepalive | runatload | inferred program")
-        let duringManagedLookup = CommandLine.arguments.contains("--install-during-managed-lookup")
-        if duringManagedLookup || CommandLine.arguments.contains("--install-during-fallback-lookup") {
+        let duringManagedLookup = mode.hasSuffix("-during-managed-lookup")
+        if duringManagedLookup || mode.hasSuffix("-during-fallback-lookup") {
             let coordinator = app.sessionCoordinator
             let page = URL(string: "https://example.invalid/releases")!
             let first = AppReleaseInfo(tagName: "v\(version)", version: version, releasePageURL: page)
@@ -159,21 +167,52 @@ struct UpdateRelaunchFixture {
             var blocked = false
             do {
                 try await app.relaunchAfterInAppUpdate(installed, runLookup: { process in
+                    let completed = DispatchSemaphore(value: 0)
                     DispatchQueue.main.sync {
-                        coordinator.installUpdateInApp(newer) { _ in
-                            preconditionFailure("the newer install must remain in progress during the lookup")
+                        coordinator.installUpdateInApp(newer) { result in
+                            precondition(failNewerInstall && result == .failure(.installFailed("fixture failure")))
+                            precondition(coordinator.updateStatus == .updateAvailable(newer))
+                            completed.signal()
                         }
                         precondition(coordinator.updateStatus == .installing(version: newer.version))
+                    }
+                    if failNewerInstall {
+                        precondition(completed.wait(timeout: .now() + .seconds(1)) == .success)
                     }
                     try runLookup(process, output: output)
                 }, runHelper: runHelper, terminate: terminate)
             } catch {
                 blocked = true
             }
-            guard blocked, calls.isEmpty, coordinator.updateStatus == .installing(version: newer.version) else {
-                FileHandle.standardError.write(Data("Restart interrupted newer install during lookup: \(calls)\n".utf8))
+            let expectedStatus: AppUpdateStatus = failNewerInstall ? .updateAvailable(newer) : .installing(version: newer.version)
+            guard blocked, calls.isEmpty, coordinator.updateStatus == expectedStatus else {
+                FileHandle.standardError.write(Data("Restart was not invalidated by newer install during lookup: \(calls)\n".utf8))
                 exit(EXIT_FAILURE)
             }
+            if failNewerInstall {
+                try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: output) },
+                                                       runHelper: runHelper, terminate: terminate)
+                precondition(calls == (duringManagedLookup ? ["terminate"] : ["helper", "terminate"]),
+                             "a fresh restart request must work after a newer install fails")
+            }
+            return
+        }
+        if mode == "--restart-program" {
+            let launcher = directory.appendingPathComponent("missing-launcher").path
+            precondition(!FileManager.default.fileExists(atPath: launcher))
+            let unsupported = launchdJob(pid: pid, properties: "keepalive | runatload", program: launcher)
+            do {
+                try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: unsupported) },
+                                                       runHelper: runHelper, terminate: terminate)
+                FileHandle.standardError.write(Data("Restart trusted the missing launcher instead of validating the declared program: \(calls)\n".utf8))
+                exit(EXIT_FAILURE)
+            } catch {
+                precondition(calls.isEmpty, "an unsupported owning job must block helper launch and termination")
+            }
+            let argumentsOnly = launchdJob(pid: pid, properties: "keepalive | runatload | inferred program", argumentsOnly: true)
+            try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: argumentsOnly) },
+                                                   runHelper: runHelper, terminate: terminate)
+            precondition(calls == ["terminate"], "the first argument identifies the program if none was declared")
             return
         }
         if CommandLine.arguments.contains("--settings-stale-target") {

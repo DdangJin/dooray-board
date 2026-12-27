@@ -14,6 +14,10 @@ struct AppLifecycleTests {
         try runFixture("UpdateRelaunch", fixtureArguments: ["--restart-policy"])
     }
 
+    @Test func restartRejectsOwningKeepAliveJobWithUnverifiedProgram() throws {
+        try runFixture("UpdateRelaunch", fixtureArguments: ["--restart-program"])
+    }
+
     @Test func stalledLaunchAgentStdoutDoesNotSuppressRelaunch() throws {
         try runFixture("UpdateRelaunch", fixtureArguments: ["--stalled-stdout"])
     }
@@ -34,7 +38,10 @@ struct AppLifecycleTests {
         try runFixture("UpdateRelaunch", fixtureArguments: [change])
     }
 
-    @Test(arguments: ["--install-during-managed-lookup", "--install-during-fallback-lookup"])
+    @Test(arguments: [
+        "--install-during-managed-lookup", "--install-during-fallback-lookup",
+        "--failed-install-during-managed-lookup", "--failed-install-during-fallback-lookup",
+    ])
     func restartLookupDoesNotInterruptNewerInstall(mode: String) throws {
         try runFixture("UpdateRelaunch", fixtureArguments: [mode])
     }

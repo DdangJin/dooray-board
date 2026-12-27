@@ -32,6 +32,7 @@ public final class AppSessionCoordinator {
 
     public private(set) var lastEffectivePauseState: Bool = false
     public private(set) var updateStatus: AppUpdateStatus = .idle
+    public private(set) var updateInstallGeneration: UInt64 = 0
     private var updateCheckGeneration: UInt64 = 0
     private var updateCheckWaiters: [@MainActor (AppUpdateStatus) -> Void] = []
     private var updateCheckIsUserInitiated = false
@@ -1618,6 +1619,7 @@ public final class AppSessionCoordinator {
             return
         }
 
+        updateInstallGeneration &+= 1
         updateCheckGeneration &+= 1
         finishUpdateCheck(with: .installing(version: release.version))
         logger?.log("updater", "installStarted")

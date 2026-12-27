@@ -289,10 +289,12 @@ extension AppDelegate {
                 let failed = NSAlert()
                 failed.messageText = "자동 재시작 실패"
                 switch error as? UpdateRestartError {
-                case .installInProgress:
-                    failed.informativeText = "더 최신 버전을 설치 중입니다. 설치가 끝난 뒤 다시 시도해 주세요."
+                case .supersededByInstall:
+                    failed.informativeText = "다른 버전의 설치가 시작되어 이전 재시작 요청을 취소했습니다. 설치 상태를 확인한 뒤 다시 시도해 주세요."
                 case .changedTarget:
                     failed.informativeText = "설치 위치에서 업데이트한 DoorayBoard를 확인할 수 없습니다. 설치 상태를 확인한 뒤 다시 시도해 주세요.\n\n\(installed.bundlePath)"
+                case .unsupportedLaunchAgentProgram:
+                    failed.informativeText = "기존 LaunchAgent가 업데이트한 실행 파일을 직접 가리키지 않아 앱을 종료하지 않았습니다. 등록 상태를 확인한 뒤 다시 시도해 주세요."
                 case nil:
                     failed.informativeText = "새 버전은 설치되었습니다. DoorayBoard를 종료한 뒤 다음 위치의 앱을 다시 열어 주세요.\n\n\(installed.bundlePath)"
                 }
@@ -305,8 +307,14 @@ extension AppDelegate {
     }
 
     private enum UpdateRestartError: Error {
-        case installInProgress
+        case supersededByInstall
         case changedTarget
+        case unsupportedLaunchAgentProgram
+    }
+
+    private enum UpdateRestartJob {
+        case noOwningKeepAlive
+        case owningKeepAlive(program: String?)
     }
 
     private static func matchesInstalledUpdate(_ installed: AppUpdateInstallResult) -> Bool {
@@ -338,16 +346,27 @@ extension AppDelegate {
         runHelper: (Process) throws -> Void = { try $0.run() },
         terminate: () -> Void = { NSApp.terminate(nil) }
     ) async throws {
+        if case .installing = sessionCoordinator.updateStatus { throw UpdateRestartError.supersededByInstall }
+        let installGeneration = sessionCoordinator.updateInstallGeneration
         let pid = ProcessInfo.processInfo.processIdentifier
-        let managedRestart = await withCheckedContinuation { continuation in
+        let job = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: Self.legacyLaunchAgentWillRestart(pid: pid, run: runLookup))
+                continuation.resume(returning: Self.lookupUpdateRestartJob(pid: pid, run: runLookup))
             }
         }
-        // Neither restart path may interrupt an install started during the lookup.
-        if case .installing = sessionCoordinator.updateStatus { throw UpdateRestartError.installInProgress }
+        // A newer install invalidates this request even if it already failed.
+        guard installGeneration == sessionCoordinator.updateInstallGeneration else {
+            throw UpdateRestartError.supersededByInstall
+        }
         guard Self.matchesInstalledUpdate(installed) else { throw UpdateRestartError.changedTarget }
-        if !managedRestart {
+        switch job {
+        case .owningKeepAlive(let program):
+            // Terminating could start the loaded program even if we also start a helper.
+            let executablePath = "\(installed.bundlePath)/Contents/MacOS/DoorayBoard"
+            guard program?.utf8.elementsEqual(executablePath.utf8) == true else {
+                throw UpdateRestartError.unsupportedLaunchAgentProgram
+            }
+        case .noOwningKeepAlive:
             let helper = Process()
             helper.executableURL = URL(fileURLWithPath: "/bin/bash")
             helper.arguments = [
@@ -421,9 +440,8 @@ extension AppDelegate {
         terminate()
     }
 
-    nonisolated private static func legacyLaunchAgentWillRestart(pid: Int32, run: (Process) throws -> Void) -> Bool {
-        // A matching PID establishes ownership, not restart policy. If launchctl's
-        // diagnostic format differs, use the helper instead of assuming KeepAlive.
+    nonisolated private static func lookupUpdateRestartJob(pid: Int32, run: (Process) throws -> Void) -> UpdateRestartJob {
+        // A matching PID establishes ownership, not restart policy or the next executable.
         let lookup = Process()
         let output = Pipe()
         lookup.executableURL = URL(fileURLWithPath: "/bin/launchctl")
@@ -440,24 +458,39 @@ extension AppDelegate {
         }
 
         let deadline = DispatchTime.now() + .seconds(1)
-        do { try run(lookup) } catch { return false }
+        do { try run(lookup) } catch { return .noOwningKeepAlive }
         guard let jobs = readLaunchAgentOutput(reader.fileDescriptor, deadline: deadline),
-              exited.wait(timeout: deadline) == .success, lookup.terminationStatus == 0 else { return false }
+              exited.wait(timeout: deadline) == .success, lookup.terminationStatus == 0 else {
+            return .noOwningKeepAlive
+        }
         var ownsProcess = false
         var keepsAlive = false
-        for row in String(decoding: jobs, as: UTF8.self).split(whereSeparator: \.isNewline) {
-            let pair = row.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-            guard pair.count == 2 else { continue }
-            switch pair[0] {
-            case "pid":
-                ownsProcess = Int32(pair[1]) == pid
-            case "properties":
-                keepsAlive = pair[1].split(separator: "|").contains { $0.trimmingCharacters(in: .whitespaces) == "keepalive" }
+        var program: Substring?
+        var firstArgument: Substring?
+        var expectsFirstArgument = false
+        for row in String(decoding: jobs, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false) {
+            if expectsFirstArgument {
+                if row.hasPrefix("\t\t") { firstArgument = row.dropFirst(2) }
+                expectsFirstArgument = false
+            }
+            // Read only job-level fields, not settings or arguments that look like fields.
+            guard row.hasPrefix("\t"), !row.hasPrefix("\t\t"), let separator = row.range(of: " = ") else { continue }
+            let value = row[separator.upperBound...]
+            switch row[..<separator.lowerBound] {
+            case "\tpid":
+                ownsProcess = Int32(value) == pid
+            case "\tproperties":
+                keepsAlive = value.split(separator: "|").contains { $0.trimmingCharacters(in: .whitespaces) == "keepalive" }
+            case "\tprogram":
+                program = value
+            case "\targuments":
+                expectsFirstArgument = value == "{"
             default:
                 break
             }
         }
-        return ownsProcess && keepsAlive
+        guard ownsProcess && keepsAlive else { return .noOwningKeepAlive }
+        return .owningKeepAlive(program: (program ?? firstArgument).map(String.init))
     }
 
     nonisolated private static func readLaunchAgentOutput(_ fd: Int32, deadline: DispatchTime) -> Data? {
