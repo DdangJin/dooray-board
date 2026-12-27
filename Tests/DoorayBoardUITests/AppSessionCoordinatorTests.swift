@@ -418,12 +418,16 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var titleToChannelId: [String: String] = [:]
         var recordedSimulatedReads: [String?] = []
         var ownsTitleMappingCache = false
+        var routingAccountGeneration: UInt64?
         var simulatedReadObservation: SimulatedChannelRead?
         func start() {}
         func stop() {}
         func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
         func setLowPowerMode(_ enabled: Bool) { _ = enabled }
         func lookupChannelId(forTitle title: String) -> String? { titleToChannelId[title] }
+        func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool {
+            accountGeneration == routingAccountGeneration
+        }
         func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool {
             _ = (channelId, title, deliveredDate)
             return false
@@ -1144,6 +1148,45 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testBannerMuteMenuOpenedBeforeAccountSwitchCannotMuteByTitle() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner, filterMode: .priorityAll, toastDuration: 0, enableOnDeviceSummary: false
+        ))
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+        let title = "Shared Room"
+        h.readSyncWatcher.ownsTitleMappingCache = true
+        h.readSyncWatcher.routingAccountGeneration = 1
+
+        func note(_ record: Int64, generation: UInt64, room: String? = nil) -> DoorayNotification {
+            var item = DoorayNotification(
+                recId: record, title: title, subtitle: nil, body: "Message \(record)", priority: .group,
+                deliveredDate: h.clock.now().addingTimeInterval(Double(record) - 10),
+                isTest: false, channelId: room
+            )
+            item.tenantHost = "example.dooray.com"
+            item.roomReadAccountGeneration = generation
+            return item
+        }
+        let old = note(1, generation: 1)
+        h.coordinator.handleWatcherEvent(.notifications([old]))
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == old.id })
+        let menu = panel.contextMenuForTesting()
+        let hide = try XCTUnwrap(menu.items.firstIndex { $0.title == "이 대화방 숨기기" })
+        let mute = try XCTUnwrap(menu.items.first { $0.title == "이 대화방 일시 알림 끄기" }?.submenu)
+        let hour = try XCTUnwrap(mute.items.firstIndex { $0.title == "1시간 동안 알림 끄기" })
+
+        h.readSyncWatcher.routingAccountGeneration = 2
+        let current = note(2, generation: 2, room: "902")
+        h.coordinator.handleWatcherEvent(.notifications([current]))
+        menu.performActionForItem(at: hide)
+        mute.performActionForItem(at: hour)
+
+        XCTAssertTrue(h.settings.load().hiddenChannelTitles.isEmpty)
+        XCTAssertTrue(h.settings.load().mutedUntilByTitle.isEmpty)
+        XCTAssertEqual(Set(h.overlay.activeBannerPanelsForTesting.map(\.notification.id)), [old.id, current.id])
+    }
+
     func testBannerMuteMenuKeepsSelectedRoomAfterHistoryPruning() throws {
         for duration in [nil, 3600.0, 8 * 3600.0] {
             try exerciseOpenRoomMuteAction(.banner, duration: duration)
@@ -1205,6 +1248,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         ))
         defer { h.overlay.stop() }
         h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+        h.readSyncWatcher.routingAccountGeneration = 0
 
         func note(_ record: Int64, title: String, room: String?, bot: Bool = false) -> DoorayNotification {
             var item = DoorayNotification(

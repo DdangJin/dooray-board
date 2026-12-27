@@ -837,6 +837,49 @@ struct BoardEngineTests {
         #expect(h.engine.bannerNotifications.map(\.id) == (sameOrigin ? [] : [second.id]))
     }
 
+    @Test(arguments: DisplayMode.allCases, [false, true])
+    func unresolvedSharedTitleHasNoMuteMenuAfterAccountSwitch(mode: DisplayMode, changesHost: Bool) throws {
+        let title = "Shared Room"
+        let resolver = SwitchingDeepLinkResolver()
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        watcher.accountGeneration = 1
+        watcher.ambiguousTitles = [title]
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .priorityAll),
+                            deepLinkResolver: resolver, readSyncWatcher: watcher)
+
+        var old = makeNotif(recId: 1, title: title, body: "Alex: Old", deliveredDate: h.clock.now())
+        old.tenantHost = resolver.apiHost
+        old.roomReadAccountGeneration = 1
+        h.engine.show(old)
+        let visible = mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)
+        let unresolved = try #require(visible.first)
+        try #require(unresolved.id == old.id && unresolved.hasAmbiguousConversationTitle)
+        #expect(h.engine.roomMuteTarget(for: unresolved) == nil)
+
+        watcher.accountGeneration = 2
+        watcher.ambiguousTitles = []
+        watcher.titleToChannelId = [title: "902"]
+        if changesHost { resolver.apiHost = "beta.example" }
+        #expect(h.engine.roomMuteTarget(for: unresolved) == nil)
+
+        let scope = String(repeating: "b", count: 64)
+        var current = makeNotif(recId: 2, title: title, body: "Alex: Current",
+                                deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "902")
+        current.tenantHost = resolver.apiHost
+        current.roomReadAccountGeneration = 2
+        current.tenantDiscriminator = scope
+        h.engine.show(current)
+        #expect(h.engine.roomMuteTarget(for: current) == .title(title))
+        watcher.ambiguousTitles = [title]
+        #expect(h.engine.roomMuteTarget(for: current) == .conversation("\(scope)/902"))
+
+        #expect(Set(h.engine.recentHistory().filter(\.isCurrentlyVisible).map(\.id)) == [old.id, current.id])
+        _ = h.engine.hideChannel(title: title)
+        #expect(h.store.load().hiddenChannelTitles == [title])
+        #expect(h.engine.recentHistory().filter(\.isCurrentlyVisible).isEmpty)
+    }
+
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
     func explicitRoomMuteOnlyAffectsItsOrigin(mode: DisplayMode, temporary: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))

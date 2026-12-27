@@ -361,7 +361,10 @@ extension BoardEngine {
             return competingRoom(other.title, otherId, other.tenantHost, other.thread)
         }
         let settings = settingsStore.load()
-        let ambiguous = (canUseCurrentTitleMapping(for: item) && readSyncWatcher?.isTitleMappingAmbiguous(title) == true)
+        let currentAccount = isCurrentRoutingAccount(tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration)
+        // The current directory cannot prove that a name from a previous account is unique.
+        let requiresScopedMute = !currentAccount || item.hasAmbiguousConversationTitle
+            || (!item.hasUnverifiedTenantOrigin && readSyncWatcher?.isTitleMappingAmbiguous(title) == true)
             || (readSyncWatcher?.ownsTitleMappingCache != true
                 && settings.cachedAmbiguousTitles.contains { ChannelTitleMatcher.completeTitlesMatch(title, $0) })
             || _snapshot.recentNotifications.contains(where: competingDelivery)
@@ -374,10 +377,10 @@ extension BoardEngine {
                 guard let otherId = $0.channelId else { return false }
                 return competingRoom($0.title, otherId, $0.tenantHost, $0.thread)
             }
-        if !ambiguous { return .title(title) }
-        // An ambiguous title requires verified room identity. A tenant-scoped source also requires its opaque scope.
+        if !requiresScopedMute { return .title(title) }
+        // An individual rule requires verified room identity, including its opaque tenant scope if present.
         guard let id, item.tenantDiscriminator != nil
-                || (item.tenantHost == nil && readSyncWatcher?.ownsTitleMappingCache != true) else { return nil }
+                || (currentAccount && item.tenantHost == nil && readSyncWatcher?.ownsTitleMappingCache != true) else { return nil }
         return .conversation(RoomMuteTarget.conversationKey(id, tenantDiscriminator: item.tenantDiscriminator))
     }
 
