@@ -399,6 +399,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var observedTenant = Tenant()
     private var observedSession: (signature: CookieFileSignature, value: String?)?
     private var authenticatedMember: (owner: Tenant, discriminator: String)?
+    private var profiledLogHosts: Set<String> = [] // Process-local evidence, never persisted.
     private var accountGeneration: UInt64 = 0
     private var tenant = Tenant() // Last generation applied to state on enrichQueue.
     private struct EnrichmentKey: Hashable {
@@ -874,14 +875,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     // or triggering a profile request to make local reads usable.
     public func observedLogAccount(forHost host: String?) -> DoorayLogWatcher.AccountScope {
         tenantLock.withLock {
-            guard let host, let member = authenticatedMember, member.owner.host == host else {
-                return .init(generation: accountGeneration)
+            if let host, let member = authenticatedMember, member.owner.host == host, member.owner == observedTenant {
+                return .init(generation: accountGeneration, discriminator: member.discriminator,
+                             session: .confirmed(member.owner.generation))
             }
-            guard member.owner == observedTenant else {
+            if let host, profiledLogHosts.contains(host) {
                 return .init(generation: accountGeneration, session: .awaitingProfile)
             }
-            return .init(generation: accountGeneration, discriminator: member.discriminator,
-                         session: .confirmed(member.owner.generation))
+            return .init(generation: accountGeneration)
         }
     }
 
@@ -912,6 +913,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 accountGeneration &+= 1
             }
             authenticatedMember = (owner, discriminator)
+            profiledLogHosts.insert(host)
             return true
         }
     }

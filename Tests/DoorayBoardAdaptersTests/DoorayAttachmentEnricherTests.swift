@@ -3500,6 +3500,7 @@ struct DoorayAttachmentEnricherTests {
 
     enum LegacyLogSessionScenario: CaseIterable {
         case unprofiled, unchanged, sameMember, otherMember, sameMemberBeforeParsing
+        case returnToProfiledTenant, returnToUnprofiledTenant
     }
 
     @Test("Legacy log reads wait for the observed session's owner without requesting its profile",
@@ -3508,8 +3509,11 @@ struct DoorayAttachmentEnricherTests {
         try await withTempDirectoryAsync { dir in
             let host = "legacy-session-\(UUID().uuidString.lowercased()).example.invalid"
             let configFile = dir.appendingPathComponent("config.json")
-            try #"{"tenantDomains":[{"id":"1","default":true,"domain":"\#(host)"}]}"#
-                .write(to: configFile, atomically: true, encoding: .utf8)
+            func select(_ host: String) throws {
+                try #"{"tenantDomains":[{"id":"1","default":true,"domain":"\#(host)"}]}"#
+                    .write(to: configFile, atomically: true, encoding: .utf8)
+            }
+            try select(host)
             let resolver = DoorayDeepLinkResolver(configPath: configFile.path)
             let db = dir.appendingPathComponent("Cookies")
             let replacement = dir.appendingPathComponent("Replacement")
@@ -3531,7 +3535,7 @@ struct DoorayAttachmentEnricherTests {
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: db.path, deepLinkResolver: resolver, session: session, callbackQueue: nil
             )
-            if scenario != .unprofiled {
+            if scenario != .unprofiled && scenario != .returnToUnprofiledTenant {
                 try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
             }
             let oldSession = enricher.authenticatedSessionGeneration
@@ -3580,6 +3584,63 @@ struct DoorayAttachmentEnricherTests {
             }
             func visibleAlerts() -> [UUID] {
                 engine.snapshot.cards.flatMap(\.messages).map(\.id)
+            }
+
+            if scenario == .returnToProfiledTenant || scenario == .returnToUnprofiledTenant {
+                let otherHost = "other-\(host)"
+                let otherDB = dir.appendingPathComponent("Other")
+                writeProfileSessionFixture(otherDB, host: otherHost, fixture: "other")
+                StubURLProtocol.register(host: otherHost) { request in
+                    requests.append(request.url?.path ?? "")
+                    return try Self.profileFixture(request, member: "920")
+                }
+                defer { StubURLProtocol.unregister(host: otherHost) }
+
+                try select(otherHost)
+                try FileManager.default.removeItem(at: db)
+                try FileManager.default.moveItem(at: otherDB, to: db)
+                try #require(await enricher.authorizeThreadSocket()?.memberId == "920")
+                processLog()
+                let otherScope = try #require(settings.load().cachedTitleMappingScope)
+                #expect(otherScope.discriminator == DoorayDeepLinkResolver.tenantDiscriminator(for: otherHost))
+                #expect(otherScope.accountDiscriminator != nil)
+
+                try select(host)
+                try FileManager.default.removeItem(at: db)
+                try FileManager.default.moveItem(at: replacement, to: db)
+                processLog() // Establish the return boundary before appending a live record.
+                let returningGeneration = enricher.observedAccountGeneration
+                let returningAlert = addAlert(1, generation: returningGeneration)
+                try appendZero()
+                processLog()
+
+                let profilePath = "/messenger/v1/api/members/me"
+                if scenario == .returnToUnprofiledTenant {
+                    #expect(requests.elements == [profilePath])
+                    #expect(receipts.elements == [returningGeneration])
+                    #expect(visibleAlerts().isEmpty)
+                    return
+                }
+
+                #expect(requests.elements == [profilePath, profilePath])
+                #expect(receipts.elements.isEmpty)
+                #expect(visibleAlerts() == [returningAlert])
+                #expect(settings.load().cachedTitleMappingScope == otherScope)
+
+                try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
+                processLog()
+                #expect(receipts.elements.isEmpty)
+                #expect(visibleAlerts() == [returningAlert])
+
+                let confirmedGeneration = enricher.observedAccountGeneration
+                let confirmedAlert = addAlert(2, generation: confirmedGeneration)
+                #expect(visibleAlerts().contains(confirmedAlert))
+                try appendZero()
+                processLog()
+                #expect(receipts.elements == [confirmedGeneration])
+                #expect(visibleAlerts() == [returningAlert])
+                #expect(requests.elements == [profilePath, profilePath, profilePath])
+                return
             }
 
             let oldAlert = addAlert(1, generation: oldGeneration)
