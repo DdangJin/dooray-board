@@ -5141,6 +5141,49 @@ struct BoardEngineTests {
         #expect(cardA?.highestPriority == .group)
     }
 
+    private enum ReadSuppressionStage: Sendable, CaseIterable {
+        case live, pausedArrival, catchUp
+    }
+
+    @Test(arguments: DisplayMode.allCases, ReadSuppressionStage.allCases)
+    private func tenantReadCutoffLeavesUnverifiedAlerts(
+        displayMode: DisplayMode, stage: ReadSuppressionStage
+    ) {
+        let resolver = StubDeepLinkResolver(apiHost: "beta.example")
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        watcher.titleToChannelId = ["Shared title": "201"]
+        let h = makeHarness(
+            settings: SettingsSnapshot(displayMode: displayMode, isPaused: stage != .live),
+            deepLinkResolver: resolver, readSyncWatcher: watcher
+        )
+        let now = h.clock.now()
+        var unverified = makeNotif(recId: 1, title: "Shared title", body: "Prior message", deliveredDate: now)
+        unverified.hasUnverifiedTenantOrigin = true
+        var verified = makeNotif(recId: 2, title: "Shared title", body: "Current message", deliveredDate: now)
+        verified.tenantHost = resolver.apiHost
+        let suppress: (String?, String, Date) -> Bool = { channelId, title, date in
+            (channelId == "201" || title == "Shared title") && date <= now
+        }
+
+        if stage != .catchUp { watcher.alreadyReadHandler = suppress }
+        h.engine.showBatch([unverified, verified], bypassFilter: false)
+
+        if stage != .live {
+            #expect(h.engine.snapshot.pausedArrivalCount == (stage == .catchUp ? 2 : 1))
+            watcher.alreadyReadHandler = suppress
+            h.store.update { $0.isPaused = false }
+            h.engine.openPausedArrivals()
+        }
+
+        let rows = h.engine.recentHistory()
+        #expect(rows.first { $0.id == unverified.id }?.isCurrentlyVisible == true)
+        #expect(rows.first { $0.id == verified.id }?.isCurrentlyVisible == false)
+
+        h.engine.markAllRead(includeTest: true)
+        #expect(h.engine.recentHistory().first { $0.id == unverified.id }?.isCurrentlyVisible == false)
+    }
+
     @Test(arguments: DisplayMode.allCases, [false, true])
     func replayedUnverifiedHistoryDoesNotTeachBotClassification(displayMode: DisplayMode, activeTenant: Bool) throws {
         let resolver = StubDeepLinkResolver(apiHost: "beta.example")

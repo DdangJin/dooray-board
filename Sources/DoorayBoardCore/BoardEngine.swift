@@ -387,9 +387,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     deferFilteredDeliveryLocked(item, settings: settings, category: "app", requests: &pausedEnrichmentRequests)
                     continue
                 }
-                if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
-                   readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate,
-                                                 tenantHost: item.tenantHost) {
+                if shouldSuppressReadDeliveryLocked(item) {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, batch: notifications)
                     }
@@ -493,9 +491,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     deferFilteredDeliveryLocked(item, settings: settings, category: "board", requests: &enrichmentRequests)
                     continue
                 }
-                if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
-                   readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate,
-                                                 tenantHost: item.tenantHost) {
+                if shouldSuppressReadDeliveryLocked(item) {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, batch: notifications)
                     }
@@ -676,9 +672,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     }
                     continue
                 }
-                if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
-                   readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate,
-                                                 tenantHost: item.tenantHost) {
+                if shouldSuppressReadDeliveryLocked(item) {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, batch: notifications)
                     }

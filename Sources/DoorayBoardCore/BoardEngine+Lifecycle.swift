@@ -583,9 +583,7 @@ extension BoardEngine {
             if shouldRemoveMessageLocked(item, settings: settings, isVIP: isVIP, category: "app") {
                 return nil
             }
-            if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
-               readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate,
-                                             tenantHost: item.tenantHost) {
+            if shouldSuppressReadDeliveryLocked(item) {
                 return nil
             }
             return item

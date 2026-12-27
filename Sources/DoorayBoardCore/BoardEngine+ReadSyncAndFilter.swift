@@ -3,6 +3,14 @@ import Foundation
 // MARK: - Read Sync, Filtering, Reclassification & Auto-Expire
 
 extension BoardEngine {
+    func shouldSuppressReadDeliveryLocked(_ item: DoorayNotification) -> Bool {
+        // A missing host on an unverified OS row is not permission to use the active tenant's read state.
+        guard !item.hasUnverifiedTenantOrigin, !(item.isThread && item.channelSeq != nil) else { return false }
+        return readSyncWatcher?.isAlreadyRead(
+            channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate, tenantHost: item.tenantHost
+        ) == true
+    }
+
     @discardableResult
     public func markChannelRead(
         channelId: String, knownTitles: Set<String>, before cutoffDate: Date? = nil, tenantHost: String? = nil
