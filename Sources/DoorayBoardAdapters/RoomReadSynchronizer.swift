@@ -162,6 +162,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         }
     }
 
+    // A delivery-queue claim and socket invalidation share connectionLock.
+    private final class Resolution: @unchecked Sendable {
+        var claimed = false
+    }
+
     private struct Unidentified {
         let delivery: DoorayNotification
         let accountGeneration: UInt64
@@ -173,7 +178,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         var attempts = 0
         var directOpponent: DirectOpponent?
         var isDue = true
-        var queuedResolution: UUID?
+        var queuedResolution: Resolution?
 
         mutating func recordMessage(in room: String, during window: ClosedRange<Date>, seq: Int64?) -> Bool {
             // Retain one extra room to distinguish an oversized set from one we can check.
@@ -477,7 +482,14 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         deferredIdentification = nil
         identifyWake?.token.cancel()
         identifyWake = nil
-        for index in unidentified.indices { unidentified[index].isDue = true }
+        connectionLock.withLock {
+            unidentified.removeAll { $0.queuedResolution?.claimed == true }
+        }
+        for index in unidentified.indices {
+            // Keep the delivery and bounded evidence, not the previous connection's log result.
+            unidentified[index].queuedResolution = nil
+            unidentified[index].isDue = true
+        }
         recentMessageWindows.removeAll()
         incompleteMessageHistoryThrough = nil
     }
@@ -920,7 +932,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             deferredIdentification = { $0.finishIdentifying(round, pages: pages) }
             return
         }
-        guard canIdentifyByTitle else { isIdentifying = false; return }
+        guard isCurrentConnection, canIdentifyByTitle else { isIdentifying = false; return }
+        let connection = connection
         let pageSequences = pages.reduce(into: [String: Int64]()) { sequences, result in
             let (room, page) = result
             var latest: Int64 = 0
@@ -989,29 +1002,53 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 : verifiesAccountOwnedTitles && matches[0].sender.map({ ChannelTitleMatcher.normalize($0).isEmpty }) != false
                     ? "unverifiedSender"
                 : !hasRequiredRoomActivity(matches[0].channelId, for: item) ? "unobservedRoom" : nil
+            guard isLatestConnection(connection) else {
+                remaining.append(item)
+                continue
+            }
             guard let reason else {
                 let message = matches[0]
                 let id = item.delivery.id
                 let generation = item.accountGeneration
-                let deliver: @Sendable () -> Void = { [logger, accountGenerationProvider] in
-                    guard accountGenerationProvider(message.tenantHost) == generation else { return }
+                let deliver: @Sendable () -> Void = { [logger] in
+                    handler?(message, id)
                     logger?.log("read-sync", "roomIdentified", fields: message.logFields.merging(
                         ["candidates": .number(rooms.count)], uniquingKeysWith: { _, value in value }
                     ))
-                    handler?(message, id)
                 }
                 if let callbackQueue, handler != nil {
-                    let resolution = UUID()
+                    let resolution = Resolution()
                     item.queuedResolution = resolution
                     remaining.append(item)
                     callbackQueue.async { [weak self] in
                         guard let self, self.queue.sync(execute: {
-                            self.adoptResolution(resolution, for: id, in: message.channelId, pageSequences: pageSequences)
+                            self.canDeliverResolution(
+                                resolution, in: message.channelId, pageSequences: pageSequences, connection: connection
+                            )
                         }) else { return }
-                        deliver()
+                        // Claim on the actual delivery queue, after rechecking the account and
+                        // without holding the connection lock over the external handler.
+                        let claimed = self.accountGenerationProvider(message.tenantHost) == generation
+                            && self.connectionLock.withLock {
+                                guard self.latestConnection == connection else { return false }
+                                resolution.claimed = true
+                                return true
+                            }
+                        if claimed { deliver() }
+                        self.queue.async {
+                            guard let index = self.unidentified.firstIndex(where: { $0.queuedResolution === resolution }) else { return }
+                            if claimed {
+                                self.unidentified.remove(at: index)
+                            } else {
+                                self.unidentified[index].queuedResolution = nil
+                                self.unidentified[index].isDue = true
+                            }
+                        }
                     }
-                } else {
+                } else if isCurrentConnection {
                     deliver()
+                } else {
+                    remaining.append(item)
                 }
                 continue
             }
@@ -1038,10 +1075,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         !verifiesAccountOwnedTitles || smallDirectory != nil || room.map { item.messageRooms.contains($0) } == true
     }
 
-    private func adoptResolution(
-        _ resolution: UUID, for id: UUID, in room: String?, pageSequences: [String: Int64]
+    private func canDeliverResolution(
+        _ resolution: Resolution, in room: String?, pageSequences: [String: Int64], connection: UInt64
     ) -> Bool {
-        guard let index = unidentified.firstIndex(where: { $0.delivery.id == id && $0.queuedResolution == resolution }) else {
+        guard self.connection == connection, isLatestConnection(connection),
+              let index = unidentified.firstIndex(where: { $0.queuedResolution === resolution }) else {
             return false
         }
         let item = unidentified[index]
@@ -1052,7 +1090,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         if tenantHost == item.delivery.tenantHost, accountGeneration == item.accountGeneration,
            !isLoadingDirectory, pendingPublications == 0, candidatesStillMatch(item),
            hasRequiredRoomActivity(room, for: item), item.logsAreCaughtUp(pageSequences) {
-            unidentified.remove(at: index)
             return true
         }
         // Keep the original delivery and its socket evidence for the next bounded round.

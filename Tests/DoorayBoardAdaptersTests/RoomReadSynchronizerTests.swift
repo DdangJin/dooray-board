@@ -83,6 +83,7 @@ struct RoomReadSynchronizerTests {
         let sync: RoomReadSynchronizer
 
         init(
+            beforeAccountRead: @escaping @Sendable () -> Void = {},
             sharedTitles: [String: Set<String>] = [:], callbackQueue: DispatchQueue? = nil, clock: FakeClock = FakeClock(),
             scheduler: FakeScheduler? = nil, directoryWatcher: DoorayLogWatcher? = nil,
             readClockGeneration: @escaping @Sendable () -> UInt64 = { 0 },
@@ -94,7 +95,10 @@ struct RoomReadSynchronizerTests {
             let (applied, completeLists, identified, identifiedDeliveries, order) = (applied, completeLists, identified, identifiedDeliveries, order)
             sync = RoomReadSynchronizer(
                 fetcher: fetcher, clock: clock, scheduler: self.scheduler, logger: logger, callbackQueue: callbackQueue,
-                directoryWatcher: directoryWatcher, accountGenerationProvider: { [accountGeneration] _ in accountGeneration.value },
+                directoryWatcher: directoryWatcher, accountGenerationProvider: { [accountGeneration] _ in
+                    beforeAccountRead()
+                    return accountGeneration.value
+                },
                 readClockGeneration: readClockGeneration,
                 candidates: { title, host in
                     host == RoomReadSynchronizerTests.host ? candidates?(title) ?? sharedTitles[title] ?? [] : []
@@ -2296,7 +2300,8 @@ struct RoomReadSynchronizerTests {
         #expect(h.identifiedDeliveries.elements == [current.id])
     }
 
-    @Test("Queued identification is adopted only with current room candidates", arguments: ["unchanged", "suspended", "refreshed"])
+    @Test("Queued identification is adopted only with current room candidates",
+          arguments: ["unchanged", "suspended", "refreshed", "reconnectedAmbiguous", "reconnectedUnique", "disconnected", "exhausted"])
     func queuedResolutionKeepsCurrentCandidates(state: String) throws {
         try withTempDirectory { dir in
             let clock = FakeClock()
@@ -2327,7 +2332,8 @@ struct RoomReadSynchronizerTests {
             h.scheduler.advance(by: 5.01, drain: h.sync.flushForTesting)
             #expect(h.fetcher.logRequests.elements == ["201", "202"])
 
-            if state != "unchanged" {
+            switch state {
+            case "suspended", "refreshed":
                 h.fetcher.directory.value = [
                     h.room("202", title: "Shared", seq: 5, read: 0),
                     h.room("303", title: "Shared", seq: 5, read: 0),
@@ -2335,6 +2341,21 @@ struct RoomReadSynchronizerTests {
                 h.fetcher.pages.value["303"] = page(entry(5, room: "303", at: at, text: "Same message"))
                 h.fetcher.holdsDirectory.value = state == "suspended"
                 h.send(.message(channelId: "303"))
+            case "reconnectedAmbiguous", "reconnectedUnique", "disconnected":
+                h.send(.disconnected)
+                h.fetcher.pages.value["202"] = page(entry(5, room: "202", at: at, text: "Same message"))
+                if state != "reconnectedAmbiguous" { h.fetcher.pages.value["201"] = page() }
+                if state != "disconnected" {
+                    h.send(.connected)
+                    #expect(h.fetcher.logRequests.elements == ["201", "202", "201", "202"])
+                }
+            case "exhausted":
+                for _ in 0..<3 {
+                    h.send(.disconnected)
+                    h.send(.connected)
+                }
+            default:
+                break
             }
             callbacks.resume()
             callbacks.sync {}
@@ -2348,11 +2369,87 @@ struct RoomReadSynchronizerTests {
                 h.sync.flushForTesting()
             }
             callbacks.sync {}
-            #expect(h.identifiedDeliveries.elements == [delivery.id])
-            #expect(h.identified.elements.map(\.channelId) == [state == "unchanged" ? "201" : "303"])
-            #expect(h.fetcher.logRequests.elements == (state == "unchanged"
-                    ? ["201", "202"] : ["201", "202", "202", "303"]))
+            if state == "disconnected" {
+                #expect(h.identifiedDeliveries.elements.isEmpty)
+                #expect(h.fetcher.logRequests.elements == ["201", "202"])
+                h.send(.connected)
+                callbacks.sync {}
+            }
+            if state == "reconnectedAmbiguous" || state == "exhausted" {
+                #expect(h.identifiedDeliveries.elements.isEmpty)
+                #expect(h.fetcher.logRequests.elements == (state == "exhausted"
+                        ? ["201", "202", "201", "202", "201", "202"] : ["201", "202", "201", "202"]))
+            } else {
+                #expect(h.identifiedDeliveries.elements == [delivery.id])
+                switch state {
+                case "unchanged":
+                    #expect(h.identified.elements.map(\.channelId) == ["201"])
+                    #expect(h.fetcher.logRequests.elements == ["201", "202"])
+                case "suspended", "refreshed":
+                    #expect(h.identified.elements.map(\.channelId) == ["303"])
+                    #expect(h.fetcher.logRequests.elements == ["201", "202", "202", "303"])
+                default:
+                    #expect(h.identified.elements.map(\.channelId) == ["202"])
+                    #expect(h.fetcher.logRequests.elements == ["201", "202", "201", "202"])
+                }
+            }
         }
+    }
+
+    @Test("Reconnecting after delivery-queue validation still invalidates the old proof")
+    func reconnectDuringResolutionDelivery() {
+        let callbacks = DispatchQueue(label: "test.room-validation-callback")
+        let callbackKey = LockedBox(DispatchSpecificKey<Bool>())
+        callbacks.setSpecific(key: callbackKey.value, value: true)
+        let entered = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let first = LockedBox(true)
+        let h = Harness(beforeAccountRead: {
+            guard DispatchQueue.getSpecific(key: callbackKey.value) == true,
+                  first.withLock({ first in defer { first = false }; return first }) else { return }
+            entered.signal()
+            #expect(resume.wait(timeout: .now() + 5) == .success)
+        }, sharedTitles: ["Shared": ["201", "202"]], callbackQueue: callbacks)
+        let at = h.clock.now()
+        h.fetcher.pages.value = ["201": page(entry(5, room: "201", at: at, text: "Same message")), "202": page()]
+        h.send(.connected)
+        let delivery = h.delivery(1, "Shared", "Same message", at: at)
+        h.resolve(delivery)
+        #expect(entered.wait(timeout: .now() + 5) == .success)
+
+        h.send(.disconnected)
+        h.fetcher.pages.value = ["201": page(), "202": page(entry(5, room: "202", at: at, text: "Same message"))]
+        h.send(.connected)
+        #expect(h.fetcher.logRequests.elements == ["201", "202", "201", "202"])
+        resume.signal()
+        callbacks.sync {}
+
+        #expect(h.identifiedDeliveries.elements == [delivery.id])
+        #expect(h.identified.elements.map(\.channelId) == ["202"])
+    }
+
+    @Test("A log error arriving from a disconnected socket cannot affect the new lookup")
+    func lateIdentificationLogErrorDoesNotAffectReconnect() throws {
+        let h = Harness(sharedTitles: ["Shared": ["201", "202"]])
+        let at = h.clock.now()
+        let delivery = h.delivery(1, "Shared", "Same message", at: at)
+        h.fetcher.heldLogRoom.value = "201"
+        h.send(.connected)
+        h.resolve(delivery)
+        let releaseOldError = try #require(h.fetcher.heldLog.value)
+        #expect(h.fetcher.logRequests.elements == ["201"])
+
+        h.send(.disconnected)
+        h.fetcher.heldLogRoom.value = nil
+        h.fetcher.pages.value = ["201": page(), "202": page(entry(5, room: "202", at: at, text: "Same message"))]
+        h.send(.connected)
+        releaseOldError()
+        h.sync.flushForTesting()
+
+        #expect(h.identifiedDeliveries.elements == [delivery.id])
+        #expect(h.identified.elements.map(\.channelId) == ["202"])
+        #expect(h.fetcher.logRequests.elements == ["201", "201", "202"])
+        #expect(!h.logger.messages.contains { $0.contains("event=roomUnidentified") })
     }
 
     @Test("Queued identification still requires activity in the winning room after the directory grows",
