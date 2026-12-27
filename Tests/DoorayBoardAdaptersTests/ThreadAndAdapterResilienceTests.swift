@@ -2676,6 +2676,96 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
+    enum LateReplyRead: CaseIterable {
+        case previousSequence, sameSequence, disconnected
+    }
+
+    @Test("A queued reply cannot arrive after a live socket read covers it, even for a direct mention",
+          arguments: LateReplyRead.allCases, [false, true])
+    func lateReplyHonorsQueuedSocketRead(read: LateReplyRead, directMention: Bool) {
+        let stream = Events()
+        let callbacks = DispatchQueue(label: "late-thread-reply")
+        let host = "thread.example.test"
+        let account: UInt64 = 17
+        let h = WatcherHarness(stream: stream, apiHostProvider: { host },
+                               accountGenerationProvider: { account }, callbackQueue: callbacks)
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
+        let thread = ThreadIdentity(channelId: "9101", parentRoom: "개발팀", topic: "첫 댓글")
+        var earlier = DoorayNotification(recId: 0, title: "개발팀 | 첫 댓글", subtitle: nil, body: "Earlier reply",
+                                         deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId,
+                                         thread: thread, channelSeq: 5)
+        earlier.tenantHost = host
+        earlier.roomReadAccountGeneration = account
+        board.show(earlier)
+        let emitted = h.emitted
+        let reads = h.partialReads
+        h.watcher.onNotifications = { items in
+            items.forEach { emitted.append($0) }
+            board.showBatch(items, bypassFilter: false)
+        }
+        h.watcher.onThreadReadThrough = { id, seq, tenantHost, generation in
+            reads.append(seq)
+            board.markThreadRead(channelId: id, through: seq, tenantHost: tenantHost, accountGeneration: generation)
+        }
+        func visibleSequences() -> [Int64] {
+            board.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted()
+        }
+
+        let earlierRead: Int64 = read == .previousSequence ? 4 : 5
+        h.setFeed(5, read: earlierRead, viewerId: "42")
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        callbacks.sync {}
+        #expect(visibleSequences() == [5])
+
+        h.fetcher.deferFeed(true)
+        let requestCount = h.fetcher.feedPollCount()
+        callbacks.suspend()
+        stream.send(.changed(channelId: thread.channelId, seq: 6))
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.feedPollCount() == requestCount + 1)
+        stream.send(.read(channelId: thread.channelId, through: read == .previousSequence ? 5 : 6))
+        h.watcher.flushForTesting()
+        // The older detail request finishes after the read arrives but before callbacks can apply it.
+        let reply = DoorayChannelLogEntry(id: "m6", channelId: thread.channelId, seq: 6, type: 0, senderId: "12",
+                                         senderName: "Sender", sentAt: h.clock.now(), text: "Late reply",
+                                         isBotMessage: false, attachment: nil, mentionedMemberIds: directMention ? ["42"] : [])
+        h.setFeed(6, read: earlierRead, entries: [reply], viewerId: "42")
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+        if read == .disconnected {
+            stream.send(.disconnected)
+            h.watcher.flushForTesting()
+        }
+        #expect(emitted.elements.isEmpty)
+        #expect(reads.elements.isEmpty)
+        callbacks.resume()
+        callbacks.sync {}
+        h.watcher.flushForTesting()
+        callbacks.sync {}
+
+        let covered = read == .sameSequence
+        switch read {
+        case .previousSequence:
+            #expect(reads.elements == [5])
+            #expect(visibleSequences() == [6])
+        case .sameSequence:
+            #expect(reads.elements == [6])
+            #expect(visibleSequences().isEmpty)
+            board.replayNotification(id: earlier.id)
+            #expect(visibleSequences() == [5])
+        case .disconnected:
+            #expect(reads.elements.isEmpty)
+            #expect(visibleSequences() == [5, 6])
+        }
+        #expect(emitted.elements.compactMap(\.channelSeq) == (covered ? [] : [6]))
+        #expect(emitted.elements.filter(\.hasDirectMemberMention).compactMap(\.channelSeq) ==
+                (!covered && directMention ? [6] : []))
+        #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == (covered ? [] : [6]))
+    }
+
     @Test("A read for an unconfirmed thread does not override detail progress after disconnect")
     func pendingSocketReadDoesNotSurviveDisconnect() {
         let stream = Events()

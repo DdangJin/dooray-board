@@ -10,10 +10,15 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var lastPolledAt: Duration?
     }
 
-    // Updated on watchQueue under stateLock so recall and callback eligibility share one decision.
+    // Mutated on watchQueue under stateLock, and read on watchQueue or under stateLock.
     private final class ReplyState: @unchecked Sendable {
         var followEpoch: UInt64 = 0
         var identity: ThreadIdentity?
+        var lastReadSeq: Int64
+
+        init(lastReadSeq: Int64) {
+            self.lastReadSeq = lastReadSeq
+        }
     }
 
     private struct TrackedFeedThread {
@@ -26,10 +31,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var rawThreadTitle: String?
         var rootMessageText: String?
         var lastSeenSeq: Int64
-        var lastReadSeq: Int64
         var targetSeq: Int64
         private(set) var isFollowing = false
-        let replyState = ReplyState()
+        let replyState: ReplyState
+        var lastReadSeq: Int64 { replyState.lastReadSeq }
         var viewerId: String?
         var needsReadConfirmation = false
         var processedAhead: Set<Int64> = []
@@ -106,7 +111,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let followEpoch: UInt64
         let state: ReplyState
 
-        var isEligible: Bool { item.hasDirectMemberMention || followEpoch == state.followEpoch }
+        var honorsFollowState: Bool { item.hasDirectMemberMention || followEpoch == state.followEpoch }
     }
 
     private let logsFetcher: any ChannelLogsFetching
@@ -605,7 +610,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 self.logger?.log("thread-watcher", "read", fields: [
                     "threadId": .id(channelId), "readSeq": .number(seq), "source": "socket",
                 ])
-                current.lastReadSeq = seq
+                self.stateLock.withLock { current.replyState.lastReadSeq = seq }
                 current.needsReadConfirmation = seq >= current.targetSeq
                 current.advanceCursor()
                 self.feedThreads[channelId] = current
@@ -1143,7 +1148,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             var thread = previous ?? TrackedFeedThread(
                 channelId: id, incarnation: nextThreadIncarnation,
                 lastSeenSeq: seed ? max(detailSeq, summary.readSeq) : summary.readSeq,
-                lastReadSeq: summary.readSeq, targetSeq: detailSeq,
+                targetSeq: detailSeq, replyState: ReplyState(lastReadSeq: summary.readSeq),
                 minimumSentAt: seed ? nil : cutoff, startupHistoryCutoff: cutoff, lastActivityAt: now
             )
             if seed { seeded += 1 }
@@ -1182,7 +1187,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             let readSeq = summary.readSeq
             let advanced = readSeq > thread.lastReadSeq
-            thread.lastReadSeq = max(thread.lastReadSeq, readSeq)
+            if advanced {
+                stateLock.withLock { thread.replyState.lastReadSeq = readSeq }
+            }
             // Only a reported end that covers all known replies can retire OS deliveries without a sequence.
             // Zero is also the decoder's fallback when the top-level sequence is unavailable.
             let fullyRead = summary.seq > 0 && summary.seq == thread.targetSeq && summary.readSeq >= thread.lastReadSeq
@@ -1558,7 +1565,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 let osId = recentOSNotifications.remove(at: index).id
                 logger?.log("thread-watcher", "matchedOS", fields: item.logFields)
                 if let handler = stateLock.withLock({ _onDeliveryMatched }) {
-                    dispatchCallback(acceptingReply: { _, _ in reply.isEligible ? item : nil }) { accepted in
+                    // A match updates an existing OS receipt; Core applies its read/replay rules.
+                    dispatchCallback(acceptingReply: { _, _ in reply.honorsFollowState ? item : nil }) { accepted in
                         handler(accepted, osId)
                     }
                 }
@@ -1569,7 +1577,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let handler = stateLock.withLock { _onNotifications }
         dispatchCallback(acceptingReply: { watcher, session -> [DoorayNotification]? in
             let accepted = deliveries.compactMap { reply -> DoorayNotification? in
-                guard reply.isEligible else { return nil }
+                guard reply.honorsFollowState else { return nil }
+                if let seq = reply.item.channelSeq, seq <= reply.state.lastReadSeq { return nil }
                 var item = reply.item
                 if let identity = reply.state.identity {
                     item.thread = identity
