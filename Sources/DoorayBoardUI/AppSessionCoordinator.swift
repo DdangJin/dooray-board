@@ -848,7 +848,7 @@ public final class AppSessionCoordinator {
         }
     }
 
-    public func replayAllDisappeared(maxCount: Int = 5) {
+    public func replayAllDisappeared(maxCount: Int? = nil) {
         let effects = engine.replayAllDisappeared(maxCount: maxCount, fallbackCandidates: watcherFallbackCandidates)
         if !effects.isEmpty {
             applyEffects(effects)

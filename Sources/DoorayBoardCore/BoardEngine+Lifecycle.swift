@@ -442,7 +442,7 @@ extension BoardEngine {
             isBoardPresented: isBoardPresented
         )
         let replayCount = settings.displayMode == .banner && !_snapshot.isScreenLocked
-            ? preparedDisappearedReplayLocked(candidates, maxCount: 5, settings: settings).count
+            ? preparedDisappearedReplayLocked(candidates, maxCount: nil, settings: settings).count
             : 0
         return (items, replayCount)
     }
@@ -540,33 +540,51 @@ extension BoardEngine {
     }
 
     private func preparedDisappearedReplayLocked(
-        _ candidates: [DoorayNotification], maxCount: Int, settings: SettingsSnapshot
+        _ candidates: [DoorayNotification], maxCount: Int?, settings: SettingsSnapshot
     ) -> [DoorayNotification] {
         if settings.displayMode == .dedicatedBoard {
             let missingRooms = candidates.filter { !_snapshot.isRoomVisible(for: $0) }
             let missing = missingRooms.isEmpty ? candidates.filter { !_snapshot.isNotificationVisible($0) } : missingRooms
-            return missing.prefix(maxCount).reversed().map { prepareForReplayLocked($0, settings: settings) }
+            return missing.prefix(maxCount ?? 5).reversed().map { prepareForReplayLocked($0, settings: settings) }
         }
 
         let missing = candidates.lazy.filter { !self.isRecentNotificationVisibleLocked($0, displayMode: .banner) }
-        var prepared = missing.prefix(maxCount).reversed().map { self.prepareForReplayLocked($0, settings: settings) }[...]
-        // The stack can evict existing groups, but must have space for every requested group.
-        while prepared.count > maxVisibleBanners {
-            let replayIDs = Set(prepared.map(\.id))
-            let groups = Self.groupBanners(bannerNotifications + prepared)
-            let replayGroupCount = groups.lazy.filter { $0.contains { replayIDs.contains($0.id) } }.count
-            guard replayGroupCount > maxVisibleBanners else { break }
-            prepared.removeFirst()
+        let prepared = Array(missing.prefix(maxCount ?? candidates.count).reversed().map {
+            self.prepareForReplayLocked($0, settings: settings)
+        })
+        guard prepared.count > maxVisibleBanners else { return prepared }
+
+        // Group in insertion order, including resident banners, just as admission will.
+        let groups = Self.groupBanners(bannerNotifications + prepared)
+        guard groups.count > maxVisibleBanners else { return prepared }
+        var groupsByLastID: [UUID: [DoorayNotification]] = [:]
+        for group in groups {
+            if let last = group.last { groupsByLastID[last.id] = group }
         }
-        return Array(prepared)
+
+        // Rank groups by their newest disappeared delivery, then keep every eligible
+        // delivery in the selected groups in its original replay order.
+        var selectedCount = 0
+        var excludedIDs: Set<UUID> = []
+        for item in prepared.reversed() {
+            guard let group = groupsByLastID[item.id] else { continue }
+            if selectedCount < maxVisibleBanners {
+                selectedCount += 1
+            } else {
+                excludedIDs.formUnion(group.lazy.map(\.id))
+            }
+        }
+        return excludedIDs.isEmpty ? prepared : prepared.filter { !excludedIDs.contains($0.id) }
     }
 
+    /// An explicit `maxCount` caps individual deliveries. Otherwise banner replay
+    /// uses the recent history window and the stack's group limit.
     @discardableResult
-    public func replayAllDisappeared(maxCount: Int = 5, fallbackCandidates: [DoorayNotification] = []) -> [BoardEffect] {
+    public func replayAllDisappeared(maxCount: Int? = nil, fallbackCandidates: [DoorayNotification] = []) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
-        guard maxCount > 0, !_snapshot.isScreenLocked else { return [] }
+        guard maxCount.map({ $0 > 0 }) ?? true, !_snapshot.isScreenLocked else { return [] }
         let settings = settingsStore.load()
         let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: settings)
         let prepared = preparedDisappearedReplayLocked(candidates, maxCount: maxCount, settings: settings)

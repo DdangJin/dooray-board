@@ -3418,6 +3418,33 @@ struct BoardEngineTests {
         }
     }
 
+    @Test func replayAllUsesRecentWindowWithoutConsumingOlderPausedArrivals() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, isPaused: true))
+        let now = h.clock.now()
+        let notes = (1...51).map { i in
+            makeNotif(recId: Int64(i), title: "Room", body: "Alex: Message \(i)",
+                      deliveredDate: now.addingTimeInterval(Double(i)), channelId: "101")
+        }
+        h.engine.showBatch(notes)
+        #expect(h.engine.snapshot.pausedArrivalCount == 50)
+        #expect(h.engine.snapshot.recentNotifications.map(\.recId) == Array((32...51).reversed()).map(Int64.init))
+        h.store.update { $0.isPaused = false }
+
+        let limited = h.engine.replayAllDisappeared(maxCount: 1)
+        #expect(presented(limited) == [notes[50].id])
+        #expect(h.engine.snapshot.pausedArrivalCount == 49)
+
+        let remainingRecent = h.engine.replayAllDisappeared()
+        #expect(presented(remainingRecent) == notes[31..<50].map(\.id))
+        #expect(h.engine.snapshot.pausedArrivalCount == 30)
+        #expect(h.engine.visibleCount == 1)
+
+        let catchUp = h.engine.openPausedArrivals()
+        #expect(presented(catchUp) == notes[1..<31].map(\.id))
+        #expect(h.engine.snapshot.pausedArrivalCount == 0)
+        #expect(h.engine.visibleCount == 1)
+    }
+
     @Test func hiddenStackOnlyRevealsSurvivingDeliveries() {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let e = h.engine
