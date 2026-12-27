@@ -32,12 +32,12 @@ elif [[ $# != 2 || ( $1 != install-launchagent && $1 != uninstall ) ]]; then
 fi
 (
 export sandbox="$tmp/launch" HOME="$tmp/home"
-export PATH="$sandbox/bin:$PATH"
-mkdir -p "$sandbox/bin" "$HOME/Library/LaunchAgents"
+export PATH="$sandbox/bin:$PATH" applications="$sandbox/applications"
+mkdir -p "$sandbox/bin" "$applications" "$HOME/Library/LaunchAgents"
 cd "$sandbox"
 for script in install-launchagent.sh uninstall.sh launchagent-common.sh; do
     [[ -f $ROOT/$script ]] || continue
-    sed -e 's|/Applications/|$sandbox/|g' -e 's|/tmp/dooray-board|$sandbox/dooray-board|g' \
+    sed -e 's|/Applications/|$applications/|g' -e 's|/tmp/dooray-board|$sandbox/dooray-board|g' \
         -e 's|$(pgrep |$("$sandbox/bin/pgrep" |g' -e 's|$(ps |$("$sandbox/bin/ps" |g' \
         -e 's|$(lsof |$("$sandbox/bin/lsof" |g' "$ROOT/$script" > "$script"
 done
@@ -78,7 +78,7 @@ case ${0##*/} in
                             printf '\tproperties = %s\n' "$(<registered-properties)"
                         fi
                     else
-                        printf '\targuments = {\n\t\t%s\n\t}\n\tproperties = keepalive | runatload | inferred program\n' "$sandbox/DoorayBoard.app/Contents/MacOS/DoorayBoard"
+                        printf '\targuments = {\n\t\t%s\n\t}\n\tproperties = keepalive | runatload | inferred program\n' "$applications/DoorayBoard.app/Contents/MacOS/DoorayBoard"
                     fi
                     printf '}\n'
                 fi ;;
@@ -172,15 +172,23 @@ case ${0##*/} in
         unrelated|spoofed) echo n/other/DoorayBoard; exit ;;
         alias) echo "n$sandbox/absolute-alias"; exit ;;
         esac
-        echo "n$sandbox/DoorayBoard.app/Contents/MacOS/DoorayBoard" ;;
+        echo "n$applications/DoorayBoard.app/Contents/MacOS/DoorayBoard" ;;
     ps) case $SCENARIO in
         unrelated) echo /other/DoorayBoard; exit ;;
         relative) echo ./DoorayBoard; exit ;;
         alias) echo "$sandbox/absolute-alias --display Demo"; exit ;;
         esac
-        echo "$sandbox/DoorayBoard.app/Contents/MacOS/DoorayBoard --display Demo" ;;
+        echo "$applications/DoorayBoard.app/Contents/MacOS/DoorayBoard --display Demo" ;;
+    mv)
+        for arg do case $arg in -*|"$applications"/*|"$HOME"/*) ;; *) exit 90 ;; esac; done
+        if [[ $SCENARIO == uninstall-late-failure && $2 == "$HOME/Library/LaunchAgents/"*.plist &&
+              ! -e registered && ! -e $applications/DoorayBoard.app ]]; then exit 9; fi
+        exec /bin/mv "$@" ;;
     rm) if [[ $SCENARIO == stageCleanup && $1 == -rf && $2 == "$HOME/Library/LaunchAgents/"*.plist.* ]]; then exit 9; fi
         for arg do case $arg in -*|"$sandbox"/*|"$HOME"/*) ;; *) exit 90 ;; esac; done
+        case $SCENARIO:$2 in
+            uninstall-late-failure:"$applications/DoorayBoard.app"|uninstall-cleanup-failure:"$applications/DoorayBoard.app.removing."*) exit 9 ;;
+        esac
         exec /bin/rm "$@" ;;
     kill)
         case $SCENARIO in
@@ -198,12 +206,12 @@ case ${0##*/} in
 esac
 STUB
 chmod +x bin/stub
-for name in launchctl pgrep pkill ps lsof kill sleep rm; do ln -s stub "bin/$name"; done
+for name in launchctl pgrep pkill ps lsof kill sleep mv rm; do ln -s stub "bin/$name"; done
 kill() { "$sandbox/bin/kill" "$@"; }
 export -f kill
 label=io.github.ddangjin.dooray-board
 plist="$HOME/Library/LaunchAgents/$label.plist"
-app="$sandbox/DoorayBoard.app"
+app="$applications/DoorayBoard.app"
 lock="$sandbox/dooray-board-$(id -u).lock"
 touch "$lock" "$sandbox/.DoorayBoard.app.old.other"
 seed_launch_case() {
@@ -217,7 +225,7 @@ seed_launch_case() {
     plutil -insert Label -string "$label" "$plist.new"
     plutil -insert Program -string "$app/Contents/MacOS/DoorayBoard" "$plist.new"
     cp "$plist.new" original.plist
-    mv "$plist.new" "$plist"
+    /bin/mv "$plist.new" "$plist"
     printf 'original\n' > registered
     printf '%s\n' "$plist" > registered-path
     printf '%s\n' "$app/Contents/MacOS/DoorayBoard" > registered-program
@@ -360,7 +368,7 @@ run_case() {
             case $SCENARIO in
                 foreign) plutil -replace CFBundleIdentifier -string other "$info" ;;
                 foreign-bundle-newline) plutil -replace CFBundleIdentifier -string "$label"$'\n' "$info" ;;
-                linked-metadata) mv "$info" linked-info.plist; ln -s "$sandbox/linked-info.plist" "$info" ;;
+                linked-metadata) /bin/mv "$info" linked-info.plist; ln -s "$sandbox/linked-info.plist" "$info" ;;
             esac
             cp -L "$info" original-info.plist ;;
         foreign-label|foreign-plist|foreign-program-with-args|foreign-plist-missing|bad-program|bad-program-arguments|owned-arguments|owned-program-precedence)
@@ -390,16 +398,37 @@ run_case() {
             mkdir -p "$checkout" "search/$checkout"
             cp "$script" launchagent-common.sh "$checkout/"
             script="$checkout/$script" ;;
-        link) mv "$app" "$sandbox/target-$command"; ln -s "$sandbox/target-$command" "$app" ;;
+        link) /bin/mv "$app" "$sandbox/target-$command"; ln -s "$sandbox/target-$command" "$app" ;;
     esac
     # An embedded shell may give a real child the host application's PID as PPID.
+    if [[ $SCENARIO == uninstall-unwritable ]]; then chmod a-w "$applications"; fi
     CDPATH="$sandbox/search" /bin/bash -c 'export FIXTURE_TARGET_PID=$$; exec /bin/bash "$@"' fixture "$script" > output 2>&1 || result=$?
+    if [[ $SCENARIO == uninstall-unwritable ]]; then chmod u+w "$applications"; fi
     if [[ $result != "$expected" ]]; then echo "$command $2: expected $expected, got $result"; cat output events; exit 1; fi
     [[ -f $lock && -f $sandbox/.DoorayBoard.app.old.other && $(<other-agent) == unrelated ]] ||
         { echo "$command $2: unrelated state changed" >&2; exit 1; }
     if [[ $result != 0 ]]; then
         ! grep -Eq 'Installed and (started|registered)|Removed LaunchAgent' output || exit 1
         case $SCENARIO in
+            uninstall-unwritable|uninstall-late-failure)
+                if ! cmp -s "$plist" original.plist || [[ ! -f registered || $(<registered) != original ||
+                       ! -f $app/Contents/MacOS/DoorayBoard ||
+                       $(<"$app/Contents/MacOS/DoorayBoard") != 'synthetic executable' ]]; then
+                    echo "$SCENARIO: failed removal did not preserve the previous app, plist, and registration" >&2
+                    cat output events >&2
+                    exit 1
+                fi
+                if [[ $SCENARIO == uninstall-unwritable ]]; then
+                    if grep -Eq '^launchctl (bootout|bootstrap|enable|disable) |^p?kill ' events; then
+                        echo "$SCENARIO: removal modified the job despite a preflight filesystem failure" >&2
+                        cat output events >&2
+                        exit 1
+                    fi
+                elif ! grep -q '^launchctl bootout ' events || ! grep -q '^launchctl bootstrap ' events; then
+                    echo "$SCENARIO: expected restoration after stopping the registered job" >&2
+                    cat output events >&2
+                    exit 1
+                fi ;;
             bootstrap|signal|signal-bootout) cmp "$plist" original.plist && [[ $(<registered) == original ]] || exit 1 ;;
             bootstrap-arguments-*)
                 if ! cmp -s "$plist" original.plist || [[ ! -f $app/Contents/MacOS/DoorayBoard || ! -f registered ]] ||
@@ -519,7 +548,7 @@ run_case() {
                 ! grep -q '^launchctl bootstrap' events || exit 1 ;;
         esac
     elif [[ $command == uninstall ]]; then
-        [[ ! -e $app && ! -e $plist ]] ||
+        [[ ! -e $app && ! -e $plist && ! -e registered ]] ||
             { echo "$command $2: installed files remain" >&2; exit 1; }
         grep -Fq 'ServiceManagement login items were not changed.' output ||
             { echo "$command $2: missing login-item removal guidance" >&2; exit 1; }
@@ -550,6 +579,14 @@ run_case() {
             fi ;;
     esac
     case $SCENARIO in
+        uninstall-cleanup-failure)
+            local -a retained=("$applications"/DoorayBoard.app.removing.*/bundle/Contents/MacOS/DoorayBoard)
+            if [[ ${#retained[@]} != 1 || ! -f ${retained[0]} ]] ||
+               ! grep -Fq "Warning: Could not remove uninstall staging files at ${retained[0]%/bundle/*}" output; then
+                echo "$SCENARIO: expected a warning naming the remaining staged bundle" >&2
+                cat output events >&2
+                exit 1
+            fi ;;
         query)
             if [[ $(<registered) != original ]] || ! grep -Fq 'No registration changes were made' output; then
                 printf '%s %s: expected preflight failure guidance and original registration\n' "$command" "$SCENARIO" >&2
@@ -581,6 +618,9 @@ run_case install-launchagent stageCleanup 0
 run_case uninstall foreign-plist-missing 1
 run_case install-launchagent empty 1
 run_case uninstall missing 0
+run_case uninstall uninstall-unwritable 1
+run_case uninstall uninstall-late-failure 9
+run_case uninstall uninstall-cleanup-failure 0
 run_case install-launchagent bootstrap 1
 run_case install-launchagent bootstrap-arguments-mismatch 1
 run_case install-launchagent bootstrap-arguments-match 1
