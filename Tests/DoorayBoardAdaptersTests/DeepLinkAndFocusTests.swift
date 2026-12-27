@@ -1236,6 +1236,44 @@ struct DeepLinkAndFocusTests {
         #expect(oversizeResult == .failure(.invalidResponse))
     }
 
+    @Test("GitHubReleaseUpdater follows the published latest release without offering downgrades")
+    func gitHubReleaseUpdaterFollowsLatestRelease() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let host = "latest-release.example.com"
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let updater = GitHubReleaseUpdater(
+            apiBaseURL: URL(string: "https://\(host)")!,
+            allowedHosts: [host],
+            currentVersion: "1.2.4",
+            session: session
+        )
+        func check(tag: String) async throws -> AppReleaseInfo? {
+            StubURLProtocol.register(host: host) { request in
+                #expect(request.url?.path == "/repos/DdangJin/dooray-board/releases/latest")
+                let json = """
+                {
+                  "tag_name": "\(tag)",
+                  "html_url": "https://\(host)/releases/tag/\(tag)",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": []
+                }
+                """
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (response, Data(json.utf8))
+            }
+            let result: Result<AppReleaseInfo?, AppUpdateError> = await withCheckedContinuation { continuation in
+                updater.checkLatestRelease { continuation.resume(returning: $0) }
+            }
+            return try result.get()
+        }
+        #expect(try await check(tag: "v1.10.0")?.version == "1.10.0")
+        #expect(try await check(tag: "v1.2.3") == nil)
+    }
+
     @Test("GitHubReleaseUpdater caches ETag across HTTP 304 Not Modified and surfaces friendly rate-limit errors on HTTP 403")
     func gitHubReleaseUpdaterETag304AndRateLimit() async {
         final class CounterBox: @unchecked Sendable {

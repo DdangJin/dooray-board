@@ -1884,13 +1884,20 @@ case "$1 $2" in
     "api $release?per_page=100")
         [[ $# == 4 && $3 == --paginate && $4 == --slurp ]] || exit 1
         if [[ $CASE == lookup-error ]]; then printf '[[]]\n'; exit 1; fi
+        if [[ $CASE == latest-lookup-error && -e remote/assets-read ]]; then
+            echo 'fixture: final release list lookup failed' >&2
+            exit 1
+        fi
         if [[ $CASE == malformed-list ]]; then printf '[{}]\n'; exit 0; fi
         if [[ $CASE == duplicate ]]; then jq -s 'map([.])' "$state" "$state"
+        elif [[ -f remote/latest && -f "$state" ]]; then
+            jq -s '[[.[0]], [.[1]]]' "$state" remote/latest
         elif [[ -f "$state" ]]; then jq -s '[[], .]' "$state"
         else printf '[[]]\n'; fi
         ;;
     "api $release/42/assets?per_page=100")
         [[ $# == 4 && $3 == --paginate && $4 == --slurp && -f "$state" ]] || exit 1
+        touch remote/assets-read
         (
             for name in "$dmg" SHA256SUMS.txt extra; do
                 [[ -f remote/$name ]] || continue
@@ -1921,17 +1928,31 @@ case "$1 $2" in
             if [[ $CASE == changed-owner ]]; then jq '.author.login = "other-bot"' "$state"
             else cat "$state"; fi
         else
-            [[ $# == 6 && $3 == --method && $4 == PATCH ]] || exit 1
+            [[ $3 == --method && $4 == PATCH ]] || exit 1
             jq -e '.draft' "$state" >/dev/null
-            if [[ $5 == -f && $6 == body=* ]]; then
+            if [[ $# == 6 && $5 == -f && $6 == body=* ]]; then
                 printf 'rebind\n' >> mutations
                 [[ ! -e "remote/$dmg" && ! -e remote/SHA256SUMS.txt ]] || exit 1
                 jq --arg body "${6#body=}" '.body = $body' "$state" > remote/edit.json
             else
                 [[ $5 == -F && $6 == draft=false ]] || exit 1
+                # Omitted make_latest uses GitHub's documented "true" default.
+                latest=true
+                if [[ $# == 8 && $7 == -f && $8 == make_latest=* ]]; then
+                    latest=${8#make_latest=}
+                elif [[ $# != 6 ]]; then
+                    exit 1
+                fi
                 printf 'publish\n' >> mutations
                 if [[ $CASE == still-draft ]]; then cat "$state"; exit 0; fi
                 jq '.draft = false' "$state" > remote/edit.json
+                case "$latest" in
+                    false) ;;
+                    # Do not assume GitHub's date-and-version "legacy" mode
+                    # must preserve the current latest when the two conflict.
+                    legacy|true) cp remote/edit.json remote/latest ;;
+                    *) exit 1 ;;
+                esac
             fi
             mv remote/edit.json "$state"
             cat "$state"
@@ -1996,6 +2017,27 @@ SH
     seed_release absent
     publish_case lightweight '' "$all_writes"
     assert_published_pair
+
+    for existing_version in v1.10.0 v1.2.2; do
+        seed_release owned
+        cp "dist/$dmg" dist/SHA256SUMS.txt remote/
+        jq -n --arg tag "$existing_version" \
+            '{id:43, tag_name:$tag, draft:false, prerelease:false}' > remote/latest
+        if [[ "$existing_version" == v1.10.0 ]]; then
+            publish_case latest-lookup-error 'fixture: final release list lookup failed' ''
+            jq -e '.draft' remote/release.json >/dev/null
+            jq -e --arg tag "$existing_version" '.tag_name == $tag' remote/latest >/dev/null
+        fi
+        publish_case "latest-$existing_version" '' 'publish'
+        assert_published_pair
+        expected_latest=$TAG_NAME
+        [[ "$existing_version" != v1.10.0 ]] || expected_latest=$existing_version
+        if [[ $(jq -r .tag_name remote/latest) != "$expected_latest" ]]; then
+            printf 'Publish with latest %s: expected latest %s, got %s.\n' \
+                "$existing_version" "$expected_latest" "$(jq -r .tag_name remote/latest)" >&2
+            exit 1
+        fi
+    done
 
     seed_release published
     publish_case moved-existing 'does not match the verified commit' ''
@@ -2116,5 +2158,5 @@ SH
         (publish_case "published-size-$size" "$expected" '') || failed=1
     done
     [[ "$failed" == 0 ]] || exit 1
-    printf 'Release tag publication: 36 cases passed.\n'
+    printf 'Release tag publication: 39 cases passed.\n'
 )

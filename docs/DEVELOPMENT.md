@@ -140,6 +140,13 @@ previous HEAD. After it succeeds, run `./check-docs.sh --commit HEAD` to check t
 whole replacement. The check enforces coverage or an explicit reason, not the
 accuracy of either.
 
+### Release publication
+
+The updater reads GitHub's `/releases/latest`.
+Before publishing a verified draft, the publish job checks all release pages for a higher published `vX.Y.Z` stable version.
+If it finds one, it publishes the draft without making it latest.
+Otherwise, GitHub selects the latest release by creation date and version instead of forcing the newly published draft to be latest.
+
 ## 3. Tests (`Tests/DoorayBoardCoreTests/`, `Tests/DoorayBoardAdaptersTests/`, `Tests/DoorayBoardUITests/`, `test.sh`)
 - **Red → Green → Refactor**: name one behavior and its failure mode before changing production code. Use `swift test --filter 'SuiteName/testName'` and check the test name and failing assertion in the output. A passing test before the fix does not reproduce the defect.
   - Keep the same assertion for the green run. Cover error paths and boundary inputs with isolated fixtures, not live accounts or timing sleeps. Run `./test.sh` after the final edit.
