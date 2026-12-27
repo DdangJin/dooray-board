@@ -2,6 +2,7 @@ import Darwin
 import DoorayBoardCore
 import Foundation
 import Testing
+@testable import DoorayBoardScreenshots
 
 @Suite("CLI & Single-Instance Lock Integration")
 struct CLIAndLockIntegrationTests {
@@ -409,6 +410,67 @@ struct CLIAndLockIntegrationTests {
             #expect(try files.destinationOfSymbolicLink(atPath: outputLink.path) == output.path)
             #expect(Set(try files.contentsOfDirectory(atPath: output.path)) == Set(Self.screenshotFiles.dropLast()))
             for url in originals { #expect(try Data(contentsOf: url) == original) }
+        }
+    }
+
+    @MainActor
+    @Test("PNG publication does not replace a concurrent occupant",
+          arguments: [false, true])
+    func pngPublicationPreservesConcurrentArrival(previouslyOccupied: Bool) throws {
+        try withTempDirectory { directory in
+            let first = directory.appendingPathComponent("first.png")
+            let second = directory.appendingPathComponent("second.png")
+            let original = Data("previous generation".utf8)
+            let arrived = Data("concurrent edit".utf8)
+            try original.write(to: first)
+            if previouslyOccupied { try original.write(to: second) }
+
+            #expect(throws: (any Error).self) {
+                try DoorayBoardScreenshotsMain.publishPNGs(
+                    named: [first.lastPathComponent, second.lastPathComponent], to: directory.path
+                ) { staging in
+                    for name in [first.lastPathComponent, second.lastPathComponent] {
+                        try Data("new render".utf8).write(to: staging.appendingPathComponent(name))
+                    }
+                    try arrived.write(to: second, options: .atomic)
+                }
+            }
+
+            #expect(try Data(contentsOf: first) == original)
+            #expect(try Data(contentsOf: second) == arrived)
+            #expect(Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+                == Set([first.lastPathComponent, second.lastPathComponent]))
+        }
+    }
+
+    @MainActor
+    @Test("PNG rollback leaves a newer occupant in place and keeps any original available for recovery",
+          arguments: [false, true])
+    func pngRollbackPreservesConcurrentArrival(previouslyOccupied: Bool) throws {
+        try withTempDirectory { directory in
+            let destination = directory.appendingPathComponent("updated.png")
+            let staging = directory.appendingPathComponent("staging", isDirectory: true)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+            let staged = staging.appendingPathComponent(destination.lastPathComponent)
+            let original = Data("previous generation".utf8)
+            let rendered = Data("new render".utf8)
+            let arrived = Data("concurrent edit".utf8)
+            if previouslyOccupied { try original.write(to: destination) }
+
+            var publication = try DoorayBoardScreenshotsMain.PNGPublication(destination: destination, staged: staged)
+            try rendered.write(to: staged)
+            try publication.publish()
+            try #require(Data(contentsOf: destination) == rendered)
+            try arrived.write(to: destination, options: .atomic)
+            if previouslyOccupied {
+                #expect(throws: (any Error).self) { try publication.rollBack() }
+                let recovery = staging.appendingPathComponent(".previous-\(destination.lastPathComponent)")
+                #expect(try Data(contentsOf: recovery) == original)
+            } else {
+                try publication.rollBack()
+                #expect(try FileManager.default.contentsOfDirectory(atPath: staging.path).isEmpty)
+            }
+            #expect(try Data(contentsOf: destination) == arrived)
         }
     }
 

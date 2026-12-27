@@ -46,7 +46,10 @@ struct DoorayBoardScreenshotsMain {
 
     private static func renderAll(to outputDir: String) -> Int32 {
         do {
-            try publishPNGs(named: Screenshot.allCases.map(\.rawValue), to: outputDir, render: renderScreenshots)
+            try publishPNGs(named: Screenshot.allCases.map(\.rawValue), to: outputDir) { staging in
+                NSApplication.shared.setActivationPolicy(.prohibited)
+                try renderScreenshots(to: staging)
+            }
         } catch {
             fputs("Error: \(error)\n", stderr)
             return 1
@@ -55,33 +58,100 @@ struct DoorayBoardScreenshotsMain {
         return 0
     }
 
-    private static func itemType(at url: URL) throws -> mode_t? {
+    private struct PathSnapshot: Equatable {
+        let entry: stat
+
+        var type: mode_t { entry.st_mode & S_IFMT }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.type == rhs.type
+                && lhs.entry.st_dev == rhs.entry.st_dev
+                && lhs.entry.st_ino == rhs.entry.st_ino
+                && lhs.entry.st_birthtimespec.tv_sec == rhs.entry.st_birthtimespec.tv_sec
+                && lhs.entry.st_birthtimespec.tv_nsec == rhs.entry.st_birthtimespec.tv_nsec
+                && lhs.entry.st_mtimespec.tv_sec == rhs.entry.st_mtimespec.tv_sec
+                && lhs.entry.st_mtimespec.tv_nsec == rhs.entry.st_mtimespec.tv_nsec
+                && lhs.entry.st_size == rhs.entry.st_size
+        }
+    }
+
+    nonisolated private static func snapshot(at url: URL) throws -> PathSnapshot? {
         var info = stat()
-        if lstat(url.path, &info) == 0 { return info.st_mode & S_IFMT }
+        if lstat(url.path, &info) == 0 { return PathSnapshot(entry: info) }
         let code = errno
         if code == ENOENT { return nil }
         throw filesystemFailure(at: url, action: "could not inspect path", code: code)
     }
 
-    private static func filesystemFailure(at url: URL, action: String, code: Int32) -> RenderFailure {
+    nonisolated private static func filesystemFailure(at url: URL, action: String, code: Int32) -> RenderFailure {
         let error = NSError(domain: NSPOSIXErrorDomain, code: Int(code))
         return RenderFailure(path: url.path, reason: "\(action): \(error.localizedDescription)")
     }
 
-    private static func publishPNGs(named filenames: [String], to outputDir: String, render: (URL) throws -> Void) throws {
-        let directory = URL(fileURLWithPath: outputDir, isDirectory: true).standardizedFileURL
-        if try itemType(at: directory) == nil { try createOutputDirectory(directory.path) }
-        guard try itemType(at: directory) == S_IFDIR else {
-            throw RenderFailure(path: directory.path, reason: "could not create directory: expected a real directory")
-        }
+    struct PNGPublication {
+        let destination: URL
+        private let staged: URL
+        private let backup: URL
+        private let original: PathSnapshot?
+        private var hasBackup = false
+        private var published: PathSnapshot?
 
-        let outputs = try filenames.map { filename in
-            let destination = directory.appendingPathComponent(filename, isDirectory: false)
-            let type = try itemType(at: destination)
-            guard type == nil || type == S_IFREG else {
+        init(destination: URL, staged: URL) throws {
+            self.destination = destination
+            self.staged = staged
+            self.backup = staged.deletingLastPathComponent().appendingPathComponent(".previous-\(staged.lastPathComponent)")
+            original = try snapshot(at: destination)
+            if let original, original.type != S_IFREG {
                 throw RenderFailure(path: destination.path, reason: "expected a regular PNG destination, not a link or special file")
             }
-            return (filename: filename, destination: destination, exists: type != nil)
+        }
+
+        private func move(_ from: URL, to: URL, action: String) throws {
+            guard renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) == 0 else {
+                throw filesystemFailure(at: destination, action: action, code: errno)
+            }
+        }
+
+        mutating func publish() throws {
+            let action = "could not publish PNG"
+            guard let rendered = try snapshot(at: staged), rendered.type == S_IFREG else {
+                throw RenderFailure(path: destination.path, reason: "\(action): staged file is missing or not a regular PNG")
+            }
+            if let original {
+                let conflict = RenderFailure(path: destination.path, reason: "\(action): destination changed while rendering")
+                guard try snapshot(at: destination) == original else { throw conflict }
+                // Keep the actual displaced entry. A check before a rename cannot
+                // by itself prevent another writer from changing the source name.
+                try move(destination, to: backup, action: action)
+                hasBackup = true
+                guard try snapshot(at: backup) == original else { throw conflict }
+            }
+            try move(staged, to: destination, action: action)
+            published = rendered
+        }
+
+        func rollBack() throws {
+            let action = "could not roll back PNG"
+            if let published, try snapshot(at: destination) == published {
+                // Retire into private staging before deleting anything. If the
+                // source changed after the check, return the captured occupant.
+                try move(destination, to: staged, action: action)
+                if try snapshot(at: staged) != published {
+                    try move(staged, to: destination, action: action)
+                }
+            }
+            if hasBackup {
+                // Never replace a late occupant while restoring the original.
+                try move(backup, to: destination, action: action)
+            }
+        }
+    }
+
+    static func publishPNGs(named filenames: [String], to outputDir: String, render: (URL) throws -> Void) throws {
+        let directory = URL(fileURLWithPath: outputDir, isDirectory: true).standardizedFileURL
+        if try snapshot(at: directory) == nil { try createOutputDirectory(directory.path) }
+        guard try snapshot(at: directory)?.type == S_IFDIR else {
+            throw RenderFailure(path: directory.path, reason: "could not create directory: expected a real directory")
         }
 
         // mkdtemp makes a mode-0700 directory on the same filesystem as the final paths.
@@ -98,46 +168,23 @@ struct DoorayBoardScreenshotsMain {
             if !keepStaging { try? FileManager.default.removeItem(at: staging) }
         }
 
-        NSApplication.shared.setActivationPolicy(.prohibited)
+        var files = try filenames.map {
+            try PNGPublication(destination: directory.appendingPathComponent($0), staged: staging.appendingPathComponent($0))
+        }
         try render(staging)
 
-        let files = outputs.map { output in
-            let staged = staging.appendingPathComponent(output.filename, isDirectory: false)
-            let backup = output.exists ? staging.appendingPathComponent(".previous-\(output.filename)") : nil
-            return (staged: staged, destination: output.destination, backup: backup)
-        }
-        // Preserve every original before changing any public name. Copy only when links are unsupported.
-        for file in files {
-            guard let backup = file.backup else { continue }
-            if link(file.destination.path, backup.path) == 0 { continue }
-            let code = errno
-            guard code == ENOTSUP || code == EOPNOTSUPP || code == ENOSYS else {
-                throw filesystemFailure(at: file.destination, action: "could not preserve previous PNG", code: code)
-            }
-            do {
-                try FileManager.default.copyItem(at: file.destination, to: backup)
-            } catch {
-                throw RenderFailure(path: file.destination.path, reason: "could not preserve previous PNG: \(error.localizedDescription)")
-            }
-        }
-
-        var published = 0
+        var attempted = 0
         do {
-            for file in files {
-                guard rename(file.staged.path, file.destination.path) == 0 else {
-                    throw filesystemFailure(at: file.destination, action: "could not publish PNG", code: errno)
-                }
-                published += 1
+            for index in files.indices {
+                attempted += 1
+                try files[index].publish()
             }
         } catch {
             var unrestored: [String] = []
-            for file in files.prefix(published).reversed() {
-                let result = if let backup = file.backup {
-                    rename(backup.path, file.destination.path)
-                } else {
-                    unlink(file.destination.path)
-                }
-                if result != 0 {
+            for file in files.prefix(attempted).reversed() {
+                do {
+                    try file.rollBack()
+                } catch {
                     unrestored.append(file.destination.lastPathComponent)
                 }
             }
@@ -831,6 +878,7 @@ struct DoorayBoardScreenshotsMain {
 
         do {
             try publishPNGs(named: specs.map(\.filename), to: iconsetDir) { staging in
+                NSApplication.shared.setActivationPolicy(.prohibited)
                 for spec in specs {
                     guard let pngData = renderIconPNG(pixels: spec.pixels) else {
                         throw RenderFailure(path: spec.filename, reason: "could not render PNG")

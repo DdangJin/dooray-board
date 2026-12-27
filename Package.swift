@@ -75,7 +75,7 @@ let package = Package(
         ),
         .testTarget(
             name: "DoorayBoardAdaptersTests",
-            dependencies: ["DoorayBoardAdapters", "DoorayBoardCore"],
+            dependencies: ["DoorayBoardAdapters", "DoorayBoardCore", "DoorayBoardScreenshots"],
             swiftSettings: [
                 .swiftLanguageMode(.v6),
             ]
