@@ -1836,10 +1836,7 @@ extension BoardEngine {
                 }
             }
             if cardChanged {
-                cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
-                _snapshot.cards[cIdx].summaryText = nil
-                _snapshot.cards[cIdx].summaryActionTag = nil
-                _snapshot.cards[cIdx].isSummarizing = false
+                invalidateChangedSummaryLocked(for: beforeCard, at: cIdx, to: &effects)
                 boardDirty = true
             }
         }
@@ -1862,7 +1859,6 @@ extension BoardEngine {
             for mIdx in _snapshot.snoozedCards[sIdx].card.retainedMessages.indices
             where matchingIds.contains(_snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx].id) {
                 if _snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx].learnStandaloneBroadcast(matching: body) {
-                    clearCardSummary(&_snapshot.snoozedCards[sIdx].card)
                     boardDirty = true
                 }
             }
