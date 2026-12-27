@@ -3631,6 +3631,7 @@ struct DoorayAttachmentEnricherTests {
                 recId: 10, title: "Ops", subtitle: nil, body: "New alert", deliveredDate: clock.now(), isTest: false
             )
             notification.tenantHost = host
+            notification.roomReadAccountGeneration = enricher.observedAccountGeneration
             engine.show(notification)
             let cardId = try #require(engine.snapshot.cards.first?.id)
             let canOpenBeforeProfile = engine.opensRoomOnActivation(cardId: cardId)
