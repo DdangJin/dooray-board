@@ -15,7 +15,7 @@ trap 'rm -rf -- "$work"' EXIT
     awk '/^@MainActor$/ { actor = $0; next }
         /^private func printStatus\(/ { print actor; emit = 1 }
         emit && /^@main$/ { exit }
-        emit { print }' Sources/DoorayBoard/DoorayBoardMain.swift
+        emit { sub(/ConsoleLogger.LaunchContext.capture/, "fixtureLaunch"); print }' Sources/DoorayBoard/DoorayBoardMain.swift
     printf '%s\n' '@MainActor func handleRemoteOptions(_ cli: CLIOptions) {'
     awk '/^        var remoteCommands:/ { emit = 1 }
         /^        if let probeChannel/ { exit }
@@ -50,14 +50,16 @@ struct FocusModeWatcher {
     static func parseAssertionsData(_ data: Data, now: Date) -> State { .inactive }
 }
 func getpid() -> pid_t { 99 }
+private let fixtureBoot = UUID()
+@MainActor func fixtureLaunch(pid: pid_t) -> ConsoleLogger.LaunchContext {
+    .init(bootSession: fixtureBoot, pid: pid, startTicks: 100)
+}
 @MainActor struct NSRunningApplication {
     let processIdentifier: pid_t
     let bundleURL: URL?
-    let launchDate: Date? = Date(timeIntervalSince1970: 1_700_000_000)
     static var running = [Self(processIdentifier: -1, bundleURL: nil)]
     static func runningApplications(withBundleIdentifier _: String) -> [Self] { running }
 }
-func processStartDate(_ pid: pid_t) -> Date? { nil }
 struct ProcessInfo {
     static let processInfo = Self()
     let isLowPowerModeEnabled = false
@@ -272,10 +274,10 @@ func presented(_ item: DoorayNotification, in effects: [BoardEffect]) -> Bool {
                                     expected: Int) throws {
     let profile = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent(scenario)
     Probe.profile = profile.path
-    NSRunningApplication.running = [.init(processIdentifier: -1, bundleURL: installationURL)]
+    NSRunningApplication.running = [.init(processIdentifier: 55, bundleURL: installationURL)]
     let log = profile.appendingPathComponent(AppConstants.appLogFileRelativePath)
     try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let logger = ConsoleLogger(filePath: log.path)
+    let logger = ConsoleLogger(filePath: log.path, launchContext: fixtureLaunch(pid: 55))
     let store = UserDefaultsSettingsStore(saved: SettingsSnapshot(displayMode: mode, mutedKeywords: ["muted-probe"]))
     func makeEngine() -> BoardEngine {
         BoardEngine(clock: SystemClock(), calendar: SystemCalendar(), settingsStore: store,
@@ -284,7 +286,7 @@ func presented(_ item: DoorayNotification, in effects: [BoardEffect]) -> Bool {
     let prior = roomless(91)
     logger.log("app", "started", fields: ["pid": .number(-2)])
     makeEngine().show(prior)
-    logger.log("app", "started", fields: ["pid": .number(-1)])
+    logger.log("app", "started", fields: ["pid": .number(55)])
     exercise(makeEngine(), prior)
     logger.flush()
     for flags in [["--status"], ["--status", "--json"]] {

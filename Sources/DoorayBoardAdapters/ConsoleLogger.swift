@@ -19,6 +19,7 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     private let maxBytes: UInt64
     private let keepBytes: Int
     private let filePath: String?
+    private let launchSuffix: String
     private let retryClock: @Sendable () -> DispatchTime
     private let write: @Sendable (FileHandle, Data) throws -> Void
     private static let retrySeconds = 30
@@ -29,10 +30,15 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         self.init(filePath: filePath, maxBytes: maxBytes, keepBytes: keepBytes, retryClock: { .now() })
     }
 
+    package convenience init(filePath: String, launchContext: LaunchContext?) {
+        self.init(filePath: filePath, launchContext: launchContext, retryClock: { .now() })
+    }
+
     init(filePath: String?, maxBytes: UInt64 = 5 * 1024 * 1024, keepBytes: Int = 256 * 1024,
-         retryClock: @escaping @Sendable () -> DispatchTime,
+         launchContext: LaunchContext? = nil, retryClock: @escaping @Sendable () -> DispatchTime,
          write: @escaping @Sendable (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) }) {
         self.filePath = filePath
+        launchSuffix = launchContext.map { " |run=\($0.launchID)" } ?? ""
         self.retryClock = retryClock
         self.write = write
         self.maxBytes = maxBytes
@@ -47,7 +53,10 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     }
 
     public func log(_ event: LogEvent) {
-        let timestamp = Date()
+        log(event, at: Date())
+    }
+
+    func log(_ event: LogEvent, at timestamp: Date) {
         queue.async {
             self.publish(event)
             if let deadline = self.retryAfter, let path = self.filePath, self.retryClock() >= deadline {
@@ -150,7 +159,7 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     }
 
     private func append(_ event: LogEvent, at timestamp: Date, to file: FileHandle) throws {
-        let data = Data("[\(formatter.string(from: timestamp))] \(event.message)\n".utf8)
+        let data = Data("[\(formatter.string(from: timestamp))] \(event.message)\(launchSuffix)\n".utf8)
         try write(file, data)
         size += UInt64(data.count)
     }
@@ -168,6 +177,33 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         let event = LogEvent("logging", "rotated", fields: ["previousBytes": .number(previous), "keptBytes": .number(size)])
         publish(event)
         try append(event, at: Date(), to: file)
+    }
+
+    /// Local file metadata: a PID alone can be reused, and wall-clock time can move backwards.
+    package struct LaunchContext: Sendable {
+        fileprivate let launchID: String
+
+        init(bootSession: UUID, pid: pid_t, startTicks: UInt64) {
+            launchID = "\(bootSession.uuidString).\(pid).\(startTicks)"
+        }
+
+        private static let bootSession: UUID? = {
+            var bytes = [UInt8](repeating: 0, count: 37) // UUID text and its NUL terminator.
+            var size = bytes.count
+            let result = bytes.withUnsafeMutableBytes { sysctlbyname("kern.bootsessionuuid", $0.baseAddress, &size, nil, 0) }
+            guard result == 0, size == bytes.count else { return nil }
+            return UUID(uuidString: String(decoding: bytes.dropLast(), as: UTF8.self))
+        }()
+
+        package static func capture(pid: pid_t) -> Self? {
+            guard pid > 0, let bootSession else { return nil }
+            var usage = rusage_info_v0()
+            let result = withUnsafeMutablePointer(to: &usage) {
+                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V0, $0) }
+            }
+            guard result == 0, usage.ri_proc_start_abstime > 0 else { return nil }
+            return Self(bootSession: bootSession, pid: pid, startTicks: usage.ri_proc_start_abstime)
+        }
     }
 
     /// The structured records of one run, newest first.
@@ -195,8 +231,8 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
             let prefix = field + "="
             var counts: [String: Int] = [:]
             for record in records where record.event == event && categories.contains(where: { $0 == record.category }) {
-                guard let token = record.line.split(separator: " ").first(where: { $0.hasPrefix(prefix) }) else { continue }
-                counts[String(token.dropFirst(prefix.count)), default: 0] += 1
+                guard let launchID = record.line.split(separator: " ").first(where: { $0.hasPrefix(prefix) }) else { continue }
+                counts[String(launchID.dropFirst(prefix.count)), default: 0] += 1
             }
             return counts
         }
@@ -206,17 +242,34 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         currentRun(at: path, runningPIDs: runningPIDs, launchedAt: launchedAt).latestEvents
     }
 
-    /// Only returns structured records. A running-process lookup requires its launch time as well as its PID.
+    /// Reads standalone log files, including legacy records with no per-launch metadata.
     public static func currentRun(at path: String, runningPIDs: [Int32]? = nil, launchedAt: Date? = nil) -> RunRecords {
+        readRun(at: path, runningPIDs: runningPIDs, launchedAt: launchedAt)
+    }
+
+    /// Live status never falls back to timestamps when it cannot prove which process wrote a record.
+    package static func currentRun(at path: String, launches: [LaunchContext]) -> RunRecords {
+        readRun(at: path, launchTokens: Set(launches.map { $0.launchID[...] }))
+    }
+
+    private static func readRun(
+        at path: String, launchTokens: Set<Substring>? = nil, runningPIDs: [Int32]? = nil, launchedAt: Date? = nil
+    ) -> RunRecords {
         let none = RunRecords(records: [])
+        if launchTokens?.isEmpty == true { return none }
         if let runningPIDs, runningPIDs.isEmpty || launchedAt == nil { return none }
         guard let file = handle(path, writing: false), let end = try? file.seekToEnd() else { return none }
-        // Frequent diagnostics can push a status record far from the end.
+        // Read one byte before the 512 KiB budget only to determine whether the first record is complete.
         let limit: UInt64 = 512 * 1024
-        if end > limit { try? file.seek(toOffset: end - limit) }
-        else { try? file.seek(toOffset: 0) }
-        guard let data = try? file.read(upToCount: Int(limit)),
+        let offset = end > limit ? end - limit - 1 : 0
+        guard (try? file.seek(toOffset: offset)) != nil,
+              let data = try? file.read(upToCount: Int(end - offset)),
               let newline = data.lastIndex(of: 0x0a) else { return none }
+        var first = data.startIndex
+        if end > limit {
+            guard let boundary = data.firstIndex(of: 0x0a), boundary < newline else { return none }
+            first = boundary + 1
+        }
         let isAtOrAfterLaunch: ((Substring) -> Bool)? = launchedAt.map { launch in
             // Compare in whole milliseconds: the parsed Date can be a fraction below the encoded millisecond.
             let cutoffMillis = floor(launch.timeIntervalSinceReferenceDate * 1_000)
@@ -228,11 +281,22 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
                 return (date.timeIntervalSinceReferenceDate * 1_000).rounded() >= cutoffMillis
             }
         }
-        let record = #/^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{12}(?:Z|[+-][0-9]{2}:[0-9]{2})\] \[([a-z-]+)\] level=(?:debug|info|warning|error) event=([a-zA-Z0-9_-]+)(?: [A-Za-z0-9_-]+=[a-zA-Z0-9_.-]+)*$/#
+        let record = #/^(?<line>\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{12}(?:Z|[+-][0-9]{2}:[0-9]{2})\] \[(?<category>[a-z-]+)\] level=(?:debug|info|warning|error) event=(?<event>[a-zA-Z0-9_-]+)(?: [A-Za-z0-9_-]+=[a-zA-Z0-9_.-]+)*)(?: \|run=(?<launch>[A-F0-9-]{36}\.[1-9][0-9]*\.[1-9][0-9]*))?$/#
         var records: [(category: Substring, event: Substring, line: Substring)] = []
-        for line in String(decoding: data[..<newline], as: UTF8.self).split(separator: "\n").reversed() {
+        var matchedLaunch: Substring?
+        for line in String(decoding: data[first..<newline], as: UTF8.self).split(separator: "\n").reversed() {
             guard let match = line.wholeMatch(of: record) else { continue }
-            if match.1 == "app", match.2 == "started" {
+            if let launchTokens {
+                guard let launch = match.launch, matchedLaunch.map({ $0 == launch }) ?? launchTokens.contains(launch) else { continue }
+                matchedLaunch = launch
+            } else if let launch = match.launch {
+                guard runningPIDs == nil else { return none }
+                guard matchedLaunch == launch || (matchedLaunch == nil && records.isEmpty) else { break }
+                matchedLaunch = launch
+            } else if matchedLaunch != nil {
+                break
+            }
+            if match.category == "app", match.event == "started" {
                 if let runningPIDs {
                     let fields = line.split(separator: " ")
                     guard runningPIDs.contains(where: { fields.contains("pid=\($0)") }),
@@ -240,9 +304,9 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
                 }
                 return RunRecords(records: records)
             }
-            records.append((match.1, match.2, line))
+            records.append((match.category, match.event, match.line))
         }
-        // Rotation can remove the launch marker. Only keep records newer than the running app.
+        // Only legacy log inspection uses the timestamp cutoff when the marker was lost.
         guard runningPIDs != nil else { return RunRecords(records: records) }
         return RunRecords(records: records.filter { isAtOrAfterLaunch?($0.line) == true })
     }

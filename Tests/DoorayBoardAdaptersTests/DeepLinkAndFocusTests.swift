@@ -923,6 +923,51 @@ struct DeepLinkAndFocusTests {
         }
     }
 
+    @Test("Status retains current diagnostics after the clock moves behind launch and the marker ages out")
+    func statusAfterClockRollback() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("board.log")
+            let launchedAt = Date(timeIntervalSinceReferenceDate: 757_382_400)
+            let pid: Int32 = 8101
+            let boot = UUID()
+            let launch = ConsoleLogger.LaunchContext(bootSession: boot, pid: pid, startTicks: 200)
+            let reusedPID = ConsoleLogger.LaunchContext(bootSession: boot, pid: pid, startTicks: 100)
+            let previousBoot = ConsoleLogger.LaunchContext(bootSession: UUID(), pid: pid, startTicks: 200)
+            let logger = ConsoleLogger(filePath: file.path, launchContext: launch)
+            logger.log(LogEvent("app", "started", fields: ["pid": .number(pid)]), at: launchedAt)
+            logger.log(LogEvent("watcher", "status"), at: launchedAt)
+            logger.flush()
+
+            let tail = try FileHandle(forWritingTo: file)
+            try tail.seekToEnd()
+            let filler = String(repeating: "x", count: 512 * 1024)
+            let untagged = "[2025-01-02T00:00:00.000Z] [thread-socket-rx] level=info event=legacy"
+            try tail.write(contentsOf: Data("\(filler)\n\(untagged)\n".utf8))
+            try tail.close()
+
+            let later = launchedAt.addingTimeInterval(86_400)
+            let reused = ConsoleLogger(filePath: file.path, launchContext: reusedPID)
+            reused.log(LogEvent("thread-watcher", "detected"), at: later)
+            reused.flush()
+            let previous = ConsoleLogger(filePath: file.path, launchContext: previousBoot)
+            previous.log(LogEvent("dooray-log", "started"), at: later)
+            previous.flush()
+            logger.log(LogEvent("thread-socket", "connected"), at: launchedAt.addingTimeInterval(-2))
+            logger.log(LogEvent("read-sync", "directoryLoaded", fields: ["rooms": .number(7)]),
+                       at: launchedAt.addingTimeInterval(-1))
+            logger.flush()
+
+            let latest = ConsoleLogger.currentRun(at: file.path, launches: [launch]).latestEvents
+            #expect(latest["thread-socket"]?.hasSuffix("event=connected") == true)
+            #expect(latest["read-sync"]?.hasSuffix("event=directoryLoaded rooms=7") == true)
+            #expect(latest["watcher"] == nil) // This run's older record is beyond the 512 KiB limit.
+            #expect(latest["thread-watcher"] == nil) // Same PID, earlier launch in this boot.
+            #expect(latest["dooray-log"] == nil) // Same PID and start ticks, previous boot.
+            #expect(latest["thread-socket-rx"] == nil) // Future-dated legacy record.
+            #expect(ConsoleLogger.currentRun(at: file.path, launches: []).latestEvents.isEmpty)
+        }
+    }
+
     @Test("Status rejects an older launch marker for a reused PID")
     func statusRejectsReusedPID() throws {
         try withTempDirectory { dir in

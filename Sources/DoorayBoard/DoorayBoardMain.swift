@@ -5,14 +5,6 @@ import DoorayBoardCore
 import DoorayBoardUI
 import Foundation
 
-/// `NSRunningApplication.launchDate` is nil for a process that launchd started, such as the login agent.
-private func processStartDate(_ pid: pid_t) -> Date? {
-    var info = proc_bsdinfo()
-    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-    guard pid > 0, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
-    return Date(timeIntervalSince1970: TimeInterval(info.pbi_start_tvsec) + TimeInterval(info.pbi_start_tvusec) / 1_000_000)
-}
-
 @MainActor
 private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: Bool) {
     let clock = SystemClock()
@@ -61,8 +53,8 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     ).map { diagnosticDisplayName($0.name) }
 
     let appLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
-    let run = ConsoleLogger.currentRun(at: appLogPath, runningPIDs: pidValues,
-                                       launchedAt: running.compactMap { $0.launchDate ?? processStartDate($0.processIdentifier) }.min())
+    let launches = running.compactMap { ConsoleLogger.LaunchContext.capture(pid: $0.processIdentifier) }
+    let run = ConsoleLogger.currentRun(at: appLogPath, launches: launches)
     let latest = run.latestEvents
     let lastWatcherLine = latest["watcher"] ?? "(no watcher status logged yet)"
     let lastThreadWatcherLine = latest["thread-watcher"] ?? "(no thread-watcher activity logged yet)"
@@ -380,8 +372,9 @@ struct DoorayBoardMain {
         }
 
         let appLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
-        let logger = ConsoleLogger(filePath: appLogPath)
-        logger.log("app", "started", fields: ["version": .code(AppConstants.appVersion), "pid": .number(getpid())])
+        let pid = getpid()
+        let logger = ConsoleLogger(filePath: appLogPath, launchContext: ConsoleLogger.LaunchContext.capture(pid: pid))
+        logger.log("app", "started", fields: ["version": .code(AppConstants.appVersion), "pid": .number(pid)])
 
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)
