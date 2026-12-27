@@ -62,6 +62,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private let dbPath: String
     private let walPath: String
     private let clock: any ClockPort
+    private let retryUptime: @Sendable () -> TimeInterval
     private let scheduler: any SchedulerPort
     private let logger: (any LoggerPort)?
     private let callbackQueue: DispatchQueue?
@@ -97,7 +98,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private var lastDbInode: UInt64 = 0
     private var osDatabaseEpoch = UUID()
     private let unhealthyRetryInterval: TimeInterval = 3
-    private var lastRetryDate: Date = .distantPast
+    private var nextUnhealthyRetryUptime: TimeInterval = 0
     private var isRunning = false
     private var isDisplaySleeping = false
     private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
@@ -161,6 +162,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     public init(
         dbDirPath: String = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.userNotedDBDirRelativePath),
         clock: any ClockPort = SystemClock(),
+        retryUptime: @escaping @Sendable () -> TimeInterval = {
+            Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+        },
         scheduler: (any SchedulerPort)? = nil,
         logger: (any LoggerPort)? = nil,
         callbackQueue: DispatchQueue? = .main,
@@ -173,6 +177,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         self.dbPath = dbDirPath + "/db"
         self.walPath = self.dbPath + "-wal"
         self.clock = clock
+        self.retryUptime = retryUptime
         self.logger = logger
         self.callbackQueue = callbackQueue
         self.settingsStore = settingsStore
@@ -227,7 +232,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         watchQueue.async { [weak self] in
             guard let self else { return }
             self.isRunning = true
-            self.lastRetryDate = self.clock.now()
+            self.nextUnhealthyRetryUptime = self.retryUptime() + self.unhealthyRetryInterval
             self.dirMonitor.start()
             self.walMonitor.start()
             self.checkNow(force: true)
@@ -261,7 +266,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             guard self.isRunning else { return }
             if !sleeping && self.currentStatus.isPermissionDenied {
                 // The immediate wake check below starts the next permission retry interval.
-                self.lastRetryDate = self.clock.now()
+                self.nextUnhealthyRetryUptime = self.retryUptime() + self.unhealthyRetryInterval
             }
             self.schedulePollTimerLocked()
             if !sleeping {
@@ -305,7 +310,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
         let permissionChanged = oldValue.isPermissionDenied != newValue.isPermissionDenied
         if permissionChanged && newValue.isPermissionDenied {
-            lastRetryDate = clock.now()
+            nextUnhealthyRetryUptime = retryUptime() + unhealthyRetryInterval
         }
         if isRunning && (oldValue.isHealthy != newValue.isHealthy || (permissionChanged && !isDisplaySleeping)) {
             schedulePollTimerLocked()
@@ -368,7 +373,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
         if !isDisplaySleeping && status.isPermissionDenied {
             // Retry at the permission deadline rather than at the next polling tick.
-            let remaining = unhealthyRetryInterval - clock.now().timeIntervalSince(lastRetryDate)
+            let remaining = nextUnhealthyRetryUptime - retryUptime()
             pollToken = scheduler.scheduleOnce(after: max(0, remaining), action: tick)
         } else {
             let interval = hasKqueue
@@ -392,9 +397,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     }
 
     private func retryUnhealthyIfDueLocked() {
-        let now = clock.now()
-        guard now.timeIntervalSince(lastRetryDate) >= unhealthyRetryInterval else { return }
-        lastRetryDate = now
+        let now = retryUptime()
+        guard now >= nextUnhealthyRetryUptime else { return }
+        nextUnhealthyRetryUptime = now + unhealthyRetryInterval
         checkNow(force: true)
     }
 

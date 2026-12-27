@@ -711,7 +711,13 @@ struct UserNotedWatcherTests {
 
             let clock = FakeClock()
             let scheduler = FakeScheduler(clock: clock)
-            let watcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil)
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path,
+                clock: clock,
+                retryUptime: { clock.now().timeIntervalSinceReferenceDate },
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
             let statuses = LockedArray<WatcherStatus>()
             watcher.onEvent = { event in
                 if case .statusChanged(let status) = event { statuses.append(status) }
@@ -755,7 +761,13 @@ struct UserNotedWatcherTests {
             try #require(chmod(dbPath, 0o000) == 0)
             let clock = FakeClock()
             let scheduler = FakeScheduler(clock: clock)
-            let watcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil)
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path,
+                clock: clock,
+                retryUptime: { clock.now().timeIntervalSinceReferenceDate },
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
             watcher.setLowPowerMode(false)
             watcher.setDisplaySleeping(false)
             watcher.start()
@@ -785,6 +797,41 @@ struct UserNotedWatcherTests {
         }
     }
 
+    @Test("Permission recovery follows elapsed time when the wall clock rolls back")
+    func permissionRecoveryAfterClockRollback() throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+            }
+            try #require(chmod(dbPath, 0o000) == 0)
+            let wallClock = FakeClock()
+            let timerClock = FakeClock()
+            let scheduler = FakeScheduler(clock: timerClock)
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path,
+                clock: wallClock,
+                retryUptime: { timerClock.now().timeIntervalSinceReferenceDate },
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+            watcher.start()
+            watcher.syncForTesting()
+            defer { watcher.stop() }
+            let denied = WatcherStatus.permissionDenied(rc: SQLITE_CANTOPEN)
+            try #require(watcher.currentStatus == denied)
+
+            scheduler.advance(by: 0.25, drain: watcher.syncForTesting)
+            wallClock.set(wallClock.now().addingTimeInterval(-3_600))
+            try #require(chmod(dbPath, 0o600) == 0)
+            scheduler.advance(by: 2.5, drain: watcher.syncForTesting)
+            #expect(watcher.currentStatus == denied)
+            scheduler.advance(by: 0.25, drain: watcher.syncForTesting)
+            #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 0))
+        }
+    }
+
     @Test("Polling intervals adapt for Low Power (4.0s) and Display Sleep (6.0s) and throttle unhealthy retries to 3s")
     func pollingIntervalsAndRetryThrottle() throws {
         try withTempDirectory { dir in
@@ -798,6 +845,7 @@ struct UserNotedWatcherTests {
             let watcher = UserNotedWatcher(
                 dbDirPath: dir.path,
                 clock: clock,
+                retryUptime: { clock.now().timeIntervalSinceReferenceDate },
                 scheduler: scheduler,
                 callbackQueue: nil
             )
