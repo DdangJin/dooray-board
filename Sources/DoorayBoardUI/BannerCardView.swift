@@ -37,7 +37,7 @@ public final class BannerCardView: AccessibleCardContainerView {
     public var onActivate: ((Bool) -> Void)?
     public var onDismiss: (() -> Void)?
     public var onSnooze: (() -> Void)?
-    public var onCopy: (() -> Void)?
+    var onCopy: (() -> Bool)?
     public var onHoverChanged: ((Bool) -> Void)?
     public var onContextMenuRequested: ((NSPoint, NSView) -> Void)?
     public var actionButtons: [NSView] = []
@@ -197,9 +197,7 @@ public final class BannerCardView: AccessibleCardContainerView {
         }
         if onCopy != nil {
             actions.append(NSAccessibilityCustomAction(name: "메시지 복사") { [weak self] in
-                guard let self, let onCopy = self.onCopy else { return false }
-                onCopy()
-                return true
+                self?.onCopy?() == true
             })
         }
         if onSnooze != nil {

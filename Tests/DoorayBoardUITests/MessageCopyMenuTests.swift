@@ -31,11 +31,11 @@ final class MessageCopyMenuTests: XCTestCase {
     private let link = "https://example.com/review/77"
     private let message = "[Review Room] Taylor: Please review the draft.\nDraft\nRevision two"
 
-    private func notification(link: String?) -> DoorayNotification {
+    private func notification(link: String?, recId: Int64 = 77) -> DoorayNotification {
         DoorayNotification(
-            recId: 77, title: "Review Room", subtitle: nil, body: "Taylor: Please review the draft.",
+            recId: recId, title: "Review Room", subtitle: nil, body: "Taylor: Please review the draft.",
             sender: "Taylor", cleanBody: "Please review the draft.", priority: .group,
-            deliveredDate: Date(timeIntervalSince1970: 1_000), isTest: true, channelId: "77",
+            deliveredDate: Date(timeIntervalSince1970: Double(923 + recId)), isTest: true, channelId: "77",
             attachment: NotificationAttachment(title: "Draft", text: "Revision two", titleLink: link, colorHex: nil)
         )
     }
@@ -317,6 +317,99 @@ final class MessageCopyMenuTests: XCTestCase {
                     XCTAssertTrue(copied?.contains("Review the new draft.") == true)
                 }
             }
+        }
+    }
+
+    private func verifyCopyRevocation(
+        view: NSView, menu: NSMenu, toolbar: PillActionButton, copyTitles: [String],
+        revoke: () -> Void, mask: () -> Void
+    ) throws {
+        let voiceOver = try XCTUnwrap(view.accessibilityCustomActions()?.first { $0.name == "메시지 복사" })
+        let items = try copyTitles.map { title in try XCTUnwrap(menu.items.first { $0.title == title }) }
+        try Self.withPasteboardDouble { pasteboard in
+            for title in copyTitles {
+                XCTAssertNotNil(try perform(title, in: menu, capturing: pasteboard), title)
+            }
+            XCTAssertTrue(voiceOver.handler?() == true)
+            XCTAssertEqual(pasteboard.text, message)
+            XCTAssertTrue(toolbar.accessibilityPerformPress())
+            XCTAssertEqual(pasteboard.text, link)
+
+            let sentinel = "Existing clipboard entry"
+            for masked in [false, true] {
+                if masked { mask() } else { revoke() }
+                for item in items {
+                    pasteboard.text = sentinel
+                    XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: try XCTUnwrap(item.target), from: item))
+                    XCTAssertEqual(pasteboard.text, sentinel, item.title)
+                }
+                pasteboard.text = sentinel
+                XCTAssertEqual(voiceOver.handler?(), false)
+                XCTAssertEqual(pasteboard.text, sentinel, "Previously offered VoiceOver copy")
+                pasteboard.text = sentinel
+                XCTAssertFalse(toolbar.accessibilityPerformPress())
+                XCTAssertEqual(pasteboard.text, sentinel, "Previously offered toolbar copy")
+            }
+        }
+    }
+
+    func testDetachedBoardCardRejectsPreviouslyOfferedCopies() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let panel = DedicatedBoardPanel(frame: NSRect(x: -5000, y: -5000, width: 1000, height: 600))
+        defer { panel.close() }
+        let card = ChannelCard(channelId: "77", title: "Review Room", messages: [notification(link: link)],
+                               summaryText: "Needs review")
+        let other = ChannelCard(channelId: "80", title: "Other Room", messages: [
+            DoorayNotification(recId: 80, title: "Other Room", subtitle: nil, body: "Other notification",
+                               deliveredDate: Date(timeIntervalSince1970: 1_000), isTest: true, channelId: "80"),
+        ])
+        panel.update(snapshot: BoardSnapshot(cards: [card, other]), settings: SettingsSnapshot())
+        panel.showWithoutActivating()
+        XCTAssertTrue(panel.isVisible)
+        let view = try XCTUnwrap(panel.cardViewsForTesting.first { $0.displayedTitleTextForTesting == card.title })
+        XCTAssertTrue(view.window === panel)
+        let toolbar = try XCTUnwrap(view.actionButtonsForTesting.first { $0.toolTip == "첨부 링크 복사" })
+        try verifyCopyRevocation(
+            view: view, menu: view.contextMenuForTesting(), toolbar: toolbar,
+            copyTitles: ["메시지 복사", "전체 대화 복사", "첨부 링크 복사", "AI 요약 복사"],
+            revoke: {
+                panel.update(snapshot: BoardSnapshot(cards: [other]), settings: SettingsSnapshot())
+                XCTAssertNil(view.window)
+                XCTAssertEqual(panel.cardViewsForTesting.count, 1)
+            },
+            mask: {
+                panel.update(snapshot: BoardSnapshot(cards: [other]), settings: SettingsSnapshot(privacyModeEnabled: true))
+            }
+        )
+    }
+
+    func testHiddenBannerRejectsPreviouslyOfferedCopies() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let panel = BannerPanel(notification: notification(link: link),
+                                settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { panel.close() }
+        panel.coalesce(notification(link: nil, recId: 76))
+        panel.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+        panel.showWithoutActivating()
+        XCTAssertTrue(panel.isVisible)
+        let view = try XCTUnwrap(panel.contentView as? BannerCardView)
+        let toolbar = try XCTUnwrap(view.actionButtons.compactMap { $0 as? PillActionButton }
+            .first { $0.toolTip == "첨부 링크 복사" })
+        try verifyCopyRevocation(
+            view: view, menu: panel.contextMenuForTesting(), toolbar: toolbar,
+            copyTitles: ["메시지 복사", "묶인 메시지 모두 복사 (2건)", "첨부 링크 복사"],
+            revoke: {
+                panel.setSpaceHidden(true)
+                panel.orderOut(nil)
+                XCTAssertFalse(panel.isVisible)
+            },
+            mask: { panel.updateSharingType(hideFromScreenSharing: true) }
+        )
+        panel.updateSettings(SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        panel.setSpaceHidden(false)
+        panel.showWithoutActivating()
+        try Self.withPasteboardDouble { pasteboard in
+            XCTAssertEqual(try perform("메시지 복사", in: panel.contextMenuForTesting(), capturing: pasteboard), message)
         }
     }
 

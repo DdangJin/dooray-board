@@ -1757,8 +1757,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     ) {
         let nextIds = Set(items.map(\.card.id))
         for (id, existing) in cardViewsById where !nextIds.contains(id) {
-            existing.removeFromSuperview()
             cardViewsById.removeValue(forKey: id)
+            existing.removeFromSuperview()
         }
 
         let mentionRule = MentionRule(
@@ -2273,6 +2273,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             },
             onToggleExpand: onToggleExpand
         )
+        view.isCopyPresentationActive = { [weak self, weak view] in
+            // Menu tracking can retain a view after reconciliation has removed it.
+            guard let self, let view else { return false }
+            return self.isVisible && view.window === self && self.cardViewsById[cardId] === view
+                && !self.settings.masksNotificationContent
+        }
         if let opensRoomOnActivation {
             view.opensRoomOnActivation = { opensRoomOnActivation(cardId) }
         }

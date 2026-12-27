@@ -142,6 +142,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var isHovered = false
     private var hoverPinnedForTesting = false
     private var isContextMenuOpen = false
+    private weak var trackingContextMenu: NSMenu?
+    private var isOrderedOut = false
     private var isClosing = false
     private var isDisplaySleeping = false
     var awaitingPresentation = false
@@ -282,6 +284,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         chevron?.isHidden = true
         layersBehind.forEach { $0.isHidden = true }
         isClosing = true
+        trackingContextMenu?.cancelTracking()
         cancelTimer()
         persistentContentHost?.layer?.removeAllAnimations()
         persistentMediaPreview?.animates = false
@@ -790,6 +793,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         clearExpansion()
         persistentMediaPreview?.animates = false
         isClosing = true
+        trackingContextMenu?.cancelTracking()
         persistentCloseButton?.isEnabled = false
         ignoresMouseEvents = true
         cancelTimer()
@@ -802,11 +806,20 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
     }
 
+    override public func orderFrontRegardless() {
+        super.orderFrontRegardless()
+        isOrderedOut = false
+    }
+
+    override public func orderOut(_ sender: Any?) {
+        isOrderedOut = true
+        trackingContextMenu?.cancelTracking()
+        super.orderOut(sender)
+    }
+
     override public func close() {
-        onHideBannerStackRequested = nil
-        clearExpansion()
+        markClosing()
         releasePreview()
-        cancelTimer()
         super.close()
     }
 
@@ -1016,10 +1029,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 borderAlpha: 0.18,
                 toolTip: "메시지 복사",
                 onTap: { [weak self] in
-                    guard let self, !self.isClosing else { return }
-                    self.copyNotificationPayload()
+                    self?.copyNotificationPayload()
                 }
             )
+            bannerCopyButton.canPerformAction = { [weak self] in self?.canCopyContent == true }
             let bannerSnoozeButton = PillActionButton(
                 leadingSymbol: "clock",
                 iconSize: 9.5,
@@ -1273,10 +1286,13 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(11 * mult), weight: .regular)
             timeLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.88 : 0.65)
         }
-        cardView.onCopy = canCopyContent ? { [weak self] in self?.contextCopyPayload() } : nil
+        let copyOffered = !isClosing && !settings.masksNotificationContent
+        cardView.onCopy = copyOffered ? { [weak self] in
+            self?.copyNotificationPayload(preferAttachmentLink: false) == true
+        } : nil
         if let copyButton {
             copyButton.toolTip = notification.attachment?.validLinkURL != nil ? "첨부 링크 복사" : "메시지 복사"
-            copyButton.isEnabled = canCopyContent
+            copyButton.isEnabled = copyOffered
         }
         var actionBtns: [PillActionButton] = []
         if let copyButton { actionBtns.append(copyButton) }
@@ -1704,16 +1720,21 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         return min(max(contentHeight, Self.minCardHeight), limit) + stackInset
     }
 
-    private var canCopyContent: Bool { !isClosing && !settings.masksNotificationContent }
+    private var canCopyContent: Bool {
+        !isClosing && !isOrderedOut && !isSpaceHidden && !awaitingPresentation && !groupedNotifications.isEmpty
+            && persistentCardView?.window === self && !settings.masksNotificationContent
+    }
 
-    private func copyNotificationPayload(preferAttachmentLink: Bool = true) {
-        guard canCopyContent else { return }
+    @discardableResult
+    private func copyNotificationPayload(preferAttachmentLink: Bool = true) -> Bool {
+        guard canCopyContent else { return false }
         let link = preferAttachmentLink ? notification.attachment?.validLinkURL : nil
         let payload = link?.absoluteString ?? MessageCopy.text(for: notification, conversationTitle: notification.title)
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(payload, forType: .string)
         applyCopyFeedback()
+        return true
     }
 
     private func applyCopyFeedback() {
@@ -1906,7 +1927,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         isContextMenuOpen = true
         handleHoverChanged(true)
         let menu = buildContextMenu()
+        trackingContextMenu = menu
         menu.popUp(positioning: nil, at: pt, in: view)
+        trackingContextMenu = nil
         isContextMenuOpen = false
         guard !isClosing else { return }
         syncHoverFromCursor()

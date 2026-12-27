@@ -772,9 +772,12 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(openedURL, link)
 
         // Individual button taps work (skip snoozeButton which runs modal NSMenu.popUp)
-        for btn in cardView.actionButtonsForTesting where btn.toolTip != "나중에 다시 보기 (카드 임시 보류)" {
-            try performClick(on: btn, in: panel, at: NSPoint(x: btn.bounds.midX, y: btn.bounds.midY))
+        let copied = try MessageCopyMenuTests.copiedText {
+            for btn in cardView.actionButtonsForTesting where btn.toolTip != "나중에 다시 보기 (카드 임시 보류)" {
+                try performClick(on: btn, in: panel, at: NSPoint(x: btn.bounds.midX, y: btn.bounds.midY))
+            }
         }
+        XCTAssertEqual(copied, link.absoluteString)
         XCTAssertTrue(dismissed)
         XCTAssertTrue(muted)
         XCTAssertTrue(toggledPin)
@@ -1376,7 +1379,8 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertLessThanOrEqual(banner.frame.width, BannerPanel.cardWidth + 0.5)
 
         // Hovering while Copy feedback is pending must not cancel copyFeedbackWorkItem
-        banner.triggerCopyForTesting()
+        XCTAssertEqual(try MessageCopyMenuTests.copiedText { banner.triggerCopyForTesting() },
+                       "https://example.dooray.com/task/801")
         XCTAssertTrue(banner.isCopyFeedbackPendingForTesting)
         banner.setHoveredForTesting(true)
         XCTAssertTrue(banner.isCopyFeedbackPendingForTesting)

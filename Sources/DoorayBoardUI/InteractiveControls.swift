@@ -81,6 +81,8 @@ public final class PillActionButton: NSView {
 
     public var onTap: (() -> Void)?
     var onPointerTap: ((NSEvent.ModifierFlags) -> Void)?
+    var canPerformAction: (() -> Bool)?
+    private var canPress: Bool { isEnabled && (canPerformAction?() ?? true) }
 
     func cancelPress() {
         if isPressed { isPressed = false }
@@ -306,7 +308,7 @@ public final class PillActionButton: NSView {
 
     override public func isAccessibilityElement() -> Bool { true }
     override public func accessibilityRole() -> NSAccessibility.Role? { .button }
-    override public func isAccessibilityEnabled() -> Bool { isEnabled }
+    override public func isAccessibilityEnabled() -> Bool { canPress }
 
     override public func accessibilityLabel() -> String? {
         let text = titleLabel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -320,20 +322,20 @@ public final class PillActionButton: NSView {
     override public func accessibilityHelp() -> String? { toolTip }
 
     override public func accessibilityPerformPress() -> Bool {
-        guard isEnabled, let onTap else { return false }
+        guard canPress, let onTap else { return false }
         onTap()
         return true
     }
 
     override public func mouseDown(with event: NSEvent) {
-        guard isEnabled else { return }
+        guard canPress else { return }
         isPressed = true
     }
 
     override public func mouseUp(with event: NSEvent) {
         let wasPressed = isPressed
         isPressed = false
-        guard isEnabled, wasPressed else { return }
+        guard canPress, wasPressed else { return }
         let pt = convert(event.locationInWindow, from: nil)
         guard bounds.contains(pt) else { return }
         if let onPointerTap {

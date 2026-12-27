@@ -50,6 +50,12 @@ public final class BoardCardView: AccessibleCardContainerView {
         return "Dooray 메신저 열기"
     }
     private var privacyModeEnabled: Bool
+    var isCopyPresentationActive: (() -> Bool)?
+    private weak var trackingContextMenu: NSMenu?
+
+    private var canCopyContent: Bool {
+        !privacyModeEnabled && (isCopyPresentationActive?() ?? true)
+    }
     private var mentionRule: MentionRule
     private var mentionBuilder: MentionAttributedTextBuilder
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
@@ -537,7 +543,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     private func copyLatestPayload(preferAttachmentLink: Bool = true) {
-        guard !privacyModeEnabled, let latest = card.messages.first else { return }
+        guard canCopyContent, let latest = card.messages.first else { return }
         let link = preferAttachmentLink ? latest.attachment?.validLinkURL : nil
         let payload = link?.absoluteString ?? MessageCopy.text(for: latest, conversationTitle: card.title)
 
@@ -1191,6 +1197,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             }
         )
         copyButton.isEnabled = !privacyModeEnabled
+        copyButton.canPerformAction = { [weak self] in self?.canCopyContent == true }
 
         snoozeButton = PillActionButton(
             leadingSymbol: "clock",
@@ -1926,10 +1933,10 @@ public final class BoardCardView: AccessibleCardContainerView {
                 }
             )
         }
-        if !privacyModeEnabled {
+        if canCopyContent {
             actions.append(
                 NSAccessibilityCustomAction(name: "메시지 복사") { [weak self] in
-                    guard let self, !self.privacyModeEnabled else { return false }
+                    guard let self, self.canCopyContent else { return false }
                     self.contextCopyPayload()
                     return true
                 }
@@ -2159,10 +2166,11 @@ public final class BoardCardView: AccessibleCardContainerView {
         openItem.target = self
         menu.addItem(openItem)
 
+        let canCopy = canCopyContent
         func addCopyItem(_ title: String, action: Selector) {
-            let item = NSMenuItem(title: title, action: privacyModeEnabled ? nil : action, keyEquivalent: "")
+            let item = NSMenuItem(title: title, action: canCopy ? action : nil, keyEquivalent: "")
             item.target = self
-            item.isEnabled = !privacyModeEnabled
+            item.isEnabled = canCopy
             menu.addItem(item)
         }
 
@@ -2260,7 +2268,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     @objc private func contextCopyFullConversation() {
-        guard !privacyModeEnabled else { return }
+        guard canCopyContent else { return }
         let text = MessageCopy.conversation(card.retainedMessagesChronologically, title: card.title, calendar: calendar)
         let pb = NSPasteboard.general
         pb.clearContents()
@@ -2268,14 +2276,14 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     @objc private func contextCopyAttachmentLink() {
-        guard !privacyModeEnabled, let url = card.messages.compactMap({ $0.attachment?.validLinkURL }).first else { return }
+        guard canCopyContent, let url = card.messages.lazy.compactMap({ $0.attachment?.validLinkURL }).first else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(url.absoluteString, forType: .string)
     }
 
     @objc private func contextCopySummary() {
-        guard !privacyModeEnabled, let summary = card.summaryText, !summary.isEmpty else { return }
+        guard canCopyContent, let summary = card.summaryText, !summary.isEmpty else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(summary, forType: .string)
@@ -2316,13 +2324,20 @@ public final class BoardCardView: AccessibleCardContainerView {
         onDismiss()
     }
 
+    override public func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow !== window { trackingContextMenu?.cancelTracking() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     override public func rightMouseDown(with event: NSEvent) {}
 
     override public func rightMouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         guard bounds.contains(pt) else { return }
         let menu = buildContextMenu()
+        trackingContextMenu = menu
         menu.popUp(positioning: nil, at: pt, in: self)
+        trackingContextMenu = nil
         syncHoverFromCursor()
     }
 
