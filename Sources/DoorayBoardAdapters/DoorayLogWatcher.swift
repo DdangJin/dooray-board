@@ -694,18 +694,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                     self.sharedTitleRooms = listed
                 }
                 self.pruneMappingsLocked()
-                guard self.observeReadClockLocked().generation == clockGeneration else { return }
-                for receipt in rooms.lazy.map(\.receipt) {
-                    guard let cutoff = receipt.unsequencedThrough else { continue }
-                    self.serverReadCutoffsByChannel[receipt.channelId] = max(
-                        self.serverReadCutoffsByChannel[receipt.channelId] ?? cutoff, cutoff
-                    )
-                }
             }
             self.scheduleMappingPersistLocked()
             enqueued = true
-            self.emit(.roomsRead(rooms.map(\.receipt), tenantHost: tenantHost, accountGeneration: accountGeneration),
-                      clockGeneration: clockGeneration, isCurrent: isCurrent, published: published)
+            self.publishRoomReads(rooms.map(\.receipt), tenantHost: tenantHost, accountGeneration: accountGeneration,
+                                  clockGeneration: clockGeneration, isCurrent: isCurrent, published: published)
         }
     }
 
@@ -715,40 +708,63 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         handler?(ids, host)
     }
 
-    private func emit(
-        _ event: ReadSyncEvent, clockGeneration: UInt64? = nil, isCurrent: (@Sendable () -> Bool)? = nil,
-        published: (@Sendable (Bool) -> Void)? = nil
+    private func publishRoomReads(
+        _ receipts: [RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64, clockGeneration: UInt64,
+        isCurrent: @escaping @Sendable () -> Bool, published: @escaping @Sendable (Bool) -> Void
     ) {
-        guard let handler = onEvent else { published?(true); return }
-        deliver(onDiscard: published) { [weak self] in
-            guard let self else { published?(false); return }
-            let clockChanged = clockGeneration.map { expected in
-                self.mapLock.withLock { self.observeReadClockLocked().generation != expected }
-            } ?? false
-            guard isCurrent?() != false else { published?(false); return }
-            if clockChanged {
-                guard case .roomsRead(let receipts, let tenantHost, let accountGeneration) = event else { return }
-                // A clock rollback invalidates dates, not the server's read sequence.
-                handler(.roomsRead(receipts.map {
-                    RoomReadReceipt(channelId: $0.channelId, through: $0.through, unsequencedThrough: nil)
-                }, tenantHost: tenantHost, accountGeneration: accountGeneration))
-            } else {
-                handler(event)
+        let generation = mapLock.withLock { tenantGeneration }
+        let handler = onEvent
+        let callback: @Sendable () -> Void = { [weak self] in
+            // Checking the connection may observe credentials; don't do it under mapLock.
+            guard let self, isCurrent() else { published(false); return }
+            let host = self.currentHost
+            let clockChanged: Bool? = self.mapLock.withLock {
+                guard self.tenantGeneration == generation, self.appliedHost == tenantHost,
+                      self.appliedAccount.generation == accountGeneration,
+                      self.hasCurrentTenantLocked(host: host) else { return nil }
+                guard self.observeReadClockLocked().generation == clockGeneration else { return true }
+                // The same acceptance publishes both the cutoff used for future deliveries and the receipt for the board.
+                for receipt in receipts {
+                    guard let cutoff = receipt.unsequencedThrough else { continue }
+                    self.serverReadCutoffsByChannel[receipt.channelId] = max(
+                        self.serverReadCutoffsByChannel[receipt.channelId] ?? cutoff, cutoff
+                    )
+                }
+                return false
             }
-            published?(true)
+            guard let clockChanged else { published(false); return }
+            // A clock rollback invalidates dates, not the server's read sequence.
+            handler?(.roomsRead(clockChanged ? receipts.map {
+                RoomReadReceipt(channelId: $0.channelId, through: $0.through, unsequencedThrough: nil)
+            } : receipts, tenantHost: tenantHost, accountGeneration: accountGeneration))
+            published(true)
+        }
+        if handler == nil { callback() } else { dispatchCallback(callback) }
+    }
+
+    private func emit(_ event: ReadSyncEvent, clockGeneration: UInt64? = nil) {
+        guard let handler = onEvent else { return }
+        deliver { [weak self] in
+            guard let self else { return }
+            if let clockGeneration,
+               self.mapLock.withLock({ self.observeReadClockLocked().generation != clockGeneration }) { return }
+            handler(event)
         }
     }
 
-    private func deliver(onDiscard: (@Sendable (Bool) -> Void)? = nil, _ action: @escaping @Sendable () -> Void) {
+    private func deliver(_ action: @escaping @Sendable () -> Void) {
         let generation = mapLock.withLock { tenantGeneration }
-        let callback: @Sendable () -> Void = { [weak self] in
-            guard let self else { onDiscard?(false); return }
+        dispatchCallback { [weak self] in
+            guard let self else { return }
             let host = self.currentHost
             guard self.mapLock.withLock({
                 self.tenantGeneration == generation && self.hasCurrentTenantLocked(host: host)
-            }) else { onDiscard?(false); return }
+            }) else { return }
             action()
         }
+    }
+
+    private func dispatchCallback(_ callback: @escaping @Sendable () -> Void) {
         if let callbackQueue { callbackQueue.async(execute: callback) } else { callback() }
     }
 

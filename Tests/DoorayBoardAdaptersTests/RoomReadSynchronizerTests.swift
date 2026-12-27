@@ -2108,8 +2108,8 @@ struct RoomReadSynchronizerTests {
         }
     }
 
-    @Test("Only the current connection can publish queued room evidence",
-          arguments: [false, true], ["unchanged", "disconnect", "lowPower", "reconnect", "partial"])
+    @Test("Only the current connection and credentials can publish queued room evidence",
+          arguments: [false, true], ["unchanged", "disconnect", "lowPower", "reconnect", "partial", "credentials"])
     func queuedRoomEvidenceKeepsItsConnection(holdDelivery: Bool, transition: String) throws {
         try withTempDirectory { dir in
             final class Stream: ThreadEventStreaming, @unchecked Sendable {
@@ -2127,11 +2127,14 @@ struct RoomReadSynchronizerTests {
                 apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
             )
             log.seedForTesting()
+            let board = BoardEngine(clock: clock, calendar: SystemCalendar(), settingsStore: settings,
+                                    scheduler: scheduler, readSyncWatcher: log)
             let entered = DispatchSemaphore(value: 0)
             let resume = DispatchSemaphore(value: 0)
             let received = LockedArray<RoomReadReceipt>()
-            log.onEvent = { event in
-                guard case .roomsRead(let receipts, _, _) = event else { return }
+            log.onEvent = { [weak board] event in
+                guard case .roomsRead(let receipts, let host, let account) = event else { return }
+                board?.markRoomsRead(receipts, tenantHost: host, accountGeneration: account)
                 received.append(contentsOf: receipts)
                 if !holdDelivery, receipts.first?.channelId == "100" {
                     entered.signal()
@@ -2139,9 +2142,10 @@ struct RoomReadSynchronizerTests {
                 }
             }
             let fetcher = StubFetcher()
+            let confirmedAccount = LockedBox<UInt64?>(0)
             let sync = RoomReadSynchronizer(
                 fetcher: fetcher, clock: clock, scheduler: scheduler, callbackQueue: nil, directoryWatcher: log,
-                accountGenerationProvider: { _ in 0 }, readClockGeneration: log.captureReadClockGeneration
+                accountGenerationProvider: { _ in confirmedAccount.value }, readClockGeneration: log.captureReadClockGeneration
             ) { rooms, update, host, owner, clockGeneration, isCurrent, published in
                 log.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner, update: update,
                                       isCurrent: isCurrent, originatingClockGeneration: clockGeneration,
@@ -2154,7 +2158,7 @@ struct RoomReadSynchronizerTests {
                 eventStream: stream, apiHostProvider: { Self.host }
             )
             thread.onRoomSyncSignal = { signal, host, _ in
-                sync.handle(signal, tenantHost: host, connectedAccountGeneration: 0)
+                sync.handle(signal, tenantHost: host, connectedAccountGeneration: confirmedAccount.value)
             }
             thread.start()
             thread.flushForTesting()
@@ -2200,8 +2204,15 @@ struct RoomReadSynchronizerTests {
             }
 
             send(.read(channelId: "101", through: 5))
-            if holdDelivery { drain() }
+            if holdDelivery {
+                drain()
+                #expect(!log.isAlreadyRead(channelId: "101", title: "Queued read", deliveredDate: clock.now(),
+                                           tenantHost: Self.host, accountGeneration: 0))
+            }
             switch transition {
+            case "credentials":
+                // The observed account is still the same, but its current session has not been confirmed.
+                confirmedAccount.value = nil
             case "lowPower":
                 thread.setLowPowerMode(true)
                 thread.flushForTesting()
@@ -2216,14 +2227,33 @@ struct RoomReadSynchronizerTests {
             if holdDelivery { callbacks.resume() } else { resume.signal() }
             drain()
             callbacks.sync {}
-            #expect(received.elements.filter { $0.channelId == "101" }.map(\.through) == (transition == "unchanged" ? [5] : []))
-            if !holdDelivery {
-                #expect(log.isAlreadyRead(channelId: "101", title: "Queued read", deliveredDate: clock.now(),
-                                          tenantHost: Self.host, accountGeneration: 0) == (transition == "unchanged"))
+            let accepted = transition == "unchanged"
+            #expect(received.elements.filter { $0.channelId == "101" }.map(\.through) == (accepted ? [5] : []))
+            func delivery(_ recId: Int64, at date: Date, sequence: Int64? = nil) -> DoorayNotification {
+                var item = NotificationClassifier.makeNotification(
+                    recId: recId, title: "Queued read", subtitle: nil, body: "Message \(recId)",
+                    deliveredDate: date, isTest: false, rule: MentionRule()
+                )
+                item.channelId = "101"
+                item.channelSeq = sequence
+                item.tenantHost = Self.host
+                item.roomReadAccountGeneration = 0
+                return item
             }
+            let unsequenced = delivery(1, at: clock.now())
+            let sequenced = delivery(2, at: clock.now(), sequence: 5)
+            let later = delivery(3, at: unreadAt)
+            board.showBatch([unsequenced, sequenced, later])
+            #expect(Set(board.snapshot.cards.flatMap(\.messages).map(\.id)) ==
+                    Set(accepted ? [later.id] : [unsequenced.id, sequenced.id, later.id]))
+            #expect(log.isAlreadyRead(channelId: "101", title: "Queued read", deliveredDate: clock.now(),
+                                      tenantHost: Self.host, accountGeneration: 0) == accepted)
+            #expect(!log.isAlreadyRead(channelId: "101", title: "Queued read", deliveredDate: unreadAt,
+                                       tenantHost: Self.host, accountGeneration: 0))
             #expect(fetcher.requests.elements == (transition == "reconnect" ? ["all", "101", "all"] : ["all", "101"]))
 
-            if transition == "lowPower" || transition == "disconnect" || partial {
+            if transition == "lowPower" || transition == "disconnect" || transition == "credentials" || partial {
+                confirmedAccount.value = 0
                 fetcher.directory.value = [room]
                 if transition == "lowPower" {
                     thread.setLowPowerMode(false)
@@ -2244,6 +2274,9 @@ struct RoomReadSynchronizerTests {
                     #expect(fetcher.logRequests.elements.isEmpty)
                 }
                 #expect(fetcher.requests.elements == ["all", "101", "all"])
+                #expect(Set(board.snapshot.cards.flatMap(\.messages).map(\.id)) == [later.id])
+                #expect(log.isAlreadyRead(channelId: "101", title: "Queued read", deliveredDate: clock.now(),
+                                          tenantHost: Self.host, accountGeneration: 0))
             }
         }
     }
