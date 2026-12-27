@@ -444,6 +444,7 @@ struct ThreadAndAdapterResilienceTests {
     private struct WatcherHarness {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
         let scheduler: FakeScheduler
+        let readClock: ReadClock
         let fetcher = MockLogsFetcher()
         let watcher: DoorayThreadReplyWatcher
         let emitted = LockedArray<DoorayNotification>()
@@ -460,7 +461,7 @@ struct ThreadAndAdapterResilienceTests {
             clockNotifications: NotificationCenter = NotificationCenter()
         ) {
             scheduler = FakeScheduler(clock: clock)
-            let readClock = ReadClock(clock: clock, notificationCenter: clockNotifications, elapsed: clock.elapsed)
+            readClock = ReadClock(clock: clock, notificationCenter: clockNotifications, elapsed: clock.elapsed)
             watcher = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil },
                 activeChannelIdProvider: activeChannelIdProvider, clock: clock, readClock: readClock,
@@ -1241,7 +1242,7 @@ struct ThreadAndAdapterResilienceTests {
             let h = WatcherHarness(stream: stream, activeChannelIdProvider: { activeChannel.value })
             defer { h.watcher.stop() }
             let logs = DoorayLogWatcher(logDirPath: dir.path, logFilePath: path.path, clock: h.clock,
-                                        scheduler: h.scheduler, callbackQueue: nil)
+                                        readClock: h.readClock, scheduler: h.scheduler, callbackQueue: nil)
             let board = BoardEngine(clock: h.clock, calendar: StubCal(),
                                     settingsStore: MemSettings(SettingsSnapshot(displayMode: .dedicatedBoard)),
                                     scheduler: h.scheduler, readSyncWatcher: logs)
@@ -1257,9 +1258,10 @@ struct ThreadAndAdapterResilienceTests {
                 case .channelTransition(let transition):
                     activeChannel.withLock { $0 = transition.toChannelId }
                     replies.recordChannelTransition(transition, activeChannelId: transition.toChannelId)
-                case .channelRead(let id, let titles, let at, let host, let accountGeneration):
+                case .channelRead(let id, let titles, let at, let host, let accountGeneration, let clockGeneration):
                     readChannels.append(id)
-                    replies.recordChannelRead(channelId: id, at: at, tenantHost: host, accountGeneration: accountGeneration)
+                    replies.recordChannelRead(channelId: id, at: at, tenantHost: host, accountGeneration: accountGeneration,
+                                              originatingClockGeneration: clockGeneration)
                     board.markChannelRead(channelId: id, knownTitles: titles,
                                           before: at.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
                                           tenantHost: host, accountGeneration: accountGeneration)
@@ -1688,6 +1690,76 @@ struct ThreadAndAdapterResilienceTests {
 
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [3])
         #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == [3])
+    }
+
+    enum LocalReadClockChange: CaseIterable {
+        case unchanged, cachedRollback, queuedClockChangeEvent, staleSource, authorLookupRollback
+    }
+
+    @Test("A local read date cannot consume a fresh reply after the clock changes",
+          arguments: LocalReadClockChange.allCases, [true, false])
+    func localReadCutoffAcrossClockChange(change: LocalReadClockChange, all: Bool) throws {
+        let stream = Events()
+        let notifications = NotificationCenter()
+        let h = WatcherHarness(stream: stream, clockNotifications: notifications)
+        defer { h.watcher.stop() }
+        h.setFeed(1, read: 1)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        let correctedDate = h.clock.now().addingTimeInterval(10)
+        h.clock.advance(by: 60)
+        func recordLocalRead(originatingClockGeneration: UInt64? = nil) {
+            if all {
+                h.watcher.recordAllRead(before: h.clock.now(), originatingClockGeneration: originatingClockGeneration)
+            } else {
+                h.watcher.recordChannelRead(channelId: "9101", at: h.clock.now(), originatingClockGeneration: originatingClockGeneration)
+            }
+        }
+        if change == .queuedClockChangeEvent {
+            // Park the watcher in a real synchronous socket-read callback while the local read is queued.
+            let entered = DispatchSemaphore(value: 0)
+            let resume = DispatchSemaphore(value: 0)
+            let reads = h.partialReads
+            h.watcher.onThreadReadThrough = { _, seq, _, _ in
+                reads.append(seq)
+                entered.signal()
+                resume.wait()
+            }
+            stream.send(.read(channelId: "9101", through: 2))
+            defer { resume.signal() }
+            try #require(entered.wait(timeout: .now() + 5) == .success)
+            recordLocalRead()
+            // Keep wall time unchanged so comparing the cutoff with now cannot detect this change.
+            notifications.post(name: .NSSystemClockDidChange, object: nil)
+        } else if change == .staleSource {
+            let originatingClockGeneration = h.readClock.sample().generation
+            notifications.post(name: .NSSystemClockDidChange, object: nil)
+            recordLocalRead(originatingClockGeneration: originatingClockGeneration)
+        } else if change != .authorLookupRollback {
+            recordLocalRead()
+            h.watcher.flushForTesting()
+            if change == .cachedRollback { h.clock.set(correctedDate) }
+        }
+        h.watcher.flushForTesting()
+        let waitingForAuthor = change == .authorLookupRollback
+        if waitingForAuthor { h.fetcher.deferLookups(members: true) }
+        let entries = [h.entry(2), h.entry(3, sender: waitingForAuthor ? nil : "김개발")]
+        h.setFeed(3, read: 2, entries: entries)
+        stream.send(.changed(channelId: "9101", seq: 3))
+        h.watcher.flushForTesting()
+        if waitingForAuthor {
+            #expect(h.emitted.elements.isEmpty)
+            recordLocalRead()
+            h.watcher.flushForTesting()
+            h.clock.set(correctedDate)
+            h.fetcher.resolveNames(["12": "김개발"])
+            h.watcher.flushForTesting()
+        }
+
+        #expect(h.partialReads.elements == [2])
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == (change == .unchanged ? [] : [3]))
     }
 
     @Test("Initial detail delivers a live socket reply once without replaying pre-start history")

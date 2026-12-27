@@ -239,6 +239,7 @@ final class EndToEndContractTests: XCTestCase {
             return false
         }
         func recordSimulatedRead(channelId: String?) { _ = channelId }
+        func captureReadClockGeneration() -> UInt64 { 0 }
     }
 
     private final class FakeFocusWatcher: @unchecked Sendable, FocusModeWatcherPort {
@@ -295,8 +296,8 @@ final class EndToEndContractTests: XCTestCase {
         func recordUnreadCountIncreased(delta: Int, activeChannelId: String?) { _ = (delta, activeChannelId) }
         func recordThreadsOverviewUnreadDecreased() {}
         func recordOSNotificationDelivered(_ notification: DoorayNotification) { _ = notification }
-        func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?, accountGeneration: UInt64?) { _ = (channelId, observedAt) }
-        func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?) {}
+        func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?, accountGeneration: UInt64?,
+                               originatingClockGeneration: UInt64?) {}
         func purgeCachesOnMemoryPressure(critical: Bool) { _ = critical }
     }
     private final class FakeMessageSummarizer: @unchecked Sendable, MessageSummarizerPort {

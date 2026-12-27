@@ -926,7 +926,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
         guard let origin else { return }
         logger?.log("dooray-log", "allReadConfirmed")
-        emit(.allReadBefore(observedAt, tenantHost: origin.host, accountGeneration: origin.generation), clockGeneration: clockGeneration)
+        emit(.allReadBefore(observedAt, tenantHost: origin.host, accountGeneration: origin.generation,
+                            readClockGeneration: clockGeneration), clockGeneration: clockGeneration)
     }
 
     private func recordChannelReadTime(_ channelId: String, at observedAt: Date) -> UInt64? {
@@ -1584,7 +1585,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                                 guard let clockGeneration = recordChannelReadTime(unquoted, at: observedAt) else { return true }
                                 logger?.log("dooray-log", "channelOpened", level: .debug)
                                 emit(.channelRead(channelId: unquoted, knownTitles: toKnownTitles, observedAt: observedAt,
-                                                  tenantHost: origin.host, accountGeneration: origin.generation), clockGeneration: clockGeneration)
+                                                  tenantHost: origin.host, accountGeneration: origin.generation,
+                                                  readClockGeneration: clockGeneration), clockGeneration: clockGeneration)
                             }
                         }
                     }
@@ -1628,7 +1630,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                             "previousCount": .number(oldCount), "count": .number(newCount), "view": "channel",
                         ])
                         emit(.channelRead(channelId: active, knownTitles: titles, observedAt: observedAt,
-                                          tenantHost: origin.host, accountGeneration: origin.generation), clockGeneration: clockGeneration)
+                                          tenantHost: origin.host, accountGeneration: origin.generation,
+                                          readClockGeneration: clockGeneration), clockGeneration: clockGeneration)
                     }
                 } else if emitEvents && newCount > oldCount {
                     emit(.unreadCountIncreased(oldCount: oldCount, newCount: newCount))

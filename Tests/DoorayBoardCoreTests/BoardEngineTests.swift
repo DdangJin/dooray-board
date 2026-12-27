@@ -60,6 +60,7 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
         alreadyReadHandler?(channelId, title, deliveredDate) ?? false
     }
     func recordSimulatedRead(channelId: String?) {}
+    func captureReadClockGeneration() -> UInt64 { 0 }
 }
 
 @Suite("BoardEngine State Machine")

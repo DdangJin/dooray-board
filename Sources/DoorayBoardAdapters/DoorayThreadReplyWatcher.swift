@@ -173,6 +173,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var osDeliveredDuringUnreadWindow = 0
     private var lastPollAt: Date = .distantPast
     private var trackedThreads: [String: TrackedThread] = [:]
+    private var localReadClockGeneration: UInt64 = 0
     private var lastReadAtByChannel: [String: Date] = [:]
     private var lastAllReadBefore: Date?
     private var recentOSNotifications: [DoorayNotification] = []
@@ -709,29 +710,53 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     public func recordChannelRead(
-        channelId: String, at observedAt: Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil
+        channelId: String, at observedAt: Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil,
+        originatingClockGeneration: UInt64? = nil
     ) {
+        recordLocalRead(channelId: channelId, at: observedAt, tenantHost: tenantHost,
+                        accountGeneration: accountGeneration, originatingClockGeneration: originatingClockGeneration)
+    }
+
+    public func recordAllRead(
+        before cutoff: Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil, originatingClockGeneration: UInt64? = nil
+    ) {
+        recordLocalRead(channelId: nil, at: cutoff, tenantHost: tenantHost,
+                        accountGeneration: accountGeneration, originatingClockGeneration: originatingClockGeneration)
+    }
+
+    private func recordLocalRead(
+        channelId: String?, at observedAt: Date, tenantHost: String?, accountGeneration: UInt64?, originatingClockGeneration: UInt64?
+    ) {
+        // Capture before queueing; a legacy callback may already carry the clock epoch of its source record.
+        let clockGeneration = originatingClockGeneration ?? readClock.sample().generation
         watchQueue.async { [weak self] in
             guard let self else { return }
             _ = self.updateTenantLocked()
             guard (tenantHost == nil && accountGeneration == nil)
                 || (tenantHost == self.tenantHost && accountGeneration == self.accountGeneration) else { return }
-            self.lastReadAtByChannel[channelId] = max(self.lastReadAtByChannel[channelId] ?? observedAt, observedAt)
-            if self.lastReadAtByChannel.count > 200 {
-                let staleCutoff = self.clock.now().addingTimeInterval(-43_200)
-                self.lastReadAtByChannel = self.lastReadAtByChannel.filter { $0.value >= staleCutoff }
+            let (now, currentGeneration) = self.observeLocalReadClockLocked()
+            guard clockGeneration == currentGeneration, observedAt <= now else { return }
+            if let channelId {
+                self.lastReadAtByChannel[channelId] = max(self.lastReadAtByChannel[channelId] ?? observedAt, observedAt)
+                if self.lastReadAtByChannel.count > 200 {
+                    let staleCutoff = now.addingTimeInterval(-43_200)
+                    self.lastReadAtByChannel = self.lastReadAtByChannel.filter { $0.value >= staleCutoff }
+                }
+            } else {
+                self.lastAllReadBefore = max(self.lastAllReadBefore ?? observedAt, observedAt)
             }
         }
     }
 
-    public func recordAllRead(before cutoff: Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil) {
-        watchQueue.async { [weak self] in
-            guard let self else { return }
-            _ = self.updateTenantLocked()
-            guard (tenantHost == nil && accountGeneration == nil)
-                || (tenantHost == self.tenantHost && accountGeneration == self.accountGeneration) else { return }
-            self.lastAllReadBefore = max(self.lastAllReadBefore ?? cutoff, cutoff)
+    @discardableResult
+    private func observeLocalReadClockLocked() -> (date: Date, generation: UInt64) {
+        let sample = readClock.sample()
+        if sample.generation != localReadClockGeneration {
+            localReadClockGeneration = sample.generation
+            lastReadAtByChannel.removeAll()
+            lastAllReadBefore = nil
         }
+        return sample
     }
 
     public func purgeCachesOnMemoryPressure(critical: Bool) {
@@ -1350,6 +1375,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     ) {
         guard !candidates.isEmpty || !seedEntries.isEmpty || !parentChannels.isEmpty else { return }
         let activeChannel = activeChannelIdProvider()
+        if !candidates.isEmpty { observeLocalReadClockLocked() }
         let filtered = candidates.filter { shouldDeliverLocked($0, activeChannel: activeChannel, rule: nil) }
         var idsToResolve: Set<String> = []
         var channels = parentChannels
@@ -1411,6 +1437,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         mentionRule: MentionRule
     ) {
         let activeChannel = activeChannelIdProvider()
+        if !candidates.isEmpty { observeLocalReadClockLocked() }
         let batch = candidates.compactMap { candidate -> DoorayNotification? in
             let id = candidate.entry.channelId
             // The cursor has already consumed this reply. The log recovery limit does not

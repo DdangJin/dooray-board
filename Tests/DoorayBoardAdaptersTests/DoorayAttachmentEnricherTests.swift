@@ -3499,7 +3499,7 @@ struct DoorayAttachmentEnricherTests {
             )
             let receipts = LockedArray<UInt64?>()
             watcher.onEvent = { event in
-                if case .allReadBefore(let date, let host, let generation) = event {
+                if case .allReadBefore(let date, let host, let generation, _) = event {
                     receipts.append(generation)
                     engine.markAllRead(includeTest: false, before: date, tenantHost: host, accountGeneration: generation)
                 }

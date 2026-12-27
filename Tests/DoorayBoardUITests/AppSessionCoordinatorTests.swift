@@ -422,6 +422,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
             return false
         }
         func recordSimulatedRead(channelId: String?) { recordedSimulatedReads.append(channelId) }
+        var readClockGeneration: UInt64 = 0
+        func captureReadClockGeneration() -> UInt64 { readClockGeneration }
     }
 
     private final class FakeFocusWatcher: @unchecked Sendable, FocusModeWatcherPort {
@@ -515,11 +517,12 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func recordOSNotificationDelivered(_ notification: DoorayNotification) {
             deliveredOSNotifications.append(notification)
         }
-        func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?, accountGeneration: UInt64?) {
+        func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?, accountGeneration: UInt64?,
+                               originatingClockGeneration: UInt64?) {
             readChannelIds.append(channelId)
             channelReadTimes.append(observedAt)
         }
-        func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?) {
+        func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?, originatingClockGeneration: UInt64?) {
             allReadCutoffs.append(cutoff)
         }
         func purgeCachesOnMemoryPressure(critical: Bool) {
@@ -4572,7 +4575,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let newer = notification(602, offset: 3)
         h.clock.current = observedAt.addingTimeInterval(4)
         h.coordinator.handleWatcherEvent(.notifications([old, newer]))
-        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "9101", knownTitles: [], observedAt: observedAt))
+        h.readSyncWatcher.readClockGeneration = 1
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "9101", knownTitles: [], observedAt: observedAt, readClockGeneration: 0))
+        XCTAssertEqual(Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.id)), [old.id, newer.id])
+        XCTAssertTrue(h.threadReplyWatcher.channelReadTimes.isEmpty)
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "9101", knownTitles: [], observedAt: observedAt, readClockGeneration: 1))
 
         XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [newer.id])
         XCTAssertEqual(h.threadReplyWatcher.readChannelIds, ["9101"])
@@ -4594,7 +4601,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let newer = notification(602, 0.5)
         h.clock.current = observedAt.addingTimeInterval(1.2)
         h.coordinator.handleWatcherEvent(.notifications([old, newer]))
-        h.coordinator.handleReadSyncEvent(.allReadBefore(observedAt))
+        h.readSyncWatcher.readClockGeneration = 1
+        h.coordinator.handleReadSyncEvent(.allReadBefore(observedAt, readClockGeneration: 0))
+        XCTAssertEqual(Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.id)), [old.id, newer.id])
+        XCTAssertTrue(h.threadReplyWatcher.allReadCutoffs.isEmpty)
+        h.coordinator.handleReadSyncEvent(.allReadBefore(observedAt, readClockGeneration: 1))
 
         XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [newer.id])
         XCTAssertEqual(h.threadReplyWatcher.allReadCutoffs, [observedAt])

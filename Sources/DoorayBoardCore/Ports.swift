@@ -98,10 +98,11 @@ public struct ChannelTransitionRecord: Equatable, Sendable {
 
 public enum ReadSyncEvent: Equatable, Sendable {
     case channelMappingDiscovered(title: String, channelId: String, tenantHost: String? = nil, accountGeneration: UInt64? = nil)
-    case channelRead(channelId: String, knownTitles: Set<String>, observedAt: Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil)
+    case channelRead(channelId: String, knownTitles: Set<String>, observedAt: Date, tenantHost: String? = nil,
+                     accountGeneration: UInt64? = nil, readClockGeneration: UInt64? = nil)
     case roomsRead([RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64)
     case allRead
-    case allReadBefore(Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil)
+    case allReadBefore(Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil, readClockGeneration: UInt64? = nil)
     case channelTransition(ChannelTransitionRecord)
     case unreadCountIncreased(oldCount: Int, newCount: Int)
     case threadsOverviewUnreadDecreased
@@ -125,8 +126,9 @@ public protocol ThreadReplyWatcherPort: AnyObject {
     func recordUnreadCountIncreased(delta: Int, activeChannelId: String?)
     func recordThreadsOverviewUnreadDecreased()
     func recordOSNotificationDelivered(_ notification: DoorayNotification)
-    func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?, accountGeneration: UInt64?)
-    func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?)
+    func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?, accountGeneration: UInt64?,
+                           originatingClockGeneration: UInt64?)
+    func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?, originatingClockGeneration: UInt64?)
     /// Publishes any change to `recentNotifications` before returning so controls can refresh immediately.
     func purgeCachesOnMemoryPressure(critical: Bool)
 }
@@ -145,7 +147,7 @@ public extension ThreadReplyWatcherPort {
     }
 
     func recordThreadsOverviewUnreadDecreased() {}
-    func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?) {}
+    func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?, originatingClockGeneration: UInt64?) {}
 }
 
 public protocol ReadSyncWatcherPort: AnyObject {
@@ -164,6 +166,7 @@ public protocol ReadSyncWatcherPort: AnyObject {
     func isTitleMappingAmbiguous(_ title: String) -> Bool
     func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool
     func recordSimulatedRead(channelId: String?)
+    func captureReadClockGeneration() -> UInt64
 }
 
 public extension ReadSyncWatcherPort {

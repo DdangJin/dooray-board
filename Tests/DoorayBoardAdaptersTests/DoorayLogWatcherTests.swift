@@ -90,7 +90,7 @@ struct DoorayLogWatcherTests {
                 scheduler: scheduler, readSyncWatcher: watcher
             )
             watcher.onEvent = { event in
-                if case .allReadBefore(let before, let tenantHost, let accountGeneration) = event {
+                if case .allReadBefore(let before, let tenantHost, let accountGeneration, _) = event {
                     engine.markAllRead(includeTest: false, before: before, tenantHost: tenantHost, accountGeneration: accountGeneration)
                 }
             }
@@ -569,8 +569,8 @@ struct DoorayLogWatcherTests {
             let allReads = LockedArray<Date>()
             watcher.onEvent = { event in
                 switch event {
-                case .channelRead(let id, _, _, _, _): reads.append(id)
-                case .allReadBefore(let date, _, _): allReads.append(date)
+                case .channelRead(let id, _, _, _, _, _): reads.append(id)
+                case .allReadBefore(let date, _, _, _): allReads.append(date)
                 default: break
                 }
             }
@@ -623,7 +623,7 @@ struct DoorayLogWatcherTests {
             )
             let receipts = LockedArray<Date>()
             watcher.onEvent = { event in
-                if case .allReadBefore(let before, let tenantHost, let accountGeneration) = event {
+                if case .allReadBefore(let before, let tenantHost, let accountGeneration, _) = event {
                     receipts.append(before)
                     engine.markAllRead(includeTest: false, before: before, tenantHost: tenantHost, accountGeneration: accountGeneration)
                 }
@@ -689,7 +689,7 @@ struct DoorayLogWatcherTests {
             )
             let receipts = LockedArray<Date>()
             watcher.onEvent = { event in
-                if case .allReadBefore(let date, _, _) = event { receipts.append(date) }
+                if case .allReadBefore(let date, _, _, _) = event { receipts.append(date) }
             }
             watcher.seedForTesting()
 
@@ -739,11 +739,11 @@ struct DoorayLogWatcherTests {
             )
             watcher.onEvent = { event in
                 switch event {
-                case .channelRead(let id, let titles, let observedAt, let tenantHost, let accountGeneration):
+                case .channelRead(let id, let titles, let observedAt, let tenantHost, let accountGeneration, _):
                     engine.markChannelRead(channelId: id, knownTitles: titles,
                                            before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
                                            tenantHost: tenantHost, accountGeneration: accountGeneration)
-                case .allReadBefore(let before, let tenantHost, let accountGeneration):
+                case .allReadBefore(let before, let tenantHost, let accountGeneration, _):
                     engine.markAllRead(includeTest: false, before: before, tenantHost: tenantHost, accountGeneration: accountGeneration)
                 default: break
                 }
@@ -810,7 +810,7 @@ struct DoorayLogWatcherTests {
             )
             let receipts = LockedArray<Date>()
             watcher.onEvent = { event in
-                if case .allReadBefore(let date, _, _) = event { receipts.append(date) }
+                if case .allReadBefore(let date, _, _, _) = event { receipts.append(date) }
             }
             watcher.seedForTesting()
 
@@ -901,7 +901,7 @@ struct DoorayLogWatcherTests {
             )
             let observed = LockedArray<Date>()
             watcher.onEvent = { event in
-                if case .allReadBefore(let date, _, _) = event {
+                if case .allReadBefore(let date, _, _, _) = event {
                     observed.append(date)
                 }
             }
@@ -931,7 +931,7 @@ struct DoorayLogWatcherTests {
             )
             let observed = LockedArray<Date>()
             watcher.onEvent = { event in
-                if case .allReadBefore(let date, _, _) = event {
+                if case .allReadBefore(let date, _, _, _) = event {
                     observed.append(date)
                 }
             }
@@ -957,7 +957,7 @@ struct DoorayLogWatcherTests {
             let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: file.path, logger: logger, callbackQueue: nil)
             let readChannels = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelRead(let channelId, _, _, _, _) = event {
+                if case .channelRead(let channelId, _, _, _, _, _) = event {
                     readChannels.append(channelId)
                 }
             }
@@ -1003,8 +1003,8 @@ struct DoorayLogWatcherTests {
             let allReads = LockedArray<Date>()
             watcher.onEvent = { event in
                 switch event {
-                case .channelRead(let channelId, _, _, _, _): reads.append(channelId)
-                case .allReadBefore(let at, _, _): allReads.append(at)
+                case .channelRead(let channelId, _, _, _, _, _): reads.append(channelId)
+                case .allReadBefore(let at, _, _, _): allReads.append(at)
                 default: break
                 }
             }
@@ -1105,7 +1105,7 @@ struct DoorayLogWatcherTests {
 
             let readChannels = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelRead(let chId, _, _, _, _) = event {
+                if case .channelRead(let chId, _, _, _, _, _) = event {
                     readChannels.append(chId)
                 }
             }
@@ -1203,8 +1203,8 @@ struct DoorayLogWatcherTests {
             let allReads = LockedArray<Date>()
             watcher.onEvent = { event in
                 switch event {
-                case .channelRead(_, _, let observedAt, _, _): roomReads.append(observedAt)
-                case .allReadBefore(let before, _, _): allReads.append(before)
+                case .channelRead(_, _, let observedAt, _, _, _): roomReads.append(observedAt)
+                case .allReadBefore(let before, _, _, _): allReads.append(before)
                 default: break
                 }
             }
@@ -1259,7 +1259,7 @@ struct DoorayLogWatcherTests {
                 switch event {
                 case .channelMappingDiscovered:
                     break
-                case .channelRead(let chId, _, _, _, _):
+                case .channelRead(let chId, _, _, _, _, _):
                     readChannels.append(chId)
                 case .allRead, .allReadBefore:
                     allReadCount.withLock { $0 += 1 }
@@ -1348,7 +1348,7 @@ struct DoorayLogWatcherTests {
             let restoredCounts = LockedArray<Int>()
             watcher.onEvent = { event in
                 switch event {
-                case .allReadBefore(let date, _, _): confirmations.append(date)
+                case .allReadBefore(let date, _, _, _): confirmations.append(date)
                 case .allRead: confirmations.append(clock.now())
                 case .unreadCountIncreased(_, let newCount): restoredCounts.append(newCount)
                 default: break
@@ -1405,7 +1405,7 @@ struct DoorayLogWatcherTests {
                     } catch {
                         Issue.record("Could not append the concurrent log record: \(error)")
                     }
-                case .allReadBefore(let date, _, _): confirmations.append(date)
+                case .allReadBefore(let date, _, _, _): confirmations.append(date)
                 case .unreadCountIncreased(_, let count): restoredCounts.append(count)
                 default: break
                 }
@@ -1451,7 +1451,7 @@ struct DoorayLogWatcherTests {
             let restoredCounts = LockedArray<Int>()
             watcher.onEvent = { event in
                 switch event {
-                case .allReadBefore(let date, _, _): confirmations.append(date)
+                case .allReadBefore(let date, _, _, _): confirmations.append(date)
                 case .unreadCountIncreased(_, let newCount): restoredCounts.append(newCount)
                 default: break
                 }
@@ -1515,7 +1515,7 @@ struct DoorayLogWatcherTests {
             )
             let confirmations = LockedArray<Date>()
             watcher.onEvent = { event in
-                if case .allReadBefore(let date, _, _) = event { confirmations.append(date) }
+                if case .allReadBefore(let date, _, _, _) = event { confirmations.append(date) }
             }
             watcher.seedForTesting()
 
@@ -1562,7 +1562,7 @@ struct DoorayLogWatcherTests {
             )
             let reads = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelRead(let channelID, _, _, _, _) = event { reads.append(channelID) }
+                if case .channelRead(let channelID, _, _, _, _, _) = event { reads.append(channelID) }
             }
             watcher.seedForTesting()
             try #require(watcher.activeChannelId == "55501")
@@ -1614,7 +1614,7 @@ struct DoorayLogWatcherTests {
             let transitions = LockedArray<String>()
             watcher.onEvent = { event in
                 switch event {
-                case .channelRead(let id, _, _, _, _): reads.append(id)
+                case .channelRead(let id, _, _, _, _, _): reads.append(id)
                 case .channelTransition(let transition): transitions.append(transition.toChannelId)
                 default: break
                 }
@@ -1682,7 +1682,7 @@ struct DoorayLogWatcherTests {
             let restoredCounts = LockedArray<Int>()
             watcher.onEvent = { event in
                 switch event {
-                case .allReadBefore(let date, _, _): confirmations.append(date)
+                case .allReadBefore(let date, _, _, _): confirmations.append(date)
                 case .allRead: confirmations.append(clock.now())
                 case .unreadCountIncreased(_, let newCount): restoredCounts.append(newCount)
                 default: break
@@ -2161,7 +2161,7 @@ struct DoorayLogWatcherTests {
                     break
                 case .threadsOverviewUnreadDecreased:
                     overviewDecreasedCount.withLock { $0 += 1 }
-                case .channelRead(let chId, _, _, _, _):
+                case .channelRead(let chId, _, _, _, _, _):
                     readChannels.append(chId)
                 case .channelTransition(let tr):
                     transitions.append(tr)
