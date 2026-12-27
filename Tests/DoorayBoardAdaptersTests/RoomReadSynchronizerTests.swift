@@ -1028,6 +1028,61 @@ struct RoomReadSynchronizerTests {
         #expect(h.completeLists.elements == [true, true, false])
     }
 
+    enum FullReadDelivery: CaseIterable {
+        case accepted, interrupted, interruptedWithIncompleteLog
+    }
+
+    @Test("Reconnect recovers an undelivered fully read detail cutoff only with complete evidence",
+          arguments: FullReadDelivery.allCases)
+    func reconnectRecoversUndeliveredFullReadDetail(delivery: FullReadDelivery) throws {
+        let clock = FakeClock()
+        let detailCutoff = clock.now()
+        let acknowledge = LockedBox<(@Sendable (Bool) -> Void)?>(nil)
+        let h = Harness(clock: clock, publish: { rooms, update, _, done in
+            if delivery != .accepted, update == .read, rooms.first?.receipt.unsequencedThrough == detailCutoff {
+                acknowledge.withLock { $0 = done }
+            } else {
+                done(true)
+            }
+        })
+        h.fetcher.directory.withLock { $0 = [h.room("101", seq: 11, read: 10)] }
+        h.send(.connected)
+        h.fetcher.details.withLock { $0 = ["101": h.room("101", seq: 12, read: 12)] }
+        h.applied.removeAll()
+        h.send(.read(channelId: "101", through: 12))
+        #expect(h.applied.elements.map(\.receipt) == [
+            RoomReadReceipt(channelId: "101", through: 12, unsequencedThrough: detailCutoff),
+        ])
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+
+        h.send(.disconnected)
+        if delivery != .accepted {
+            let staleAcknowledgement = try #require(acknowledge.value)
+            staleAcknowledgement(true)
+        }
+
+        clock.advance(by: 30)
+        let unreadAt = clock.now()
+        h.fetcher.directory.withLock { $0 = [h.room("101", seq: 13, read: 12)] }
+        h.fetcher.pages.withLock {
+            let read = entry(12, room: "101", at: detailCutoff)
+            let unread = entry(13, room: "101", at: unreadAt)
+            $0 = ["101": delivery == .interruptedWithIncompleteLog
+                ? page(hasPrev: true, unread) : page(hasPrev: true, read, unread)]
+        }
+        h.applied.removeAll()
+        h.send(.connected)
+
+        var recovered = [RoomReadReceipt(channelId: "101", through: 12, unsequencedThrough: nil)]
+        if delivery == .interrupted {
+            recovered.append(RoomReadReceipt(channelId: "101", through: 12, unsequencedThrough: unreadAt.addingTimeInterval(-1)))
+        }
+        #expect(h.applied.elements.map(\.receipt) == recovered)
+        h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
+        #expect(h.fetcher.requests.elements == ["all", "101", "all"])
+        #expect(h.fetcher.logRequests.elements == (delivery == .accepted ? [] : ["101"]))
+    }
+
     @Test("Reconnection batches log requests without dropping rooms after the first batch", arguments: [false, true])
     func reconnectBoundsCutoffRequests(interruptBatch: Bool) {
         let h = Harness()

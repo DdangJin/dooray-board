@@ -737,9 +737,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             }
             let through = max(room.readSeq ?? requested, requested)
             if Self.isFullyRead(room, through: through) {
-                sync.finishCutoffWork(id, through: through)
                 sync.finishLookup(Self.serverRoom(room, names: names, through: max(room.seq ?? through, through), cutoff: requestedAt),
-                                  clockGeneration: clockGeneration)
+                                  clockGeneration: clockGeneration, cutoffReadPosition: through)
                 return
             }
             sync.lookUpCutoff(
@@ -776,15 +775,13 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                     sync.finishLookup(fromDirectory ? nil : room, clockGeneration: clockGeneration)
                     return
                 }
-                // A reconnect must still recover this cutoff if delivery never consumes it.
-                sync.failedReads[receipt.channelId] = .pending
                 sync.finishLookup(ServerRoom(
                     title: room.title, updatedAt: room.updatedAt,
                     receipt: RoomReadReceipt(
                         channelId: receipt.channelId, through: receipt.through,
                         unsequencedThrough: firstUnread.addingTimeInterval(-Self.clockTolerance)
                     )
-                ), clockGeneration: clockGeneration, completesCutoffWork: true)
+                ), clockGeneration: clockGeneration, cutoffReadPosition: receipt.through)
             }
         }
     }
@@ -795,15 +792,19 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         identifyNext()
     }
 
-    private func finishLookup(_ room: ServerRoom?, clockGeneration: UInt64, completesCutoffWork: Bool = false) {
+    private func finishLookup(_ room: ServerRoom?, clockGeneration: UInt64, cutoffReadPosition: Int64? = nil) {
         if let room {
+            if cutoffReadPosition != nil {
+                // A reconnect must recover any cutoff that delivery has not accepted.
+                failedReads[room.receipt.channelId] = .pending
+            }
             logger?.log("read-sync", "roomRead", level: .debug, fields: [
                 "channelId": .id(room.receipt.channelId), "readSeq": .number(room.receipt.through),
                 "hasCutoff": .bool(room.receipt.unsequencedThrough != nil), "hasTitle": .bool(room.hasTitle),
             ])
             publish([room], update: .read, clockGeneration: clockGeneration) { sync, published in
-                if published, completesCutoffWork {
-                    sync.finishCutoffWork(room.receipt.channelId, through: room.receipt.through)
+                if published, let cutoffReadPosition {
+                    sync.finishCutoffWork(room.receipt.channelId, through: cutoffReadPosition)
                 }
                 if published, sync.hasCompleteTitles {
                     let id = room.receipt.channelId
