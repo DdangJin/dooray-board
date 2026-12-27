@@ -20,6 +20,13 @@ final class BannerAndBoardUITests: XCTestCase {
         return result
     }
 
+    private func accessibilityDescendants(of node: any NSAccessibilityProtocol) -> [AnyObject] {
+        NSAccessibility.unignoredChildren(from: node.accessibilityChildren() ?? []).flatMap { child in
+            let descendants = (child as? any NSAccessibilityProtocol).map(accessibilityDescendants(of:)) ?? []
+            return [child as AnyObject] + descendants
+        }
+    }
+
     private func relativeLuminance(of color: NSColor) -> CGFloat? {
         guard let srgb = color.usingColorSpace(.sRGB) else { return nil }
         return 0.2126 * srgb.redComponent + 0.7152 * srgb.greenComponent + 0.0722 * srgb.blueComponent
@@ -376,7 +383,7 @@ final class BannerAndBoardUITests: XCTestCase {
     }
 
     // PARITY_MATRIX §1.7 L526-532: BoardCardView & BotTickerBarView accessibility containers
-    func testBoardCardViewAndBotTickerBarViewAccessibility() {
+    func testBoardCardViewAndBotTickerBarViewAccessibility() throws {
         let httpAtt = NotificationAttachment(
             title: "빌드 성공",
             text: "main 브랜치 통과",
@@ -402,32 +409,77 @@ final class BannerAndBoardUITests: XCTestCase {
                 ),
             ]
         )
+        var roomActivations: [Bool] = []
+        var cardDismissals = 0
         let cardView = BoardCardView(
-            frame: NSRect(x: 0, y: 0, width: 420, height: 220),
+            frame: NSRect(x: 12, y: 60, width: 420, height: 220),
             card: botSample,
             isHighlighted: true,
             scale: .medium,
-            onActivate: { _ in },
-            onDismiss: {},
+            onActivate: { roomActivations.append($0) },
+            onDismiss: { cardDismissals += 1 },
             onMute: { _ in },
             onTogglePin: {},
             onSnooze: { _ in },
             onOpenAttachmentLink: { _ in }
         )
-        XCTAssertTrue(cardView.acceptsFirstMouse(for: nil))
-        XCTAssertFalse(cardView.isAccessibilityElement())
-        XCTAssertEqual(cardView.accessibilityRole(), .group)
-        XCTAssertTrue((cardView.accessibilityLabel() ?? "").contains("GitHub Actions"))
-
+        var tickerAnchor: NSView?
+        var tickerDismissals = 0
         let tickerView = BotTickerBarView(
-            frame: NSRect(x: 0, y: 0, width: 800, height: 38),
+            frame: NSRect(x: 12, y: 12, width: 420, height: 38),
             botCards: [botSample],
-            onActivate: { _ in },
-            onDismissAll: {}
+            onActivate: { tickerAnchor = $0 },
+            onDismissAll: { tickerDismissals += 1 }
         )
+        let panel = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: 460, height: 300))
+        defer { panel.close() }
+        panel.contentView?.addSubview(cardView)
+        panel.contentView?.addSubview(tickerView)
+        panel.contentView?.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(cardView.acceptsFirstMouse(for: nil))
         XCTAssertTrue(tickerView.acceptsFirstMouse(for: nil))
-        XCTAssertFalse(tickerView.isAccessibilityElement())
-        XCTAssertEqual(tickerView.accessibilityRole(), .group)
+        XCTAssertFalse(panel.canBecomeKey)
+        XCTAssertFalse(panel.canBecomeMain)
+        XCTAssertFalse(cardView.acceptsFirstResponder)
+        XCTAssertFalse(tickerView.acceptsFirstResponder)
+
+        let nodes = accessibilityDescendants(of: panel)
+        let cardControls = cardView.actionButtonsForTesting
+        XCTAssertFalse(cardControls.isEmpty)
+        for button in cardControls {
+            XCTAssertTrue(nodes.contains { $0 === button }, "Missing card control: \(button.toolTip ?? "")")
+        }
+        let tickerClose = try XCTUnwrap(nodes.first { $0 === tickerView.closeButtonForTesting } as? PillActionButton)
+        XCTAssertTrue(tickerClose.accessibilityPerformPress())
+        XCTAssertEqual(tickerDismissals, 1)
+        XCTAssertNil(tickerAnchor, "Clearing the ticker must not open it")
+
+        let card = nodes.first { $0 === cardView } as? BoardCardView
+        let ticker = nodes.first { $0 === tickerView } as? BotTickerBarView
+        XCTAssertNotNil(card, "The board card is absent from the window's accessibility tree")
+        XCTAssertNotNil(ticker, "The bot ticker is absent from the window's accessibility tree")
+        if let card {
+            XCTAssertEqual(card.accessibilityRole(), .group)
+            XCTAssertTrue((card.accessibilityLabel() ?? "").contains("GitHub Actions"))
+            let actions = card.accessibilityCustomActions() ?? []
+            let open = try XCTUnwrap(actions.first { $0.name == "대화방 열기" })
+            XCTAssertEqual(open.handler?(), true)
+            XCTAssertEqual(roomActivations, [false])
+            let dismiss = try XCTUnwrap(actions.first { $0.name == "확인 처리" })
+            XCTAssertEqual(dismiss.handler?(), true)
+            XCTAssertEqual(cardDismissals, 1)
+            XCTAssertEqual(roomActivations, [false], "Dismissing the card must not open it")
+        }
+        if let ticker {
+            XCTAssertEqual(ticker.accessibilityRole(), .group)
+            XCTAssertTrue(ticker.isAccessibilitySelectorAllowed(#selector(NSView.accessibilityPerformPress)))
+            XCTAssertTrue(ticker.accessibilityPerformPress())
+            XCTAssertTrue(tickerAnchor === ticker)
+            XCTAssertEqual(tickerDismissals, 1, "Opening the ticker must not clear it")
+        }
+        XCTAssertFalse(panel.isKeyWindow)
+        XCTAssertFalse(panel.isMainWindow)
     }
 
     // PARITY_MATRIX §1.7 L554-561: Narrow & Portrait DedicatedBoardPanel header non-overlap & Bot Ticker menu
@@ -1987,7 +2039,7 @@ final class BannerAndBoardUITests: XCTestCase {
 
         // 6. VoiceOver custom actions + right-click context menu + disabled PillActionButton state
         let cardView = updatedViews[0]
-        XCTAssertFalse(cardView.isAccessibilityElement())
+        XCTAssertTrue(accessibilityDescendants(of: board).contains { $0 === cardView })
         XCTAssertEqual(cardView.accessibilityRole(), .group)
         XCTAssertEqual(cardView.actionButtonsForTesting.count, 5)
         let customActionNames = (cardView.accessibilityCustomActions() ?? []).map(\.name)

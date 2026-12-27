@@ -1891,6 +1891,8 @@ public final class BoardCardView: AccessibleCardContainerView {
         addCursorRect(bounds, cursor: .pointingHand)
     }
 
+    override public func isAccessibilityElement() -> Bool { true }
+
     override public func accessibilityPerformPress() -> Bool {
         onActivate(false)
         return true

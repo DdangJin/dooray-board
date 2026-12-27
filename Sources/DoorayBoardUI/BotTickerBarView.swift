@@ -221,6 +221,8 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         isBodyPressed = false
     }
 
+    override public func isAccessibilityElement() -> Bool { true }
+
     override public func accessibilityPerformPress() -> Bool {
         onActivate(self)
         return true
