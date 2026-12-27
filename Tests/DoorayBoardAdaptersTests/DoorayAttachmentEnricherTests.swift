@@ -3490,6 +3490,95 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    @Test("Queued attachment enrichment requires the replacement session's observed profile",
+          .timeLimit(.minutes(1)), arguments: [false, true])
+    func queuedAttachmentAcrossUnconfirmedSession(changesMember: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "queued-attachment-\(UUID().uuidString.lowercased()).example.invalid"
+            let db = dir.appendingPathComponent("Cookies")
+            let replacement = dir.appendingPathComponent("Replacement")
+            writeProfileSessionFixture(db, host: host, fixture: "first")
+            writeProfileSessionFixture(replacement, host: host, fixture: "second")
+            let member = changesMember ? "920" : "910"
+            let profile = LockedBox("910")
+            let requests = LockedArray<String>()
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                requests.append(url.path)
+                if url.lastPathComponent == "me" {
+                    return try Self.profileFixture(request, member: profile.value)
+                }
+                let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+                let body = #"{"result":{"content":{"logs":[{"id":"81","seq":1,"sentAt":1800000000000,"text":"Build complete","attachments":[{"title":"Replacement attachment"}]}]}}}"#
+                return (response, Data(body.utf8))
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let clock = FakeClock(initialDate: now)
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: db.path, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
+                clock: clock, scheduler: ImmediateEnrichmentRetry(scheduler: FakeScheduler(clock: clock)),
+                callbackQueue: nil
+            )
+            try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
+            let oldGeneration = try #require(enricher.confirmedRoomAccountGeneration(forHost: host))
+            func notification(generation: UInt64) -> DoorayNotification {
+                var item = DoorayNotification(
+                    recId: 1, title: "Build", subtitle: nil, body: "Build complete", cleanBody: "Build complete",
+                    priority: .bot, deliveredDate: now, isTest: false, channelId: "903", channelLogId: "81", channelSeq: 1
+                )
+                item.tenantHost = host
+                item.roomReadAccountGeneration = generation
+                return item
+            }
+            let retained = notification(generation: oldGeneration)
+            let pending: String? = await withCheckedContinuation { done in
+                enricher.fetchRecentChannelLogs(channelId: "904", limit: 5, bypassLogCache: true) { page in
+                    #expect(page != nil)
+                    // Both callbacks use the enrichment queue; the new work can't start until this returns.
+                    enricher.enrich(notification: retained, channelId: "903") { id, attachment in
+                        #expect(id == retained.id)
+                        done.resume(returning: attachment?.title)
+                    }
+                    #expect(throws: Never.self) {
+                        try FileManager.default.replaceItemAt(db, withItemAt: replacement)
+                    }
+                }
+            }
+            let profilePath = "/messenger/v1/api/members/me"
+            let expected = [profilePath, "/messenger/v1/api/channel/904/logs"]
+            #expect(pending == nil)
+            #expect(requests.elements == expected)
+            #expect(enricher.observedAccountGeneration == oldGeneration)
+
+            func title(for item: DoorayNotification) async -> String? {
+                await withCheckedContinuation { done in
+                    enricher.enrich(notification: item, channelId: "903") { _, attachment in
+                        done.resume(returning: attachment?.title)
+                    }
+                }
+            }
+            profile.value = member
+            try #require(await enricher.authorizeThreadSocket()?.memberId == member)
+            let newGeneration = try #require(enricher.confirmedRoomAccountGeneration(forHost: host))
+            #expect((newGeneration != oldGeneration) == changesMember)
+            if changesMember {
+                #expect(await title(for: retained) == nil)
+                #expect(requests.elements == expected + [profilePath])
+                #expect(await title(for: notification(generation: newGeneration)) == "Replacement attachment")
+            } else {
+                #expect(await title(for: retained) == "Replacement attachment")
+            }
+            #expect(requests.elements == expected + [profilePath, "/messenger/v1/api/channel/903/logs"])
+        }
+    }
+
     @Test("An attachment retry cannot follow a confirmed account transition", .timeLimit(.minutes(1)))
     func attachmentRetryDuringConfirmedProfileChange() async throws {
         try await withTempDirectoryAsync { dir in

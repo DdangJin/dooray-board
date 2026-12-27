@@ -565,10 +565,15 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return
             }
             let tenant = self.currentTenant()
-            // Recalled deliveries can outlive their account, including on the same host.
+            let (profile, generation) = self.tenantLock.withLock {
+                (self.authenticatedMember, self.accountGeneration)
+            }
+            let confirmed = profile?.owner == tenant
+            // A known host's replacement session must confirm its member before enriching.
+            // Without a previous profile, keep the credential-only path.
             guard let host = tenant.host, notification.tenantHost == nil || notification.tenantHost == host,
-                  notification.roomReadAccountGeneration == nil
-                    || notification.roomReadAccountGeneration == self.observedAccountGeneration else {
+                  notification.roomReadAccountGeneration.map({ $0 == generation }) ?? true,
+                  profile?.owner.host != host || confirmed else {
                 Self.deliverCompletion(completion, on: cbQueue, id: key.notificationId, attachment: nil)
                 return
             }
@@ -583,7 +588,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             }
             self.startEnrichment(
                 notification: notification, key: key, tenant: tenant, callbacks: [completion],
-                canRetryWithFreshSession: true
+                canRetryWithFreshSession: true, requiredAccount: confirmed ? profile?.discriminator : nil
             )
         }
     }
@@ -591,7 +596,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private func startEnrichment(
         notification: DoorayNotification, key: EnrichmentKey, tenant: Tenant,
         callbacks: [@Sendable (UUID, NotificationAttachment?) -> Void], canRetryWithFreshSession: Bool,
-        requiredAccount: String? = nil
+        requiredAccount: String?
     ) {
         let generation = purgeGeneration
         enrichmentFlights[key] = EnrichmentFlight(
@@ -2232,7 +2237,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             if replacement == current {
                 startEnrichment(
                     notification: flight.notification, key: key, tenant: replacement,
-                    callbacks: flight.callbacks, canRetryWithFreshSession: false, requiredAccount: requiredAccount
+                    callbacks: flight.callbacks, canRetryWithFreshSession: false,
+                    requiredAccount: flight.requiredAccount ?? requiredAccount
                 )
             } else {
                 for callback in flight.callbacks {
