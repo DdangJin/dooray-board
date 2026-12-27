@@ -105,7 +105,7 @@ public enum ReadSyncEvent: Equatable, Sendable {
     case channelMappingDiscovered(title: String, channelId: String, tenantHost: String? = nil, accountGeneration: UInt64? = nil)
     case channelRead(channelId: String, knownTitles: Set<String>, observedAt: Date, tenantHost: String? = nil,
                      accountGeneration: UInt64? = nil, readClockGeneration: UInt64? = nil)
-    case roomsRead([RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64)
+    case roomsRead([RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64, replacesDirectory: Bool = false)
     case allRead
     case allReadBefore(Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil, readClockGeneration: UInt64? = nil)
     case channelTransition(ChannelTransitionRecord)

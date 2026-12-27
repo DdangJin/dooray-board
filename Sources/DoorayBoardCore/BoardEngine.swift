@@ -169,11 +169,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     }
     var threadReadThrough: [ThreadAccountChannelKey: SequenceReadCursor] = [:]
     var threadReadThroughOrder: [ThreadAccountChannelKey] = []
-    struct RoomReadCursor {
-        let accountGeneration: UInt64
-        let sequence: SequenceReadCursor
-    }
-    var roomReadThrough: [TenantChannelKey: RoomReadCursor] = [:]
+    var roomReadScope: (tenantHost: String?, accountGeneration: UInt64)?
+    var roomReadThrough = RoomReadEvidence<SequenceReadCursor>()
     var lastSoundAt: Duration?
     var snoozeWakeToken: (any SchedulerToken)?
 

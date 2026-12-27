@@ -1213,8 +1213,9 @@ struct RoomReadSynchronizerTests {
             let events = LockedArray<ReadSyncEvent>()
             watcher.onEvent = { [weak board] event in
                 events.append(event)
-                if case .roomsRead(let receipts, let host, let account) = event {
-                    board?.markRoomsRead(receipts, tenantHost: host, accountGeneration: account)
+                if case .roomsRead(let receipts, let host, let account, let replacesDirectory) = event {
+                    board?.markRoomsRead(receipts, tenantHost: host, accountGeneration: account,
+                                         replacesDirectory: replacesDirectory)
                 }
             }
             watcher.seedForTesting()
@@ -1303,6 +1304,93 @@ struct RoomReadSynchronizerTests {
         #expect(h.fetcher.logRequests.elements == (fullyRead ? [] : ["101"]))
     }
 
+    @Test("Ordinary room reads distinguish absent evidence and follow the current directory")
+    func directoryReadPositionsReachLateRoomCorrelation() throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil,
+                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
+            )
+            watcher.seedForTesting()
+            let board = BoardEngine(
+                clock: clock, calendar: SystemCalendar(),
+                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+                scheduler: scheduler, readSyncWatcher: watcher
+            )
+            watcher.onEvent = { [weak board] event in
+                if case .roomsRead(let receipts, let host, let account, let replacesDirectory) = event {
+                    board?.markRoomsRead(receipts, tenantHost: host, accountGeneration: account,
+                                         replacesDirectory: replacesDirectory)
+                }
+            }
+            let h = Harness(clock: clock, scheduler: scheduler, readClockGeneration: watcher.captureReadClockGeneration,
+                            publish: { rooms, update, generation, published in
+                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0,
+                                          update: update, originatingClockGeneration: generation, published: published)
+                watcher.syncForTesting()
+            })
+
+            func room(_ id: String, through: Int64?, unread: Int64 = 2) -> DoorayRoomSummary {
+                DoorayRoomSummary(channelId: id, title: "Room \(id)", seq: 5, readSeq: through,
+                                  unreadCount: unread, updatedAt: clock.now())
+            }
+            func connect(_ rooms: [DoorayRoomSummary]) {
+                h.send(.disconnected)
+                h.fetcher.directory.value = rooms
+                h.send(.connected)
+            }
+            var recId: Int64 = 0
+            func check(_ id: String, seq: Int64, visible: Bool) throws {
+                recId += 1
+                let delivered = h.delivery(recId, "Room \(id)", "Message \(recId)", at: clock.now())
+                func containsDelivery() -> Bool {
+                    board.snapshot.cards.contains { $0.messages.contains { $0.id == delivered.id } }
+                }
+                board.showBatch([delivered], bypassFilter: true)
+                try #require(containsDelivery())
+                var identified = h.delivery(0, delivered.title, delivered.body, at: delivered.deliveredDate)
+                identified.channelId = id
+                identified.channelSeq = seq
+                _ = board.correlateReply(identified, with: delivered.id)
+                #expect(containsDelivery() == visible, "room \(id), sequence \(seq)")
+            }
+
+            connect([room("101", through: nil), room("102", through: 0), room("103", through: 3)])
+            for id in ["101", "102", "103"] { watcher.recordSimulatedRead(channelId: id) }
+            try check("101", seq: 1, visible: false) // No server evidence: use the same-account local read.
+            try check("102", seq: 1, visible: true) // An explicit zero outweighs the local time.
+            try check("103", seq: 3, visible: false)
+            connect([room("102", through: nil), room("103", through: nil)])
+            try check("102", seq: 1, visible: true)
+            try check("103", seq: 4, visible: true)
+            try check("103", seq: 3, visible: false)
+
+            var departed = "103"
+            for start in [1000, 1500, 2000] {
+                let ids = (start..<(start + 300)).map(String.init)
+                connect(ids.map { room($0, through: 3) })
+                let active = try #require(ids.first)
+                try check(active, seq: 3, visible: false) // A full directory must not be truncated to a cache size.
+                try check(departed, seq: 3, visible: departed != "103") // The local read still applies to room 103.
+                departed = active
+            }
+            connect([room("1000", through: nil)])
+            try check("1000", seq: 3, visible: true) // Re-entry without a cursor does not resurrect an old one.
+            h.fetcher.details.value["901"] = room("901", through: 5, unread: 0)
+            h.send(.read(channelId: "901", through: 5))
+            try check("901", seq: 5, visible: false) // A live lookup still proves the read before correlation.
+            #expect(watcher.isAlreadyRead(channelId: "901", title: "Room 901", deliveredDate: clock.now(),
+                                          tenantHost: Self.host, accountGeneration: 0))
+            connect([])
+            #expect(!watcher.isAlreadyRead(channelId: "901", title: "Room 901", deliveredDate: clock.now(),
+                                           tenantHost: Self.host, accountGeneration: 0))
+            try check("901", seq: 5, visible: true)
+        }
+    }
+
     enum RoomSequenceFields: CaseIterable {
         case missingLatest, missingLatestWithUnreadLog, zeroUnreadWithoutLatest, zeroLatest, missingRead, bothMissing
     }
@@ -1351,7 +1439,7 @@ struct RoomReadSynchronizerTests {
         let full = fields == .zeroUnreadWithoutLatest || fields == .zeroLatest || (fields == .missingRead && !directory)
         let cutoff = full ? now : fields == .missingLatestWithUnreadLog && !directory ? firstUnread.addingTimeInterval(-1) : nil
         #expect(h.applied.elements.map(\.receipt) == [
-            RoomReadReceipt(channelId: "101", through: read ?? 0, unsequencedThrough: cutoff),
+            RoomReadReceipt(channelId: "101", through: directory ? read : read ?? 0, unsequencedThrough: cutoff),
         ])
         #expect(h.fetcher.logRequests.elements == (directory || full ? [] : ["101"]))
     }
@@ -2125,7 +2213,7 @@ struct RoomReadSynchronizerTests {
             let resume = DispatchSemaphore(value: 0)
             watcher.onEvent = { event in
                 events.append(event)
-                if case .roomsRead(let receipts, _, _) = event, receipts.first?.channelId == "101" {
+                if case .roomsRead(let receipts, _, _, _) = event, receipts.first?.channelId == "101" {
                     entered.signal()
                     _ = resume.wait(timeout: .now() + 5)
                 }
@@ -2175,7 +2263,7 @@ struct RoomReadSynchronizerTests {
                                           tenantHost: Self.host, accountGeneration: 0))
             #expect(events.elements == [
                 .roomsRead([first.receipt], tenantHost: Self.host, accountGeneration: 0),
-                .roomsRead([current.receipt], tenantHost: Self.host, accountGeneration: 1),
+                .roomsRead([current.receipt], tenantHost: Self.host, accountGeneration: 1, replacesDirectory: true),
             ])
         }
     }
@@ -2205,8 +2293,8 @@ struct RoomReadSynchronizerTests {
             let resume = DispatchSemaphore(value: 0)
             let received = LockedArray<RoomReadReceipt>()
             log.onEvent = { [weak board] event in
-                guard case .roomsRead(let receipts, let host, let account) = event else { return }
-                board?.markRoomsRead(receipts, tenantHost: host, accountGeneration: account)
+                guard case .roomsRead(let receipts, let host, let account, let replacesDirectory) = event else { return }
+                board?.markRoomsRead(receipts, tenantHost: host, accountGeneration: account, replacesDirectory: replacesDirectory)
                 received.append(contentsOf: receipts)
                 if !holdDelivery, receipts.first?.channelId == "100" {
                     entered.signal()

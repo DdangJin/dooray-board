@@ -493,8 +493,9 @@ public final class AppSessionCoordinator {
                 before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
                 tenantHost: tenantHost, accountGeneration: accountGeneration
             ))
-        case .roomsRead(let receipts, let tenantHost, let accountGeneration):
-            applyEffects(engine.markRoomsRead(receipts, tenantHost: tenantHost, accountGeneration: accountGeneration))
+        case .roomsRead(let receipts, let tenantHost, let accountGeneration, let replacesDirectory):
+            applyEffects(engine.markRoomsRead(receipts, tenantHost: tenantHost, accountGeneration: accountGeneration,
+                                              replacesDirectory: replacesDirectory))
         case .allRead:
             threadReplyWatcher?.recordAllRead(before: clock.now(), tenantHost: nil, accountGeneration: nil, originatingClockGeneration: nil)
             applyEffects(engine.markAllRead(includeTest: false))

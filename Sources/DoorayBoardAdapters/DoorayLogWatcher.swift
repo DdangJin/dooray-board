@@ -195,7 +195,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     // The rooms behind each ambiguous title. Saved titles name none until their rooms are seen again.
     private var sharedTitleRooms: [String: Set<String>] = [:]
     private var lastReadAtByChannel: [String: Date] = [:]
-    private var serverReadCutoffsByChannel: [String: Date] = [:]
+    private var serverReadCutoffsByChannel = RoomReadEvidence<Date>()
     private var lastAllReadAt: Date?
     private var cachedReadClockGeneration: UInt64 = 0
     private var allReadGeneration: UInt64 = 0
@@ -568,7 +568,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         if sample.generation != cachedReadClockGeneration {
             cachedReadClockGeneration = sample.generation
             lastReadAtByChannel.removeAll()
-            serverReadCutoffsByChannel.removeAll()
+            serverReadCutoffsByChannel.invalidateValues()
             lastAllReadAt = nil
         }
         return sample
@@ -713,7 +713,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             self.scheduleMappingPersistLocked()
             enqueued = true
             self.publishRoomReads(rooms.map(\.receipt), tenantHost: tenantHost, accountGeneration: accountGeneration,
-                                  clockGeneration: clockGeneration, isCurrent: isCurrent, published: published)
+                                  replacesDirectory: update != .read, clockGeneration: clockGeneration,
+                                  isCurrent: isCurrent, published: published)
         }
     }
 
@@ -724,7 +725,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func publishRoomReads(
-        _ receipts: [RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64, clockGeneration: UInt64,
+        _ receipts: [RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64,
+        replacesDirectory: Bool, clockGeneration: UInt64,
         isCurrent: @escaping @Sendable () -> Bool, published: @escaping @Sendable (Bool) -> Void
     ) {
         let generation = mapLock.withLock { tenantGeneration }
@@ -737,13 +739,14 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 guard self.tenantGeneration == generation, self.appliedHost == tenantHost,
                       self.appliedAccount.generation == accountGeneration,
                       self.hasCurrentTenantLocked(host: host) else { return nil }
-                guard self.observeReadClockLocked().generation == clockGeneration else { return true }
+                let currentClock = self.observeReadClockLocked().generation
+                if replacesDirectory { self.serverReadCutoffsByChannel.replaceDirectory(with: receipts) }
+                guard currentClock == clockGeneration else { return true }
                 // The same acceptance publishes both the cutoff used for future deliveries and the receipt for the board.
                 for receipt in receipts {
-                    guard let cutoff = receipt.unsequencedThrough else { continue }
-                    self.serverReadCutoffsByChannel[receipt.channelId] = max(
-                        self.serverReadCutoffsByChannel[receipt.channelId] ?? cutoff, cutoff
-                    )
+                    guard let cutoff = receipt.unsequencedThrough,
+                          self.serverReadCutoffsByChannel[receipt.channelId].map({ cutoff > $0 }) ?? true else { continue }
+                    self.serverReadCutoffsByChannel.record(cutoff, for: receipt.channelId)
                 }
                 return false
             }
@@ -751,7 +754,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             // A clock rollback invalidates dates, not the server's read sequence.
             handler?(.roomsRead(clockChanged ? receipts.map {
                 RoomReadReceipt(channelId: $0.channelId, through: $0.through, unsequencedThrough: nil)
-            } : receipts, tenantHost: tenantHost, accountGeneration: accountGeneration))
+            } : receipts, tenantHost: tenantHost, accountGeneration: accountGeneration, replacesDirectory: replacesDirectory))
             published(true)
         }
         if handler == nil { callback() } else { dispatchCallback(callback) }
@@ -1106,7 +1109,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             serverOnlyTitles.removeAll()
             sharedTitleRooms.removeAll()
             lastReadAtByChannel.removeAll()
-            serverReadCutoffsByChannel.removeAll()
+            serverReadCutoffsByChannel = RoomReadEvidence()
             lastAllReadAt = nil
             currentActiveChannelId = nil
             currentUnreadCount = nil

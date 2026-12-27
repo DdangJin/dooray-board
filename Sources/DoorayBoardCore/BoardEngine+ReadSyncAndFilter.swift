@@ -14,9 +14,9 @@ extension BoardEngine {
             // Sequenced thread reads are handled by the thread watcher and correlation.
             guard !item.isThread, !item.isTest, !item.channelIdInferredFromTitle,
                   let channelId = item.channelId, seq > 0 else { return nil }
-            if let cursor = roomReadThrough[TenantChannelKey(tenantHost: item.tenantHost, channelId: channelId)],
-               cursor.accountGeneration == item.roomReadAccountGeneration {
-                return seq <= cursor.sequence.through ? cursor.sequence.revision : nil
+            if let scope = roomReadScope, scope.tenantHost == item.tenantHost,
+               scope.accountGeneration == item.roomReadAccountGeneration, let cursor = roomReadThrough[channelId] {
+                return seq <= cursor.through ? cursor.revision : nil
             }
             // Late identity lets us apply a local read that could not match the unresolved receipt.
             // A server time cutoff is only evidence for deliveries without a sequence.
@@ -115,24 +115,29 @@ extension BoardEngine {
 
     @discardableResult
     public func markRoomsRead(
-        _ receipts: [RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64
+        _ receipts: [RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64, replacesDirectory: Bool = false
     ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
+        if let scope = roomReadScope {
+            guard accountGeneration >= scope.accountGeneration else { return [] }
+            if scope.tenantHost != tenantHost || scope.accountGeneration != accountGeneration {
+                roomReadThrough = RoomReadEvidence()
+            }
+        }
+        roomReadScope = (tenantHost, accountGeneration)
+        if replacesDirectory { roomReadThrough.replaceDirectory(with: receipts) }
+
         var receiptsByRoom: [String: RoomReadReceipt] = [:]
+        receiptsByRoom.reserveCapacity(receipts.count)
         for receipt in receipts {
             receiptsByRoom[receipt.channelId] = receipt
             // A room ID and sequence may not be known until after this receipt.
-            let key = TenantChannelKey(tenantHost: tenantHost, channelId: receipt.channelId)
-            if let previous = roomReadThrough[key],
-               previous.accountGeneration > accountGeneration
-                || (previous.accountGeneration == accountGeneration && previous.sequence.through >= receipt.through) { continue }
+            guard let through = receipt.through else { continue }
+            if let previous = roomReadThrough[receipt.channelId], previous.through >= through { continue }
             sequenceReadRevision += 1
-            roomReadThrough[key] = RoomReadCursor(
-                accountGeneration: accountGeneration,
-                sequence: SequenceReadCursor(through: receipt.through, revision: sequenceReadRevision)
-            )
+            roomReadThrough.record(SequenceReadCursor(through: through, revision: sequenceReadRevision), for: receipt.channelId)
         }
         let settings = settingsStore.load()
         var roomsByTitle: [String: String?] = [:]
@@ -150,11 +155,10 @@ extension BoardEngine {
                   item.receipt.roomReadAccountGeneration == accountGeneration,
                   let id = room(of: item), let receipt = receiptsByRoom[id] else { return false }
             if let revision = item.receipt.replayReadRevision {
-                let key = TenantChannelKey(tenantHost: tenantHost, channelId: id)
-                guard let cursor = roomReadThrough[key], cursor.accountGeneration == accountGeneration,
-                      cursor.sequence.through == receipt.through, cursor.sequence.revision > revision else { return false }
+                guard let cursor = roomReadThrough[id], cursor.through == receipt.through,
+                      cursor.revision > revision else { return false }
             }
-            if let seq = item.channelSeq { return seq <= receipt.through }
+            if let seq = item.channelSeq { return receipt.through.map { seq <= $0 } ?? false }
             return receipt.unsequencedThrough.map { item.receipt.date <= $0 } ?? false
         }
     }

@@ -247,8 +247,9 @@ struct DoorayLogWatcherTests {
                 scheduler: scheduler, readSyncWatcher: watcher
             )
             watcher.onEvent = { event in
-                if case .roomsRead(let receipts, let tenantHost, let accountGeneration) = event {
-                    engine.markRoomsRead(receipts, tenantHost: tenantHost, accountGeneration: accountGeneration)
+                if case .roomsRead(let receipts, let tenantHost, let accountGeneration, let replacesDirectory) = event {
+                    engine.markRoomsRead(receipts, tenantHost: tenantHost, accountGeneration: accountGeneration,
+                                         replacesDirectory: replacesDirectory)
                 }
             }
             watcher.seedForTesting()
