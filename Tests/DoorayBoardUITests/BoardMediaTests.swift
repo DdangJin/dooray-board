@@ -13,8 +13,12 @@ final class BoardMediaTests: XCTestCase {
         NSApplication.shared.setActivationPolicy(.prohibited)
     }
 
+    private func animatedGIF() throws -> Data {
+        try XCTUnwrap(Data(base64Encoded: "R0lGODlhDAAMAPAAAP8A/wAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQADAAAACwAAAAADAAMAAACCoSPqcvtD6OclBUAIfkEAAwAAAAsAAAAAAwADACAAIAAAAAAAgqEj6nL7Q+jnJQVADs="))
+    }
+
     func testAnimatedOriginalSurvivesPauseResumeAndRespectsReducedMotion() throws {
-        let gif = try XCTUnwrap(Data(base64Encoded: "R0lGODlhDAAMAPAAAP8A/wAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQADAAAACwAAAAADAAMAAACCoSPqcvtD6OclBUAIfkEAAwAAAAsAAAAAAwADACAAIAAAAAAAgqEj6nL7Q+jnJQVADs="))
+        let gif = try animatedGIF()
         for reduceMotion in [false, true] {
             let card = makeCard(body: "스티커를 전송했습니다.", previewData: gif)
             let view = makeView(card, size: NSSize(width: 320, height: 212), dense: false, reduceMotion: reduceMotion)
@@ -27,6 +31,79 @@ final class BoardMediaTests: XCTestCase {
             view.setAnimationsPaused(false)
             XCTAssertEqual(preview.animates, !reduceMotion)
         }
+    }
+
+    func testReduceMotionStopsBoardAnimationsDuringResizeWithoutReflow() throws {
+        @MainActor final class MotionPreference {
+            var reduceMotion = false
+        }
+        let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(
+            displayId: 1, name: "Offscreen", frame: frame, visibleFrame: frame, isPrimary: true
+        )
+        let settings = SettingsSnapshot(displayMode: .dedicatedBoard, boardPlacement: .window)
+        let motion = MotionPreference()
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { [display] }, settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: motion.reduceMotion) },
+            snoozeOptionsProvider: { [] }
+        )
+        DedicatedBoardPanel.setBackgroundCursorEnablerForTesting { false }
+        defer {
+            coordinator.stop()
+            DedicatedBoardPanel.setBackgroundCursorEnablerForTesting(nil)
+        }
+
+        var card = makeCard(body: stickerPlaceholder, previewData: try animatedGIF())
+        card.isSummarizing = true
+        coordinator.apply([.renderBoard(BoardSnapshot(cards: [card], displayMode: .dedicatedBoard))])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        panel.setOcclusionVisible(true)
+        let view = try XCTUnwrap(panel.cardViewsForTesting.first)
+        let preview = try XCTUnwrap(subviews(BoardMediaPreviewView.self, in: view).first)
+        let rep = try XCTUnwrap(preview.image?.representations.first as? NSBitmapImageRep)
+        XCTAssertEqual(rep.value(forProperty: .frameCount) as? Int, 2)
+        let boardWidth = panel.frame.width
+        let cardWidth = view.frame.width
+        XCTAssertTrue(preview.animates)
+        XCTAssertTrue(view.hasActiveShimmerAnimationForTesting)
+
+        panel.simulateWindowInteractionForTesting(resizeEdges: .right, mouseFrom: .zero,
+                                                  to: NSPoint(x: 180, y: 0), finish: false)
+        XCTAssertTrue(panel.isWindowInteractionActive)
+        XCTAssertGreaterThan(panel.frame.width, boardWidth)
+        XCTAssertTrue(preview.animates, "Resizing alone does not stop GIF playback")
+        XCTAssertTrue(view.hasActiveShimmerAnimationForTesting)
+        motion.reduceMotion = true
+        coordinator.refreshAppearance()
+
+        XCTAssertTrue(panel.isWindowInteractionActive)
+        XCTAssertTrue(panel.cardViewsForTesting.first === view)
+        XCTAssertEqual(view.frame.width, cardWidth, "Reduce Motion must not force an early canvas reflow")
+        XCTAssertFalse(preview.animates, "The looping GIF must stop without waiting for mouse-up")
+        XCTAssertFalse(view.hasActiveShimmerAnimationForTesting, "The pending summary must stop shimmering without waiting for mouse-up")
+
+        motion.reduceMotion = false
+        coordinator.refreshAppearance()
+        XCTAssertTrue(panel.isWindowInteractionActive)
+        XCTAssertEqual(view.frame.width, cardWidth)
+        XCTAssertTrue(preview.animates)
+        XCTAssertTrue(view.hasActiveShimmerAnimationForTesting)
+        motion.reduceMotion = true
+        coordinator.refreshAppearance()
+
+        panel.finishWindowInteractionForTesting()
+        XCTAssertFalse(panel.isWindowInteractionActive)
+        let resized = try XCTUnwrap(panel.cardViewsForTesting.first)
+        XCTAssertGreaterThan(resized.frame.width, cardWidth)
+        XCTAssertFalse(try XCTUnwrap(subviews(BoardMediaPreviewView.self, in: resized).first).animates)
+        XCTAssertFalse(resized.hasActiveShimmerAnimationForTesting)
+
+        motion.reduceMotion = false
+        coordinator.refreshAppearance()
+        let restored = try XCTUnwrap(panel.cardViewsForTesting.first)
+        XCTAssertTrue(try XCTUnwrap(subviews(BoardMediaPreviewView.self, in: restored).first).animates)
+        XCTAssertTrue(restored.hasActiveShimmerAnimationForTesting)
     }
 
     func testLatePreviewReplacesPlaceholderAndInvalidatesOnReplacementAndRemoval() throws {

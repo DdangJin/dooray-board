@@ -628,7 +628,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         !animationsPaused && !MotionPolicy.shouldReduceMotion(input: motionInput)
     }
 
-    private func syncAnimations(motionInput: AccessibilityMotionInput) {
+    func syncAnimations(motionInput: AccessibilityMotionInput) {
         let allowsAnimation = allowsAnimations(motionInput: motionInput)
         for preview in mediaViews {
             preview.animates = allowsAnimation

@@ -757,13 +757,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             self.sharingType = settings.hideFromScreenSharing ? .none : .readOnly
         }
         maskOpenUndoToastIfNeeded()
-        rebuildUndoToastSurfaceIfNeeded(motionInput: motionInputProvider())
+        let motionInput = motionInputProvider()
+        rebuildUndoToastSurfaceIfNeeded(motionInput: motionInput)
         updateBackdropForCurrentState()
         if placement == .window {
             applyWindowChrome()
         }
         refreshHeaderControls()
-        rebuildCanvas(highlightedCardId: nil, pulseHighPriority: false)
+        rebuildCanvas(highlightedCardId: nil, pulseHighPriority: false, motionInput: motionInput)
         updateAmbientP1Edge()
     }
 
@@ -1410,13 +1411,21 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
     }
 
-    private func rebuildCanvas(highlightedCardId: UUID?, pulseHighPriority: Bool) {
+    private func rebuildCanvas(
+        highlightedCardId: UUID?, pulseHighPriority: Bool, motionInput: AccessibilityMotionInput? = nil
+    ) {
         let highlightedCardId = highlightedCardId ?? deferredCanvasUpdate?.highlightedCardId
         let pulseHighPriority = pulseHighPriority || deferredCanvasUpdate?.pulseHighPriority == true
         // Keep the latest snapshot, but do not reflow the cards until the resize ends.
         // Masking private content cannot wait for mouse-up.
         if case .resize? = windowInteraction?.kind, !settings.masksNotificationContent || canvasMasksPrivateContent {
             deferredCanvasUpdate = (highlightedCardId, pulseHighPriority)
+            // An appearance refresh must still apply Reduce Motion to existing cards immediately.
+            if let motionInput {
+                for cardView in cardViews {
+                    cardView.syncAnimations(motionInput: motionInput)
+                }
+            }
             return
         }
         deferredCanvasUpdate = nil
@@ -1432,7 +1441,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let canvasH = max(160, totalSize.height - BoardHeaderView.preferredHeight - pad * 2)
 
         let now = nowProvider()
-        let motionInput = motionInputProvider()
+        let motionInput = motionInput ?? motionInputProvider()
 
         if snapshot.cards.isEmpty {
             let viewState = presenter.buildViewState(
