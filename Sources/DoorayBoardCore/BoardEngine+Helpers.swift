@@ -291,7 +291,7 @@ extension BoardEngine {
         effects.insert(.replaceBannerReceiptRow(split.previous, with: replacements), at: oldDismissal)
     }
 
-    // A second source is not a new arrival; only a newly available slot can wake a due snooze.
+    // A second source is not a new arrival, but newly discovered attachment mentions can wake a snooze.
     public func correlateReply(_ reply: DoorayNotification, with notificationID: UUID) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
@@ -390,7 +390,7 @@ extension BoardEngine {
             return item.matchingDeliveryIndex(in: messages, batch: batch)
         }
         func merge(_ messages: inout [DoorayNotification]) -> (
-            index: Int, changed: Bool, previousRoom: String?, split: FoldedReceiptSplit?
+            index: Int, changed: Bool, previousRoom: String?, split: FoldedReceiptSplit?, previousPriority: PriorityTier
         )? {
             guard let index = match(in: messages) else { return nil }
             matched = true
@@ -399,16 +399,19 @@ extension BoardEngine {
             if resolvesReceipt, let identity {
                 split = isolateFoldedReceiptLocked(in: &messages, at: index, id: identity)
             } else {
-                guard messages[index].foldedReceipts.isEmpty else { return (index, false, previousRoom, nil) }
+                guard messages[index].foldedReceipts.isEmpty else {
+                    return (index, false, previousRoom, nil, messages[index].priority)
+                }
                 split = nil
             }
+            let previousPriority = messages[index].priority
             let merged = mergeMessage(messages[index])
             if logger != nil, mergedForLog == nil || (mergedForLog?.channelSeq == nil && merged.channelSeq != nil) {
                 mergedForLog = merged
             }
             let changed = split != nil || merged != messages[index]
             messages[index] = merged
-            return (index, changed, previousRoom, split)
+            return (index, changed, previousRoom, split, previousPriority)
         }
         func mutedChannel(_ message: DoorayNotification) -> Bool {
             settings.isChannelMuted(message, at: now)
@@ -444,7 +447,7 @@ extension BoardEngine {
         var countChanged = false
         var updatedBannerID: UUID?
         var splitBanner: FoldedReceiptSplit?
-        if let (index, changed, previousRoom, split) = merge(&bannerNotifications), changed {
+        if let (index, changed, previousRoom, split, _) = merge(&bannerNotifications), changed {
             splitBanner = split
             if let split {
                 inheritBannerAdmissionLocked(split)
@@ -468,7 +471,7 @@ extension BoardEngine {
             if matchedID == nil, queued.id == item.id,
                !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
                 pausedArrivals.remove(at: index)
-            } else if let (mergedIndex, changed, previousRoom, _) = merge(&pausedArrivals), changed {
+            } else if let (mergedIndex, changed, previousRoom, _, _) = merge(&pausedArrivals), changed {
                 let message = pausedArrivals[mergedIndex]
                 if !isResolvedRead(message) {
                     if excluded(message, category: "app") {
@@ -485,9 +488,10 @@ extension BoardEngine {
         }
 
         var snoozeRemoved = false
+        var snoozedMentions: [DoorayNotification] = []
         for index in _snapshot.snoozedCards.indices.reversed() {
             if wasFolded(in: _snapshot.snoozedCards[index].card) { matched = true; continue }
-            guard let (messageIndex, changed, previousRoom, split) = merge(&_snapshot.snoozedCards[index].card.retainedMessages),
+            guard let (messageIndex, changed, previousRoom, split, previousPriority) = merge(&_snapshot.snoozedCards[index].card.retainedMessages),
                   changed else { continue }
             let card = _snapshot.snoozedCards[index].card
             let message = card.retainedMessages[messageIndex]
@@ -505,6 +509,11 @@ extension BoardEngine {
                 }
             } else {
                 queueCorrectedAttachment(message, previousRoom: previousRoom)
+                if item.recId == 0, item.isThread, item.attachment != nil,
+                   previousPriority != .mention, message.priority == .mention,
+                   NotificationClassifier.attachmentMentionsUser(message.attachment, rule: settings.mentionRule) {
+                    snoozedMentions.append(message)
+                }
             }
             clearCardSummary(&_snapshot.snoozedCards[index].card)
             if split != nil {
@@ -526,7 +535,7 @@ extension BoardEngine {
                 matched = true
                 continue
             }
-            guard let (messageIndex, changed, previousRoom, split) = merge(&_snapshot.cards[index].retainedMessages),
+            guard let (messageIndex, changed, previousRoom, split, _) = merge(&_snapshot.cards[index].retainedMessages),
                   changed else { continue }
             let message = _snapshot.cards[index].retainedMessages[messageIndex]
             let previous = before.retainedMessages[messageIndex]
@@ -592,6 +601,16 @@ extension BoardEngine {
             }
         }
         if countChanged || boardChanged { effects.append(.notifyActiveCountChanged(visibleCountLocked)) }
+
+        // Restore the partition that still contains the promoted receipt, after retiring reads and updating live copies.
+        if !snoozedMentions.isEmpty, !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
+            for message in snoozedMentions where !isResolvedRead(message) {
+                guard let index = _snapshot.snoozedCards.firstIndex(where: {
+                    $0.card.retainedMessages.contains { $0.id == message.id }
+                }) else { continue }
+                wakeSnoozedMentionLocked(at: index, message: message, settings: settings, now: now, to: &effects)
+            }
+        }
 
         // Retry only after retiring all copies and updating the live banner's grouping.
         if bannerNotifications.count < bannerCountBeforeMerge || _snapshot.cards.count < boardCountBeforeMerge

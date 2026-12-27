@@ -155,6 +155,95 @@ struct ThreadAndParityContractTests {
         }
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], ["promotion", "neutral", "read", "blocked"])
+    func snoozedThreadAttachmentFromServer(mode: DisplayMode, outcome: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, mentionKeywords: ["@호출"]))
+        let os = makeMsg(recId: 8, title: "팀 | 주제", body: "확인 부탁합니다", sender: "가",
+                         deliveredDate: h.clock.now(), channelId: "8")
+        h.engine.show(os)
+        let cardID = mode == .banner ? os.id : try #require(h.engine.snapshot.cards.first?.id)
+        h.engine.snoozeCard(cardId: cardID, duration: 60)
+        let original = try #require(h.engine.snapshot.snoozedCards.first)
+        if outcome == "read" {
+            h.engine.markThreadRead(channelId: "8", through: 6)
+            try #require(h.engine.snapshot.snoozedCards.map(\.id) == [original.id])
+        }
+
+        h.clock.advance(by: 1)
+        var server = makeMsg(recId: 0, title: os.title, body: os.body, sender: os.sender,
+                             deliveredDate: h.clock.now(), channelId: "8", confirmed: true)
+        server.channelSeq = 6
+        server.attachment = NotificationAttachment(title: nil, text: outcome == "neutral" ? "참고" : "@호출",
+                                                   titleLink: nil, colorHex: nil)
+        var blockingCardID: UUID?
+        if outcome == "blocked" {
+            if mode == .banner {
+                h.engine.setScreenLocked(true)
+            } else {
+                for index in 1...30 {
+                    let filler = makeMsg(recId: Int64(100 + index), title: "Room \(index)", body: "Message",
+                                         deliveredDate: h.clock.now(), channelId: String(100 + index))
+                    h.engine.show(filler)
+                    let card = try #require(h.engine.snapshot.cards.first { $0.channelId == filler.channelId })
+                    h.engine.togglePin(cardId: card.id)
+                    blockingCardID = card.id
+                }
+                try #require(h.engine.snapshot.cards.count == 30)
+            }
+        }
+
+        let effects = h.engine.correlateReply(server, with: os.id)
+        #expect(effects.filter { $0 == .notifyPromotedToMention }.count == (outcome == "promotion" ? 1 : 0))
+        if outcome != "blocked" {
+            let history = h.engine.snapshot.recentNotifications.filter { $0.title == os.title }
+            #expect(history.map(\.id) == [os.id])
+            #expect(history.first?.deliveredDate == os.deliveredDate)
+            #expect(history.first?.channelSeq == 6)
+        }
+
+        func activeRows() -> [DoorayNotification] {
+            h.engine.snapshot.cards.flatMap(\.messages).filter { $0.title == os.title }
+        }
+        let shown = effects.compactMap { effect -> UUID? in
+            if case .showBanner(let message) = effect { return message.id }
+            return nil
+        }
+        #expect(shown == (mode == .banner && outcome == "promotion" ? [os.id] : []))
+        switch outcome {
+        case "promotion":
+            let rows = activeRows()
+            #expect(rows.map(\.id) == [os.id])
+            #expect(rows.first?.deliveredDate == os.deliveredDate)
+            #expect(rows.first?.priority == .mention)
+            #expect(rows.first?.attachment == server.attachment)
+            #expect(h.engine.snapshot.snoozedCards.isEmpty)
+            #expect(!h.engine.correlateReply(server, with: os.id).contains(.notifyPromotedToMention))
+        case "read":
+            #expect(activeRows().isEmpty)
+            #expect(h.engine.snapshot.snoozedCards.isEmpty)
+        default:
+            #expect(activeRows().isEmpty)
+            let stillSnoozed = try #require(h.engine.snapshot.snoozedCards.first)
+            #expect(stillSnoozed.wakeAt == original.wakeAt)
+            #expect(stillSnoozed.card.messages.map(\.id) == [os.id])
+            #expect(stillSnoozed.card.messages.first?.deliveredDate == os.deliveredDate)
+            #expect(stillSnoozed.card.messages.first?.channelSeq == 6)
+            #expect(stillSnoozed.card.messages.first?.priority == (outcome == "blocked" ? .mention : .group))
+            if outcome == "blocked" {
+                if let blockingCardID { h.engine.dismissCard(cardId: blockingCardID) }
+                else { h.engine.setScreenLocked(false) }
+                #expect(activeRows().isEmpty)
+                h.clock.advance(by: 59)
+                let wakeEffects = h.engine.wakeDueSnoozedCards()
+                if mode == .banner {
+                    #expect(wakeEffects.contains { if case .showBanner(let message) = $0 { return message.id == os.id }; return false })
+                }
+                #expect(activeRows().map(\.id) == [os.id])
+                #expect(h.engine.snapshot.snoozedCards.isEmpty)
+            }
+        }
+    }
+
     @Test("All snooze wake paths restore the group; closing removes board copies")
     func restoreGroupedBanners() throws {
         for action in ["one", "all", "due", "mention", "new"] {

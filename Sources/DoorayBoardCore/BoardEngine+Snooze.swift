@@ -250,6 +250,33 @@ extension BoardEngine {
         return admitBoardRecoveryLocked(card, preserving: recovered, to: &effects)
     }
 
+    @discardableResult
+    func wakeSnoozedMentionLocked(
+        at index: Int, message: DoorayNotification, settings: SettingsSnapshot, now: Date, to effects: inout [BoardEffect]
+    ) -> Bool {
+        guard let wokenID = restoreSnoozedCardLocked(_snapshot.snoozedCards[index].card,
+                                                     mode: settings.displayMode, preferredID: message.id,
+                                                     to: &effects) else { return false }
+
+        let entry = _snapshot.snoozedCards.remove(at: index)
+        logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "mentionPromotion")
+        let nextWake = rescheduleSnoozeWakeLocked()
+        sortAndCapCardsLocked(effects: &effects)
+        effects.append(.scheduleNextSnoozeWake(at: nextWake))
+        if settings.displayMode == .dedicatedBoard {
+            _snapshot.highlightedCardId = wokenID
+            _snapshot.pulseHighPriority = true
+            if !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+                effects.append(.renderBoard(_snapshot))
+            }
+        }
+        effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        effects.append(.notifyPromotedToMention)
+        appendHighPrioritySoundIfNeededLocked(isTest: message.isTest, settings: settings, now: now, to: &effects)
+        return true
+    }
+
     private func recordRecoveredIDsLocked(_ card: ChannelCard, targetId: UUID, mode: DisplayMode, in recovered: inout Set<UUID>) {
         if mode == .banner { recovered.formUnion(card.retainedMessages.lazy.map(\.id)) }
         else { recovered.insert(targetId) }

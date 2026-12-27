@@ -478,7 +478,6 @@ extension BoardEngine {
                     rule: rule
                 )
                 let promotedMsg = _snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx]
-                let isTest = promotedMsg.isTest
 
                 var effects: [BoardEffect] = []
                 let cardIsVIP = _snapshot.snoozedCards[sIdx].card.isVIP || settings.isVIPChannel(title: _snapshot.snoozedCards[sIdx].card.title, thread: _snapshot.snoozedCards[sIdx].card.thread)
@@ -504,31 +503,10 @@ extension BoardEngine {
                 } else {
                     boundCardRetentionLocked(&_snapshot.snoozedCards[sIdx].card)
                 }
-                if upgradedToMention && !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
-                    guard let wokenId = restoreSnoozedCardLocked(_snapshot.snoozedCards[sIdx].card,
-                                                                mode: settings.displayMode, preferredID: promotedMsg.id,
-                                                                to: &effects) else {
-                        if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
-                            effects.append(.renderBoard(_snapshot))
-                        }
-                        return result(true, effects)
-                    }
-                    let entry = _snapshot.snoozedCards.remove(at: sIdx)
-                    logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "mentionPromotion")
-                    let nextWake = rescheduleSnoozeWakeLocked()
-                    sortAndCapCardsLocked(effects: &effects)
-                    effects.append(.scheduleNextSnoozeWake(at: nextWake))
-                    if settings.displayMode == .dedicatedBoard {
-                        _snapshot.highlightedCardId = wokenId
-                        _snapshot.pulseHighPriority = true
-                        if !_snapshot.isScreenLocked && !settings.isBoardHidden {
-                            syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
-                            effects.append(.renderBoard(_snapshot))
-                        }
-                    }
-                    effects.append(.notifyActiveCountChanged(visibleCountLocked))
-                    effects.append(.notifyPromotedToMention)
-                    appendHighPrioritySoundIfNeededLocked(isTest: isTest, settings: settings, now: now, to: &effects)
+                if upgradedToMention, !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar),
+                   !wakeSnoozedMentionLocked(at: sIdx, message: promotedMsg, settings: settings, now: now, to: &effects),
+                   settings.displayMode == .dedicatedBoard, !_snapshot.isScreenLocked, !settings.isBoardHidden {
+                    effects.append(.renderBoard(_snapshot))
                 }
                 return result(true, effects)
             }
