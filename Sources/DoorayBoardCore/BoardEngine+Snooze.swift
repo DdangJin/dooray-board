@@ -3,12 +3,29 @@ import Foundation
 // MARK: - Snooze & Wake
 
 extension BoardEngine {
+    var canPresentBackgroundAlertsLocked: Bool { !_snapshot.isScreenLocked }
+
+    // Keep an eligible arrival with its snoozed conversation without changing the wake deadline.
+    func retainLockedSnoozedDeliveryLocked(_ item: DoorayNotification) -> Bool {
+        guard !canPresentBackgroundAlertsLocked,
+              let index = _snapshot.snoozedCards.firstIndex(where: {
+                  matchesCardConversationLocked($0.card, item: item)
+              }) else { return false }
+        mergeIntoSnoozedCardLocked(item, at: index)
+        return true
+    }
+
+    func mergeIntoSnoozedCardLocked(_ item: DoorayNotification, at index: Int) {
+        let copy = ChannelCard(channelId: item.channelId, title: item.title, messages: [item])
+        mergeCardData(into: &_snapshot.snoozedCards[index].card, from: copy, updateTitleFromLatest: true)
+    }
+
     func restoreSnoozedBannerLocked(
         _ card: ChannelCard, preferredID: UUID? = nil, groupPriority: PriorityTier? = nil,
         userRequested: Bool = false, mirrorUnpinned: Bool = false,
         preserving protectedIDs: Set<UUID> = [], to effects: inout [BoardEffect]
     ) -> UUID? {
-        guard !_snapshot.isScreenLocked else { return nil }
+        guard canPresentBackgroundAlertsLocked else { return nil }
         let priority = groupPriority ?? card.highestPriority
         let preserved = protectedIDs.union(card.retainedMessages.lazy.map(\.id))
         let previousBanners = bannerNotifications
@@ -259,7 +276,7 @@ extension BoardEngine {
     func wakeSnoozedMentionLocked(
         at index: Int, message: DoorayNotification, settings: SettingsSnapshot, now: Date, to effects: inout [BoardEffect]
     ) -> Bool {
-        guard !_snapshot.isScreenLocked,
+        guard canPresentBackgroundAlertsLocked,
               let wokenID = restoreSnoozedCardLocked(_snapshot.snoozedCards[index].card,
                                                       mode: settings.displayMode, preferredID: message.id,
                                                       to: &effects) else { return false }
@@ -289,7 +306,7 @@ extension BoardEngine {
     }
 
     func wakeDueSnoozedCardsLocked(preserving previouslyRecovered: Set<UUID> = []) -> [BoardEffect] {
-        guard !_snapshot.isScreenLocked else { return [] }
+        guard canPresentBackgroundAlertsLocked else { return [] }
         let now = clock.now()
         let settings = settingsStore.load()
         guard !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) else {

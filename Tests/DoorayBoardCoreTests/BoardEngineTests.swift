@@ -2631,6 +2631,106 @@ struct BoardEngineTests {
         #expect(active.first?.channelSeq == (source == "attachment" ? nil : 3))
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], ["locked", "unlocked", "no mention", "no snooze"])
+    func deferredAttachmentPromotionRespectsScreenLock(mode: DisplayMode, scenario: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .dmAndMentionOnly,
+                                                       mentionKeywords: ["@담당"], playSoundOnHighPriority: true))
+        let engine = h.engine
+        let rule = MentionRule(keywords: ["@담당"])
+        func message(_ id: Int64, _ body: String, room: String = "123") -> DoorayNotification {
+            makeNotif(recId: id, title: "Room \(room)", body: body, deliveredDate: h.clock.now(), channelId: room, rule: rule)
+        }
+        func active() -> [DoorayNotification] {
+            mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+        }
+
+        let first = message(1, "Sender: @담당 Original")
+        let initial = engine.show(first)
+        #expect(initial.contains(.playHighPrioritySound))
+        var original: SnoozedCard?
+        if scenario != "no snooze" {
+            let firstID = mode == .banner ? first.id : try #require(engine.snapshot.cards.first?.id)
+            engine.snoozeCard(cardId: firstID, duration: 60)
+            let snooze = try #require(engine.snapshot.snoozedCards.first)
+            original = snooze
+        }
+
+        h.scheduler.advance(by: 3)
+        let pending = message(2, "Sender: 사진을 보냈습니다.", room: scenario == "no snooze" ? "456" : "123")
+        try #require(pending.priority == .group)
+        let delivery = engine.show(pending)
+        #expect(delivery.contains(.requestAttachmentEnrichment(notification: pending, channelId: pending.channelId!)))
+        #expect(!delivery.contains(.playHighPrioritySound))
+        try #require(!active().contains { $0.id == pending.id })
+
+        let locked = scenario == "locked" || scenario == "no snooze"
+        if locked { engine.setScreenLocked(true) }
+        let attachment = NotificationAttachment(title: scenario == "no mention" ? "Review" : "@담당 Review",
+                                                text: nil, titleLink: nil, colorHex: nil)
+        let result = engine.applyAttachment(notificationId: pending.id, channelId: pending.channelId, attachment: attachment)
+        #expect(result.applied == (scenario != "no mention"))
+        #expect(result.effects.contains(.playHighPrioritySound) == (scenario == "unlocked"))
+        if locked {
+            #expect(presented(result.effects).isEmpty)
+            #expect(!result.effects.contains { if case .renderBoard = $0 { return true }; return false })
+        }
+
+        if let original, scenario != "unlocked" {
+            let retained = try #require(engine.snapshot.snoozedCards.first)
+            #expect(retained.id == original.id && retained.wakeAt == original.wakeAt)
+            #expect(Set(retained.card.messages.map(\.id)) == (locked ? [first.id, pending.id] : [first.id]))
+            #expect(active().isEmpty)
+            #expect(h.scheduler.pendingCount == 1)
+        }
+        if locked {
+            let unlock = engine.setScreenLocked(false)
+            #expect(!unlock.contains(.playHighPrioritySound))
+            if original != nil {
+                #expect(active().isEmpty)
+                h.scheduler.advance(by: 56)
+                #expect(active().isEmpty)
+                h.clock.advance(by: 1)
+                #expect(!engine.wakeDueSnoozedCards().contains(.playHighPrioritySound))
+            }
+            // Neither the locked callback nor unlock should use up the sound cooldown.
+            let next = message(3, "Sender: @담당 Next", room: "789")
+            #expect(engine.show(next).contains(.playHighPrioritySound))
+        }
+
+        if scenario != "no mention" {
+            let promoted = try #require(active().first { $0.id == pending.id })
+            #expect(promoted.priority == .mention && promoted.attachment == attachment)
+            #expect(promoted.deliveredDate == pending.deliveredDate)
+            #expect(engine.snapshot.snoozedCards.isEmpty)
+            let duplicate = engine.applyAttachment(notificationId: pending.id, channelId: pending.channelId, attachment: attachment)
+            #expect(!duplicate.effects.contains(.playHighPrioritySound))
+        }
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func lockedDeliveryDoesNotUseSoundCooldown(mode: DisplayMode) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, mentionKeywords: ["@담당"],
+                                                       playSoundOnHighPriority: true))
+        let engine = h.engine
+        let rule = MentionRule(keywords: ["@담당"])
+        func message(_ id: Int64) -> DoorayNotification {
+            makeNotif(recId: id, title: "Room \(id)", body: "Sender: @담당 Notice",
+                      deliveredDate: h.clock.now(), channelId: String(id), rule: rule)
+        }
+        let lockedArrival = message(1)
+        engine.setScreenLocked(true)
+        let arrival = engine.show(lockedArrival)
+        #expect(!arrival.contains(.playHighPrioritySound))
+        #expect(presented(arrival).isEmpty)
+        #expect(!engine.setScreenLocked(false).contains(.playHighPrioritySound))
+        #expect(engine.snapshot.recentNotifications.first?.id == lockedArrival.id)
+        if mode == .dedicatedBoard {
+            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [lockedArrival.id])
+        }
+        #expect(engine.show(message(2)).contains(.playHighPrioritySound))
+        #expect(!engine.show(message(3)).contains(.playHighPrioritySound))
+    }
+
     @Test(arguments: [false, true])
     func lockedAttachmentPromotionPreservesBannerSnooze(unlockAfterDeadline: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@Demo"]))

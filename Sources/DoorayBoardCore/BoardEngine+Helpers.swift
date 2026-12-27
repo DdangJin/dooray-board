@@ -285,7 +285,7 @@ extension BoardEngine {
            receipt < remainder, bannerNotifications[receipt].deliveredDate > bannerNotifications[remainder].deliveredDate {
             bannerNotifications.swapAt(receipt, remainder)
         }
-        guard !_snapshot.isScreenLocked, !_snapshot.isBannerStackHidden else { return }
+        guard canPresentBackgroundAlertsLocked, !_snapshot.isBannerStackHidden else { return }
         let replacements = bannerNotifications.filter { $0.id == split.receipt || $0.id == split.remainder }
         let oldDismissal = effects.firstIndex(of: .dismissBanner(split.previous)) ?? effects.endIndex
         effects.insert(.replaceBannerReceiptRow(split.previous, with: replacements), at: oldDismissal)
@@ -592,7 +592,7 @@ extension BoardEngine {
             enforceBannerCapacityLocked(to: &effects)
             if let splitBanner {
                 presentSplitBannerLocked(splitBanner, to: &effects)
-            } else if let updatedBannerID, !_snapshot.isScreenLocked, !_snapshot.isBannerStackHidden,
+            } else if let updatedBannerID, canPresentBackgroundAlertsLocked, !_snapshot.isBannerStackHidden,
                let message = bannerNotifications.first(where: { $0.id == updatedBannerID }) {
                 effects.append(.updateBanner(message))
             }
@@ -646,8 +646,7 @@ extension BoardEngine {
                 removePendingEnrichmentLocked(pending.id)
                 if let snoozed = _snapshot.snoozedCards.firstIndex(where: { matchesCardConversationLocked($0.card, item: merged) }) {
                     recordRecentNotificationLocked(merged, batch: [merged])
-                    let copy = ChannelCard(channelId: merged.channelId, title: merged.title, messages: [merged])
-                    mergeCardData(into: &_snapshot.snoozedCards[snoozed].card, from: copy, updateTitleFromLatest: true)
+                    mergeIntoSnoozedCardLocked(merged, at: snoozed)
                     recordSnoozedPromotion(merged, from: pending.priority)
                 } else {
                     effects += showBatchLocked([merged], bypassFilter: false, origin: .correlation)
@@ -1174,7 +1173,7 @@ extension BoardEngine {
     }
 
     func appendBannerPresentationLocked(_ item: DoorayNotification, to effects: inout [BoardEffect]) {
-        if !_snapshot.isBannerStackHidden { effects.append(.showBanner(item)) }
+        if canPresentBackgroundAlertsLocked, !_snapshot.isBannerStackHidden { effects.append(.showBanner(item)) }
     }
 
     func upsertBannerLocked(
@@ -1420,7 +1419,7 @@ extension BoardEngine {
         now: Date,
         to effects: inout [BoardEffect]
     ) {
-        guard !isTest,
+        guard canPresentBackgroundAlertsLocked, !isTest,
               settings.playSoundOnHighPriority,
               now.timeIntervalSince(lastSoundDate) >= 2.0 else {
             return

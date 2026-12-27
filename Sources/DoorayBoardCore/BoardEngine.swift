@@ -537,6 +537,14 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 recordRecentNotificationLocked(item, batch: notifications)
             }
 
+            let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.mediaKind == nil)
+            if origin != .replay, retainLockedSnoozedDeliveryLocked(item) {
+                if !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
+                    enrichmentRequests.append((item, chId))
+                }
+                continue
+            }
+
             for entry in _snapshot.snoozedCards where snoozeWakeTargets[entry.id] == nil
                 && matchesCardConversationLocked(entry.card, item: item) {
                 // Leave a snoozed pin pending rather than displace an existing pin.
@@ -561,7 +569,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     hasNonTestHighPriority = true
                 }
             }
-            let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.mediaKind == nil)
             if (!wasCoalesced || origin == .delivery), !isWAPIParsedThread,
                NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                 enrichmentRequests.append((item, chId))
@@ -656,6 +663,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     ) -> [BoardEffect] {
         let recordInRecentHistory = origin != .replay
         let keepReplayBatch = origin == .replay && notifications.count > 1
+        let canPresent = canPresentBackgroundAlertsLocked
         var effects: [BoardEffect] = []
         var wokeSnoozed = false
         var hasNonTestHighPriority = false
@@ -709,7 +717,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
-                    if !_snapshot.isScreenLocked {
+                    if canPresent {
                         deferFilteredDeliveryLocked(item, settings: settings, category: "toast", requests: &enrichmentRequests)
                     }
                     continue
@@ -720,8 +728,20 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 recordRecentNotificationLocked(item, batch: notifications)
             }
 
-            guard !_snapshot.isScreenLocked else {
-                logDecisionLocked("toast", "filtered", item: item, reason: "screenLocked")
+            if !canPresent {
+                if origin != .replay, retainLockedSnoozedDeliveryLocked(item) {
+                    let isWAPIParsedThread = item.recId == 0 && item.isThread && item.mediaKind == nil
+                    if !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
+                        enrichmentRequests.append((item, chId))
+                    }
+                } else if origin == .enrichment || origin == .correlation {
+                    // The pending receipt was consumed by confirmation. Retain it for unlock.
+                    if upsertBannerLocked(item, to: &presentationEffects) != nil {
+                        effects.append(.notifyActiveCountChanged(visibleCountLocked))
+                    }
+                } else {
+                    logDecisionLocked("toast", "filtered", item: item, reason: "screenLocked")
+                }
                 continue
             }
 
@@ -760,9 +780,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         if reclassified && settings.filterMode != .priorityAll {
             filterEffects = pruneStateForFilterLocked()
         }
-        guard !_snapshot.isScreenLocked else { return filterEffects }
-
-        if keepReplayBatch {
+        if canPresent, keepReplayBatch {
             enforceBannerCapacityLocked(preserving: replayBannerIDs, to: &effects)
             for item in replayCandidates where isRecentNotificationVisibleLocked(item, displayMode: .banner) {
                 if wakeMatchingBannerSnoozesLocked(
@@ -785,6 +803,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             effects += filterEffects
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
+        guard canPresent else { return effects }
         if !_snapshot.isBannerStackHidden {
             for updated in updatedBannerNotifications {
                 guard let current = bannerNotifications.first(where: { $0.id == updated.id }),

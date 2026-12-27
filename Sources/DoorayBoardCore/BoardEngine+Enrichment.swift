@@ -272,7 +272,9 @@ extension BoardEngine {
             autoExpireGraceByCardId.removeValue(forKey: card.id)
         }
         effects += applyFilterChangesLocked(retryBoardRecoveries: _snapshot.cards.count < boardCountBeforeReconcile)
-        for item in bannerNotifications where changedBanners.contains(item.id) { effects.append(.updateBanner(item)) }
+        if canPresentBackgroundAlertsLocked {
+            for item in bannerNotifications where changedBanners.contains(item.id) { effects.append(.updateBanner(item)) }
+        }
         if let mapping {
             for item in backfilled where NotificationClassifier.shouldEnrich(item) {
                 effects.append(.requestAttachmentEnrichment(notification: item, channelId: mapping.id))
@@ -386,7 +388,7 @@ extension BoardEngine {
             if let split {
                 enforceBannerCapacityLocked(to: &effects)
                 presentSplitBannerLocked(split, to: &effects)
-            } else if settings.displayMode != .dedicatedBoard, !_snapshot.isScreenLocked {
+            } else if settings.displayMode != .dedicatedBoard, canPresentBackgroundAlertsLocked {
                 if attachment.previewData == nil { appendBannerPresentationLocked(updated, to: &effects) }
                 else { effects.append(.updateBanner(updated)) }
             }
@@ -535,13 +537,18 @@ extension BoardEngine {
                 removePendingEnrichmentLocked(notificationId)
                 let item = pending.item
                 var effects = showBatchLocked([item], bypassFilter: false, origin: .enrichment)
-                let accepted = _snapshot.cards.contains(where: { card in
-                    card.retainedMessages.contains(where: { $0.id == item.id })
-                }) || bannerNotifications.contains(where: { $0.id == item.id })
+                func containsPromotedReceipt(_ message: DoorayNotification) -> Bool {
+                    message.containsReceipt(id: item.id)
+                }
+                let accepted = _snapshot.cards.contains { $0.retainedMessages.contains(where: containsPromotedReceipt) }
+                    || bannerNotifications.contains(where: containsPromotedReceipt)
                 if accepted {
                     effects.append(.notifyPromotedToMention)
+                    return result(true, effects)
                 }
-                return result(accepted || matchedPausedArrival != nil, effects)
+                return result(matchedPausedArrival != nil || _snapshot.snoozedCards.contains {
+                    $0.card.retainedMessages.contains(where: containsPromotedReceipt)
+                }, effects)
             }
             if pending.item.recId > 0 {
                 pending.awaitingAttachment = false

@@ -272,7 +272,7 @@ extension BoardEngine {
             }
             if updated.repeatCount != before.repeatCount {
                 bannersChanged = true
-                if !_snapshot.isBannerStackHidden { effects.append(.updateBanner(updated)) }
+                if canPresentBackgroundAlertsLocked, !_snapshot.isBannerStackHidden { effects.append(.updateBanner(updated)) }
                 bannerNotifications[nextBanner] = updated
             } else if nextBanner != index {
                 bannerNotifications[nextBanner] = before
