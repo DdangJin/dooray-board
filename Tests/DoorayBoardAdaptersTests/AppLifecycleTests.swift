@@ -1,6 +1,9 @@
 import Foundation
 import Testing
 
+// Each fixture synchronously compiles and launches a separate app. Running all
+// of those processes at once starves the other suites' URLSession callbacks.
+@Suite(.serialized)
 struct AppLifecycleTests {
     @Test func legacyLoginMigrationRequiresLoadedJobIdentity() throws {
         try runFixture("LegacyLoginMigration")
@@ -81,8 +84,6 @@ struct AppLifecycleTests {
         let fm = FileManager.default
         try withTempDirectory { directory in
             let runner = directory.appendingPathComponent("fixture")
-            // Parameterized fixtures already compile in parallel. Avoid spawning a frontend
-            // per source file in every process while other tests have live request deadlines.
             var arguments = ["swiftc", "-j", "1", "-whole-module-optimization", "-swift-version", "6", "-warnings-as-errors",
                              "-I", build.path, "-I", build.appendingPathComponent("Modules").path,
                              "-lsqlite3", "-o", runner.path]
