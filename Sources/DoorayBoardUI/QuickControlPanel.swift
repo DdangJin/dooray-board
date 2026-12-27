@@ -210,13 +210,15 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     private var currentState: QuickControlState? {
         didSet {
-            if let menu = openUnmaskedSnoozedMenu, currentState?.settings.masksNotificationContent == true {
-                openUnmaskedSnoozedMenu = nil
+            if let menu = openSnoozedMenu, let before = oldValue, let after = currentState,
+               before.settings.masksNotificationContent != after.settings.masksNotificationContent
+                || !before.snoozedCards.elementsEqual(after.snoozedCards, by: { $0.card.id == $1.card.id }) {
+                openSnoozedMenu = nil
                 menu.cancelTrackingWithoutAnimation()
             }
         }
     }
-    private weak var openUnmaskedSnoozedMenu: NSMenu?
+    private weak var openSnoozedMenu: NSMenu?
     private var currentAnchorRect: NSRect = .zero
     private var currentVisibleFrameOverride: NSRect?
     private var isRecentDrawerExpanded = false
@@ -251,7 +253,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         var recentItems: [RecentNotificationMenuItem]
         var bannerReplayAllCount: Int
         var dismissedHistory: [ChannelCard]
-        var snoozedCards: [SnoozedCard]
+        var snoozedCount: Int
         var recentTitles: [String]
         var visibleCount: Int
         var pausedArrivalCount: Int
@@ -265,7 +267,6 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         var appVersion: String
         var pauseState: AlertPauseState
         var resumesForOneHour: Bool
-        var snoozeRemainingMinutes: [Int]
         var recentDrawerExpanded: Bool
         var reduceMotion: Bool
         var reduceTransparency: Bool
@@ -292,7 +293,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             self.recentItems = state.recentItems
             self.bannerReplayAllCount = state.bannerReplayAllCount
             self.dismissedHistory = state.dismissedHistory
-            self.snoozedCards = state.snoozedCards
+            self.snoozedCount = state.snoozedCards.count
             self.recentTitles = state.recentTitles
             self.visibleCount = state.visibleCount
             self.pausedArrivalCount = state.pausedArrivalCount
@@ -309,9 +310,6 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             self.resumesForOneHour = pauseState != .active
                 && (state.settings.isQuietHoursActive(at: state.now, calendar: state.calendar)
                     || state.settings.isFocusSyncPauseActive(at: state.now))
-            self.snoozeRemainingMinutes = state.snoozedCards.map {
-                max(0, Int(ceil($0.wakeAt.timeIntervalSince(state.now) / 60.0)))
-            }
             self.recentDrawerExpanded = recentDrawerExpanded
             self.reduceMotion = motion.reduceMotion
             self.reduceTransparency = motion.reduceTransparency
@@ -2052,14 +2050,14 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         }
         isPopupMenuOpen = true
         removeEscapeDismiss()
-        if !state.settings.masksNotificationContent { openUnmaskedSnoozedMenu = menu }
+        openSnoozedMenu = menu
         if let btn = snoozedMenuButton {
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: btn)
             btn.syncHoverFromCursor()
         } else if let contentView {
             menu.popUp(positioning: nil, at: NSPoint(x: 16, y: 120), in: contentView)
         }
-        openUnmaskedSnoozedMenu = nil
+        openSnoozedMenu = nil
         isPopupMenuOpen = false
         installEscapeDismiss()
     }
@@ -2076,7 +2074,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     @objc private func wakeSnoozedMenuItemSelected(_ sender: NSMenuItem) {
         guard let str = sender.representedObject as? String,
-              let id = UUID(uuidString: str) else { return }
+              let id = UUID(uuidString: str),
+              currentState?.snoozedCards.contains(where: { $0.card.id == id }) == true else { return }
         callbacks.onWakeSnoozedCard(id)
     }
 

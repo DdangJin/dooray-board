@@ -457,14 +457,16 @@ extension BoardEngine {
         return (items, replayCount)
     }
 
+    func recentHistorySnippet(for item: DoorayNotification) -> String {
+        let body = item.cleanBody.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return body.isEmpty ? item.attachment?.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" : body
+    }
+
     private func recentHistoryItemsLocked(
         _ candidates: [DoorayNotification], displayMode: DisplayMode, presentedBanners: [DoorayNotification]?,
         isBoardPresented: Bool
     ) -> [RecentNotificationMenuItem] {
         candidates.map { item in
-            let attTitle = item.attachment?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let bodyText = item.cleanBody.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-            let snippet = !bodyText.isEmpty ? bodyText : (attTitle ?? "")
             let isResident = isRecentNotificationVisibleLocked(item, displayMode: displayMode)
             let isVisible: Bool
             if displayMode == .dedicatedBoard {
@@ -478,7 +480,7 @@ extension BoardEngine {
                 id: item.id,
                 title: item.title,
                 sender: item.sender,
-                snippet: snippet,
+                snippet: recentHistorySnippet(for: item),
                 priority: item.priority,
                 deliveredDate: item.deliveredDate,
                 isCurrentlyVisible: isVisible,

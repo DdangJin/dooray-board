@@ -336,13 +336,26 @@ extension BoardEngine {
         for index in mutedCardRestoreBuffer.indices {
             updateStoredCard(&mutedCardRestoreBuffer[index].card)
         }
+        var controlsChanged = false
         if let index = _snapshot.recentNotifications.firstIndex(where: matchesRequest) {
+            let previous = _snapshot.recentNotifications[index]
             _ = attachAndReclassifyLocked(&_snapshot.recentNotifications[index], attachment: attachment, rule: rule)
+            let updated = _snapshot.recentNotifications[index]
+            let titleChanged = previous.attachment?.title != updated.attachment?.title
+            controlsChanged = previous.priority != updated.priority
+                || (titleChanged && recentHistorySnippet(for: previous) != recentHistorySnippet(for: updated))
+            if !controlsChanged && !settings.mutedKeywords.isEmpty
+                && (titleChanged || previous.attachment?.text != updated.attachment?.text
+                    || previous.attachment?.extraSearchableText != updated.attachment?.extraSearchableText) {
+                let isVIP = settings.isVIPChannel(title: updated.title, thread: updated.thread)
+                controlsChanged = isNotificationMutedByKeywordLocked(previous, settings: settings, isVIP: isVIP)
+                    != isNotificationMutedByKeywordLocked(updated, settings: settings, isVIP: isVIP)
+            }
         }
 
         let matchedPausedArrival = pausedArrivals.firstIndex(where: matchesRequest)
-        var digestChanged = false
         if let index = matchedPausedArrival {
+            let digestChanged: Bool
             let wasImportant = pausedArrivals[index].priority.isHighPriority
             _ = attachAndReclassifyLocked(&pausedArrivals[index], attachment: attachment, rule: rule)
             let updated = pausedArrivals[index]
@@ -353,11 +366,14 @@ extension BoardEngine {
             } else {
                 digestChanged = wasImportant != updated.priority.isHighPriority
             }
-            if digestChanged { updatePausedCatchUpSnapshotLocked() }
+            if digestChanged {
+                updatePausedCatchUpSnapshotLocked()
+                controlsChanged = true
+            }
         }
         func result(_ applied: Bool, _ effects: [BoardEffect] = []) -> (applied: Bool, effects: [BoardEffect]) {
             // Refresh Quick Control even when no board card or banner was affected.
-            if digestChanged && !effects.contains(.notifyActiveCountChanged(visibleCountLocked)) {
+            if controlsChanged && !effects.contains(.notifyActiveCountChanged(visibleCountLocked)) {
                 return (applied, effects + [.notifyActiveCountChanged(visibleCountLocked)])
             }
             return (applied, effects)
@@ -488,6 +504,7 @@ extension BoardEngine {
                     _snapshot.snoozedCards[sIdx].card.retainedMessages.remove(at: mIdx)
                     if _snapshot.snoozedCards[sIdx].card.retainedMessages.isEmpty {
                         _snapshot.snoozedCards.remove(at: sIdx)
+                        controlsChanged = true
                         effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked()))
                     } else {
                         clearCardSummary(&_snapshot.snoozedCards[sIdx].card)

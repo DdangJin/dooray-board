@@ -580,6 +580,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     private final class FakeAttachmentEnricher: @unchecked Sendable, AttachmentEnricherPort {
         var nextResult: NotificationAttachment?
+        var deferEnrichment = false
+        private var pendingEnrichment: [UUID: @Sendable (UUID, NotificationAttachment?) -> Void] = [:]
         var enrichCalls: [(UUID, String)] = []
         var purgeCalls: [Bool] = []
 
@@ -593,7 +595,15 @@ final class AppSessionCoordinatorTests: XCTestCase {
             completion: @escaping @Sendable (UUID, NotificationAttachment?) -> Void
         ) {
             enrichCalls.append((notification.id, channelId))
-            completion(notification.id, nextResult)
+            if deferEnrichment {
+                pendingEnrichment[notification.id] = completion
+            } else {
+                completion(notification.id, nextResult)
+            }
+        }
+
+        func complete(_ id: UUID, with attachment: NotificationAttachment?) throws {
+            try XCTUnwrap(pendingEnrichment.removeValue(forKey: id))(id, attachment)
         }
 
         func probeLatestAttachment(channelId: String) -> (summary: String, attachment: NotificationAttachment)? {
@@ -5308,6 +5318,186 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.snapshot.cards.count, 1)
     }
 
+    func testOpenRecentDrawerRefreshesAttachmentPreviewAfterAlertExpires() async throws {
+        for mode in [DisplayMode.banner, .dedicatedBoard] {
+            let settings = SettingsSnapshot(
+                displayMode: mode, filterMode: .priorityAll, toastDuration: 0, autoExpireOption: .minutes30
+            )
+            let h = makeHarness(initialSettings: settings)
+            defer { h.overlay.stop() }
+            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+            h.enricher.deferEnrichment = true
+
+            func note(_ id: Int64, body: String) -> DoorayNotification {
+                NotificationClassifier.makeNotification(
+                    recId: id, title: "Dooray! Build \(id)", subtitle: nil, body: body, deliveredDate: h.clock.now(),
+                    isTest: false, channelId: "42", rule: settings.mentionRule
+                )
+            }
+            let unchanged = note(1, body: "")
+            let enriched = note(2, body: "")
+            h.coordinator.handleWatcherEvent(.notifications([unchanged, enriched]))
+            XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [unchanged.id, enriched.id])
+            if mode == .banner {
+                let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+                try XCTUnwrap(banner.onDismissRequested)(banner)
+            } else {
+                h.clock.current = h.clock.now().addingTimeInterval(AutoExpireOption.minutes30.seconds + 1)
+                h.coordinator.handleAutoExpireTick()
+            }
+            XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
+            XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+
+            let panel = QuickControlPanel(
+                callbacks: h.coordinator.buildQuickControlCallbacks(),
+                motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+            )
+            defer {
+                h.coordinator.onStatusIconNeedsUpdate = nil
+                panel.dismiss()
+            }
+            func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: []) }
+            h.coordinator.onStatusIconNeedsUpdate = { panel.update(state: state()) }
+            panel.show(
+                anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24), state: state(),
+                visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+            )
+            panel.simulateRecentDrawerToggleForTesting()
+            let before = state().recentItems
+            let originalLabels = before.map(\.title)
+            XCTAssertEqual(Set(before.map(\.id)), [unchanged.id, enriched.id])
+            XCTAssertEqual(panel.recentDrawerRowLabelsListForTesting, originalLabels)
+            let initialRebuilds = panel.rebuildCountForTesting
+
+            try h.enricher.complete(unchanged.id, with: NotificationAttachment(
+                title: nil, text: "Not part of the drawer preview", titleLink: nil, colorHex: nil
+            ))
+            await drainSummaryCallbacks()
+            XCTAssertEqual(panel.recentDrawerRowLabelsListForTesting, originalLabels)
+            XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds)
+
+            let preview = "Deployment finished"
+            try h.enricher.complete(enriched.id, with: NotificationAttachment(title: preview, text: nil, titleLink: nil, colorHex: nil))
+            await drainSummaryCallbacks()
+            XCTAssertEqual(state().recentItems.map(\.id), before.map(\.id))
+            XCTAssertEqual(state().recentItems.first { $0.id == enriched.id }?.snippet, preview)
+            XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
+            XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+            XCTAssertEqual(panel.recentDrawerRowLabelsListForTesting, before.map {
+                $0.id == enriched.id ? "\($0.title) — \(preview)" : $0.title
+            }, "\(mode)")
+            XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds + 1)
+            panel.update(state: state())
+            XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds + 1)
+
+            let index = try XCTUnwrap(before.firstIndex { $0.id == enriched.id })
+            panel.simulateRecentRowTapForTesting(index: index)
+            let replayed = mode == .banner ? h.overlay.presentedBannerDeliveries : h.engine.snapshot.cards.flatMap(\.messages)
+            XCTAssertEqual(replayed.map(\.id), [enriched.id])
+            XCTAssertEqual(replayed.first?.attachment?.title, preview)
+        }
+    }
+
+    func testLateAttachmentExclusionRefreshesOpenQuickControlSnoozes() async throws {
+        let rejected = bannerNote(1, "[사진]", room: "41")
+        let retained = bannerNote(2, "[사진]", room: "42")
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner, filterMode: .priorityAll, toastDuration: 0, mutedKeywords: ["exclude-me"]
+        ))
+        defer { h.overlay.stop() }
+        h.enricher.deferEnrichment = true
+        for note in [rejected, retained] {
+            h.coordinator.handleWatcherEvent(.notifications([note]))
+            h.coordinator.applyEffects(h.engine.snoozeCard(cardId: note.id, duration: 600))
+        }
+        XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [rejected.id, retained.id])
+        XCTAssertEqual(h.engine.snapshot.snoozedCards.count, 2)
+        XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
+
+        func badge(in view: NSView) -> PillActionButton? {
+            if let button = view as? PillActionButton, button.title.hasPrefix("보류 ") { return button }
+            return view.subviews.lazy.compactMap { badge(in: $0) }.first
+        }
+        func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: []) }
+        let originalEntries = state().snoozedCards
+        let panel = QuickControlPanel(
+            callbacks: h.coordinator.buildQuickControlCallbacks(),
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            nowProvider: { h.clock.now() }
+        )
+        defer {
+            h.coordinator.onStatusIconNeedsUpdate = nil
+            panel.dismiss()
+        }
+        h.coordinator.onStatusIconNeedsUpdate = { panel.update(state: state()) }
+        panel.show(
+            anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24), state: state(),
+            visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+        )
+        XCTAssertEqual(badge(in: try XCTUnwrap(panel.contentView))?.title, "보류 2건")
+        let initialRebuilds = panel.rebuildCountForTesting
+
+        // Capture the real button's menu without starting AppKit tracking.
+        let method = try XCTUnwrap(class_getInstanceMethod(NSMenu.self, #selector(NSMenu.popUp(positioning:at:in:))))
+        var capturedMenu: NSMenu?
+        let capture: @convention(block) (NSMenu, NSMenuItem?, NSPoint, NSView?) -> Bool = { menu, _, _, _ in
+            capturedMenu = menu
+            return false
+        }
+        let replacement = imp_implementationWithBlock(capture)
+        let original = method_setImplementation(method, replacement)
+        defer {
+            method_setImplementation(method, original)
+            imp_removeBlock(replacement)
+        }
+
+        func openMenu() throws -> NSMenu {
+            capturedMenu = nil
+            let button = try XCTUnwrap(badge(in: try XCTUnwrap(panel.contentView)))
+            XCTAssertTrue(button.accessibilityPerformPress())
+            return try XCTUnwrap(capturedMenu)
+        }
+        func offeredRooms(_ menu: NSMenu) -> [String] {
+            menu.items.compactMap { item in
+                guard item.representedObject is String else { return nil }
+                return String(item.title.prefix(while: { $0 != "(" })).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        let oldMenu = try openMenu()
+        XCTAssertEqual(Set(offeredRooms(oldMenu)), [rejected.title, retained.title])
+        let staleRow = try XCTUnwrap(oldMenu.items.firstIndex { $0.title.hasPrefix("\(rejected.title) (") })
+
+        try h.enricher.complete(retained.id, with: NotificationAttachment(title: "Live file", text: nil, titleLink: nil, colorHex: nil))
+        await drainSummaryCallbacks()
+        XCTAssertEqual(state().snoozedCards.map(\.card.id), originalEntries.map(\.card.id))
+        XCTAssertEqual(badge(in: try XCTUnwrap(panel.contentView))?.title, "보류 2건")
+        XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds)
+        panel.update(state: state())
+        XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds, "A snooze's attachment is not part of the controls")
+        XCTAssertEqual(Set(offeredRooms(try openMenu())), [rejected.title, retained.title])
+
+        try h.enricher.complete(rejected.id, with: NotificationAttachment(title: "exclude-me", text: nil, titleLink: nil, colorHex: nil))
+        await drainSummaryCallbacks()
+        XCTAssertEqual(state().snoozedCards.flatMap(\.card.messages).map(\.id), [retained.id])
+        XCTAssertEqual(badge(in: try XCTUnwrap(panel.contentView))?.title, "보류 1건")
+        XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds + 1)
+        let newMenu = try openMenu()
+        XCTAssertEqual(offeredRooms(newMenu), [retained.title])
+        XCTAssertEqual(newMenu.items.count, 1)
+
+        oldMenu.performActionForItem(at: staleRow)
+        XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
+        XCTAssertEqual(state().snoozedCards.flatMap(\.card.messages).map(\.id), [retained.id])
+        XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds + 1)
+
+        let retainedRow = try XCTUnwrap(newMenu.items.firstIndex { $0.title.hasPrefix("\(retained.title) (") })
+        newMenu.performActionForItem(at: retainedRow)
+        XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [retained.id])
+        XCTAssertEqual(h.overlay.presentedBannerDeliveries.first?.attachment?.title, "Live file")
+        XCTAssertTrue(state().snoozedCards.isEmpty)
+        XCTAssertNil(badge(in: try XCTUnwrap(panel.contentView)))
+    }
+
     func testCriticalPressureRemovesDiscardedPausedArrivalsFromOpenRecentDrawer() throws {
         let h = makeHarness()
         defer { h.overlay.stop() }
@@ -5316,7 +5506,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let osItem = bannerNote(600, "OS fallback", room: "os")
         h.watcher.recentNotifications = [osItem]
         h.coordinator.handleWatcherEvent(.notifications([osItem]))
-        let replies = (601...608).map { i in
+        let replies = (601...607).map { i in
             let item = bannerNote(Int64(i), "Server reply \(i)", room: "\(i)")
             return DoorayNotification(
                 recId: 0, title: item.title, subtitle: nil, body: item.body,
@@ -5325,7 +5515,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
         h.threadReplyWatcher.recentNotifications = Array(replies.reversed())
         h.threadReplyWatcher.onNotifications?(replies)
-        XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 9)
+        XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 8)
 
         let panel = QuickControlPanel(
             callbacks: h.coordinator.buildQuickControlCallbacks(),
@@ -5339,21 +5529,28 @@ final class AppSessionCoordinatorTests: XCTestCase {
             visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
         )
         panel.simulateRecentDrawerToggleForTesting()
+        func hasCatchUpBadge(_ count: Int, in view: NSView) -> Bool {
+            if let label = view as? NSTextField, label.stringValue == "일시정지 중 도착한 알림 \(count)건" { return true }
+            return view.subviews.contains { hasCatchUpBadge(count, in: $0) }
+        }
         let originalRows = panel.recentDrawerRowLabelsListForTesting
-        XCTAssertEqual(originalRows.count, 9)
+        XCTAssertEqual(originalRows.count, 8)
+        XCTAssertTrue(hasCatchUpBadge(8, in: try XCTUnwrap(panel.contentView)))
         let discardedRow = try XCTUnwrap(originalRows.first { $0.contains("Server reply 601") })
 
         h.coordinator.handleMemoryPressure(critical: true)
         XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 5)
         XCTAssertEqual(h.engine.snapshot.recentNotifications.count, 5)
         let remainingRows = panel.recentDrawerRowLabelsListForTesting
+        XCTAssertTrue(hasCatchUpBadge(5, in: try XCTUnwrap(panel.contentView)))
+        XCTAssertFalse(hasCatchUpBadge(8, in: try XCTUnwrap(panel.contentView)))
         if let staleIndex = remainingRows.firstIndex(of: discardedRow) {
             panel.simulateRecentRowTapForTesting(index: staleIndex)
             XCTFail("Offered a discarded server-only arrival; tapping it left \(h.engine.visibleCount) cards visible")
         }
         XCTAssertEqual(remainingRows, Array(originalRows.prefix(5)) + Array(originalRows.suffix(1)))
         panel.simulateRecentRowTapForTesting(index: 0)
-        XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [replies[7].id])
+        XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [try XCTUnwrap(replies.last).id])
     }
 
     func testTemporaryMuteAndPausedCatchUpCallbackInCoordinator() {
