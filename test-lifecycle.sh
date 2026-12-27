@@ -45,6 +45,22 @@ cat > bin/stub <<'STUB'
 #!/bin/bash
 cd -- "$sandbox" || exit 90
 echo "${0##*/} $*" >> "$sandbox/events"
+exchange_stop_target() {
+    local app="$applications/DoorayBoard.app"
+    [[ -d $app && ! -L $app && ! -e stop-exchanged ]] || exit 90
+    case $SCENARIO in
+        stop-app-before-bootout|stop-app-before-TERM)
+            /bin/mv -h "$app" displaced-stop.app
+            /bin/mv -h foreign-stop.app "$app" ;;
+        stop-binary-before-TERM|stop-binary-before-KILL)
+            /bin/mv -h "$app/Contents/MacOS/DoorayBoard" displaced-stop-executable
+            /bin/mv -h replacement-stop-executable "$app/Contents/MacOS/DoorayBoard" ;;
+        stop-metadata-before-bootout)
+            cat foreign-stop.app/Contents/Info.plist > "$app/Contents/Info.plist" ;;
+        *) exit 90 ;;
+    esac
+    touch stop-exchanged
+}
 exchange_install_plist() {
     local path=$1 saved=$2
     [[ $path == "$HOME/Library/LaunchAgents/io.github.ddangjin.dooray-board.plist" ]] || exit 90
@@ -203,6 +219,11 @@ case ${0##*/} in
             *) exit 0 ;;
         esac ;;
     pgrep) [[ $SCENARIO != query && ! -e lookup-error ]] || exit 2
+        case $SCENARIO in
+            stop-app-before-bootout|stop-metadata-before-bootout)
+                exchange_stop_target
+                exit 1 ;;
+        esac
         if [[ ! -e registered ]]; then
             case $SCENARIO in
                 query-after|uninstall-hup-query) exit 2 ;;
@@ -212,16 +233,29 @@ case ${0##*/} in
         case $SCENARIO in
             reuse-during-TERM|reuse-during-KILL)
                 if [[ ! -e pid-reused ]]; then printf '%s\n' 99999998 99999999; else echo 99999999; fi ;;
-            stuck|relative|alias|unrelated|spoofed) echo 99999999 ;;
+            stuck|relative|alias|unrelated|spoofed|stop-app-before-TERM|stop-binary-before-TERM|stop-binary-before-KILL|stop-stale-mapping)
+                echo 99999999 ;;
             *) exit 1 ;;
         esac ;;
-    lsof) case $SCENARIO in
-        reuse-during-TERM|reuse-during-KILL)
-            if [[ $4 == 99999999 && -e pid-reused ]]; then echo n/other/DoorayBoard; exit; fi ;;
-        unrelated|spoofed) echo n/other/DoorayBoard; exit ;;
-        alias) echo "n$sandbox/absolute-alias"; exit ;;
+    lsof)
+        app_bin="$applications/DoorayBoard.app/Contents/MacOS/DoorayBoard"
+        mapped=$app_bin
+        name=$app_bin
+        case $SCENARIO in
+            reuse-during-TERM|reuse-during-KILL)
+                if [[ $4 == 99999999 && -e pid-reused ]]; then mapped=other-agent; name=/other/DoorayBoard; fi ;;
+            unrelated|spoofed) mapped=other-agent; name=/other/DoorayBoard ;;
+            alias) name="$sandbox/absolute-alias" ;;
+            stop-app-before-TERM|stop-binary-before-TERM|stop-binary-before-KILL)
+                # Replace the item during the last PID inspection before the signal.
+                trigger=2
+                if [[ $SCENARIO == stop-binary-before-KILL ]]; then trigger=13; fi
+                if [[ $(grep -c '^lsof ' events) == "$trigger" ]]; then exchange_stop_target; fi ;;
+            stop-stale-mapping) mapped=other-agent ;;
         esac
-        echo "n$applications/DoorayBoard.app/Contents/MacOS/DoorayBoard" ;;
+        printf 'p%s\nftxt\n' "$4"
+        stat -f $'D0x%Xd\ni%i' "$mapped"
+        printf 'n%s\n' "$name" ;;
     ps) case $SCENARIO in
         unrelated) echo /other/DoorayBoard; exit ;;
         relative) echo ./DoorayBoard; exit ;;
@@ -309,6 +343,8 @@ touch "$lock" "$sandbox/.DoorayBoard.app.old.other"
 seed_launch_case() {
     # A prior fault injection must neither suppress this exchange nor supply its recovery copy.
     /bin/rm -f install-exchanged "${plist%/*}/displaced.plist" "${plist%/*}/displaced-replacement.plist"
+    /bin/rm -rf foreign-stop.app displaced-stop.app
+    /bin/rm -f stop-exchanged replacement-stop-executable displaced-stop-executable
     /bin/rm -rf "$app" "$plist".??????
     mkdir -p "$app/Contents/MacOS"
     printf 'synthetic executable\n' > "$app/Contents/MacOS/DoorayBoard"
@@ -458,6 +494,14 @@ run_case() {
             cp "$plist" original.plist
             printf '%s\n' "$argument_zero" '--display' 'Synthetic display' > registered-arguments ;;
         missing) /bin/rm -rf "$app" ;;
+        stop-app-before-*|stop-metadata-before-bootout)
+            cp -R "$app" foreign-stop.app
+            plutil -replace CFBundleIdentifier -string other foreign-stop.app/Contents/Info.plist
+            if [[ $SCENARIO == *-TERM ]]; then /bin/rm -f registered; fi ;;
+        stop-binary-before-*)
+            cp -p "$app/Contents/MacOS/DoorayBoard" replacement-stop-executable
+            /bin/rm -f registered ;;
+        stop-stale-mapping) /bin/rm -f registered ;;
         uninstall-app-exchange|uninstall-app-reappears)
             foreign_app="$applications/foreign.app"
             cp -R "$app" "$foreign_app"
@@ -739,6 +783,18 @@ run_case() {
                     cat output events >&2
                     exit 1
                 fi ;;
+            stop-*-before-*)
+                local expected_signals=
+                if [[ $SCENARIO == stop-binary-before-KILL ]]; then expected_signals='kill -TERM 99999999'; fi
+                if ! cmp -s "$plist" original.plist || [[ ! -f stop-exchanged || ! -d $app ]] ||
+                   ! grep -Fq 'changed during' output ||
+                   grep -Eq '^launchctl (bootout|bootstrap|enable|disable) |^pkill ' events ||
+                   [[ $(grep -E '^kill ' events || :) != "$expected_signals" ]]; then
+                    printf '%s %s: expected refusal before affecting the replacement\n' "$command" "$SCENARIO" >&2
+                    cat output events >&2
+                    exit 1
+                fi
+                if [[ $SCENARIO == *-bootout && $(<registered) != original ]]; then exit 1; fi ;;
             *) cmp "$plist" original.plist && [[ -d $app ]] || exit 1
                 ! grep -q '^launchctl bootstrap' events || exit 1 ;;
         esac
@@ -754,7 +810,7 @@ run_case() {
         ! grep -q 'started LaunchAgent' output || exit 1
     fi
     case $SCENARIO in
-        unrelated|spoofed) ! grep -Eq '^(p?kill) ' events || exit 1 ;;
+        unrelated|spoofed|stop-stale-mapping) ! grep -Eq '^(p?kill) ' events || exit 1 ;;
         reuse-during-TERM|reuse-during-KILL)
             local expected_signals='kill -TERM 99999998'
             if [[ $SCENARIO == reuse-during-KILL ]]; then
@@ -809,6 +865,10 @@ run_case() {
 }
 for command in install-launchagent uninstall; do
     for scenario in bootout domain stuck relative query query-after foreign foreign-bundle-newline linked-metadata foreign-label foreign-plist foreign-program-with-args bad-program bad-program-arguments link alias other-registration other-registered-program other-registered-arguments; do run_case "$command" "$scenario" 1; done
+    for scenario in stop-app-before-bootout stop-metadata-before-bootout stop-app-before-TERM stop-binary-before-TERM stop-binary-before-KILL; do
+        run_case "$command" "$scenario" 1
+    done
+    run_case "$command" stop-stale-mapping 0
     for scenario in absent raced slow-bootout unrelated normal spoofed reuse-during-TERM reuse-during-KILL checkout-newline owned-arguments owned-program-precedence owned-registered-arguments owned-registered-program; do run_case "$command" "$scenario" 0; done
 done
 run_case install-launchagent stageCleanup 0

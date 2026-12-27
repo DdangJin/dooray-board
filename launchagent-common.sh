@@ -55,8 +55,24 @@ launchagent_is_ours() {
         launchagent_program_is_ours
 }
 
+app_matches_original() {
+    local bundle=$1 executable="$1/Contents/MacOS/DoorayBoard"
+    if [[ -z $app_identity ]]; then ! path_exists "$bundle"; return; fi
+    dooray_bundle_is_ours "$bundle" "$LABEL" && path_matches_identity "$bundle" "$app_identity" || return 1
+    if [[ -z $app_bin_identity ]]; then ! path_exists "$executable"; return; fi
+    [[ -f $executable ]] && path_matches_identity "$executable" "$app_bin_identity"
+}
+
+require_stop_target() {
+    if ! app_matches_original "$APP_DIR"; then
+        echo "Error: The app or executable at $APP_DIR changed during installation or removal." >&2
+        return 1
+    fi
+}
+
 plist_identity=
 app_identity=
+app_bin_identity=
 if [[ -L $PLIST_PATH || ( -e $PLIST_PATH && ! -f $PLIST_PATH ) ]]; then
     echo "Error: Invalid LaunchAgent path: $PLIST_PATH" >&2
     exit 1
@@ -68,7 +84,9 @@ if path_exists "$PLIST_PATH"; then
     fi
 fi
 if path_exists "$APP_DIR"; then
-    if ! app_identity=$(path_identity "$APP_DIR") || ! dooray_bundle_is_ours "$APP_DIR" "$LABEL"; then
+    if ! app_identity=$(path_identity "$APP_DIR") ||
+        { path_exists "$APP_BIN" && ! app_bin_identity=$(path_identity "$APP_BIN"); } ||
+        ! app_matches_original "$APP_DIR"; then
         echo "Error: Refusing to modify a link or unrelated bundle at $APP_DIR." >&2
         exit 1
     fi
@@ -269,6 +287,7 @@ unregister_dooray_board() {
     # bootout can return before launchd finishes removing the job. Outlast launchd's
     # default 20-second exit timeout, after which it kills an app that has not quit.
     local attempts=125
+    require_stop_target || return 1
     launchctl bootout "$SERVICE" || echo 'Checking registration after bootout failure.' >&2
     while read_service_registration; do
         if (( ! registered )); then return 0; fi
@@ -282,17 +301,26 @@ unregister_dooray_board() {
 }
 
 app_pid_matches_executable() {
-    local pid=$1 files line
-    # argv[0] may be a symlink, or may claim the path of a different executable.
-    if ! files=$(lsof -nP -a -p "$pid" -d txt -Fn 2>/dev/null); then
-        if kill -0 "$pid" 2>/dev/null; then echo "Error: Cannot resolve PID $pid." >&2; return 2; fi
-        return 1
+    local pid=$1 files line device= inode= found_identity=0
+    [[ -n $app_bin_identity ]] || return 1
+    # Compare the mapped text file with the validated inode, not the pathname
+    # lsof reports. That name can now lead to a different executable.
+    if files=$(lsof -nP -a -p "$pid" -d txt -FfDi 2>/dev/null); then
+        while IFS= read -r line; do
+            case $line in
+                f*) device= inode= ;;
+                D*) device=${line:1} ;;
+                i*) inode=${line:1} ;;
+            esac
+            if [[ $device =~ ^0x[[:xdigit:]]+$ && $inode =~ ^[0-9]+$ ]]; then
+                found_identity=1
+                if [[ "$((device)):$inode" == "$app_bin_identity" ]]; then return 0; fi
+                device= inode=
+            fi
+        done <<< "$files"
+        if (( found_identity )); then return 1; fi
     fi
-    while IFS= read -r line; do
-        if [[ $line == n/* && ( ${line:1} == "$APP_BIN" || ${line:1} -ef "$APP_BIN" ) ]]; then
-            return 0
-        fi
-    done <<< "$files"
+    if kill -0 "$pid" 2>/dev/null; then echo "Error: Cannot resolve PID $pid." >&2; return 2; fi
     return 1
 }
 
@@ -300,7 +328,7 @@ collect_app_pids() {
     local candidates pid status=0
     app_pids=()
     candidates=$(pgrep -u "$UID_NUM" -x DoorayBoard) || status=$?
-    if [[ $status == 1 ]]; then return 0; fi
+    if [[ $status == 1 ]]; then require_stop_target; return; fi
     if [[ $status != 0 ]]; then echo 'Error: Process lookup failed.' >&2; return 1; fi
     for pid in $candidates; do
         if app_pid_matches_executable "$pid"; then
@@ -309,6 +337,7 @@ collect_app_pids() {
             return 1
         fi
     done
+    require_stop_target
 }
 
 confirm_dooray_board_stopped() {
@@ -348,6 +377,7 @@ stop_dooray_board() {
             # Other checks or signals can outlive a candidate. Recheck each target
             # immediately before signaling; the PID-based kill still isn't atomic with this check.
             if app_pid_matches_executable "$pid"; then
+                require_stop_target || { report_stop_failure "$registration_removed"; exit 1; }
                 kill -"$signal" "$pid" 2>/dev/null || true
             elif [[ $? == 2 ]]; then
                 report_stop_failure "$registration_removed"

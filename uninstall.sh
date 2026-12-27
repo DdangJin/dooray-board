@@ -23,11 +23,6 @@ stopped=0
 committed=0
 interrupted=0
 
-app_matches_original() {
-    if [[ -z $app_identity ]]; then ! path_exists "$1"; return; fi
-    path_matches_identity "$1" "$app_identity" && dooray_bundle_is_ours "$1" "$LABEL"
-}
-
 plist_matches_original() {
     if [[ -z $plist_identity ]]; then ! path_exists "$1"; return; fi
     [[ -f $1 ]] && path_matches_identity "$1" "$plist_identity" && cmp -s "$1" "$verified_plist"
