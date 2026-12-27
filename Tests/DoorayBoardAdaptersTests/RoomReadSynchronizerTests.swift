@@ -1197,10 +1197,16 @@ struct RoomReadSynchronizerTests {
         #expect(h.fetcher.requests.elements == Array(repeating: "all", count: interruptBatch ? 3 : 2))
     }
 
-    @Test("A failed live detail or log lookup recovers a partial cutoff from the next directory",
-          arguments: [false, true])
-    func failedPartialReadLookupRecovers(failLog: Bool) {
-        let h = Harness()
+    @Test("A failed live detail or log lookup recovers a partial cutoff after 60 elapsed seconds",
+          arguments: [false, true], [-3_600.0, 0, 3_600.0])
+    func failedPartialReadLookupRecovers(failLog: Bool, wallCorrection: TimeInterval) {
+        let clock = FakeClock()
+        let timerClock = RoomReadSynchronizer.directoryRetryUsesWallClock ? clock : FakeClock()
+        let h = Harness(clock: clock, scheduler: FakeScheduler(clock: timerClock))
+        func advance(by seconds: TimeInterval) {
+            if timerClock !== clock { clock.advance(by: seconds) }
+            h.scheduler.advance(by: seconds, drain: h.sync.flushForTesting)
+        }
         let room = h.room("101", seq: 6, read: 5)
         h.fetcher.directory.withLock { $0 = [room] }
         h.send(.connected)
@@ -1216,7 +1222,10 @@ struct RoomReadSynchronizerTests {
         h.fetcher.pages.withLock {
             $0 = ["101": page(hasPrev: true, entry(5, room: "101", at: unreadAt.addingTimeInterval(-20)), entry(6, room: "101", at: unreadAt))]
         }
-        h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
+        clock.set(clock.now().addingTimeInterval(wallCorrection))
+        advance(by: 59)
+        #expect(h.fetcher.requests.elements == ["all", "101"])
+        advance(by: 1)
         #expect(h.fetcher.requests.elements == ["all", "101", "all"])
         #expect(h.fetcher.logRequests.elements == (failLog ? ["101", "101"] : ["101"]))
         #expect(h.applied.elements.last?.receipt ==
@@ -1910,6 +1919,95 @@ struct RoomReadSynchronizerTests {
             let resolved = try #require(board.snapshot.cards.first { $0.channelId == "202" })
             let link = try #require(URL(string: "dooray-messenger-pubo://\(Self.host)/messenger/channel/202"))
             #expect(board.activateCard(cardId: resolved.id).contains(.executeActivation(.openDeepLink(link))))
+        }
+    }
+
+    enum DirectoryRecoveryDemand: CaseIterable {
+        case membershipOnly, failedImmediateRefresh, failedRead, missingName, newRoomDuringRecheck
+    }
+
+    @Test("A failed membership recheck stops unless the directory has another reason to recover",
+          arguments: DirectoryRecoveryDemand.allCases)
+    func failedMembershipRecheck(demand: DirectoryRecoveryDemand) throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil, apiHostProvider: { Self.host }
+            )
+            watcher.start()
+            defer { watcher.stop() }
+            let h = Harness(clock: clock, scheduler: scheduler, directoryWatcher: watcher, publish: { rooms, update, _, done in
+                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, update: update, published: done)
+            })
+            func flush() {
+                h.sync.flushForTesting()
+                watcher.syncForTesting()
+                h.sync.flushForTesting()
+            }
+            let original = h.room("101", title: "Ops", seq: 6, read: 5)
+            h.fetcher.directory.value = [original]
+            h.send(.connected)
+            flush()
+            try #require(watcher.lookupChannelId(forTitle: "Ops") == "101")
+
+            let direct = h.room("404", opponent: "44", seq: 1, read: 0)
+            let incomplete = [original, direct]
+            let keepsRecovering = demand == .failedRead || demand == .missingName
+            switch demand {
+            case .membershipOnly, .failedRead, .newRoomDuringRecheck: h.fetcher.directory.value = [original]
+            case .failedImmediateRefresh: h.fetcher.directory.value = nil
+            case .missingName: h.fetcher.directory.value = incomplete
+            }
+            h.send(.message(channelId: "202", seq: 5))
+            flush()
+            try #require(h.fetcher.requests.elements == ["all", "all"])
+            try #require(!watcher.hasUsableTitleDirectory)
+            var expected = ["all", "all"]
+            if demand == .failedRead {
+                h.send(.read(channelId: "101", through: 5))
+                expected.append("101")
+            }
+            h.fetcher.directory.value = nil
+            h.fetcher.holdsDirectory.value = demand == .newRoomDuringRecheck
+            scheduler.advance(by: 60, drain: flush)
+            expected.append("all")
+            try #require(h.fetcher.requests.elements == expected)
+            if demand == .newRoomDuringRecheck {
+                let release = try #require(h.fetcher.heldDirectory.value)
+                h.send(.message(channelId: "303", seq: 1))
+                h.fetcher.holdsDirectory.value = false
+                release()
+                flush()
+                #expect(h.fetcher.requests.elements == expected)
+            }
+
+            h.send(.message(channelId: "202", seq: 6))
+            scheduler.advance(by: 60, drain: flush)
+            if keepsRecovering || demand == .newRoomDuringRecheck { expected.append("all") }
+            #expect(h.fetcher.requests.elements == expected)
+
+            h.fetcher.directory.value = demand == .missingName ? incomplete : [original]
+            h.fetcher.names.value = ["44": "Partner"]
+            let unreadAt = clock.now()
+            h.fetcher.pages.value = ["101": page(hasPrev: false, entry(6, room: "101", at: unreadAt))]
+            scheduler.advance(by: 60, drain: flush)
+            if keepsRecovering { expected.append("all") }
+            #expect(h.fetcher.requests.elements == expected)
+            if demand == .failedRead {
+                #expect(h.applied.elements.last?.receipt.unsequencedThrough == unreadAt.addingTimeInterval(-1))
+            }
+
+            scheduler.advance(by: 60, drain: flush)
+            #expect(h.fetcher.requests.elements == expected)
+            h.fetcher.directory.value = [
+                original, h.room("202", seq: 6, read: 0), h.room("303", seq: 1, read: 0), h.room("505", seq: 1, read: 0),
+            ]
+            h.send(.message(channelId: "505", seq: 1))
+            flush()
+            #expect(h.fetcher.requests.elements == expected + ["all"])
+            #expect(watcher.lookupChannelId(forTitle: "Ops") == "101")
         }
     }
 

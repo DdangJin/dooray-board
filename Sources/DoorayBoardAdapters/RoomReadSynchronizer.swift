@@ -147,6 +147,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private static let directoryCutoffBatchSize = 16
     private static let directoryCutoffBatchDelay: TimeInterval = 1
     private static let retryDelay: TimeInterval = 60
+    static let directoryRetryUsesWallClock = false
     // Protects a new message when the server clock runs slightly ahead of this Mac's.
     private static let clockTolerance: TimeInterval = 1
     private static let maxUnidentified = 40
@@ -228,6 +229,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private let fetcher: any RoomDirectoryFetching
     private let clock: any ClockPort
     private let scheduler: any SchedulerPort
+    private let directoryRetryScheduler: any SchedulerPort
     private let logger: (any LoggerPort)?
     private let directoryWatcher: DoorayLogWatcher?
     private let candidates: @Sendable (_ title: String, _ tenantHost: String?) -> Set<String>
@@ -275,7 +277,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var remainingCutoffBudget = directoryCutoffBatchSize
     private var cutoffBatchPause: (any SchedulerToken)?
     private var isLookingUp = false
+    private enum DirectoryReloadReason {
+        case membership, recovery
+    }
     private var directoryReloadDue = false
+    private var directoryRecoveryPending = false
     private var retry: (any SchedulerToken)?
     // A room with a title delivers under it, so it is never the source of a title that no room has.
     private var titledRooms: Set<String> = []
@@ -317,6 +323,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         self.fetcher = fetcher
         self.clock = clock
         self.scheduler = scheduler ?? DispatchScheduler(queue: queue)
+        directoryRetryScheduler = scheduler ?? DispatchScheduler(queue: queue, longDelaysUseWallClock: Self.directoryRetryUsesWallClock)
         self.logger = logger
         self.callbackQueue = callbackQueue
         self.directoryWatcher = directoryWatcher
@@ -506,6 +513,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         cutoffBatchPause = nil
         isLookingUp = false
         directoryReloadDue = false
+        directoryRecoveryPending = false
         if let accountGeneration, directoryHost != tenantHost || directoryGeneration != accountGeneration {
             directoryGeneration = accountGeneration
             directoryHost = tenantHost
@@ -535,10 +543,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         }
     }
 
-    private func scheduleDirectoryReload() {
+    private func scheduleDirectoryReload(for reason: DirectoryReloadReason) {
+        if reason == .recovery { directoryRecoveryPending = true }
         guard retry == nil, !directoryReloadDue else { return }
         let connection = connection
-        retry = scheduler.scheduleOnce(after: Self.retryDelay) { [weak self] in
+        retry = directoryRetryScheduler.scheduleOnce(after: Self.retryDelay) { [weak self] in
             self?.onQueue(for: connection) { sync in
                 sync.retry = nil
                 sync.directoryReloadDue = true
@@ -547,9 +556,16 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         }
     }
 
+    private func scheduleMembershipRecheck() {
+        guard let revision = directoryWatcher?.unlistedRoomRevision(after: membershipRetriedThrough) else { return }
+        // Only observations not already covered by a scheduled recheck can request another.
+        membershipRetriedThrough = revision
+        scheduleDirectoryReload(for: .membership)
+    }
+
     private func recordFailedRead(_ id: String) {
         failedReads[id] = .pending
-        scheduleDirectoryReload()
+        scheduleDirectoryReload(for: .recovery)
     }
 
     private func advanceReadPosition(_ id: String, through: Int64) {
@@ -579,6 +595,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
 
     private func loadDirectory() {
         directoryReloadDue = false
+        let retryOnFailure = !hasDirectory || directoryRecoveryPending
+        directoryRecoveryPending = false
         remainingCutoffBudget = Self.directoryCutoffBatchSize
         isLoadingDirectory = true
         let clockGeneration = readClockGeneration()
@@ -587,7 +605,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             guard let rooms else {
                 sync.isLoadingDirectory = false
                 sync.logger?.log("read-sync", "directoryFailed", level: .warning)
-                sync.scheduleDirectoryReload()
+                if retryOnFailure { sync.scheduleDirectoryReload(for: .recovery) }
+                if sync.hasDirectory { sync.scheduleMembershipRecheck() }
                 sync.lookUpNextRead()
                 sync.identifyNext()
                 return
@@ -646,7 +665,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 guard publication != .rejected else {
                     sync.setDirectoryReady(false)
                     sync.hasCompleteTitles = false
-                    sync.scheduleDirectoryReload()
+                    sync.scheduleDirectoryReload(for: .recovery)
                     return
                 }
                 sync.directoryReadPositions = positions
@@ -658,12 +677,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 }
                 sync.setDirectoryReady(true)
                 sync.hasCompleteTitles = update == .complete
-                if let revision = sync.directoryWatcher?.unlistedRoomRevision(after: sync.membershipRetriedThrough) {
-                    // Coalesce still-missing observations into one delayed retry. An older
-                    // missing room cannot keep the directory reloading on its own.
-                    sync.membershipRetriedThrough = revision
-                    sync.scheduleDirectoryReload()
-                }
+                sync.scheduleMembershipRecheck()
                 if sync.hasCompleteTitles {
                     sync.titledRooms = Set(served.lazy.filter(\.hasTitle).map(\.receipt.channelId))
                     sync.smallDirectory = served.count <= Self.maxCandidates
@@ -675,7 +689,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                     sync.titledRooms.removeAll()
                     sync.smallDirectory = nil
                     sync.directOpponents = nil
-                    sync.scheduleDirectoryReload()
+                    sync.scheduleDirectoryReload(for: .recovery)
                 }
                 sync.logger?.log("read-sync", "directoryLoaded", fields: titleCounts)
                 for index in sync.unidentified.indices { sync.unidentified[index].isDue = true }
@@ -747,7 +761,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 // Individual details can disprove a directory identity, but only a new
                 // complete list can establish that the opponent is still unique.
                 sync.directOpponents = nil
-                sync.scheduleDirectoryReload()
+                sync.scheduleDirectoryReload(for: .recovery)
             }
             // An empty result is a thread; the thread watcher owns its reads.
             guard let room else {
