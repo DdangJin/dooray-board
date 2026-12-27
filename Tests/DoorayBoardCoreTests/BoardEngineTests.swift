@@ -2959,6 +2959,105 @@ struct BoardEngineTests {
         #expect(h.scheduler.pendingCount == (due ? 0 : 1))
     }
 
+    @Test func bannerHandoffUsesReleasedSlotsWithoutDisplacingCards() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let pins = try fillPinnedBoard(engine, now: h.clock.now(), count: 29)
+        let older = makeNotif(recId: 1, title: "Waiting", body: "Direct message",
+                              deliveredDate: h.clock.now(), channelId: "1")
+        let newer = makeNotif(recId: 2, title: "Admitted", body: "Direct message",
+                              deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "2")
+        engine.setDisplayMode(.banner)
+        #expect(presented(engine.showBatch([older, newer])) == [older.id, newer.id])
+
+        engine.setDisplayMode(.dedicatedBoard)
+        let admitted = try #require(engine.snapshot.cards.first { $0.messages.contains { $0.id == newer.id } })
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pins.union([admitted.id]))
+        let opening = try #require(engine.snapshot.cards.first { $0.isPinned })
+        engine.togglePin(cardId: opening.id)
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pins.union([admitted.id]))
+        engine.dismissCard(cardId: opening.id)
+        #expect(engine.snapshot.cards.count == 30)
+        #expect(engine.snapshot.cards.contains { $0.messages.map(\.id) == [older.id] })
+        #expect(engine.snapshot.cards.contains { $0.id == admitted.id })
+        #expect(presented(engine.setDisplayMode(.banner)).isEmpty)
+    }
+
+    @Test func fullBoardMergesMatchingBannerAndShowsOnlyOverflowOnReversal() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let pins = try fillPinnedBoard(engine, now: h.clock.now())
+        let matching = try #require(engine.snapshot.cards.first { $0.channelId == "101" })
+        let sameRoom = makeNotif(recId: 1, title: matching.title, body: "Sender: Follow-up",
+                                 deliveredDate: h.clock.now().addingTimeInterval(1), channelId: matching.channelId)
+        let waiting = makeNotif(recId: 2, title: "Waiting", body: "Direct message",
+                                deliveredDate: h.clock.now(), channelId: "2")
+        let unrelated = makeNotif(recId: 3, title: "Unrelated", body: "Direct message",
+                                  deliveredDate: h.clock.now(), channelId: "3")
+
+        engine.setDisplayMode(.banner)
+        #expect(presented(engine.showBatch([sameRoom, waiting])) == [sameRoom.id, waiting.id])
+        engine.setDisplayMode(.dedicatedBoard)
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pins)
+        #expect(engine.snapshot.cards.first { $0.id == matching.id }?.messages.first?.id == sameRoom.id)
+        engine.show(unrelated)
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pins)
+        #expect(presented(engine.setDisplayMode(.banner)) == [waiting.id])
+        #expect(engine.visibleCount == 1)
+        engine.setDisplayMode(.dedicatedBoard)
+        #expect(presented(engine.setDisplayMode(.banner)) == [waiting.id])
+    }
+
+    @Test func lockedModeReversalPresentsWaitingBannersOnlyAfterUnlock() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let pins = try fillPinnedBoard(engine, now: h.clock.now())
+        let waiting = makeNotif(recId: 1, title: "Waiting", body: "Direct message",
+                                deliveredDate: h.clock.now(), channelId: "1")
+        engine.setDisplayMode(.banner)
+        #expect(presented(engine.show(waiting)) == [waiting.id])
+        engine.setDisplayMode(.dedicatedBoard)
+
+        #expect(presented(engine.setScreenLocked(true)).isEmpty)
+        #expect(presented(engine.setDisplayMode(.banner)).isEmpty)
+        #expect(presented(engine.setScreenLocked(false)) == [waiting.id])
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pins)
+    }
+
+    @Test(arguments: ["read", "clear", "clearIncludingPins", "mute"])
+    func boardHandoffOverflowHonorsRemoval(operation: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let pins = try fillPinnedBoard(engine, now: h.clock.now())
+        let waiting = makeNotif(recId: 1, title: "Waiting", body: "Direct message",
+                                deliveredDate: h.clock.now(), channelId: "1")
+        let survivor = makeNotif(recId: 2, title: "Survivor", body: "Direct message",
+                                 deliveredDate: h.clock.now(), channelId: "2")
+        engine.setDisplayMode(.banner)
+        #expect(presented(engine.showBatch([waiting, survivor])) == [waiting.id, survivor.id])
+        engine.setDisplayMode(.dedicatedBoard)
+        switch operation {
+        case "read":
+            engine.markChannelRead(channelId: "1", knownTitles: [])
+        case "clear":
+            engine.dismissVisible()
+        case "clearIncludingPins":
+            engine.clearBoard(includePinned: true)
+        default:
+            _ = engine.muteRoom(try #require(engine.roomMuteTarget(for: waiting)), duration: 60)
+        }
+        if operation == "clearIncludingPins" {
+            #expect(engine.snapshot.cards.isEmpty)
+        } else {
+            #expect(Set(engine.snapshot.cards.map(\.id)) == pins)
+            engine.dismissCard(cardId: try #require(engine.snapshot.cards.first).id)
+        }
+        let admitted = engine.snapshot.cards.flatMap(\.messages).map(\.id)
+        #expect(!admitted.contains(waiting.id))
+        #expect(admitted.contains(survivor.id) == (operation == "read" || operation == "mute"))
+        #expect(presented(engine.setDisplayMode(.banner)).isEmpty)
+    }
+
     private func fillPinnedBoard(_ engine: BoardEngine, now: Date, count: Int = 30) throws -> Set<UUID> {
         for index in 101..<(101 + count) {
             let item = makeNotif(recId: Int64(index), title: "Pinned \(index)", body: "Sender: Message \(index)",

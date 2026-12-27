@@ -212,10 +212,20 @@ extension BoardEngine {
         return wakeDueSnoozedCardsLocked()
     }
 
-    func retryBoardRecoveriesLocked(to effects: inout [BoardEffect]) {
+    func retryBoardRecoveriesLocked(preserving transferred: Set<UUID> = [], to effects: inout [BoardEffect]) {
         guard _snapshot.displayMode == .dedicatedBoard else { return }
-        let recovered = restoreMutedCardsFromBufferLocked(to: &effects)
+        let recovered = restoreMutedCardsFromBufferLocked(preserving: transferred, to: &effects)
         retryDueSnoozesLocked(preserving: recovered, to: &effects)
+        guard !bannerNotifications.isEmpty else { return }
+        let settings = settingsStore.load()
+        guard !transferBannersToBoardLocked(settings: settings, fillingVacanciesOnly: true, to: &effects).isEmpty else {
+            return
+        }
+        if !_snapshot.isScreenLocked && !settings.isBoardHidden {
+            syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+        }
+        effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        effects.append(.renderBoard(_snapshot))
     }
 
     func retryDueBannerSnoozesLocked(to effects: inout [BoardEffect]) {

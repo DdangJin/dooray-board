@@ -585,11 +585,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             return effects
         }
 
-        bannerNotifications.removeAll()
         if boardDirty && settings.filterMode != .priorityAll {
             effects.append(contentsOf: pruneStateForFilterLocked())
         }
         sortAndCapCardsLocked(effects: &effects)
+        transferBannersToBoardLocked(settings: settings, fillingVacanciesOnly: true, to: &effects)
         if !snoozeWakeTargets.isEmpty {
             let live = Set(_snapshot.cards.lazy.map(\.id))
             var woke: Set<UUID> = []
@@ -842,7 +842,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         return [.dismissAllBanners]
     }
 
-    private func revealBannerStackLocked() -> [BoardEffect] {
+    func revealBannerStackLocked() -> [BoardEffect] {
         _snapshot.isBannerStackHidden = false
         return bannerNotifications.map(BoardEffect.showBanner)
     }
@@ -961,6 +961,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     }
 
     private func clearBoardLocked(includePinned: Bool) -> [BoardEffect] {
+        if _snapshot.displayMode == .dedicatedBoard && !bannerNotifications.isEmpty {
+            recordHandledMessagesLocked(bannerNotifications)
+            logMessagesLocked(bannerNotifications, category: "board", event: "dismissed", reason: "clearBoard")
+            bannerNotifications.removeAll()
+            bannerAdmissionOrder.removeAll()
+        }
         guard includePinned || _snapshot.cards.contains(where: { !$0.isPinned }) else { return [] }
 
         var effects: [BoardEffect] = []

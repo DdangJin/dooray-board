@@ -109,6 +109,11 @@ extension BoardEngine {
                     }
                     mergeCardsWithSameChannelIdLocked(to: &preEffects)
                     sortAndCapCardsLocked(effects: &preEffects)
+                    if settings.displayMode == .dedicatedBoard, _snapshot.cards.count < beforeCount,
+                       !transferBannersToBoardLocked(settings: settings, fillingVacanciesOnly: true, to: &preEffects).isEmpty,
+                       !_snapshot.isScreenLocked, !settings.isBoardHidden {
+                        syncSummaryAndAppendRequestsLocked(settings: settings, to: &preEffects)
+                    }
                     boardCardsMutated = (_snapshot.cards.count != beforeCount) || (_snapshot.cards.map(\.id) != beforeIds)
                 }
             }
@@ -378,23 +383,13 @@ extension BoardEngine {
         var effects: [BoardEffect] = []
         if updatedSettings.displayMode == .dedicatedBoard {
             _snapshot.isBannerStackHidden = false
-            if !bannerNotifications.isEmpty {
-                for banner in bannerNotifications {
-                    let isVIP = updatedSettings.isVIPChannel(title: banner.title, thread: banner.thread)
-                    _ = upsertBoardNotificationLocked(
-                        banner,
-                        rule: updatedSettings.mentionRule,
-                        isVIP: isVIP,
-                        effects: &effects
-                    )
-                }
-                sortAndCapCardsLocked(effects: &effects)
-                bannerNotifications.removeAll()
-            }
+            let transferred = transferBannersToBoardLocked(
+                settings: updatedSettings, fillingVacanciesOnly: previousMode == .dedicatedBoard, to: &effects
+            )
             effects.append(.dismissAllBanners)
             if previousMode == .banner {
                 let effectCountBeforeRecovery = effects.count
-                retryBoardRecoveriesLocked(to: &effects)
+                retryBoardRecoveriesLocked(preserving: transferred, to: &effects)
                 if effects.count > effectCountBeforeRecovery { return effects }
             }
             if !_snapshot.isScreenLocked && !updatedSettings.isBoardHidden {
@@ -403,6 +398,9 @@ extension BoardEngine {
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
+        if previousMode == .dedicatedBoard && mode == .banner && !_snapshot.isScreenLocked {
+            effects.append(contentsOf: revealBannerStackLocked())
+        }
         return effects
     }
 
@@ -642,16 +640,17 @@ extension BoardEngine {
 
         if locked {
             _snapshot.isBannerStackHidden = false
-            let hadBanners = !bannerNotifications.isEmpty
-            bannerNotifications.removeAll()
             var effects: [BoardEffect] = [.dismissAllBanners]
-            if hadBanners && _snapshot.displayMode != .dedicatedBoard {
+            if _snapshot.displayMode == .banner && !bannerNotifications.isEmpty {
+                bannerNotifications.removeAll()
+                bannerAdmissionOrder.removeAll()
                 effects.append(.notifyActiveCountChanged(0))
             }
             effects.append(.renderBoard(_snapshot))
             return effects
         }
 
+        let restoreWaitingBanners = _snapshot.displayMode == .banner && !bannerNotifications.isEmpty
         var rawEffects: [BoardEffect] = []
         _ = rolloverDailyCountIfNeededLocked(now: clock.now())
         rawEffects.append(contentsOf: pruneExpiredNotificationsLocked())
@@ -661,11 +660,16 @@ extension BoardEngine {
             syncSummaryAndAppendRequestsLocked(settings: settings, to: &rawEffects)
         }
         var effects: [BoardEffect] = rawEffects.filter {
-            if case .renderBoard = $0 { return false }
-            return true
+            switch $0 {
+            case .renderBoard: return false
+            case .showBanner where restoreWaitingBanners: return false
+            default: return true
+            }
         }
         if settings.displayMode == .dedicatedBoard {
             effects.append(.renderBoard(_snapshot))
+        } else if restoreWaitingBanners {
+            effects.append(contentsOf: revealBannerStackLocked())
         }
         return effects
     }

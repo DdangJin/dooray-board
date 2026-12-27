@@ -912,13 +912,14 @@ extension BoardEngine {
     }
 
     func restoreMutedCardsFromBufferLocked(matching target: RoomMuteTarget? = nil,
+                                           preserving previouslyRecovered: Set<UUID> = [],
                                            to effects: inout [BoardEffect]) -> Set<UUID> {
         guard !mutedCardRestoreBuffer.isEmpty,
-              target != nil || mutedCardRestoreBuffer.contains(where: \.undoRequested) else { return [] }
+              target != nil || mutedCardRestoreBuffer.contains(where: \.undoRequested) else { return previouslyRecovered }
         let settings = settingsStore.load()
         let now = clock.now()
         var remaining: [MutedCardRecovery] = []
-        var recovered: Set<UUID> = []
+        var recovered = previouslyRecovered
         var restoredId: UUID?
         for entry in mutedCardRestoreBuffer.reversed() {
             guard target != nil || entry.undoRequested else {
@@ -947,7 +948,7 @@ extension BoardEngine {
         // A reassigned room can split a buffered card. Keep its blocked partitions
         // until another admission opportunity instead of discarding them here.
         mutedCardRestoreBuffer = Array(remaining.reversed())
-        guard let restoredId else { return [] }
+        guard let restoredId else { return previouslyRecovered }
         sortAndCapCardsLocked(effects: &effects)
         _snapshot.highlightedCardId = restoredId
         _snapshot.pulseHighPriority = false
@@ -1535,20 +1536,56 @@ extension BoardEngine {
         }
     }
 
-    func sortAndCapCardsLocked(effects: inout [BoardEffect]) {
+    /// The bounded banner queue also holds rows that did not fit on the board.
+    @discardableResult
+    func transferBannersToBoardLocked(settings: SettingsSnapshot, fillingVacanciesOnly: Bool,
+                                      to effects: inout [BoardEffect]) -> Set<UUID> {
+        guard !bannerNotifications.isEmpty else { return [] }
+        let matchedOnly = fillingVacanciesOnly && _snapshot.cards.count >= maxBoardCards
+        let protectedIDs = fillingVacanciesOnly && !matchedOnly ? Set(_snapshot.cards.lazy.map(\.id)) : []
+        var destinations: [UUID: UUID] = [:]
+        for banner in bannerNotifications {
+            if matchedOnly && findCardIndexLocked(banner) == nil { continue }
+            let isVIP = settings.isVIPChannel(title: banner.title, thread: banner.thread)
+            destinations[banner.id] = upsertBoardNotificationLocked(
+                banner, rule: settings.mentionRule, isVIP: isVIP, effects: &effects
+            ).cardId
+        }
+        guard !destinations.isEmpty else { return [] }
+        sortAndCapCardsLocked(preserving: protectedIDs, effects: &effects)
+        let transferred = Set(_snapshot.cards.lazy.map(\.id)).intersection(destinations.values)
+        bannerNotifications.removeAll { banner in
+            guard let id = destinations[banner.id], transferred.contains(id) else { return false }
+            bannerAdmissionOrder.removeValue(forKey: banner.id)
+            return true
+        }
+        return transferred
+    }
+
+    func sortAndCapCardsLocked(preserving protectedIDs: Set<UUID> = [], effects: inout [BoardEffect]) {
         // Precompute sort keys to avoid O(M) highestPriority scans inside the comparator.
         var indexed = _snapshot.cards.map { (card: $0, order: BoardCardOrder($0)) }
         indexed.sort { $0.order < $1.order }
-        if indexed.count > maxBoardCards {
-            for evicted in indexed.dropFirst(maxBoardCards) {
-                cancelInFlightSummaryIfNeededLocked(for: evicted.card, to: &effects)
+        let overflow = indexed.count - maxBoardCards
+        if overflow > 0 {
+            if protectedIDs.isEmpty {
+                for evicted in indexed.suffix(overflow) {
+                    cancelInFlightSummaryIfNeededLocked(for: evicted.card, to: &effects)
+                }
+                indexed.removeLast(overflow)
+            } else {
+                let victims = Set(indexed.reversed().lazy.map(\.card.id)
+                    .filter { !protectedIDs.contains($0) }.prefix(overflow))
+                indexed.removeAll { entry in
+                    guard victims.contains(entry.card.id) else { return false }
+                    cancelInFlightSummaryIfNeededLocked(for: entry.card, to: &effects)
+                    return true
+                }
             }
-            _snapshot.cards = indexed.prefix(maxBoardCards).map(\.card)
-            let liveIds = Set(_snapshot.cards.map(\.id))
+            let liveIds = Set(indexed.lazy.map(\.card.id))
             autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveIds.contains($0.key) }
-        } else {
-            _snapshot.cards = indexed.map(\.card)
         }
+        _snapshot.cards = indexed.map(\.card)
     }
 
     func sortAndCapCardsLocked() {
