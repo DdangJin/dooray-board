@@ -518,6 +518,66 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(commits, 0)
     }
 
+    func testDisplayShrinkFitsBoardWithItsHeaderAboveTheScreen() throws {
+        func display(height: Double) -> DisplayDescriptor {
+            let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: height)
+            return DisplayDescriptor(
+                displayId: displayA.displayId, name: displayA.name, frame: frame, visibleFrame: frame, isPrimary: true
+            )
+        }
+
+        let original = display(height: 1440)
+        let saved = DisplayRect(x: -5100, y: -4100, width: 900, height: 500)
+        let settings = windowSettings(target: original, saved: saved)
+        let box = DisplaysBox([original])
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { box.displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        defer { coordinator.stop() }
+
+        var committedFrames: [DisplayRect] = []
+        coordinator.onBoardWindowFrameCommitted = { frame, _ in committedFrames.append(frame) }
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "The deliberate left overhang is allowed")
+        XCTAssertFalse(panel.occlusionState.contains(.visible), "The test board is never ordered onscreen")
+
+        box.displays = [display(height: 1410)]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Keep the overhang when the visible portion still fits")
+
+        box.displays = [display(height: 920)]
+        coordinator.relayoutIfNeeded()
+        let fitted = DisplayRect(x: -5000, y: -4580, width: 900, height: 500)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "A 20-point overlap must not leave the header offscreen")
+        coordinator.refreshBoardIfEligible()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "An ordinary refresh must not discard the temporary fit")
+
+        box.displays = [display(height: 1050)]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), DisplayRect(x: -5000, y: -4450, width: 900, height: 500))
+
+        box.displays = [original]
+        coordinator.relayoutIfNeeded()
+        XCTAssertTrue(coordinator.boardPanelForTesting === panel)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Restore the exact placement, including the left overhang")
+        XCTAssertTrue(committedFrames.isEmpty, "Display changes must not overwrite the saved placement")
+
+        box.displays = [display(height: 920)]
+        coordinator.relayoutIfNeeded()
+        panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: 40, y: -30))
+        let dragged = DisplayRect(x: -4960, y: -4610, width: 900, height: 500)
+        XCTAssertEqual(committedFrames, [dragged])
+
+        box.displays = [original]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), dragged, "An explicit move replaces the pre-shrink placement")
+        XCTAssertEqual(committedFrames, [dragged])
+    }
+
     func testTemporaryDisplayShrinkRestoresOpenBoardToSavedFrame() throws {
         let saved = DisplayRect(x: -4900, y: -4900, width: 900, height: 600)
         var settings = windowSettings(target: displayA, saved: saved)
