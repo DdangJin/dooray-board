@@ -1653,7 +1653,34 @@ SWIFT
 
     panel_source="$ROOT/Sources/DoorayBoardUI/QuickControlPanel.swift"
     panel="$work/Sources/DoorayBoardUI/QuickControlPanel.swift"
-    for regex in ' /fi\/xture/' ' #/fixture/#' $' ##/\n  fixture /# " /* \\/##\n/##' '/"/'; do
+    slash_operator=$'infix operator /?!\nfunc /?!(lhs: Int, rhs: Int) -> Int { lhs / rhs }\nprefix operator /+\nprefix func /+(value: Int) -> Int { value }'
+    for slash_expression in \
+        'var value = 4; value /= 2' \
+        'var value = 4; value /=/* divisor */2' \
+        'var value = 4; value /= "/tmp".count' \
+        'var value = 4; value /* Dividend. */ /= "/tmp".count' \
+        'let value = 4 /?! 2' \
+        'let value = /+2' \
+        'let copy = 4; let value = copy/2'; do
+        cp "$panel_source" "$panel"
+        printf '%s\nfunc slashFixture() { %s /* Date() */; _ = value }\n' \
+            "$slash_operator" "$slash_expression" > "$fixture"
+        if ! /bin/bash "$work/test.sh" > "$work/slash-operator.log" 2>&1; then
+            printf 'A block comment after %s must not violate Core purity.\n' "$slash_expression" >&2
+            cat "$work/slash-operator.log" >&2
+            failed=1
+        fi
+
+        printf 'import Foundation\n%s\nfunc slashFixture() { %s /* comment */; _ = value; _ = Date() }\n' \
+            "$slash_operator" "$slash_expression" > "$fixture"
+        expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
+
+        printf '%s\n' '// Readable Swift source' > "$fixture"
+        printf '%s\nfunc slashFixture() { %s /* sharingType */; _ = value }\n' \
+            "$slash_operator" "$slash_expression" > "$panel"
+        expect_static_rejection 'QuickControlPanel.swift must enforce window sharingType' || failed=1
+    done
+    for regex in ' /fi\/xture/' ' /= "literal/' ' #/fixture/#' $' ##/\n  fixture /# " /* \\/##\n/##' '/"/'; do
         printf 'func fixturePattern() -> Regex<Substring> { return%s /* Date() */ }\n' "$regex" > "$fixture"
         cp "$panel_source" "$panel"
         if ! /bin/bash "$work/test.sh" > "$work/regex-comment.log" 2>&1; then
@@ -1680,7 +1707,7 @@ SWIFT
     done
 
     [[ $failed == 0 ]] || exit 1
-    printf 'Static scanner: 30 cases passed.\n'
+    printf 'Static scanner: 55 cases passed.\n'
 )
 
 # Exercise the actual publish verification shell and both onboarding surfaces.

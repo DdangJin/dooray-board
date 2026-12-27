@@ -12,6 +12,47 @@ strip_swift_comments() {
         use strict;
         use warnings;
         my $expectation = shift @ARGV;
+        # Consume a complete ASCII slash-led operator, never the start of a
+        # following comment. In Swift a comment also separates operator tokens.
+        my $slash_operator = qr{/(?:(?!/[*/])[-/=+!*%<>&|^?~])*+};
+        my $right_separator = qr{(?=\s|[),;\}\]]|/[*/]|\z)};
+
+        sub swift_infix_slash {
+            my ($source, $comments) = @_;
+            my $slash = pos($$source);
+            my $left = $slash;
+            my $comment = $#$comments;
+            while ($left > 0) {
+                if (substr($$source, $left - 1, 1) =~ /[ \t]/) {
+                    --$left;
+                } elsif ($comment >= 0 &&
+                         $comments->[$comment][0] + $comments->[$comment][1] == $left) {
+                    my $start = $comments->[$comment--][0];
+                    my $newline = index($$source, "\n", $start);
+                    last if $newline >= 0 && $newline < $left;
+                    $left = $start;
+                } else {
+                    last;
+                }
+            }
+            pos($$source) = $left;
+            my $after_operand = $$source =~ m{\G
+                (?<=[a-zA-Z0-9_)\]"])
+                (?<!(?<![\w.])(?:if|in))
+                (?<!(?<![\w.])try)
+                (?<!(?<![\w.])case)
+                (?<!(?<![\w.])(?:await|catch|guard|throw|where|while))
+                (?<!(?<![\w.])(?:return|switch))
+            }gcx;
+            my $attached = $left == $slash;
+            my $introduces_expression = !$attached && $$source =~ m{\G
+                (?:(?<=(?<![\w.])yield)|(?<=(?<![\w.])repeat)|(?<=(?<![\w.])each))
+            }gcx;
+            pos($$source) = $slash;
+            return $after_operand && !$introduces_expression &&
+                   ($attached ? $$source =~ /\G$slash_operator/gc
+                              : $$source =~ /\G$slash_operator$right_separator/gc);
+        }
 
         sub swift_comments {
             my ($source) = @_;
@@ -49,22 +90,17 @@ strip_swift_comments() {
                     # Extended regexes may span lines and contain bare slashes.
                     my $pounds = $1;
                     last unless $$source =~ m{\G(?:\\.|[^/\\]++|/(?!\Q$pounds\E))*+/\Q$pounds\E}gcs;
-                } elsif ($$source =~ m{\G
-                    (?<=[a-zA-Z0-9_)\]])
-                    (?<!(?<![\w.])(?:if|in))
-                    (?<!(?<![\w.])try)
-                    (?<!(?<![\w.])case)
-                    (?<!(?<![\w.])(?:await|catch|guard|throw|where|while))
-                    (?<!(?<![\w.])(?:return|switch))
-                    /
-                }gcx) {
-                    # An unspaced slash after an operand is division, unlike
-                    # after a keyword that introduces an expression or pattern.
-                    next;
-                } elsif ($$source =~ m{\G/(?=\S)}gc) {
+                } elsif ($$source =~ m{\G(?=/)}gc) {
+                    # A slash bound to an operand, or a spaced infix operator,
+                    # takes precedence over a would-be regex ending in its RHS.
+                    next if swift_infix_slash($source, \@comments);
                     # A bare literal has no unescaped edge spaces or newline.
                     # Do not use a comment opener to close a candidate literal.
-                    last unless $$source =~ m{\G(?:\\[^\r\n]|[^\s/\\]++|[^\S\r\n](?!/))*+/(?![*/])}gc;
+                    next if $$source =~ m{\G/(?=\S)(?:\\[^\r\n]|[^\s/\\]++|[^\S\r\n](?!/))*+/(?![*/])}gc;
+                    # With no closing delimiter, accept an operator at a token
+                    # boundary or attached to the start of a prefix operand.
+                    next if $$source =~ /\G$slash_operator(?:$right_separator|(?=[a-zA-Z0-9_(]))/gc;
+                    last;
                 } else {
                     $$source =~ m{\G(?:[^/"#()]+|.)}gcs;
                 }
