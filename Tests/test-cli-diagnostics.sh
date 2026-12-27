@@ -166,7 +166,7 @@ expect(store.load().cliDisplayOverride == temporary.name && store.load().targetD
 for (name, host, connected) in [
     ("monitor.private.example", "monitor.private.example", false),
     ("Desk (OPS.CORP:8443)", "OPS.CORP", true),
-    ("http://intranet/screen", "intranet", false),
+    ("http://localhost/screen", "localhost", false),
     ("Desk [2001:db8::2]", "2001:db8::2", true),
 ] {
     let confidential = DisplayDescriptor(displayId: 3, name: name, frame: bounds, visibleFrame: bounds, isPrimary: false)
