@@ -224,6 +224,7 @@ public extension ChannelLogsFetching {
 // A local ownership epoch, not a credential or member identifier.
 protocol AuthenticatedSessionObserving: Sendable {
     var authenticatedSessionGeneration: UInt64 { get }
+    func beginTrackingThreadSession() -> UInt64
 }
 
 private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
@@ -426,6 +427,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var observedTenant = Tenant()
     private var observedSession: (signature: CookieFileSignature, value: String?)?
     private var authenticatedMember: (owner: Tenant, discriminator: String)?
+    // Before the first profile, only the credential session can own server reads.
+    // Legacy-only log processing does not claim that ownership.
+    private enum ProvisionalScope { case legacy, legacyAfterBoundary, trackingThreads }
+    private var provisionalScope = ProvisionalScope.legacy
     private var profiledLogHosts: Set<String> = [] // Process-local evidence, never persisted.
     private var accountGeneration: UInt64 = 0
     private var tenant = Tenant() // Last generation applied to state on enrichQueue.
@@ -944,8 +949,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     var authenticatedSessionGeneration: UInt64 { observeTenant().generation }
 
-    // A passive snapshot of confirmed account changes. An unobserved session
-    // or a credential rotation by itself does not identify another member.
+    func beginTrackingThreadSession() -> UInt64 {
+        observeTenant(trackingThreads: true).generation
+    }
+
+    // A passive snapshot of delivery ownership. After a profile confirms the
+    // member, credential rotation alone does not identify another account.
     public var observedAccountGeneration: UInt64 { tenantLock.withLock { accountGeneration } }
 
     // A changed session is not the connected member until its own profile confirms it.
@@ -971,8 +980,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return .init(generation: accountGeneration, discriminator: member.discriminator,
                              session: .confirmed(member.owner.generation))
             }
-            if let host, profiledLogHosts.contains(host) {
-                return .init(generation: accountGeneration, session: .awaitingProfile)
+            if let host {
+                let provisionalFilesChanged = authenticatedMember == nil && provisionalScope == .trackingThreads
+                    && observedTenant.host == host && observedSession?.value != nil
+                    && observedSession?.signature != CookieFileSignature.capture(dbPath: cookieDBPath)
+                if profiledLogHosts.contains(host) || provisionalFilesChanged {
+                    return .init(generation: accountGeneration, session: .awaitingProfile)
+                }
             }
             return .init(generation: accountGeneration)
         }
@@ -1010,7 +1024,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let discriminator = DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: id)
         return tenantLock.withLock {
             guard observedTenant == owner else { return false }
-            if let previous = authenticatedMember, previous.discriminator != discriminator {
+            if let previous = authenticatedMember {
+                if previous.discriminator != discriminator { accountGeneration &+= 1 }
+            } else if provisionalScope == .legacyAfterBoundary {
                 accountGeneration &+= 1
             }
             authenticatedMember = (owner, discriminator)
@@ -1021,7 +1037,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     // Host alone doesn't identify the authenticated session. Recheck the selected
     // credential only when the cookie files change; unrelated DB writes keep ownership.
-    private func observeTenant() -> Tenant {
+    private func observeTenant(trackingThreads: Bool = false) -> Tenant {
         tenantLock.withLock {
             let host = DoorayDeepLinkResolver.sanitizeDomain(deepLinkResolver.apiHost)?.lowercased()
             let hostChanged = host != observedTenant.host
@@ -1043,7 +1059,18 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
             }
             if hostChanged || sessionChanged {
+                if authenticatedMember == nil, observedTenant.generation != 0 {
+                    if provisionalScope == .trackingThreads {
+                        accountGeneration &+= 1
+                    } else {
+                        provisionalScope = .legacyAfterBoundary
+                    }
+                }
                 observedTenant = Tenant(host: host, generation: observedTenant.generation &+ 1)
+            }
+            if authenticatedMember == nil, trackingThreads {
+                if provisionalScope == .legacyAfterBoundary { accountGeneration &+= 1 }
+                provisionalScope = .trackingThreads
             }
             return observedTenant
         }

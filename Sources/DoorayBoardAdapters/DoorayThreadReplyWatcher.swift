@@ -330,7 +330,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             self.watcherStartup = self.readClock.sampleWithElapsed()
             self.tenantHost = self.apiHostProvider?()?.lowercased()
             self.tenantDiscriminator = self.tenantHost.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
-            self.sessionGeneration = self.sessionObserver?.authenticatedSessionGeneration
+            self.sessionGeneration = self.sessionObserver?.beginTrackingThreadSession()
             self.accountGeneration = self.accountGenerationProvider?()
             if let candidates = self.startupThreadCandidates, candidates.host == self.tenantHost {
                 for id in candidates.ids { self.enqueueDetailLocked(id) }

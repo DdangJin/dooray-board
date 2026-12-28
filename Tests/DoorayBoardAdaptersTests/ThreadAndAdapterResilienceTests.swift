@@ -2354,6 +2354,7 @@ struct ThreadAndAdapterResilienceTests {
     private final class ObservedDetailFetcher: ChannelLogsFetching, AuthenticatedSessionObserving {
         let enricher: DoorayAttachmentEnricher
         var authenticatedSessionGeneration: UInt64 { enricher.authenticatedSessionGeneration }
+        func beginTrackingThreadSession() -> UInt64 { enricher.beginTrackingThreadSession() }
         let completed: AsyncStream<[String]>.Continuation
         private let logFixture: (@Sendable (String) -> DoorayChannelLogsPage?)?
         private let namesCompleted: AsyncStream<Void>.Continuation?
@@ -3372,7 +3373,7 @@ struct ThreadAndAdapterResilienceTests {
     }
 
     @Test("A held sender lookup cannot deliver a reply after a same-host account change",
-          .timeLimit(.minutes(1)), arguments: ["unchangedAccount", "duringLookup", "beforeCallback"])
+          .timeLimit(.minutes(1)), arguments: ["unchangedAccount", "duringLookup", "beforeCallback", "profileBeforeCallback"])
     func senderLookupAcrossSameHostAccountChange(replacementTiming: String) async throws {
         try await withTempDirectoryAsync { dir in
             let host = "sender-session-\(UUID().uuidString.lowercased()).example.invalid"
@@ -3417,9 +3418,11 @@ struct ThreadAndAdapterResilienceTests {
                     """#
                 case "/v2/wapi/members":
                     memberRequests.append(StatSnapshot.capture(path: cookie.path))
-                    if replacementTiming != "beforeCallback" { try rotate() }
+                    if replacementTiming == "unchangedAccount" || replacementTiming == "duringLookup" { try rotate() }
                     // An empty lookup is valid in the same session; it is not a session identity.
                     body = #"{"result":{"content":[]}}"#
+                case "/messenger/v1/api/members/me" where replacementTiming == "profileBeforeCallback":
+                    body = #"{"result":{"content":{"id":"43","accessToken":"fixture","websocketUrl":"/socket"}}}"#
                 default:
                     throw URLError(.resourceUnavailable)
                 }
@@ -3439,11 +3442,15 @@ struct ThreadAndAdapterResilienceTests {
                 logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed, namesCompleted: namesCompleted),
                 settingsStore: MemSettings(), memberIdProvider: { nil }, activeChannelIdProvider: { nil },
                 clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: callbackQueue, initialLowPowerMode: false,
-                eventStream: stream, apiHostProvider: { resolver.apiHost }
+                eventStream: stream, apiHostProvider: { resolver.apiHost },
+                accountGenerationProvider: { enricher.observedAccountGeneration },
+                matchesObservedViewer: { enricher.matchesObservedThreadViewer(host: $0, memberId: $1) }
             )
             defer { watcher.stop(); completed.finish(); namesCompleted.finish() }
             let emitted = LockedArray<DoorayNotification>()
+            let confirmed = LockedArray<String>()
             watcher.onNotifications = { emitted.append(contentsOf: $0) }
+            watcher.onThreadsConfirmed = { items, _, _ in confirmed.append(contentsOf: items.map(\.channelId)) }
             var batch = batches.makeAsyncIterator()
             var lookup = lookups.makeAsyncIterator()
             callbackQueue.suspend()
@@ -3457,9 +3464,12 @@ struct ThreadAndAdapterResilienceTests {
             try #require(await batch.next() == ["9101"])
             try #require(await lookup.next() != nil)
             watcher.flushForTesting()
-            if replacementTiming == "beforeCallback" {
+            if replacementTiming == "beforeCallback" || replacementTiming == "profileBeforeCallback" {
                 try #require(watcher.recentNotifications.isEmpty)
                 try rotate()
+                if replacementTiming == "profileBeforeCallback" {
+                    try #require(await enricher.authorizeThreadSocket()?.memberId == "43")
+                }
             }
             callbackQueue.resume()
             suspended = false
@@ -3470,6 +3480,7 @@ struct ThreadAndAdapterResilienceTests {
             let expected: [Int64] = replacementTiming == "unchangedAccount" ? [1] : []
             #expect(emitted.elements.compactMap(\.channelSeq) == expected)
             #expect(watcher.recentNotifications.compactMap(\.channelSeq) == expected)
+            if replacementTiming == "profileBeforeCallback" { #expect(confirmed.elements.isEmpty) }
 
             if replacementTiming == "duringLookup" {
                 try #require(stream.sinks.count == 2)
@@ -3480,6 +3491,192 @@ struct ThreadAndAdapterResilienceTests {
                 callbackQueue.sync {}
                 #expect(emitted.elements.map(\.body) == ["Synthetic current reply"])
             }
+        }
+    }
+
+    enum FirstProfileScenario: CaseIterable {
+        case sameSession, replacementBeforeFirstProfile, twoReplacementsBeforeFirstProfile, replacementAfterProfileForSameMember
+    }
+
+    @Test("A profile can reconcile retained replies only from its own session or confirmed account",
+          .timeLimit(.minutes(1)), arguments: FirstProfileScenario.allCases)
+    func firstProfileReconcilesOnlyOwnedReplies(scenario: FirstProfileScenario) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "thread-profile-\(UUID().uuidString.lowercased()).example.invalid"
+            let channel = "9101"
+            let config = dir.appendingPathComponent("config.json")
+            let cookies = dir.appendingPathComponent("Cookies")
+            let replacement = dir.appendingPathComponent("Replacement")
+            let third = dir.appendingPathComponent("Third")
+            try #"{"tenantDomains":[{"id":"1","default":true,"domain":"\#(host)"}]}"#
+                .write(to: config, atomically: true, encoding: .utf8)
+            Self.makeValidCookiesSQLite(at: cookies.path, host: host, cookieValue: "fixture-a")
+            Self.makeValidCookiesSQLite(at: replacement.path, host: host,
+                                        cookieValue: scenario == .sameSession ? "fixture-a" : "fixture-b")
+            let sequential = scenario == .twoReplacementsBeforeFirstProfile
+            if sequential { Self.makeValidCookiesSQLite(at: third.path, host: host, cookieValue: "fixture-c") }
+
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            let session = Self.makeMockSession()
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let scheduler = FakeScheduler(clock: clock)
+            // A's reply, B's read and next unread reply, then C's first profile.
+            let stage = LockedBox(0)
+            let sentAt = Int64(clock.now().addingTimeInterval(1).timeIntervalSince1970 * 1000)
+            let profilePath = "/messenger/v1/api/members/me"
+            let detailPath = "/messenger/v1/api/channel/\(channel)"
+            let requests = LockedArray<String>()
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                requests.append(url.path)
+                let phase = stage.value
+                let viewer = sequential ? (phase == 3 ? "44" : phase > 0 ? "43" : "42")
+                    : (phase > 0 && scenario == .replacementBeforeFirstProfile ? "43" : "42")
+                let status: Int
+                let body: String
+                switch url.path {
+                case profilePath:
+                    let permitsProfile = sequential ? phase == 3 : phase > 0 || scenario == .replacementAfterProfileForSameMember
+                    status = permitsProfile ? 200 : 503
+                    body = #"{"result":{"content":{"id":"\#(viewer)","accessToken":"fixture","websocketUrl":"/socket"}}}"#
+                case detailPath:
+                    status = 200
+                    let seq = phase >= 2 ? 2 : 1
+                    let read = phase == 2 ? 1 : phase == 0 ? 0 : seq
+                    let unread = seq - read
+                    let text = phase == 0 ? "Synthetic earlier reply" : "Synthetic intermediate reply"
+                    let entries = unread == 0 ? "{}" : #"""
+                        {"81":{"id":"81","channelId":"\#(channel)","seq":\#(seq),"type":0,
+                        "senderId":"12","senderName":"Fixture Sender","sentAt":\#(sentAt),"text":"\#(text)"}}
+                        """#
+                    body = #"""
+                    {"result":{
+                      "content":{"type":"thread","channelId":"\#(channel)","parentChannelId":"9100",
+                        "memberId":"\#(viewer)","members":["\#(viewer)","12"],"seq":\#(seq),"readSeq":\#(read),"unreadCount":\#(unread)},
+                      "references":{"channelLogMap":\#(entries)}
+                    }}
+                    """#
+                default:
+                    throw URLError(.resourceUnavailable)
+                }
+                return (try #require(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)),
+                        Data(body.utf8))
+            }
+            defer { session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
+
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookies.path, deepLinkResolver: resolver, session: session, clock: clock,
+                scheduler: scheduler, callbackQueue: nil
+            )
+            let initialProfile = await enricher.authorizeThreadSocket()
+            let profiledInitially = scenario == .replacementAfterProfileForSameMember
+            try #require(initialProfile?.memberId == (profiledInitially ? "42" : nil))
+
+            let settings = MemSettings(.init(filterMode: .priorityAll, doorayMemberId: "42", useDeepLinkOnCardClick: true))
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let logWatcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
+                settingsStore: settings, callbackQueue: nil, apiHostProvider: { resolver.apiHost },
+                accountScopeProvider: { enricher.observedLogAccount(forHost: $0) }
+            )
+            logWatcher.seedForTesting()
+            let board = BoardEngine(
+                clock: clock, calendar: StubCal(), settingsStore: settings, scheduler: scheduler, deepLinkResolver: resolver,
+                readSyncWatcher: logWatcher, activationAccountGeneration: { enricher.confirmedRoomAccountGeneration(forHost: $0) }
+            )
+            let (batches, completed) = AsyncStream<[String]>.makeStream()
+            let callbacks = DispatchQueue(label: "first-profile-test")
+            let watcher = DoorayThreadReplyWatcher(
+                logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed),
+                settingsStore: settings, memberIdProvider: { nil }, activeChannelIdProvider: { nil },
+                clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: callbacks, initialLowPowerMode: false,
+                eventStream: Events(), apiHostProvider: { resolver.apiHost },
+                accountGenerationProvider: { enricher.observedAccountGeneration },
+                matchesObservedViewer: { enricher.matchesObservedThreadViewer(host: $0, memberId: $1) }
+            )
+            defer { watcher.stop(); completed.finish() }
+            let reads = LockedArray<Int64>()
+            watcher.onNotifications = { board.showBatch($0, bypassFilter: false) }
+            watcher.needsInitialThreadRead = { id, seq, host, generation in
+                board.needsInitialThreadRead(channelId: id, through: seq, tenantHost: host, accountGeneration: generation)
+            }
+            watcher.onThreadReadThrough = { id, seq, host, generation in
+                reads.append(seq)
+                board.markThreadRead(channelId: id, through: seq, tenantHost: host, accountGeneration: generation)
+            }
+            watcher.onThreadRead = { id, seq, titles, cutoff, host, generation in
+                reads.append(seq)
+                board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff,
+                                     tenantHost: host, accountGeneration: generation)
+            }
+
+            var batch = batches.makeAsyncIterator()
+            watcher.start()
+            try #require(await batch.next() == [])
+            watcher.flushForTesting()
+            clock.advance(by: 1)
+            func revisitThread() async throws {
+                watcher.seedThreadCandidates([channel], tenantHost: host)
+                try #require(await batch.next() == [channel])
+                watcher.flushForTesting()
+                callbacks.sync {}
+            }
+            func replies() -> [DoorayNotification] { board.snapshot.cards.flatMap(\.messages) }
+
+            try await revisitThread()
+            let reply = try #require(replies().first)
+            try #require(reply.channelSeq == 1)
+            try #require(reply.body == "Synthetic earlier reply")
+            #expect(board.visibleCount == 1)
+            if !profiledInitially {
+                #expect(board.activateNotification(notificationId: reply.id) == [.executeActivation(.activateMessenger)])
+            }
+
+            let originalGeneration = enricher.observedAccountGeneration
+            try FileManager.default.removeItem(at: cookies)
+            try FileManager.default.moveItem(at: replacement, to: cookies)
+            stage.withLock { $0 = 1 }
+            let card = try #require(board.snapshot.cards.first)
+            #expect(enricher.observedLogAccount(forHost: host).session == .awaitingProfile)
+            #expect(!board.cardRoomOpening(cardId: card.id).click)
+            #expect(enricher.observedLogAccount(forHost: host).session == .awaitingProfile
+                    && enricher.observedAccountGeneration == originalGeneration,
+                    "Render-time route queries must not observe the replacement credentials")
+
+            let switchedAccount = scenario == .replacementBeforeFirstProfile || sequential
+            var retainedIDs = switchedAccount ? Set([reply.id]) : []
+            var expectedPaths = [profilePath, detailPath]
+            if sequential {
+                try await revisitThread()
+                #expect(reads.elements.isEmpty)
+                #expect(Set(replies().map(\.id)) == retainedIDs)
+
+                stage.withLock { $0 = 2 }
+                try await revisitThread()
+                let intermediate = try #require(replies().first { $0.body == "Synthetic intermediate reply" })
+                retainedIDs.insert(intermediate.id)
+                #expect(Set(replies().map(\.id)) == retainedIDs)
+                try FileManager.default.removeItem(at: cookies)
+                try FileManager.default.moveItem(at: third, to: cookies)
+                stage.withLock { $0 = 3 }
+                expectedPaths += [detailPath, detailPath]
+            }
+
+            let newProfile = await enricher.authorizeThreadSocket()
+            try #require(newProfile?.memberId == (sequential ? "44" : switchedAccount ? "43" : "42"))
+            logWatcher.readIncrementalForTesting()
+            let link = try #require(resolver.buildChannelURL(channelId: channel, memberId: "42"))
+            let expectedAction: BoardEffect = switchedAccount ? .executeActivation(.activateMessenger)
+                : .executeActivation(.openDeepLink(link))
+            for id in retainedIDs.union([reply.id]) {
+                #expect(board.activateNotification(notificationId: id) == [expectedAction])
+            }
+            let priorReads = reads.elements
+            try await revisitThread()
+            #expect(reads.elements == (switchedAccount ? priorReads : [1]))
+            #expect(Set(replies().map(\.id)) == retainedIDs)
+            #expect(requests.elements == expectedPaths + [profilePath, detailPath])
         }
     }
 
