@@ -227,6 +227,9 @@ Install the local hook in each clone with `./check-docs.sh --install`. It refuse
 to overwrite a different hook or replace custom hook configuration; ask the hook
 administrator to chain `./check-docs.sh --commit-msg "$1"` in that case.
 CI and release verification use read-only repository access. All checkouts disable credential persistence; subsequent Git checks use the local history. Only the Release publication job requests `contents: write`.
+Both workflows run `./test-lifecycle.sh`, `./test-docs.sh` and `./test.sh` on separate macOS runners.
+The required CI check also waits for the per-commit documentation checks and the release build. A skipped, cancelled or failed job cannot satisfy it.
+The release workflow runs all three checks and both CPU builds against the same verified commit. Packaging can start once the builds finish; publication waits for the package and every check.
 CI checks each non-merge commit in the push or PR range, not the combined diff.
 For a new `main` ref, CI checks the push event's commit list against the checked-out tip.
 It rejects an incomplete list or one at the webhook limit instead of scanning inherited history.
@@ -250,6 +253,7 @@ The macOS version bump checks the files it moves out of the way, and both public
 If only the removal of temporary files fails, the script warns with the remaining directory's path and preserves the bump's exit status.
 
 The publish job takes the release ID from the response that creates the draft, because GitHub's release list can omit a new draft for a moment.
+It checks the returned ID, tag, commit, author, draft state and package marker before uploading. If the response is missing or invalid, inspect the draft on GitHub before retrying; a failed response does not mean creation failed.
 
 The updater reads GitHub's `/releases/latest`.
 Before publishing a verified draft, the publish job checks all release pages for a higher published `vX.Y.Z` stable version.
@@ -296,10 +300,11 @@ If it reports `Incomplete upload (starter)` for a workflow-owned draft:
 - At capacity, test partial reads with due snoozes and with queued mute undo but no snoozes, both when sequence information is already known and when it arrives through correlation. Also test weakened survivors after attachment revision, thread confirmation, filter or rule changes, partial room mute, expiry, and broadcast learning. Changing a survivor's admission rank can restore a waiting card without freeing a slot. Finish admitting new deliveries in the batch before retrying recovery. Keep pinned cards and entries restored by the same attempt; a surviving mention still blocks lower-priority recoveries.
 - `./test.sh` stages (4/4):
   1. `1/4` Shell script lint (`/bin/bash -n` across scripts, including the signing race fixture)
-  2. `2/4` SwiftPM build with `-warnings-as-errors`
-  3. `3/4` SwiftPM Full TDD suite (`swift test -Xswiftc -warnings-as-errors`: `DoorayBoardCoreTests`, `DoorayBoardAdaptersTests`, `DoorayBoardUITests`)
+  2. `2/4` Build products and test bundles together with `swift build --build-tests -Xswiftc -warnings-as-errors`. GitHub Actions skips IDE indexing.
+  3. `3/4` Run all three suites with `swift test --skip-build` immediately after that successful build, then check VoiceOver focus and updater behavior. For a standalone test run, use `swift test -Xswiftc -warnings-as-errors` to rebuild changed sources.
   4. `4/4` Static & architectural invariants (16 checks): zero legacy root `Sources/*.swift`, no `SQLITE_OPEN_READWRITE` or `makeKeyAndOrderFront` in `Sources/`, no PII/internal domains, placeholder-only HTTP(S) URL hosts in `Sources/`/`Tests/`, no awkward Korean counters, no external `.package(` in `Package.swift`, `DoorayBoardCore` purity, `DoorayBoardAdapters` / `DoorayBoardUI` layer separation, `DoorayBoardCoreTests` determinism, `QuickControlPanel.swift` `sharingType` enforcement, zero `"✕ "` / `"↩ "` glyph prefixes in `Sources/`, no `eye.slash` in `SettingsWindowController.swift`, `customStartMinute:` passed in `AppDelegate.swift`, non-empty `ThreadAndParityContractTests.swift`, `ThreadAndAdapterResilienceTests.swift`, and `EndToEndContractTests.swift` contract suites, and version/README Release badge sync via `./bump-version.sh --check`
-- The scanner cases in `test-lifecycle.sh` run stage 4's checks without compiling. They cover LF, CRLF, and CR line endings and distinguish comments following ASCII or Unicode slash-led operators from real code, including when a prefix operator is attached to a string or another expression. Text after an apparent `//` on the same line still cannot satisfy a required-token check. `./test.sh` runs the VoiceOver and updater fixtures once each in stage 3.
+- The 143 scanner cases in `test-lifecycle.sh` exercise the same source safety, Core purity and panel sharing checks on two synthetic Swift files without compiling. Only stage 4 of `./test.sh` checks the whole tree.
+  The fixtures cover LF, CRLF and CR line endings, slash-led ASCII and Unicode operators, and comments next to strings and expressions. Text after an apparent `//` on the same line still cannot satisfy a required-token check.
 - Module restrictions also apply to selective imports and to names separated from `import` by tabs, extra spaces, or block comments spanning lines.
 - Test-only hooks & doubles:
   - Run `/bin/bash Tests/test-cli-diagnostics.sh` to check text and JSON status with synthetic running apps, including a home copy, an `/Applications` copy, and a process with an unknown bundle path. The fixture does not query or start real apps or services. It checks both formats against recorded server and local readiness, independently of legacy log presence. It also checks that replacing the legacy log invalidates its readiness before the watcher polls, and that ordinary records age out after 512 KiB while current-run readiness stays visible.

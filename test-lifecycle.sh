@@ -1959,8 +1959,13 @@ SH
 # Run the checker itself without compiling or running Swift code.
 (
     work="$tmp/static-scanner"
-    mkdir -p "$work/bin"
-    cp -R "$ROOT/"{Sources,Tests,docs,.github,.githooks,Package.swift,README.md,AGENTS.md,GLOSSARY.md,*.sh} "$work/"
+    mkdir -p "$work/bin" "$work/Tests/Fixtures" "$work/.githooks" \
+        "$work/Sources/DoorayBoardCore" "$work/Sources/DoorayBoardUI"
+    # Keep the real driver's shell lint inputs, not the rest of the repository.
+    cp "$ROOT/"*.sh "$work/"
+    cp "$ROOT/Tests/"*.sh "$work/Tests/"
+    cp "$ROOT/Tests/Fixtures/"*.sh "$work/Tests/Fixtures/"
+    cp "$ROOT/.githooks/commit-msg" "$work/.githooks/"
     export compiler_calls="$work/compiler-calls"
     cat > "$work/bin/unexpected-compiler" <<'SH'
 #!/bin/bash
@@ -1972,7 +1977,6 @@ SH
     export PATH="$work/bin:$PATH"
 
     signing_fixture="$work/Tests/test-signing-setup-race.sh"
-    cp "$signing_fixture" "$work/signing-fixture.original"
     printf '\nif\n' >> "$signing_fixture"
     status=0
     /bin/bash "$work/test.sh" > "$work/lint.log" 2>&1 || status=$?
@@ -1982,13 +1986,19 @@ SH
         cat "$work/lint.log" >&2
         exit 1
     fi
-    mv "$work/signing-fixture.original" "$signing_fixture"
 
     run_scanner() {
-        /bin/bash "$work/test-checks.sh" invariants
+        /bin/bash "$work/test-checks.sh" scanner-fixtures
     }
 
     fixture="$work/Sources/DoorayBoardCore/ScannerFixture.swift"
+    panel="$work/Sources/DoorayBoardUI/QuickControlPanel.swift"
+    sharing_assignment='func setSharing(_ panel: NSPanel) { panel.sharingType = .none }'
+    sharing_diagnostic='QuickControlPanel.swift must enforce window sharingType'
+    reset_panel() {
+        printf '%s\n' 'import AppKit' "$sharing_assignment" > "$panel"
+    }
+    reset_panel
     printf '%s\n' 'let url = "https://example.com" // Date() is forbidden in this module.' > "$fixture"
     run_scanner > "$work/clean.log" 2>&1 || { cat "$work/clean.log" >&2; exit 1; }
 
@@ -2086,8 +2096,6 @@ SWIFT
     printf '%s\n' 'let ratio = 1/2 /* sharingType */' > "$work/Sources/DoorayBoardUI/QuickControlPanel.swift"
     expect_static_rejection 'QuickControlPanel.swift must enforce window sharingType' || failed=1
 
-    panel_source="$ROOT/Sources/DoorayBoardUI/QuickControlPanel.swift"
-    panel="$work/Sources/DoorayBoardUI/QuickControlPanel.swift"
     printf '%s\n' 'import AppKit' \
         'func ratio(총량: Int, 수량: Int) -> Int { 총량/수량 } // makeKeyAndOrderFront' > "$panel"
     printf '%s\n' 'func setSharing(_ panel: NSPanel) { panel.sharingType = .none }' >> "$panel"
@@ -2105,8 +2113,6 @@ SWIFT
     expect_for_ending() {
         expect_static_rejection "$1" || { printf 'Line ending: %s\n' "$ending" >&2; failed=1; }
     }
-    sharing_assignment='func setSharing(_ panel: NSPanel) { panel.sharingType = .none }'
-    sharing_diagnostic='QuickControlPanel.swift must enforce window sharingType'
     for ending in LF CRLF CR; do
         case $ending in
             LF) newline=$'\n' ;;
@@ -2114,7 +2120,7 @@ SWIFT
             CR) newline=$'\r' ;;
         esac
 
-        cp "$panel_source" "$panel"
+        reset_panel
         printf '%s' 'import Foundation' "$newline" '// Create a timestamp.' "$newline" \
             'let value = Date()' "$newline" > "$fixture"
         expect_for_ending 'DoorayBoardCore purity invariant violated'
@@ -2173,7 +2179,7 @@ SWIFT
         'let 총량return = 4; let value = 총량return/"/*".count' \
         'let 수량 = 2; let value = /+수량' \
         'let 🧮 = 4, 🔢 = 2; let value = 🧮/🔢'; do
-        cp "$panel_source" "$panel"
+        reset_panel
         printf '%s\nfunc slashFixture() { %s /* Date() */; _ = value }\n' \
             "$slash_operator" "$slash_expression" > "$fixture"
         if ! run_scanner > "$work/slash-operator.log" 2>&1; then
@@ -2219,7 +2225,7 @@ SWIFT
         fi
         printf '%s\n' "$fixity operator $operator // Date()" "$definition" \
             "func slashFixture(수량: Int) -> Int { $expression/* Date() */ }" > "$fixture"
-        cp "$panel_source" "$panel"
+        reset_panel
         if ! run_scanner > "$work/unicode-operator.log" 2>&1; then
             printf 'Comments after Swift operator %s must not violate Core purity.\n' "$operator" >&2
             cat "$work/unicode-operator.log" >&2
@@ -2245,7 +2251,7 @@ SWIFT
     done
     for regex in ' /fi\/xture/' ' /총량\/수량/' ' /= "literal/' ' #/fixture/#' $' ##/\n  fixture /# " /* \\/##\n/##' '/"/'; do
         printf 'func fixturePattern() -> Regex<Substring> { return%s /* Date() */ }\n' "$regex" > "$fixture"
-        cp "$panel_source" "$panel"
+        reset_panel
         if ! run_scanner > "$work/regex-comment.log" 2>&1; then
             printf 'A block comment after %s must not violate Core purity.\n' "$regex" >&2
             cat "$work/regex-comment.log" >&2
@@ -2256,11 +2262,11 @@ SWIFT
         expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
 
         printf '%s\n' '// Readable Swift source' > "$fixture"
-        sed '/self\.sharingType =/d' "$panel_source" > "$panel"
+        printf '%s\n' 'import AppKit' > "$panel"
         printf '\nfunc fixturePattern() -> Regex<Substring> { return%s /* sharingType */ }\n' "$regex" >> "$panel"
         expect_static_rejection 'QuickControlPanel.swift must enforce window sharingType' || failed=1
 
-        cp "$panel_source" "$panel"
+        reset_panel
         printf '\nfunc fixturePattern() -> Regex<Substring> { return%s /* sharingType */ }\n' "$regex" >> "$panel"
         if ! run_scanner > "$work/regex-comment.log" 2>&1; then
             printf 'A real sharingType must still satisfy the check alongside %s.\n' "$regex" >&2
@@ -2899,17 +2905,20 @@ SH
     extract_step 'Verify tag and downloaded package' > "$work/verify.sh"
     extract_step 'Upload GitHub Release assets' > "$work/publish.sh"
     [[ -s "$work/verify.sh" && -s "$work/publish.sh" ]] || { echo 'Release publication shell steps missing' >&2; exit 1; }
-    release_test_job=$(awk '
-        /^  test:$/ { in_test=1; next }
-        in_test && /^  [a-zA-Z0-9_-]+:$/ { exit }
-        in_test { print }
-    ' "$ROOT/.github/workflows/release.yml")
-    for required_gate in './test-lifecycle.sh' './test-docs.sh' './test.sh'; do
-        if ! grep -Fq -- "$required_gate" <<< "$release_test_job"; then
-            printf 'release.yml test job is missing required gate: %s\n' "$required_gate" >&2
-            exit 1
-        fi
-    done
+    /usr/bin/ruby -ryaml - "$ROOT/.github/workflows/release.yml" <<'RUBY'
+jobs = YAML.load_file(ARGV.fetch(0)).fetch("jobs")
+test = jobs.fetch("test")
+scripts = test.fetch("strategy").fetch("matrix").fetch("script")
+abort "Missing release check" unless scripts.sort == %w[./test-docs.sh ./test-lifecycle.sh ./test.sh]
+abort "Release checks must run on the verified source" unless test["needs"] == "verify"
+abort "Release checks must be mandatory" if test["continue-on-error"] || test["if"]
+abort "Release checks must execute every script" unless test.fetch("steps").any? do |step|
+  step["run"] == '${{ matrix.script }}' && !step["continue-on-error"] && !step["if"]
+end
+publish = jobs.fetch("publish")
+abort "Publish must wait for all checks and the DMG" unless
+  publish.fetch("needs").sort == %w[package test verify] && !publish["if"]
+RUBY
 
     cd "$work"
     export TAG_NAME=v1.2.3 EXPECTED_SHA=1111111111111111111111111111111111111111
@@ -3061,7 +3070,14 @@ case "$1 $2" in
             .draft == true and .prerelease == false' <<< "$request" >/dev/null || exit 1
         echo create >> mutations
         jq --argjson request "$request" '.body = $request.body' owned.json > "$state"
-        cat "$state"
+        case $CASE in
+            create-empty) exit 0 ;;
+            create-no-id) jq 'del(.id)' "$state" ;;
+            create-other-tag) jq '.tag_name = "v4.5.6"' "$state" ;;
+            create-published) jq '.draft = false' "$state" ;;
+            create-foreign) jq '.author.login = "other-bot"' "$state" ;;
+            *) cat "$state" ;;
+        esac
         ;;
     *) printf 'Unexpected gh call: %s %s\n' "$1" "$2" >&2; exit 99 ;;
 esac
@@ -3118,6 +3134,11 @@ SH
     seed_release absent
     publish_case stale-list '' "$all_writes"
     assert_published_pair
+    for invalid in create-empty create-no-id create-other-tag create-published create-foreign; do
+        seed_release absent
+        publish_case "$invalid" 'Invalid draft creation response' 'create'
+        jq -e '.draft' remote/release.json >/dev/null
+    done
 
     for race in moved-during-publish concurrent-publish; do
         seed_release owned
@@ -3299,5 +3320,5 @@ SH
         (publish_case "published-size-$size" "$expected" '') || failed=1
     done
     [[ "$failed" == 0 ]] || exit 1
-    printf 'Release tag publication: 48 cases passed.\n'
+    printf 'Release tag publication: 53 cases passed.\n'
 )

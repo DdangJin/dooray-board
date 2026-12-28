@@ -12,14 +12,15 @@ scripts=(build.sh install-launchagent.sh launchagent-common.sh lifecycle-paths.s
          test-lifecycle.sh test-lifecycle-build.sh package-dmg.sh signing-identity.sh bump-version.sh check-docs.sh test-docs.sh
          Tests/test-cli-diagnostics.sh Tests/test-signing-setup-race.sh Tests/test-voiceover-focus.sh
          Tests/Fixtures/test-updater-bundle-version.sh .githooks/commit-msg)
-case ${1:-} in
+mode=${1:-}
+case $mode in
     lint)
         for script in test.sh test-checks.sh "${scripts[@]}"; do
             /bin/bash -n "$script"
         done
         exit 0 ;;
-    invariants) ;;
-    *) echo "Usage: $0 {lint|invariants}" >&2; exit 2 ;;
+    invariants|scanner-fixtures) ;;
+    *) echo "Usage: $0 {lint|invariants|scanner-fixtures}" >&2; exit 2 ;;
 esac
 
 strip_swift_comments() {
@@ -244,14 +245,38 @@ check_swift() {
     fi
 }
 
+check_source_safety() {
+    check_swift Sources 'SQLITE_OPEN_READWRITE' absent 'Forbidden SQLITE_OPEN_READWRITE found in Sources/'
+    check_swift Sources 'makeKeyAndOrderFront' absent 'Forbidden makeKeyAndOrderFront found in Sources/'
+}
+
+check_core_purity() {
+    check_swift Sources/DoorayBoardCore \
+        'import AppKit|import Carbon|import SQLite3|import SwiftUI|UserDefaults\.standard|Date\(\)|Date\.now|Date\(timeIntervalSinceNow:|CFAbsoluteTimeGetCurrent|NSDate\(|RunLoop|Preferences\.shared' \
+        absent 'DoorayBoardCore purity invariant violated'
+}
+
+check_panel_sharing() {
+    check_swift Sources/DoorayBoardUI/QuickControlPanel.swift 'sharingType' \
+        present 'QuickControlPanel.swift must enforce window sharingType for screen-sharing protection'
+}
+
+# Lifecycle lexer regressions exercise these production checks on synthetic
+# Swift files. The normal invariants command always checks the entire tree.
+if [[ $mode == scanner-fixtures ]]; then
+    check_source_safety
+    check_core_purity
+    check_panel_sharing
+    exit 0
+fi
+
 legacy_file=$(find Sources -maxdepth 1 -name '*.swift' -print -quit)
 if [[ -n $legacy_file ]]; then
     echo "FAIL: Legacy root Sources/*.swift files must not exist" >&2
     find Sources -maxdepth 1 -name '*.swift' >&2
     exit 1
 fi
-check_swift Sources 'SQLITE_OPEN_READWRITE' absent 'Forbidden SQLITE_OPEN_READWRITE found in Sources/'
-check_swift Sources 'makeKeyAndOrderFront' absent 'Forbidden makeKeyAndOrderFront found in Sources/'
+check_source_safety
 # A failed read is not evidence of a clean input. Never echo rejected content into CI.
 check_tree() {
     local pattern=$1 message=$2 result=0
@@ -277,9 +302,7 @@ if [[ -n $hosts ]]; then
     fi
 fi
 check_swift Package.swift '\.package\(' absent 'External SwiftPM dependencies are forbidden in Package.swift'
-check_swift Sources/DoorayBoardCore \
-    'import AppKit|import Carbon|import SQLite3|import SwiftUI|UserDefaults\.standard|Date\(\)|Date\.now|Date\(timeIntervalSinceNow:|CFAbsoluteTimeGetCurrent|NSDate\(|RunLoop|Preferences\.shared' \
-    absent 'DoorayBoardCore purity invariant violated'
+check_core_purity
 check_swift Sources/DoorayBoardAdapters 'Preferences\.shared|import SwiftUI' \
     absent 'DoorayBoardAdapters architectural invariant violated'
 check_swift Sources/DoorayBoardUI \
@@ -287,8 +310,7 @@ check_swift Sources/DoorayBoardUI \
     absent 'DoorayBoardUI architectural invariant violated'
 check_swift Tests/DoorayBoardCoreTests 'RunLoop|UserDefaults\.standard|Preferences\.shared|import AppKit' \
     absent 'DoorayBoardCoreTests determinism invariant violated'
-check_swift Sources/DoorayBoardUI/QuickControlPanel.swift 'sharingType' \
-    present 'QuickControlPanel.swift must enforce window sharingType for screen-sharing protection'
+check_panel_sharing
 check_swift Sources '✕ |↩ ' absent 'Literal glyph prefix ("✕ " or "↩ ") found in Sources/; use SF Symbols instead'
 check_swift Sources/DoorayBoardUI/SettingsWindowController.swift '"eye\.slash"' \
     absent 'SettingsWindowController Tab 2 must use bell.slash.fill instead of eye.slash'

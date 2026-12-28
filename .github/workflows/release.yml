@@ -71,17 +71,19 @@ jobs:
           printf 'sha=%s\n' "$HEAD_COMMIT" >> "$GITHUB_OUTPUT"
 
   test:
-    name: Test & check invariants
+    name: Check ${{ matrix.script }}
     needs: verify
     runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        script: [./test-lifecycle.sh, ./test-docs.sh, ./test.sh]
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ needs.verify.outputs.sha }}
           persist-credentials: false
-      - run: ./test-lifecycle.sh
-      - run: ./test-docs.sh
-      - run: ./test.sh
+      - run: ${{ matrix.script }}
 
   build:
     name: Build ${{ matrix.arch }}
@@ -314,7 +316,12 @@ jobs:
             # The release list can omit a draft created moments ago; keep the response instead.
             release="$(jq -n --arg tag "$TAG_NAME" --arg sha "$EXPECTED_SHA" --rawfile body "$NOTES_FILE" \
               '{tag_name: $tag, target_commitish: $sha, name: "DoorayBoard \($tag)", body: $body, draft: true, prerelease: false}' |
-              gh api "$releases" --method POST --input -)"
+              gh api "$releases" --method POST --input -)" ||
+              fail "Draft creation failed for $TAG_NAME. Check GitHub before retrying."
+            if ! jq -se 'length == 1 and (.[0].id | type == "number" and floor == . and . > 0)' <<< "$release" >/dev/null ||
+               [[ "$(owned_draft_digest "$release")" != "$local_digest" ]]; then
+              fail "Invalid draft creation response for $TAG_NAME. Check GitHub before retrying."
+            fi
           fi
           release_id="$(jq -er '.id | select(type == "number" and . > 0 and floor == .)' <<< "$release")"
           state="$(jq -er '.draft | if type == "boolean" then tostring else error("invalid draft state") end' <<< "$release")"

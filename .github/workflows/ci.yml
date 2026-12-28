@@ -13,18 +13,23 @@ permissions:
   contents: read
 
 jobs:
-  build-and-test:
-    name: Build, Test & Static Invariants
+  lifecycle:
+    name: Installation & distribution
     runs-on: macos-15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: ./test-lifecycle.sh
+
+  documentation:
+    name: Documentation policy
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Test isolated installation and distribution
-        run: ./test-lifecycle.sh
 
       - name: Test documentation policy
         run: ./test-docs.sh
@@ -98,6 +103,13 @@ jobs:
               ;;
           esac
 
+  swift:
+    name: Swift tests & release build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Show Swift version
         run: swift --version
 
@@ -106,3 +118,15 @@ jobs:
 
       - name: Build release binary with warnings as errors
         run: swift build -c release -Xswiftc -warnings-as-errors
+
+  # Keep the required check name and reject skipped or cancelled prerequisites.
+  build-and-test:
+    name: Build, Test & Static Invariants
+    needs: [lifecycle, documentation, swift]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every check
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'length == 3 and all(.[]; .result == "success")' <<< "$RESULTS"
