@@ -904,8 +904,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         fetcher.fetchRecentChannelLogs(channelId: room, limit: Int(Self.maxLogs), roomScope: roomScope) { [weak self] page in
             self?.onQueue(for: connection) { sync in
                 let handler = sync.onMessageChange
-                for (seq, kind) in page.map({ Self.changes(to: sequences, in: $0) }) ?? [] {
-                    handler?(MessageChange(channelId: room, seq: seq, kind: kind), roomScope.host, roomScope.accountGeneration)
+                for change in page.map({ Self.changes(to: sequences, in: $0) }) ?? [] {
+                    handler?(MessageChange(channelId: room, seq: change.seq, kind: change.kind), roomScope.host, roomScope.accountGeneration)
                 }
                 sync.findMissedChanges(in: rooms.dropFirst())
             }

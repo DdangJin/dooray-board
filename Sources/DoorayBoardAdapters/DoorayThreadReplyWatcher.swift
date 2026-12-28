@@ -35,7 +35,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var lastSeenSeq: Int64
         var targetSeq: Int64
         // Deleted replies after the cursor. The server no longer lists them or counts one at the end.
-        private var deleted: Set<Int64> = []
+        private(set) var deleted: Set<Int64> = []
         private(set) var isFollowing = false
         let replyState: ReplyState
         var lastReadSeq: Int64 { replyState.lastReadSeq }
