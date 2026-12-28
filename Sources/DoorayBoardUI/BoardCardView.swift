@@ -1540,6 +1540,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         badgeStack.alignment = .centerY
         badgeStack.spacing = 3
         badgeStack.setHuggingPriority(.required, for: .horizontal)
+        badgeStack.setHuggingPriority(.required, for: .vertical)
         if let sparkImg = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil) {
             let iconCfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .bold)
             let iv = NSImageView(image: sparkImg.withSymbolConfiguration(iconCfg) ?? sparkImg)
@@ -1890,6 +1891,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         stack.spacing = 3
         // Content hugging has no effect on a plain container; the stack inside it has to refuse to grow.
         stack.setHuggingPriority(.required, for: .horizontal)
+        stack.setHuggingPriority(.required, for: .vertical)
         if let symbolName, let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
             let cfg = NSImage.SymbolConfiguration(pointSize: round(9.5 * CGFloat(fontMultiplier)), weight: .bold)
             let iv = NSImageView(image: img.withSymbolConfiguration(cfg) ?? img)

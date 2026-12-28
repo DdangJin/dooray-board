@@ -406,7 +406,7 @@ extension NSView {
 @MainActor
 enum LayoutAudit {
     /// Visible text fields, buttons and images under `root` that spill outside `container` or are squeezed below one text line,
-    /// and plain containers that ask to hug their content but are wider than it.
+    /// and plain containers that ask to hug their content but are wider or taller than it.
     static func clippedViews(in root: NSView, container: NSView) -> [String] {
         var issues: [String] = []
         visit(root, container: container, issues: &issues)
@@ -440,8 +440,11 @@ enum LayoutAudit {
             }
         }
         if type(of: view) == NSView.self, view.contentHuggingPriority(for: .horizontal) == .required,
-           !view.subviews.isEmpty, view.frame.width > view.fittingSize.width + 1 {
-            issues.append("stretched: \(describe(view))")
+           !view.subviews.isEmpty {
+            let fitting = view.fittingSize
+            if view.frame.width > fitting.width + 1 || view.frame.height > fitting.height + 1 {
+                issues.append("stretched: \(describe(view))")
+            }
         }
         for sub in view.subviews {
             visit(sub, container: container, issues: &issues)
