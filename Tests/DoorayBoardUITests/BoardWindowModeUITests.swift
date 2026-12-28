@@ -210,10 +210,10 @@ final class BoardWindowModeUITests: XCTestCase {
 
     func testWindowDragSurfacesResizeHandlesAndCommitWithoutFightingTheDrag() throws {
         var settings = windowSettings(target: displayA)
-        let displays = [displayA, displayB]
+        let box = DisplaysBox([displayA, displayB])
         var commits: [(DisplayRect, DisplayDescriptor?)] = []
         let coordinator = OverlayCoordinator(
-            displaysProvider: { displays },
+            displaysProvider: { box.displays },
             settingsProvider: { settings },
             motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
             snoozeOptionsProvider: { [] }
@@ -254,12 +254,23 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(commits.last?.0, DisplayRect(nsRect: dragged))
         XCTAssertNil(commits.last?.1, "still on the target display")
 
-        // Dragging onto display B reports B as the new target; once synced, re-render keeps the window there.
-        panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: 1400, y: 0))
+        // Retargeting takes precedence even if the original display shrank during the drag.
+        panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: 1400, y: 0), finish: false)
         let onB = dragged.offsetBy(dx: 1400, dy: 0)
+        let smallerArea = DisplayRect(x: -5000, y: -5000, width: 1000, height: 500)
+        box.displays = [
+            DisplayDescriptor(
+                displayId: displayA.displayId, name: displayA.name,
+                frame: smallerArea, visibleFrame: smallerArea, isPrimary: true
+            ),
+            displayB,
+        ]
+        coordinator.relayoutIfNeeded()
+        panel.finishWindowInteractionForTesting()
         XCTAssertEqual(panel.frame, onB)
         XCTAssertEqual(commits.count, 2)
         XCTAssertEqual(commits.last?.1?.displayId, displayB.displayId)
+        box.displays = [displayA, displayB]
         settings.targetDisplayName = displayB.name
         settings.targetDisplayId = displayB.displayId
         settings.boardWindowFrame = DisplayRect(nsRect: onB)
@@ -682,23 +693,26 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "An ordinary press and release must not resize")
         XCTAssertTrue(committedFrames.isEmpty)
 
-        panel.simulateWindowInteractionForTesting(
-            resizeEdges: .right, mouseFrom: .zero, to: NSPoint(x: 2, y: 0), finish: false
-        )
-        box.displays = [smaller]
-        coordinator.relayoutIfNeeded()
-        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Do not fit the window while the button is held")
-        XCTAssertTrue(committedFrames.isEmpty)
+        let interactions: [BoardWindowGeometry.ResizeEdges?] = [.right, nil]
+        for edges in interactions {
+            panel.simulateWindowInteractionForTesting(
+                resizeEdges: edges, mouseFrom: .zero, to: NSPoint(x: 2, y: 0), finish: false
+            )
+            box.displays = [smaller]
+            coordinator.relayoutIfNeeded()
+            XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Do not fit the window while the button is held")
+            XCTAssertTrue(committedFrames.isEmpty)
 
-        panel.finishWindowInteractionForTesting()
-        let fitted = DisplayRect(x: -4900, y: -4800, width: 900, height: 500)
-        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "Fit the header on release even without a resize")
-        XCTAssertTrue(committedFrames.isEmpty, "Display fitting must not be saved as a resize")
+            panel.finishWindowInteractionForTesting()
+            let fitted = DisplayRect(x: -4900, y: -4800, width: 900, height: 500)
+            XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "Fit the header on release even without a drag")
+            XCTAssertTrue(committedFrames.isEmpty, "Display fitting must not be saved as a move or resize")
 
-        box.displays = [displayA]
-        coordinator.relayoutIfNeeded()
-        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Recover the original frame when the display grows")
-        XCTAssertTrue(committedFrames.isEmpty)
+            box.displays = [displayA]
+            coordinator.relayoutIfNeeded()
+            XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Recover the original frame when the display grows")
+            XCTAssertTrue(committedFrames.isEmpty)
+        }
     }
 
     func testDisplayShrinkDuringResizeFitsOnReleaseAndRestoresCommittedFrame() throws {
@@ -759,6 +773,99 @@ final class BoardWindowModeUITests: XCTestCase {
         coordinator.relayoutIfNeeded()
         XCTAssertEqual(DisplayRect(nsRect: reopened.frame), intended)
         XCTAssertEqual(commitCount, 1, "Temporary display fitting never rewrites the saved frame")
+    }
+
+    func testDisplayShrinkDuringMoveFitsOnReleaseAndRestoresCommittedFrame() throws {
+        try checkDisplayShrinkDuringMove(usesDisplayOverride: false)
+    }
+
+    func testDisplayShrinkDuringMoveKeepsTemporaryDisplayOverrideUnsaved() throws {
+        try checkDisplayShrinkDuringMove(usesDisplayOverride: true)
+    }
+
+    private func checkDisplayShrinkDuringMove(usesDisplayOverride: Bool) throws {
+        let originalArea = DisplayRect(x: -5000, y: -5000, width: 1600, height: 1200)
+        let smallerArea = DisplayRect(x: -5000, y: -5000, width: 1280, height: 700)
+        let original = DisplayDescriptor(
+            displayId: displayA.displayId, name: displayA.name,
+            frame: originalArea, visibleFrame: originalArea, isPrimary: true
+        )
+        let smaller = DisplayDescriptor(
+            displayId: displayA.displayId, name: displayA.name,
+            frame: smallerArea, visibleFrame: smallerArea, isPrimary: true
+        )
+        let saved = DisplayRect(x: -4900, y: -4700, width: 900, height: 500)
+        let intended = DisplayRect(x: -4880, y: -4500, width: 900, height: 500)
+        let fitted = DisplayRect(x: -4880, y: -4800, width: 900, height: 500)
+        var settings = windowSettings(target: original, saved: saved)
+        if usesDisplayOverride { settings.cliDisplayOverride = original.name }
+        let box = DisplaysBox([original])
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { box.displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        defer { coordinator.stop() }
+        var commitCount = 0
+        coordinator.onBoardWindowFrameCommitted = { frame, reference, movedToDisplay in
+            commitCount += 1
+            settings.boardWindowFrame = frame
+            settings.boardWindowReferenceVisibleFrame = reference
+            XCTAssertNil(movedToDisplay, "The move stays on the same display")
+        }
+
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertFalse(panel.occlusionState.contains(.visible))
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved)
+
+        panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: 20, y: 200), finish: false)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), intended)
+        box.displays = [smaller]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), intended, "Do not fit during a live move")
+        XCTAssertEqual(commitCount, 0)
+
+        panel.finishWindowInteractionForTesting()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted)
+        if usesDisplayOverride {
+            XCTAssertEqual(commitCount, 0)
+            XCTAssertEqual(settings.boardWindowFrame, saved)
+            XCTAssertNil(settings.boardWindowReferenceVisibleFrame)
+            box.displays = [original]
+            coordinator.relayoutIfNeeded()
+            XCTAssertEqual(DisplayRect(nsRect: panel.frame), intended, "Restore the move while the override is active")
+            settings.cliDisplayOverride = nil
+            coordinator.relayoutIfNeeded()
+            XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Leaving the override returns to the saved placement")
+            XCTAssertEqual(commitCount, 0)
+            return
+        }
+        XCTAssertEqual(commitCount, 1)
+        XCTAssertEqual(settings.boardWindowFrame, intended, "Save the moved frame, not the temporary fit")
+        XCTAssertEqual(settings.boardWindowReferenceVisibleFrame, originalArea)
+        coordinator.refreshBoardIfEligible()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted)
+
+        coordinator.stop()
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let reopened = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(DisplayRect(nsRect: reopened.frame), fitted)
+        box.displays = [original]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: reopened.frame), intended)
+        XCTAssertEqual(commitCount, 1)
+
+        let overhang = DisplayRect(x: -5100, y: -4900, width: 900, height: 500)
+        reopened.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: -220, y: -400), finish: false)
+        box.displays = [smaller]
+        coordinator.relayoutIfNeeded()
+        reopened.finishWindowInteractionForTesting()
+        XCTAssertEqual(DisplayRect(nsRect: reopened.frame), overhang, "Keep intentional overhang when the visible portion still fits")
+        XCTAssertEqual(settings.boardWindowFrame, overhang)
+        XCTAssertEqual(settings.boardWindowReferenceVisibleFrame, smallerArea)
+        XCTAssertEqual(commitCount, 2)
     }
 
     func testSleepDuringResizeFitsOnWakeAndRestoresLastCommittedFrame() throws {

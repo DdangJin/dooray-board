@@ -712,49 +712,50 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         let target = resolveTargetDisplay(settings: settings, displays: displays)
         let rect = DisplayRect(nsRect: frame)
         boardWindowUsedDisplayOverride = settings.cliDisplayOverride != nil
-        if wasMove {
-            let holder = BoardWindowGeometry.holdingDisplay(for: rect, in: displays)
-            let movedToDisplay = holder.flatMap { holder in
-                target.map { BoardWindowGeometry.isSameDisplay($0, holder) } == true ? nil : holder
-            }
-            let destination = movedToDisplay ?? target
-            boardWindowPlacement = destination.map { BoardWindowPlacement(target: $0, frame: rect) }
-            if !boardWindowUsedDisplayOverride || movedToDisplay != nil {
-                onBoardWindowFrameCommitted?(rect, destination?.visibleFrame, movedToDisplay)
-            }
-        } else if let target {
-            let intended: DisplayRect
-            let visible: DisplayRect
-            let reference: DisplayRect
-            if let previous = boardWindowPlacement?.target,
-               BoardWindowGeometry.isSameDisplay(previous, target),
-               Self.losesVisibleArea(rect, from: previous.visibleFrame, to: target.visibleFrame) {
-                // Layout was deferred during the drag. Fit the panel, but save the resize against
-                // the bounds it was made in so it survives the temporary resolution change.
-                intended = rect
-                visible = BoardWindowGeometry.clamped(rect, into: target.visibleFrame)
-                reference = previous.visibleFrame
-            } else {
-                // Only a move can retarget the board. Fit a resize whose overlap would make the
-                // next layout treat it as belonging to another display.
-                let holder = boardWindowUsedDisplayOverride ? nil : BoardWindowGeometry.holdingDisplay(for: rect, in: displays)
-                if boardWindowUsedDisplayOverride || holder.map({ BoardWindowGeometry.isSameDisplay($0, target) }) == true {
-                    intended = rect
-                } else {
-                    intended = BoardWindowGeometry.clamped(rect, into: target.visibleFrame)
-                }
-                visible = intended
-                reference = target.visibleFrame
-            }
-            boardWindowPlacement = BoardWindowPlacement(target: target, frame: intended, referenceVisibleFrame: reference)
-            if visible != rect {
-                boardPanel?.updateBoardFrame(NSRect(displayRect: visible))
-            }
-            if !boardWindowUsedDisplayOverride {
-                onBoardWindowFrameCommitted?(intended, reference, nil)
-            }
-        } else {
+        if wasMove,
+           let holder = BoardWindowGeometry.holdingDisplay(for: rect, in: displays),
+           target.map({ BoardWindowGeometry.isSameDisplay($0, holder) }) != true {
+            boardWindowPlacement = BoardWindowPlacement(target: holder, frame: rect)
+            onBoardWindowFrameCommitted?(rect, holder.visibleFrame, holder)
+            return
+        }
+        guard let target else {
             boardWindowPlacement = nil
+            if wasMove && !boardWindowUsedDisplayOverride {
+                onBoardWindowFrameCommitted?(rect, nil, nil)
+            }
+            return
+        }
+
+        let intended: DisplayRect
+        let visible: DisplayRect
+        let reference: DisplayRect
+        if let previous = boardWindowPlacement?.target,
+           BoardWindowGeometry.isSameDisplay(previous, target),
+           Self.losesVisibleArea(rect, from: previous.visibleFrame, to: target.visibleFrame) {
+            // Fit after the drag, but keep the user's placement in the bounds it was made in.
+            intended = rect
+            visible = BoardWindowGeometry.clamped(rect, into: target.visibleFrame)
+            reference = previous.visibleFrame
+        } else {
+            // Only a move can retarget the board. Fit a resize whose overlap would make the
+            // next layout treat it as belonging to another display.
+            if !wasMove && !boardWindowUsedDisplayOverride,
+               BoardWindowGeometry.holdingDisplay(for: rect, in: displays)
+                   .map({ BoardWindowGeometry.isSameDisplay($0, target) }) != true {
+                intended = BoardWindowGeometry.clamped(rect, into: target.visibleFrame)
+            } else {
+                intended = rect
+            }
+            visible = intended
+            reference = target.visibleFrame
+        }
+        boardWindowPlacement = BoardWindowPlacement(target: target, frame: intended, referenceVisibleFrame: reference)
+        if visible != rect {
+            boardPanel?.updateBoardFrame(NSRect(displayRect: visible))
+        }
+        if !boardWindowUsedDisplayOverride {
+            onBoardWindowFrameCommitted?(intended, reference, nil)
         }
     }
 
