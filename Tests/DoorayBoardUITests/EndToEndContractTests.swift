@@ -172,6 +172,93 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertTrue(labels.contains("@멘션 1 · DM 1"), "\(labels)")
     }
 
+    func testBoardCardTracksPriorityOfNinthRetainedMessage() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, mentionKeywords: ["@Example"],
+            hideFromScreenSharing: false, privacyModeEnabled: false
+        ))
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true, differentiateWithoutColor: true)
+        let now = h.clock.now()
+        let messages = (1...9).map { index in
+            DoorayNotification(
+                recId: Int64(index), title: "Example Room", subtitle: nil, body: "Synthetic update \(index)",
+                sender: "Example Sender", priority: .group,
+                deliveredDate: now.addingTimeInterval(Double(index)), isTest: false, channelId: "101"
+            )
+        }
+        let oldest = try XCTUnwrap(messages.first)
+        h.coordinator.handleWatcherEvent(.notifications(messages))
+
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let cardView = try XCTUnwrap(panel.cardViewsForTesting.first)
+        let visibleMessages = try XCTUnwrap(h.engine.snapshot.cards.first?.messages)
+        XCTAssertEqual(visibleMessages.map(\.id), messages.dropFirst().reversed().map(\.id))
+        XCTAssertEqual(h.engine.snapshot.cards.first?.totalMessageCount, 9)
+
+        func visibleLabels() -> [NSTextField] {
+            allSubviews(in: cardView).compactMap { $0 as? NSTextField }.filter { !$0.isHiddenOrHasHiddenAncestor }
+        }
+
+        func assertState(_ priority: PriorityTier, masked: Bool, file: StaticString = #filePath, line: UInt = #line) {
+            let card = h.engine.snapshot.cards.first
+            XCTAssertEqual(card?.highestPriority, priority, file: file, line: line)
+            XCTAssertEqual(card?.messages, visibleMessages, file: file, line: line)
+            XCTAssertEqual(card?.totalMessageCount, 9, file: file, line: line)
+            XCTAssertTrue(panel.cardViewsForTesting.first === cardView, file: file, line: line)
+            panel.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertEqual(cardView.layoutIssuesForTesting, [], file: file, line: line)
+            let labels = visibleLabels().map(\.stringValue)
+            XCTAssertEqual(labels.filter { $0 == "@멘션" }.count, priority == .mention ? 1 : 0, file: file, line: line)
+            XCTAssertTrue(labels.contains("9건"), file: file, line: line)
+            let spoken = cardView.accessibilityLabel() ?? ""
+            XCTAssertTrue(spoken.contains("\(priority.badgeText ?? "일반") 알림 9건"), file: file, line: line)
+            XCTAssertEqual(spoken.contains("Example Sender"), !masked, file: file, line: line)
+            XCTAssertEqual(spoken.contains("Synthetic update 9"), !masked, file: file, line: line)
+            XCTAssertEqual(labels.contains { $0.contains("Synthetic update 9") }, !masked, file: file, line: line)
+            XCTAssertEqual(labels.contains("새 메시지 9건"), masked, file: file, line: line)
+        }
+
+        func enrichOldest(_ title: String) {
+            let result = h.engine.applyAttachment(
+                notificationId: oldest.id, channelId: oldest.channelId,
+                attachment: NotificationAttachment(title: title, text: nil, titleLink: nil, colorHex: nil)
+            )
+            XCTAssertTrue(result.applied)
+            h.coordinator.applyEffects(result.effects)
+        }
+
+        assertState(.group, masked: false)
+        let border = cardView.layer?.borderColor
+        let body = try XCTUnwrap(visibleLabels().first { $0.stringValue.contains("Synthetic update 9") })
+        enrichOldest("@Example review")
+        assertState(.mention, masked: false)
+        XCTAssertNotEqual(cardView.layer?.borderColor, border)
+        XCTAssertTrue(visibleLabels().contains { $0 === body })
+        let layer = try XCTUnwrap(body.layer)
+        layer.display()
+        let contents: CFTypeRef? = layer.contents.map { $0 as CFTypeRef }
+        XCTAssertEqual(contents.map(CFGetTypeID), CGImage.typeID)
+
+        enrichOldest("Revised attachment")
+        assertState(.group, masked: false)
+        XCTAssertTrue(visibleLabels().contains { $0 === body })
+
+        h.coordinator.setPrivacyMode(true)
+        enrichOldest("@Example review")
+        assertState(.mention, masked: true)
+        enrichOldest("Revised attachment")
+        assertState(.group, masked: true)
+        h.coordinator.toggleHideFromScreenSharing()
+        h.coordinator.setPrivacyMode(false)
+        enrichOldest("@Example review")
+        assertState(.mention, masked: true)
+        h.coordinator.toggleHideFromScreenSharing()
+        assertState(.mention, masked: false)
+        enrichOldest("Revised attachment")
+        assertState(.group, masked: false)
+    }
+
     private final class FixedClock: @unchecked Sendable, ClockPort {
         var current: Date
         init(_ date: Date) { self.current = date }
