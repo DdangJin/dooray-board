@@ -269,7 +269,8 @@ struct Wave4AdaptersTests {
                 return CardSummaryResult(text: "Late summary")
             }
         )
-        weak let releasedOwner = summarizer
+        weak var releasedOwner: AppleIntelligenceSummarizer?
+        releasedOwner = summarizer
 
         let message = DoorayNotification(
             recId: 1, title: "Demo", subtitle: nil, body: "Review release checklist.",
