@@ -1155,7 +1155,8 @@ struct RoomReadSynchronizerTests {
     }
 
     enum InterruptedSocketRead: CaseIterable {
-        case detail, log, publication, queued, omittedCursor, profileSwitch, failedRecovery
+        case detail, log, publication, queued, omittedCursor, omittedRoom, profileSwitch, failedRecovery
+        case omittedRoomProfileSwitch, omittedRoomFailedRecovery
     }
 
     @Test("Only fresh same-account evidence can finish a socket read interrupted by reconnect",
@@ -1238,12 +1239,16 @@ struct RoomReadSynchronizerTests {
         }
 
         send(.disconnected)
-        if stage == .profileSwitch { generation.value = 1 }
+        let switchesAccount = stage == .profileSwitch || stage == .omittedRoomProfileSwitch
+        let omitsRoom = stage == .omittedRoom || stage == .omittedRoomProfileSwitch || stage == .omittedRoomFailedRecovery
+        let failsRecovery = stage == .failedRecovery || stage == .omittedRoomFailedRecovery
+        if switchesAccount { generation.value = 1 }
         holdPublication.value = false
         fetcher.holdsDetails.value = false
         fetcher.heldLogRoom.value = nil
-        fetcher.directory.value = [room(read: stage == .omittedCursor ? nil : 4), room("102", read: 5)]
-        fetcher.details.value = stage == .failedRecovery ? [:] : ["101": room(read: 4)]
+        let otherRoom = room("102", read: 5)
+        fetcher.directory.value = omitsRoom ? [otherRoom] : [room(read: stage == .omittedCursor ? nil : 4), otherRoom]
+        fetcher.details.value = failsRecovery ? [:] : ["101": room(read: 4)]
         let through: Int64 = multipleHints ? 6 : 5
         let unreadAt = clock.now().addingTimeInterval(30)
         fetcher.pages.value = [
@@ -1252,8 +1257,8 @@ struct RoomReadSynchronizerTests {
         ]
         send(.connected)
 
-        let recovered = stage != .profileSwitch && stage != .failedRecovery
-        let expectedRequests = ["all", firstRoom, "all"] + (stage == .profileSwitch ? [] : ["101"])
+        let recovered = !switchesAccount && !failsRecovery
+        let expectedRequests = ["all", firstRoom, "all"] + (switchesAccount ? [] : ["101"])
         let expectedReceipts = recovered ? [
             RoomReadReceipt(channelId: "101", through: through, unsequencedThrough: unreadAt.addingTimeInterval(-1)),
         ] : []
@@ -1268,6 +1273,18 @@ struct RoomReadSynchronizerTests {
         #expect(fetcher.requests.elements == expectedRequests)
         #expect(publishedReads.elements.filter { $0.channelId == "101" } == expectedReceipts)
         #expect(visible() == expectedVisible)
+
+        if stage == .omittedRoomFailedRecovery {
+            fetcher.details.value = ["101": room(read: 4)]
+            send(.connected)
+            #expect(fetcher.requests.elements == expectedRequests + ["all", "101"])
+            #expect(publishedReads.elements.filter { $0.channelId == "101" } == [
+                RoomReadReceipt(channelId: "101", through: 5, unsequencedThrough: unreadAt.addingTimeInterval(-1)),
+            ])
+            #expect(visible() == [6, 7])
+            send(.connected)
+            #expect(fetcher.requests.elements == expectedRequests + ["all", "101", "all"])
+        }
     }
 
     enum MissingDirectoryCursor: CaseIterable {
@@ -1340,7 +1357,7 @@ struct RoomReadSynchronizerTests {
     }
 
     enum FullReadDelivery: CaseIterable {
-        case accepted, interrupted, interruptedWithIncompleteLog
+        case accepted, sequencesOnly, interrupted, interruptedWithIncompleteLog
     }
 
     @Test("Reconnect recovers an undelivered fully read detail cutoff only with complete evidence",
@@ -1350,31 +1367,37 @@ struct RoomReadSynchronizerTests {
         let detailCutoff = clock.now()
         let acknowledge = LockedBox<(@Sendable (RoomReadPublication) -> Void)?>(nil)
         let h = Harness(clock: clock, publish: { rooms, update, _, done in
-            if delivery != .accepted, update == .read, rooms.first?.receipt.unsequencedThrough == detailCutoff {
-                acknowledge.withLock { $0 = done }
-            } else {
+            guard update == .read, rooms.first?.receipt.unsequencedThrough == detailCutoff else {
                 done(.accepted)
+                return
+            }
+            switch delivery {
+            case .accepted: done(.accepted)
+            case .sequencesOnly: done(.sequencesOnly)
+            case .interrupted, .interruptedWithIncompleteLog: acknowledge.withLock { $0 = done }
             }
         })
         h.fetcher.directory.withLock { $0 = [h.room("101", seq: 11, read: 10)] }
         h.send(.connected)
-        h.fetcher.details.withLock { $0 = ["101": h.room("101", seq: 12, read: 12)] }
+        h.fetcher.details.withLock { $0 = ["101": h.room("101", seq: 12, read: 11, unread: 0)] }
         h.applied.removeAll()
-        h.send(.read(channelId: "101", through: 12))
+        h.send(.read(channelId: "101", through: 11))
         #expect(h.applied.elements.map(\.receipt) == [
             RoomReadReceipt(channelId: "101", through: 12, unsequencedThrough: detailCutoff),
         ])
         #expect(h.fetcher.logRequests.elements.isEmpty)
 
         h.send(.disconnected)
-        if delivery != .accepted {
+        if delivery == .interrupted || delivery == .interruptedWithIncompleteLog {
             let staleAcknowledgement = try #require(acknowledge.value)
             staleAcknowledgement(.accepted)
         }
 
         clock.advance(by: 30)
         let unreadAt = clock.now()
-        h.fetcher.directory.withLock { $0 = [h.room("101", seq: 13, read: 12)] }
+        let listRead: Int64 = delivery == .sequencesOnly ? 11 : 12
+        h.fetcher.directory.value = [h.room("101", seq: 13, read: listRead)]
+        h.fetcher.details.value["101"] = h.room("101", seq: 13, read: listRead)
         h.fetcher.pages.withLock {
             let read = entry(12, room: "101", at: detailCutoff)
             let unread = entry(13, room: "101", at: unreadAt)
@@ -1384,13 +1407,13 @@ struct RoomReadSynchronizerTests {
         h.applied.removeAll()
         h.send(.connected)
 
-        var recovered = [RoomReadReceipt(channelId: "101", through: 12, unsequencedThrough: nil)]
-        if delivery == .interrupted {
+        var recovered = [RoomReadReceipt(channelId: "101", through: listRead, unsequencedThrough: nil)]
+        if delivery == .interrupted || delivery == .sequencesOnly {
             recovered.append(RoomReadReceipt(channelId: "101", through: 12, unsequencedThrough: unreadAt.addingTimeInterval(-1)))
         }
         #expect(h.applied.elements.map(\.receipt) == recovered)
         h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
-        #expect(h.fetcher.requests.elements == ["all", "101", "all"])
+        #expect(h.fetcher.requests.elements == ["all", "101", "all"] + (delivery == .sequencesOnly ? ["101"] : []))
         #expect(h.fetcher.logRequests.elements == (delivery == .accepted ? [] : ["101"]))
     }
 
@@ -1547,6 +1570,94 @@ struct RoomReadSynchronizerTests {
         }
     }
 
+    @Test("An omitted room keeps only pending progress and its recovery cannot establish title membership")
+    func omittedRoomRecoveryKeepsProgressWithoutRestoringMembership() throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil,
+                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
+            )
+            watcher.seedForTesting()
+            let board = BoardEngine(
+                clock: clock, calendar: SystemCalendar(),
+                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+                scheduler: scheduler, readSyncWatcher: watcher
+            )
+            watcher.onEvent = { [weak board] event in
+                if case .roomsRead(let receipts, let host, let account, let replacesDirectory) = event {
+                    board?.markRoomsRead(receipts, tenantHost: host, accountGeneration: account, replacesDirectory: replacesDirectory)
+                }
+            }
+            let h = Harness(clock: clock, scheduler: scheduler, directoryWatcher: watcher, publish: { rooms, update, generation, done in
+                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, update: update,
+                                          originatingClockGeneration: generation, published: done)
+                watcher.syncForTesting()
+            })
+            h.fetcher.directory.value = [h.room("101", title: "Room", seq: 9, read: 4)]
+            h.send(.connected)
+
+            // Accept sequence 7 without a cutoff. Both the list and the eventual detail omit this progress.
+            h.fetcher.details.value["101"] = h.room("101", title: "Room", seq: 9, read: 7)
+            h.send(.read(channelId: "101", through: 5))
+            #expect(h.applied.elements.last?.receipt ==
+                RoomReadReceipt(channelId: "101", through: 7, unsequencedThrough: nil))
+            var verified = h.delivery(1, "Room", "Verified", at: clock.now())
+            verified.channelId = "101"
+            let titleOnly = h.delivery(2, "Room", "Unidentified", at: clock.now())
+            board.showBatch([verified, titleOnly], bypassFilter: true)
+            try #require(Set(board.snapshot.cards.flatMap(\.messages).map(\.id)) == [verified.id, titleOnly.id])
+            let other = h.room("102", title: "Other", seq: 9, read: 4)
+            h.fetcher.directory.value = [other]
+            h.fetcher.details.value["101"] = h.room("101", title: "Room", seq: 9, read: 5)
+            let unreadAt = clock.now().addingTimeInterval(10)
+            h.fetcher.pages.value["101"] = page(entry(7, room: "101", at: clock.now()),
+                                               entry(8, room: "101", at: unreadAt))
+            h.applied.removeAll()
+            scheduler.advance(by: 60, drain: h.sync.flushForTesting)
+
+            #expect(h.fetcher.requests.elements == ["all", "101", "all", "101"])
+            #expect(h.applied.elements.map(\.receipt) == [
+                RoomReadReceipt(channelId: "102", through: 4, unsequencedThrough: nil),
+                RoomReadReceipt(channelId: "101", through: 7, unsequencedThrough: unreadAt.addingTimeInterval(-1)),
+            ])
+            #expect(watcher.lookupChannelId(forTitle: "Room") == nil)
+            #expect(board.snapshot.cards.flatMap(\.messages).map(\.id) == [titleOnly.id])
+
+            // With its pending lookup resolved, a normal complete absence retires the accepted evidence.
+            h.send(.connected)
+            #expect(!watcher.isAlreadyRead(channelId: "101", title: "Room", deliveredDate: clock.now(),
+                                           tenantHost: Self.host, accountGeneration: 0))
+            h.fetcher.directory.value = [other, h.room("101", title: "Room", seq: 9, read: 8)]
+            h.send(.connected)
+            #expect(h.fetcher.requests.elements == ["all", "101", "all", "101", "all", "all"])
+            #expect(h.fetcher.logRequests.elements == ["101", "101"])
+        }
+    }
+
+    @Test("An omitted-room read backlog keeps recent hints and shares the directory lookup limit")
+    func omittedRoomRecoveryIsBounded() {
+        let h = Harness()
+        let ids = (1000..<1258).map(String.init)
+        h.fetcher.holdsDirectory.value = true
+        h.send(.connected)
+        for id in ids {
+            h.sync.handle(.read(channelId: id, through: 5), tenantHost: Self.host, connectedAccountGeneration: 0)
+        }
+        h.sync.flushForTesting()
+        h.fetcher.holdsDirectory.value = false
+        h.send(.connected)
+        let retained = Array(ids.dropFirst(2))
+        #expect(h.fetcher.requests.elements == ["all", "all"] + Array(retained.prefix(16)))
+        for _ in 1..<16 { h.scheduler.advance(by: 1, drain: h.sync.flushForTesting) }
+        #expect(h.fetcher.requests.elements == ["all", "all"] + retained)
+        h.scheduler.advance(by: 180, drain: h.sync.flushForTesting)
+        #expect(h.fetcher.requests.elements == ["all", "all"] + retained)
+        #expect(h.applied.elements.isEmpty)
+    }
+
     @Test("A persistently failing cutoff lookup does not keep reloading the room directory")
     func cutoffRecoveryDoesNotPoll() {
         let h = Harness()
@@ -1565,7 +1676,7 @@ struct RoomReadSynchronizerTests {
         // A directory reload for a different room must not reset the exhausted retry.
         h.send(.read(channelId: "102", through: 5))
         h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
-        #expect(h.fetcher.requests.elements == ["all", "101", "all", "102", "all"])
+        #expect(h.fetcher.requests.elements == ["all", "101", "all", "102", "all", "102"])
         #expect(h.fetcher.logRequests.elements == ["101", "101"])
 
         h.send(.disconnected)
@@ -1574,7 +1685,7 @@ struct RoomReadSynchronizerTests {
             $0 = ["101": page(hasPrev: true, entry(5, room: "101", at: unreadAt.addingTimeInterval(-20)), entry(6, room: "101", at: unreadAt))]
         }
         h.send(.connected)
-        #expect(h.fetcher.requests.elements == ["all", "101", "all", "102", "all", "all"])
+        #expect(h.fetcher.requests.elements == ["all", "101", "all", "102", "all", "102", "all", "102"])
         #expect(h.fetcher.logRequests.elements == ["101", "101", "101"])
         #expect(h.applied.elements.last?.receipt ==
             RoomReadReceipt(channelId: "101", through: 5, unsequencedThrough: unreadAt.addingTimeInterval(-1)))
@@ -1665,7 +1776,7 @@ struct RoomReadSynchronizerTests {
         if !accepted { h.fetcher.directory.value = [list(6)] }
         h.send(.read(channelId: "102", through: 1))
         h.scheduler.advance(by: 60, drain: h.sync.flushForTesting)
-        let unrelatedRequests = retryRequests + ["102", "all"]
+        let unrelatedRequests = retryRequests + ["102", "all", "102"]
         #expect(h.fetcher.requests.elements == unrelatedRequests)
         #expect(h.fetcher.logRequests.elements == [id, id])
 
@@ -1679,13 +1790,14 @@ struct RoomReadSynchronizerTests {
         h.fetcher.pages.value[id] = complete
         applied.removeAll()
         h.send(.connected)
-        let reconnectRequests = unrelatedRequests + ["all"] + (shouldRecover ? [id] : [])
+        let otherRecovery = control.accountSwap ? [] : ["102"]
+        let reconnectRequests = unrelatedRequests + ["all"] + (shouldRecover ? [id] : []) + otherRecovery
         #expect(h.fetcher.requests.elements == reconnectRequests)
         #expect(h.fetcher.logRequests.elements == (shouldRecover ? [id, id, id] : [id, id]))
         #expect(applied.elements.filter { $0.unsequencedThrough != nil } == (shouldRecover ? [cutoff(6)] : []))
 
         h.send(.connected)
-        #expect(h.fetcher.requests.elements == reconnectRequests + ["all"])
+        #expect(h.fetcher.requests.elements == reconnectRequests + ["all"] + otherRecovery)
         #expect(h.fetcher.logRequests.elements == (shouldRecover ? [id, id, id] : [id, id]))
     }
 
@@ -3014,7 +3126,11 @@ struct RoomReadSynchronizerTests {
                 sync.flushForTesting()
             case "disconnect", "reconnect", "partial":
                 send(.disconnected)
-                if transition == "reconnect" { send(.connected(memberId: "42")) }
+                if transition == "reconnect" {
+                    // Only the old connection's lookup succeeds; the fresh recovery cannot confirm it.
+                    fetcher.details.value = [:]
+                    send(.connected(memberId: "42"))
+                }
             default:
                 break
             }
@@ -3022,6 +3138,7 @@ struct RoomReadSynchronizerTests {
             if holdDelivery { callbacks.resume() } else { resume.signal() }
             drain()
             callbacks.sync {}
+            sync.flushForTesting()
             let accepted = transition == "unchanged"
             #expect(received.elements.filter { $0.channelId == "101" }.map(\.through) == (accepted ? [5] : []))
             func delivery(_ recId: Int64, at date: Date, sequence: Int64? = nil) -> DoorayNotification {
@@ -3045,7 +3162,7 @@ struct RoomReadSynchronizerTests {
                                       tenantHost: Self.host, accountGeneration: 0) == accepted)
             #expect(!log.isAlreadyRead(channelId: "101", title: "Queued read", deliveredDate: unreadAt,
                                        tenantHost: Self.host, accountGeneration: 0))
-            #expect(fetcher.requests.elements == (transition == "reconnect" ? ["all", "101", "all"] : ["all", "101"]))
+            #expect(fetcher.requests.elements == (transition == "reconnect" ? ["all", "101", "all", "101"] : ["all", "101"]))
 
             if transition == "lowPower" || transition == "disconnect" || transition == "credentials" || partial {
                 confirmedAccount.value = 0
