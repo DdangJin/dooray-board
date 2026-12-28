@@ -134,7 +134,7 @@ public struct QuickControlCallbacks {
     public var onReplayNotification: (UUID) -> Void = { _ in }
     public var onReplayAllDisappeared: () -> Void = {}
     public var onDismissVisible: (Bool) -> Void = { _ in }
-    public var onRestoreLastDismissed: () -> Void = {}
+    package var onUndoDismissed: (UUID) -> Bool = { _ in false }
     public var onWakeSnoozedCard: (UUID) -> Void = { _ in }
     public var onWakeAllSnoozed: () -> Void = {}
     public var onShowPausedArrivals: () -> Void = {}
@@ -1772,6 +1772,13 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private func buildSecondaryRecoveryRow(state: QuickControlState) -> NSView {
         var views: [NSView] = []
         if state.settings.displayMode == .dedicatedBoard, let latest = state.dismissedHistory.first {
+            let id = latest.id
+            let session = shortcutSession
+            let isStillOffered = { [weak self] in
+                guard let self, self.isShown, self.isVisible, self.shortcutSession == session,
+                      let state = self.currentState else { return false }
+                return state.settings.displayMode == .dedicatedBoard && state.dismissedHistory.first?.id == id
+            }
             let maskedTitle = ConversationLabel.title(latest.title, thread: latest.thread, masked: state.settings.masksNotificationContent)
             let undoBtn = PillActionButton(
                 title: String(maskedTitle.prefix(14)),
@@ -1784,11 +1791,13 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 baseAlpha: 0.12,
                 hoverAlpha: 0.24,
                 borderAlpha: 0.20,
-                toolTip: "방금 닫은 카드 되돌리기 (⌃⌥⌘Z)",
-                onTap: { [weak self] in
-                    self?.callbacks.onRestoreLastDismissed()
-                }
+                toolTip: "방금 닫은 카드 되돌리기 (⌃⌥⌘Z)"
             )
+            undoBtn.canPerformAction = isStillOffered
+            undoBtn.performValidatedTap = { [weak self] in
+                guard isStillOffered(), let self else { return false }
+                return self.callbacks.onUndoDismissed(id)
+            }
             self.undoRecoveryActionButton = undoBtn
             views.append(undoBtn)
         }

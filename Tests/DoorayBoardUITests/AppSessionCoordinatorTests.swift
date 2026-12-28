@@ -3465,6 +3465,153 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.snapshot.cards.map(\.title), [expectedRoom])
     }
 
+    func testQuickControlUndoRejectsRetainedTargetAfterAnotherClear() throws {
+        for repaint in [false, true] {
+            for pointer in [false, true] {
+                let h = makeHarness()
+                defer { h.overlay.stop() }
+                let a = bannerNote(1, "First room", room: "41")
+                let b = bannerNote(2, "Second room", room: "42")
+                h.coordinator.handleWatcherEvent(.notifications([a]))
+                let hotKey = try XCTUnwrap(h.hotKeys.onAction)
+                hotKey(.clearBoard)
+                let panel = QuickControlPanel(
+                    callbacks: h.coordinator.buildQuickControlCallbacks(),
+                    motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+                )
+                func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: []) }
+                panel.show(
+                    anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24), state: state(),
+                    visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+                )
+                defer { panel.dismiss() }
+                let old = try XCTUnwrap(panel.undoRecoveryButtonForTesting)
+                XCTAssertEqual(old.accessibilityLabel(), a.title)
+                func event(_ type: NSEvent.EventType, for button: PillActionButton) throws -> NSEvent {
+                    try XCTUnwrap(NSEvent.mouseEvent(
+                        with: type, location: button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil),
+                        modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber,
+                        context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+                    ))
+                }
+                if pointer {
+                    panel.contentView?.layoutSubtreeIfNeeded()
+                    XCTAssertFalse(old.bounds.isEmpty)
+                    old.mouseDown(with: try event(.leftMouseDown, for: old))
+                }
+                h.coordinator.handleWatcherEvent(.notifications([b]))
+                hotKey(.clearBoard)
+                if repaint { panel.update(state: state()) }
+                let before = h.engine.snapshot
+                XCTAssertEqual(before.dismissedHistory.map(\.title), [b.title, a.title])
+                if pointer {
+                    old.mouseUp(with: try event(.leftMouseUp, for: old))
+                } else {
+                    XCTAssertFalse(old.accessibilityPerformPress())
+                }
+                XCTAssertEqual(h.engine.snapshot.cards, before.cards)
+                XCTAssertEqual(h.engine.snapshot.dismissedHistory, before.dismissedHistory)
+                panel.update(state: state())
+                let fresh = try XCTUnwrap(panel.undoRecoveryButtonForTesting)
+                XCTAssertEqual(fresh.accessibilityLabel(), b.title)
+                if pointer {
+                    panel.contentView?.layoutSubtreeIfNeeded()
+                    XCTAssertFalse(fresh.bounds.isEmpty)
+                    fresh.mouseDown(with: try event(.leftMouseDown, for: fresh))
+                    fresh.mouseUp(with: try event(.leftMouseUp, for: fresh))
+                } else {
+                    XCTAssertTrue(fresh.accessibilityPerformPress())
+                }
+                XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [b.id])
+                XCTAssertEqual(h.engine.snapshot.dismissedHistory.map(\.title), [a.title])
+            }
+        }
+    }
+
+    func testQuickControlUndoSurvivesRepaintButNotPanelDismissal() throws {
+        for closePanel in [false, true] {
+            let h = makeHarness()
+            defer { h.overlay.stop() }
+            let a = bannerNote(1, "First room", room: "41")
+            h.coordinator.handleWatcherEvent(.notifications([a]))
+            try XCTUnwrap(h.hotKeys.onAction)(.clearBoard)
+            let panel = QuickControlPanel(
+                callbacks: h.coordinator.buildQuickControlCallbacks(),
+                motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+            )
+            func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: []) }
+            let anchor = NSRect(x: -4000, y: -4240, width: 48, height: 24)
+            let screen = NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+            panel.show(anchoredTo: anchor, state: state(), visibleFrameOverride: screen)
+            defer { panel.dismiss() }
+            let old = try XCTUnwrap(panel.undoRecoveryButtonForTesting)
+            if closePanel {
+                panel.dismiss()
+                XCTAssertFalse(old.accessibilityPerformPress())
+                XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+                panel.show(anchoredTo: anchor, state: state(), visibleFrameOverride: screen)
+                XCTAssertFalse(old.accessibilityPerformPress(), "Reopening does not revive the old action")
+                XCTAssertTrue(try XCTUnwrap(panel.undoRecoveryButtonForTesting).accessibilityPerformPress())
+            } else {
+                panel.simulateRecentDrawerToggleForTesting()
+                XCTAssertFalse(old === panel.undoRecoveryButtonForTesting)
+                XCTAssertTrue(old.accessibilityPerformPress())
+            }
+            XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [a.id])
+        }
+    }
+
+    func testBoardBulkDismissUndoRestoresFromItsOwnClear() throws {
+        enum Clear { case header, tickerButton, tickerMenu }
+        func button(in view: NSView, matching predicate: (PillActionButton) -> Bool) -> PillActionButton? {
+            guard !view.isHidden else { return nil }
+            if let candidate = view as? PillActionButton, predicate(candidate) { return candidate }
+            for child in view.subviews {
+                if let match = button(in: child, matching: predicate) { return match }
+            }
+            return nil
+        }
+
+        for clear in [Clear.header, .tickerButton, .tickerMenu] {
+            let h = makeHarness()
+            defer { h.overlay.stop() }
+            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+            let human = bannerNote(1, "First room", room: "41")
+            let bot = DoorayNotification(
+                recId: 2, title: "Example Alerts", subtitle: nil, body: "Build finished", sender: "Example Bot",
+                priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "42"
+            )
+            let target = clear == .header ? human : bot
+            h.coordinator.handleWatcherEvent(.notifications(clear == .header ? [human] : [human, bot]))
+            let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+            switch clear {
+            case .header:
+                let clearButton = try XCTUnwrap(button(in: panel.headerViewForTesting) { $0.title == "모두 지우기" })
+                XCTAssertTrue(clearButton.accessibilityPerformPress())
+            case .tickerButton:
+                let ticker = try XCTUnwrap(panel.botTickerViewForTesting)
+                let clearButton = try XCTUnwrap(button(in: ticker) { $0.toolTip == "봇/뉴스 알림 모두 비우기" })
+                XCTAssertTrue(clearButton.accessibilityPerformPress())
+            case .tickerMenu:
+                let card = try XCTUnwrap(h.engine.snapshot.cards.first { $0.highestPriority == .bot })
+                let menu = panel.botTickerMenuForTesting(for: [card])
+                let index = try XCTUnwrap(menu.items.firstIndex { $0.title == "봇/뉴스 알림 모두 비우기" })
+                menu.performActionForItem(at: index)
+            }
+
+            XCTAssertEqual(h.engine.snapshot.dismissedHistory.map(\.title), [target.title])
+            let undo = try XCTUnwrap(button(in: try XCTUnwrap(panel.contentView)) { $0.title == "실행 취소" })
+            let replacement = bannerNote(3, "Different room", room: "43")
+            if clear == .header { h.coordinator.handleWatcherEvent(.notifications([replacement])) }
+            try XCTUnwrap(h.hotKeys.onAction)(.clearBoard)
+            let later = clear == .header ? replacement : human
+            XCTAssertEqual(h.engine.snapshot.dismissedHistory.map(\.title), [later.title, target.title])
+            XCTAssertTrue(undo.accessibilityPerformPress())
+            XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [target.id])
+            XCTAssertEqual(h.engine.snapshot.dismissedHistory.map(\.title), [later.title])
+        }
+    }
+
     func testHeldHeaderUndoDoesNotRestoreTheCardClearedDuringThePress() throws {
         let h = makeHarness()
         defer { h.overlay.stop() }

@@ -139,8 +139,15 @@ extension AppSessionCoordinator {
         callbacks.onDismissVisible = { [weak self] includePinned in
             performAction { self?.dismissVisible(includePinned: includePinned) }
         }
-        callbacks.onRestoreLastDismissed = { [weak self] in
-            performAction { self?.restoreLastDismissed() }
+        callbacks.onUndoDismissed = { [weak self] id in
+            var accepted = false
+            performAction {
+                guard let self, self.settingsStore.load().displayMode == .dedicatedBoard,
+                      self.engine.snapshot.dismissedHistory.first?.id == id else { return }
+                self.restoreDismissed(cardId: id)
+                accepted = true
+            }
+            return accepted
         }
         callbacks.onWakeSnoozedCard = { [weak self] id in
             performAction { self?.wakeSnoozed(cardId: id) }

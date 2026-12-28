@@ -329,7 +329,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     public func showUndoToastForTesting(message: String = "카드를 확인 처리했습니다") {
-        showUndoToast(message: message)
+        showUndoToast(message: message) { [weak self] in self?.onUndoDismissed?() }
     }
 
     public func triggerUndoToastTapForTesting() {
@@ -1097,6 +1097,18 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         )
     }
 
+    private func dismissWithUndoToast(message: String, dismiss: () -> Void) {
+        let visibleCards = snapshot.cards
+        dismiss()
+        guard let id = snapshot.dismissedHistory.first?.id,
+              visibleCards.contains(where: { $0.id == id }) else { return }
+        showUndoToast(message: message) { [weak self] in self?.onRestoreDismissedCard?(id) }
+    }
+
+    private func dismissBotCardsWithUndoToast(message: String) {
+        dismissWithUndoToast(message: message) { onDismissBotCards?() }
+    }
+
     private func showUndoToast(
         message: String,
         maskedMessage: String? = nil,
@@ -1104,7 +1116,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         buttonSymbol: String = "arrow.uturn.backward",
         buttonToolTip: String = "방금 확인 처리한 카드 복원",
         duration: TimeInterval = 4.0,
-        customAction: (() -> Void)? = nil
+        customAction: @escaping () -> Void
     ) {
         undoToastWorkItem.cancel()
         undoToastButton.cancelPress()
@@ -1222,11 +1234,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         guard undoToastButton.isEnabled else { return }
         let custom = undoToastCustomAction
         hideUndoToast(animated: false)
-        if let custom {
-            custom()
-        } else {
-            onUndoDismissed?()
-        }
+        custom?()
     }
 
     private func updateAmbientP1Edge() {
@@ -1299,8 +1307,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             let toastMsg = count < cards.count
                 ? "고정 제외 \(count)개 대화방을 확인 처리했습니다"
                 : "대화방 \(count)개를 확인 처리했습니다"
-            self.showUndoToast(message: toastMsg)
-            self.onClearAll?(includePinned)
+            self.dismissWithUndoToast(message: toastMsg) { self.onClearAll?(includePinned) }
         }
         headerView.onJumpToHighPriority = { [weak self] in
             self?.jumpToFirstHighPriorityCard()
@@ -1595,8 +1602,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                         self?.showBotTickerMenu(from: anchor, botCards: botCards)
                     },
                     onDismissAll: { [weak self] in
-                        self?.showUndoToast(message: "봇 알림을 확인 처리했습니다")
-                        self?.onDismissBotCards?()
+                        self?.dismissBotCardsWithUndoToast(message: "봇 알림을 확인 처리했습니다")
                     }
                 )
             } else {
@@ -1610,8 +1616,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                         self?.showBotTickerMenu(from: anchor, botCards: botCards)
                     },
                     onDismissAll: { [weak self] in
-                        self?.showUndoToast(message: "봇 알림을 확인 처리했습니다")
-                        self?.onDismissBotCards?()
+                        self?.dismissBotCardsWithUndoToast(message: "봇 알림을 확인 처리했습니다")
                     }
                 )
                 botTickerView = ticker
@@ -2109,8 +2114,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     @objc private func botTickerDismissAll() {
-        showUndoToast(message: "봇/뉴스 알림을 모두 비웠습니다")
-        onDismissBotCards?()
+        dismissBotCardsWithUndoToast(message: "봇/뉴스 알림을 모두 비웠습니다")
     }
 
     // MARK: - Responsive Card Grid Specs
