@@ -195,7 +195,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var serverOnlyTitles: Set<String> = []
     // The rooms behind each ambiguous title. Saved titles name none until their rooms are seen again.
     private var sharedTitleRooms: [String: Set<String>] = [:]
-    private var lastReadAtByChannel: [String: Date] = [:]
+    private struct LocalChannelRead {
+        var roomHint: Date?
+        var simulated: Date?
+    }
+    private var localReadsByChannel: [String: LocalChannelRead] = [:]
     private var serverReadCutoffsByChannel = RoomReadEvidence<Date>()
     private var lastAllReadAt: Date?
     private var cachedReadClockGeneration: UInt64 = 0
@@ -584,7 +588,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let sample = readClock.sample()
         if sample.generation != cachedReadClockGeneration {
             cachedReadClockGeneration = sample.generation
-            lastReadAtByChannel.removeAll()
+            localReadsByChannel.removeAll()
             serverReadCutoffsByChannel.invalidateValues()
             lastAllReadAt = nil
         }
@@ -595,19 +599,30 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         channelId: String?, title: String, deliveredDate: Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil
     ) -> Bool {
         isAlreadyRead(channelId: channelId, title: title, deliveredDate: deliveredDate, tenantHost: tenantHost,
-                      accountGeneration: accountGeneration, includeServerCutoff: true)
+                      accountGeneration: accountGeneration, scope: .roomDelivery)
     }
 
     public func isAlreadyReadLocally(
         channelId: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?
     ) -> Bool {
         isAlreadyRead(channelId: channelId, title: nil, deliveredDate: deliveredDate, tenantHost: tenantHost,
-                      accountGeneration: accountGeneration, includeServerCutoff: false)
+                      accountGeneration: accountGeneration, scope: .localRoom)
+    }
+
+    public func isAlreadyReadInVerifiedThread(
+        channelId: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?
+    ) -> Bool {
+        isAlreadyRead(channelId: channelId, title: nil, deliveredDate: deliveredDate, tenantHost: tenantHost,
+                      accountGeneration: accountGeneration, scope: .verifiedThread)
+    }
+
+    private enum ReadCutoffScope {
+        case roomDelivery, localRoom, verifiedThread
     }
 
     private func isAlreadyRead(
         channelId: String?, title: String?, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?,
-        includeServerCutoff: Bool
+        scope: ReadCutoffScope
     ) -> Bool {
         let host = currentHost
         mapLock.lock()
@@ -622,8 +637,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let allRead = localReadMatches ? lastAllReadAt : nil
         let resolvedChId = (channelId?.isEmpty == false) ? channelId
             : ownsTitleMappingCache ? nil : title.flatMap { titleMappingLocked(for: $0)?.channelId }
-        let channelRead = localReadMatches ? resolvedChId.flatMap { lastReadAtByChannel[$0] } : nil
-        let serverCutoff = includeServerCutoff && tenantHost == appliedHost && accountGeneration == appliedAccount.generation
+        let channelRead = localReadMatches ? resolvedChId.flatMap { localReadsByChannel[$0] } : nil
+        let serverCutoff = scope == .roomDelivery && tenantHost == appliedHost && accountGeneration == appliedAccount.generation
             ? resolvedChId.flatMap { serverReadCutoffsByChannel[$0] } : nil
         mapLock.unlock()
 
@@ -631,10 +646,12 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         if let allRead, deliveredDate <= allRead.addingTimeInterval(AppConstants.readSuppressionWindowSeconds) {
             return true
         }
-        if let channelRead, deliveredDate <= channelRead.addingTimeInterval(AppConstants.readSuppressionWindowSeconds) {
+        if let simulated = channelRead?.simulated, deliveredDate <= simulated.addingTimeInterval(AppConstants.readSuppressionWindowSeconds) {
             return true
         }
-        return false
+        return scope != .verifiedThread && channelRead?.roomHint.map {
+            deliveredDate <= $0.addingTimeInterval(AppConstants.readSuppressionWindowSeconds)
+        } == true
     }
 
     @discardableResult
@@ -649,7 +666,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             // A generation alone does not identify an owner in a never-profiled tenant.
             guard case .confirmed = appliedAccount.session, let tenantHost = appliedHost else { return nil }
             let (observedAt, clockGeneration) = observeReadClockLocked()
-            lastReadAtByChannel[channelId] = observedAt
+            localReadsByChannel[channelId, default: LocalChannelRead()].simulated = observedAt
             return SimulatedChannelRead(tenantHost: tenantHost, accountGeneration: appliedAccount.generation,
                                         observedAt: observedAt, clockGeneration: clockGeneration)
         }
@@ -1038,10 +1055,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let (now, clockGeneration) = observeReadClockLocked()
         // A record first read after a rollback can still carry a previously higher local time.
         guard observedAt <= now else { return nil }
-        lastReadAtByChannel[channelId] = max(lastReadAtByChannel[channelId] ?? observedAt, observedAt)
-        if lastReadAtByChannel.count > 200 {
+        let previous = localReadsByChannel[channelId]?.roomHint
+        localReadsByChannel[channelId, default: LocalChannelRead()].roomHint = max(previous ?? observedAt, observedAt)
+        if localReadsByChannel.count > 200 {
             let staleCutoff = now.addingTimeInterval(-43200)
-            lastReadAtByChannel = lastReadAtByChannel.filter { $0.value >= staleCutoff }
+            localReadsByChannel = localReadsByChannel.filter {
+                max($0.value.roomHint ?? .distantPast, $0.value.simulated ?? .distantPast) >= staleCutoff
+            }
         }
         return clockGeneration
     }
@@ -1146,7 +1166,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             directoryHasMissingNames = false
             serverOnlyTitles.removeAll()
             sharedTitleRooms.removeAll()
-            lastReadAtByChannel.removeAll()
+            localReadsByChannel.removeAll()
             serverReadCutoffsByChannel = RoomReadEvidence()
             lastAllReadAt = nil
             currentActiveChannelId = nil

@@ -1410,6 +1410,200 @@ struct ThreadAndAdapterResilienceTests {
         #expect(board.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted() == [6])
     }
 
+    enum LegacyHintEvidence: CaseIterable {
+        case channelHint, allRead, threadReceipt, previousAccount
+    }
+
+    @Test("A pending keyword match distinguishes a legacy room hint from an actual read",
+          arguments: [false, true], LegacyHintEvidence.allCases)
+    func pendingKeywordMatchReadEvidence(osFirst: Bool, evidence: LegacyHintEvidence) throws {
+        try withTempDirectory { dir in
+            let path = dir.appendingPathComponent("log.log")
+            try Data().write(to: path)
+            let host = "tenant.example.invalid"
+            let stream = Events()
+            let account = LockedBox(UInt64(1))
+            let activeChannel = LockedBox<String?>(nil)
+            let h = WatcherHarness(stream: stream, apiHostProvider: { host },
+                                   accountGenerationProvider: { account.value }, activeChannelIdProvider: { activeChannel.value })
+            let replies = h.watcher
+            defer { replies.stop() }
+            let logs = DoorayLogWatcher(logDirPath: dir.path, logFilePath: path.path, clock: h.clock,
+                                        readClock: h.readClock, scheduler: h.scheduler, callbackQueue: nil,
+                                        apiHostProvider: { host }, accountScopeProvider: { _ in
+                let generation = account.value
+                return .init(generation: generation, discriminator: "account-\(generation)", session: .confirmed(generation))
+            })
+            let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(SettingsSnapshot(
+                displayMode: osFirst ? .dedicatedBoard : .banner, mutedKeywords: ["draft"]
+            )), scheduler: h.scheduler, readSyncWatcher: logs)
+            let channel = "9101"
+            let title = "개발팀 | 첫 댓글"
+            let matches = LockedArray<UUID>()
+            let emissions = h.emitted
+            let wholeReads = LockedArray<Date>()
+            let threadReads = h.reads
+            replies.onDeliveryMatched = { reply, id in
+                matches.append(id)
+                _ = board.correlateReply(reply, with: id)
+            }
+            replies.onThreadsConfirmed = { board.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
+            replies.onNotifications = { items in
+                items.forEach(emissions.append)
+                board.showBatch(items)
+            }
+            replies.needsInitialThreadRead = { id, seq, tenant, generation in
+                board.needsInitialThreadRead(channelId: id, through: seq, tenantHost: tenant, accountGeneration: generation)
+            }
+            replies.onThreadRead = { id, seq, titles, cutoff, tenant, generation in
+                threadReads.append(id)
+                board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff,
+                                     tenantHost: tenant, accountGeneration: generation)
+            }
+            logs.isConfirmedThread = { [weak replies, weak board] id, tenant, generation in
+                replies?.isConfirmedThread(channelId: id, tenantHost: tenant) == true
+                    || board?.hasRetainedVerifiedThread(channelId: id, tenantHost: tenant, accountGeneration: generation) == true
+            }
+            logs.onEvent = { [weak replies, weak board] event in
+                guard let replies, let board else { return }
+                switch event {
+                case .channelTransition(let transition):
+                    activeChannel.withLock { $0 = transition.toChannelId }
+                    replies.recordChannelTransition(transition, activeChannelId: transition.toChannelId)
+                case .channelRead(let id, let titles, let date, let tenant, let generation, let clockGeneration):
+                    replies.recordChannelRead(channelId: id, at: date, tenantHost: tenant, accountGeneration: generation,
+                                              originatingClockGeneration: clockGeneration)
+                    board.markObservedChannelRead(channelId: id, knownTitles: titles, observedAt: date,
+                                                  tenantHost: tenant, accountGeneration: generation)
+                case .allReadBefore(let date, let tenant, let generation, let clockGeneration):
+                    wholeReads.append(date)
+                    replies.recordAllRead(before: date, tenantHost: tenant, accountGeneration: generation,
+                                          originatingClockGeneration: clockGeneration)
+                    board.markObservedAllRead(before: date, tenantHost: tenant, accountGeneration: generation)
+                default: break
+                }
+            }
+
+            let file = try FileHandle(forWritingTo: path)
+            defer { try? file.close() }
+            func appendLog(_ text: String) throws {
+                try file.write(contentsOf: Data(text.utf8))
+                logs.readIncrementalForTesting()
+                replies.flushForTesting()
+            }
+
+            logs.seedForTesting()
+            h.fetcher.setThreadSnapshot(.init(threads: []))
+            h.start()
+            stream.send(.connected(memberId: "42"))
+            replies.flushForTesting()
+            // The first transition after establishing a scope hydrates the active room.
+            try appendLog("[info] TenantDataStore.data :: Set\n\"\" -> \"99\"\n")
+            h.clock.advance(by: 2)
+            let hintAt = h.clock.now()
+            let hasChannelHint = evidence != .allRead
+            if hasChannelHint {
+                try appendLog("[info] TenantDataStore.data :: Set\n\"99\" -> \"\(channel)\"\n")
+            }
+            let previousChannel = hasChannelHint ? channel : "99"
+            try appendLog("[info] TenantDataStore.data :: Set\n\"\(previousChannel)\" -> \"100\"\n")
+            let osDate = hintAt.addingTimeInterval(0.3)
+            let channelHintApplies = logs.isAlreadyRead(channelId: channel, title: title, deliveredDate: osDate,
+                                                       tenantHost: host, accountGeneration: 1)
+            try #require(channelHintApplies == hasChannelHint)
+            var ordinary = threadWatcherOSNotification("100", title: "Ordinary Room", body: "A room message", at: osDate, recId: 2)
+            ordinary.tenantHost = host
+            ordinary.roomReadAccountGeneration = 1
+            board.show(ordinary)
+            try #require(board.visibleCount == 0 && board.snapshot.recentNotifications.map(\.id) == [ordinary.id])
+
+            if evidence == .allRead {
+                try appendLog("[info] CountStore.data :: Set\n5 -> 0\n")
+                h.scheduler.advance(by: 3.1, drain: logs.syncForTesting)
+                replies.flushForTesting()
+                try #require(wholeReads.elements == [hintAt])
+            } else if evidence == .previousAccount {
+                stream.send(.disconnected)
+                replies.flushForTesting()
+                account.withLock { $0 = 2 }
+                logs.readIncrementalForTesting()
+                stream.send(.connected(memberId: "43"))
+                replies.flushForTesting()
+                try #require(!logs.isAlreadyRead(channelId: channel, title: title, deliveredDate: osDate,
+                                                 tenantHost: host, accountGeneration: 2))
+            }
+            if h.clock.now() < osDate { h.clock.advance(by: osDate.timeIntervalSince(h.clock.now())) }
+            var os = threadWatcherOSNotification(channel, title: title, body: "Sender: draft review", at: osDate)
+            os.tenantHost = host
+            os.roomReadAccountGeneration = account.value
+            if osFirst {
+                board.show(os)
+                replies.recordOSNotificationDelivered(os)
+                replies.flushForTesting()
+                try #require(board.visibleCount == 0 && !board.snapshot.recentNotifications.contains { $0.id == os.id })
+            }
+
+            let viewer = account.value == 1 ? "42" : "43"
+            // For the OS-first all-read control, the server reply is outside its exact cutoff,
+            // but the OS receipt is within the delivery grace window.
+            let serverDate = hintAt.addingTimeInterval(evidence == .allRead && !osFirst ? -0.1 : 0.2)
+            let reply = DoorayChannelLogEntry(
+                id: "80", channelId: channel, seq: 1, type: 0, senderId: "12", senderName: "Sender",
+                sentAt: serverDate, text: "draft review", isBotMessage: false, attachment: nil,
+                channelLogId: "80", mentionedMemberIds: [viewer]
+            )
+            h.fetcher.setThreadSnapshot(threadWatcherSnapshot(
+                channel, seq: 1, readSeq: evidence == .threadReceipt ? 1 : 0, at: h.clock.now(), entries: [reply],
+                following: false, viewerId: viewer
+            ))
+            stream.send(.changed(channelId: channel))
+            replies.flushForTesting()
+            if !osFirst { board.show(os) }
+
+            let visible = osFirst ? board.snapshot.cards.flatMap(\.messages) : board.bannerNotifications
+            let unread = evidence == .channelHint || evidence == .previousAccount
+            #expect(visible.map(\.priority) == (unread ? [.mention] : []))
+            #expect(board.snapshot.recentNotifications.filter { $0.conversationChannelId == channel }.map(\.id) == visible.map(\.id))
+            if evidence == .threadReceipt {
+                #expect(threadReads.elements == (osFirst ? [channel] : []))
+            }
+            if osFirst && evidence != .threadReceipt {
+                #expect(matches.elements == [os.id] && emissions.elements.isEmpty)
+            } else {
+                #expect(matches.elements.isEmpty && emissions.elements.count == (unread ? 1 : 0))
+            }
+            if unread, let message = visible.first {
+                #expect(message.id == (osFirst ? os.id : emissions.elements.first?.id))
+                #expect(message.deliveredDate == (osFirst ? osDate : serverDate))
+                #expect(message.channelLogId == "80" && message.channelSeq == 1)
+            }
+
+            if evidence == .channelHint || evidence == .allRead {
+                var unsequenced = threadWatcherOSNotification(
+                    channel, title: title, body: "Sender: another message", at: osDate, recId: 3
+                )
+                unsequenced.tenantHost = host
+                unsequenced.roomReadAccountGeneration = account.value
+                board.show(unsequenced)
+                let laterVisible = osFirst ? board.snapshot.cards.flatMap(\.messages) : board.bannerNotifications
+                #expect(laterVisible.contains { $0.id == unsequenced.id } == (evidence == .channelHint))
+                #expect(board.snapshot.recentNotifications.first { $0.id == unsequenced.id }?.thread?.channelId == channel)
+            }
+            if evidence == .channelHint {
+                try #require(logs.recordSimulatedRead(channelId: channel) != nil)
+                var simulated = threadWatcherOSNotification(
+                    channel, title: title, body: "Sender: simulated read", at: osDate, recId: 4
+                )
+                simulated.tenantHost = host
+                simulated.roomReadAccountGeneration = account.value
+                board.show(simulated)
+                let laterVisible = osFirst ? board.snapshot.cards.flatMap(\.messages) : board.bannerNotifications
+                #expect(!laterVisible.contains { $0.id == simulated.id })
+                #expect(board.snapshot.recentNotifications.first { $0.id == simulated.id }?.thread?.channelId == channel)
+            }
+        }
+    }
+
     enum ThreadLogRetention: CaseIterable {
         case tracked, reload, expiredOnBoard, expiredSnoozed
 

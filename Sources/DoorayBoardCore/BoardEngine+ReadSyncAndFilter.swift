@@ -34,11 +34,22 @@ extension BoardEngine {
                 tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration
             ) == true ? 0 : nil
         }
+        if item.isVerifiedThreadDelivery {
+            return isVerifiedThreadReceiptReadLocked(item) ? 0 : nil
+        }
         return readSyncWatcher?.isAlreadyRead(
             channelId: requiresVerifiedRoomIdentity && item.channelIdInferredFromTitle ? nil : item.channelId,
             title: item.title, deliveredDate: item.deliveredDate,
             tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration
         ) == true ? 0 : nil
+    }
+
+    func isVerifiedThreadReceiptReadLocked(_ item: DoorayNotification) -> Bool {
+        guard item.isVerifiedThreadDelivery, let id = item.thread?.channelId else { return false }
+        return readSyncWatcher?.isAlreadyReadInVerifiedThread(
+            channelId: id, deliveredDate: item.deliveredDate,
+            tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration
+        ) == true
     }
 
     @discardableResult

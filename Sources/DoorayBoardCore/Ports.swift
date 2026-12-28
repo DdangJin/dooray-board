@@ -186,6 +186,8 @@ public protocol ReadSyncWatcherPort: AnyObject {
     func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool
     /// Checks local room and all-read records without using server cutoffs for unsequenced deliveries.
     func isAlreadyReadLocally(channelId: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool
+    /// Checks explicit local channel reads and all-read records, not automatic room evidence.
+    func isAlreadyReadInVerifiedThread(channelId: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool
     /// Returns the account and clock that owned a simulated channel read, if known.
     @discardableResult
     func recordSimulatedRead(channelId: String?) -> SimulatedChannelRead?
@@ -197,6 +199,11 @@ public extension ReadSyncWatcherPort {
     func isTitleMappingAmbiguous(_ title: String) -> Bool { false }
     func isAlreadyReadLocally(channelId: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool {
         false
+    }
+    func isAlreadyReadInVerifiedThread(channelId: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool {
+        // Without separate channel evidence, only a global read can cover a verified thread.
+        isAlreadyRead(channelId: nil, title: "", deliveredDate: deliveredDate,
+                      tenantHost: tenantHost, accountGeneration: accountGeneration)
     }
     var ownsTitleMappingCache: Bool { false }
 }

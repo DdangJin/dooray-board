@@ -682,10 +682,8 @@ extension BoardEngine {
         if let pendingDelivery {
             let pending = pendingDelivery.item
             let merged = mergeMessage(pending)
-            let osReceiptRead = pendingDelivery.isKeywordFiltered && pending.channelSeq == nil && readSyncWatcher?.isAlreadyRead(
-                channelId: room(of: merged), title: merged.title, deliveredDate: merged.deliveredDate,
-                tenantHost: merged.tenantHost, accountGeneration: merged.roomReadAccountGeneration
-            ) == true
+            let osReceiptRead = pendingDelivery.isKeywordFiltered && pending.channelSeq == nil
+                && isVerifiedThreadReceiptReadLocked(merged)
             if readRevision(merged) != nil || osReceiptRead || mutedChannel(merged) {
                 removePendingEnrichmentLocked(pending.id)
             } else if !matched && !readRecentIDs.contains(pending.id)

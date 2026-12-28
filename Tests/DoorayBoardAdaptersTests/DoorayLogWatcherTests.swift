@@ -2348,7 +2348,7 @@ struct DoorayLogWatcherTests {
             #expect(cached.cachedAmbiguousTitles == ["채널-520"])
             #expect(cached.cachedTitleToChannelId.count + cached.cachedAmbiguousTitles.count == 500)
 
-            // 3. 200-entry / 12h lastReadAtByChannel prune
+            // 3. Prune legacy room hints older than 12 hours after 200 entries.
             let oldTime = clock.now()
             try append("[info] TenantDataStore.data :: Set\n\"\" -> \"90001\"\n", to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
