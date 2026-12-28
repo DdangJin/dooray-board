@@ -1661,7 +1661,19 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
 
         let count = displayCards.count
-        if count >= 7 {
+        let effectiveCanvasW: CGFloat
+        if count <= 2 && canvasW > 1760 {
+            effectiveCanvasW = 1760
+        } else if count <= 3 && canvasW > 2240 {
+            effectiveCanvasW = 2240
+        } else {
+            effectiveCanvasW = canvasW
+        }
+
+        let specs = computeCardSpecs(count: count, width: effectiveCanvasW, height: upperCanvasH, gap: gap)
+        let minFlatHeight = specs.map(\.0.height).min() ?? upperCanvasH
+        let readableFlatMinimum = ceil(125 * CGFloat(settings.fontScaleMultiplier))
+        if count >= 7 || minFlatHeight < readableFlatMinimum {
             flatCanvasView?.removeFromSuperview()
             flatCanvasView = nil
             buildScrollableGrid(
@@ -1684,14 +1696,6 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         activeScrollView = nil
         gridDocView = nil
 
-        let effectiveCanvasW: CGFloat
-        if count <= 2 && canvasW > 1760 {
-            effectiveCanvasW = 1760
-        } else if count <= 3 && canvasW > 2240 {
-            effectiveCanvasW = 2240
-        } else {
-            effectiveCanvasW = canvasW
-        }
         let effectivePad = pad + floor((canvasW - effectiveCanvasW) / 2.0)
         let flatRect = NSRect(x: effectivePad, y: upperCanvasY, width: effectiveCanvasW, height: upperCanvasH)
         let flippedCanvas: FlippedView
@@ -1705,7 +1709,6 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             flippedCanvas = created
         }
 
-        let specs = computeCardSpecs(count: count, width: effectiveCanvasW, height: upperCanvasH, gap: gap)
         let items: [(card: ChannelCard, rect: NSRect, scale: CardScale, isDense: Bool)] = zip(displayCards, specs).map { card, spec in
             (card: card, rect: spec.0, scale: spec.1, isDense: false)
         }

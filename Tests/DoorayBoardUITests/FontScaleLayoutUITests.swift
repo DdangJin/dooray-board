@@ -417,4 +417,75 @@ final class FontScaleLayoutUITests: XCTestCase {
         XCTAssertEqual(controller.fontScaleValueTextForTesting, "100%")
         XCTAssertFalse(resetBtn.isEnabled)
     }
+
+    func testBannerHeaderDoesNotCollapseOrClipAtMaxFontScale() {
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        let identity = ThreadIdentity(channelId: "301", parentRoom: "플랫폼개발팀 공지방", topic: "배포 일정 확인")
+        let title = "\(identity.parentRoom) | \(identity.topic)"
+        let first = DoorayNotification(
+            recId: 1, title: title, subtitle: nil, body: "김개발: @김개발 확인 부탁드립니다",
+            sender: "김개발", cleanBody: "@김개발 확인 부탁드립니다", priority: .mention,
+            deliveredDate: now, isTest: false, channelId: "301", thread: identity
+        )
+        let second = DoorayNotification(
+            recId: 2, title: title, subtitle: nil, body: "박리드: 확인했습니다",
+            sender: "박리드", cleanBody: "확인했습니다", priority: .group,
+            deliveredDate: now.addingTimeInterval(5), isTest: false, channelId: "301", thread: identity
+        )
+        let settings = SettingsSnapshot(displayMode: .banner, fontScalePercent: FontScale.maxPercent)
+        let panel = BannerPanel(notification: first, settings: settings, nowProvider: { now })
+        defer { panel.close() }
+        panel.onSnoozeRequested = { _ in }
+        panel.coalesce(second)
+
+        XCTAssertEqual(panel.layoutIssuesForTesting, [])
+        XCTAssertGreaterThan(panel.titleWidthForTesting, 40)
+    }
+
+    func testSmallestBoardWindowCardsRemainReadableAtMaxFontScale() {
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        let mainCards: [ChannelCard] = (1...5).map { idx in
+            let chId = "\(400 + idx)"
+            let note = DoorayNotification(
+                recId: Int64(idx), title: "대화방 \(idx)", subtitle: nil,
+                body: "김개발: 메시지 본문 확인 부탁드립니다 \(idx)", sender: "김개발",
+                cleanBody: "메시지 본문 확인 부탁드립니다 \(idx)", priority: idx == 1 ? .mention : .group,
+                deliveredDate: now.addingTimeInterval(TimeInterval(idx)), isTest: false,
+                channelId: chId
+            )
+            return ChannelCard(
+                channelId: chId,
+                title: "대화방 \(idx)",
+                messages: [note],
+                isPinned: idx == 1,
+                isVIP: idx == 2
+            )
+        }
+        let botCard = ChannelCard(
+            channelId: "499",
+            title: "[CI] 빌드 알림",
+            messages: [
+                DoorayNotification(
+                    recId: 99, title: "[CI] 빌드 알림", subtitle: nil,
+                    body: "빌드 성공", sender: nil, cleanBody: "빌드 성공",
+                    priority: .bot, deliveredDate: now, isTest: false, channelId: "499"
+                ),
+            ]
+        )
+        let settings = SettingsSnapshot(displayMode: .dedicatedBoard, fontScalePercent: FontScale.maxPercent)
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: BoardWindowGeometry.minimumWidth, height: BoardWindowGeometry.minimumHeight),
+            settings: settings,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            nowProvider: { now }
+        )
+        defer { board.close() }
+        board.update(snapshot: BoardSnapshot(cards: mainCards + [botCard]), settings: settings)
+        board.contentView?.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(board.cardViewsForTesting.count, mainCards.count)
+        for cardView in board.cardViewsForTesting {
+            XCTAssertEqual(cardView.layoutIssuesForTesting, [], "card \(cardView.displayedTitleTextForTesting ?? "")")
+        }
+    }
 }

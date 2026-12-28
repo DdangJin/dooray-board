@@ -72,6 +72,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var persistentBadgeBox: NSView?
     private var persistentBadgeLabel: NSTextField?
     private var persistentHeaderRow: NSStackView?
+    private var persistentHeaderMetaRow: NSStackView?
+    private var persistentHeaderStack: NSStackView?
     private var persistentSnoozeButton: PillActionButton?
     private var persistentCloseButton: PillActionButton?
     private var persistentSubtitleLabel: NSTextField?
@@ -181,7 +183,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var stackInset: CGFloat { canExpand && !isExpanded && !compact ? 8 : 0 }
     private var expandedChrome: CGFloat {
         Self.textTopInset + Self.textBottomInset + 2 * Self.textStackSpacing
-            + ceil(persistentHeaderRow?.fittingSize.height ?? 24) + ceil(footer?.fittingSize.height ?? 26)
+            + ceil((persistentHeaderStack ?? persistentHeaderRow)?.fittingSize.height ?? 24) + ceil(footer?.fittingSize.height ?? 26)
     }
     var expansionMinimumHeight: CGFloat { expandedChrome + 96 }
 
@@ -297,9 +299,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         persistentContentHost?.layer?.removeAllAnimations()
         persistentMediaPreview?.animates = false
         collapsedAttachmentURL = nil
-        for view in persistentHeaderRow?.arrangedSubviews ?? [] where view !== button && view !== persistentTitleLabel {
+        for view in (persistentHeaderRow?.arrangedSubviews ?? []) + (persistentHeaderMetaRow?.arrangedSubviews ?? [])
+        where view !== button && view !== persistentTitleLabel {
             view.isHidden = true
         }
+        persistentHeaderMetaRow?.isHidden = true
         let message = "알림이 사라졌습니다"
         let action = "탐색 끝내기"
         persistentTitleLabel?.stringValue = message
@@ -381,6 +385,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         persistentTitleLabel.map(ObjectIdentifier.init)
     }
     public var titleTextForTesting: String? { persistentTitleLabel?.stringValue }
+    public var titleWidthForTesting: CGFloat {
+        persistentContentHost?.layoutSubtreeIfNeeded()
+        return persistentTitleLabel?.frame.width ?? 0
+    }
+    public var layoutIssuesForTesting: [String] {
+        guard let host = persistentContentHost else { return ["missing host"] }
+        persistentCardView?.layoutSubtreeIfNeeded()
+        return LayoutAudit.clippedViews(in: host, container: host)
+    }
     public var isThreadBadgeVisibleForTesting: Bool { persistentThreadBadgeBox?.isHidden == false }
     public var accessibilityActionsForTesting: [String] {
         (persistentCardView?.accessibilityCustomActions() ?? []).map(\.name)
@@ -1107,12 +1120,26 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             arrow.widthAnchor.constraint(equalToConstant: 12).isActive = true
             chevron = arrow
             let headerRow = NSStackView(views: [badgeBox, threadBadgeBox, titleLabel, countBox, arrow, timeLabel, bannerCopyButton, bannerSnoozeButton, closeButton])
-            cardView.expansionHeader = headerRow
             headerRow.orientation = .horizontal
             headerRow.alignment = .centerY
             headerRow.distribution = .fill
             headerRow.spacing = 6
             headerRow.detachesHiddenViews = true
+
+            let headerMetaRow = NSStackView()
+            headerMetaRow.orientation = .horizontal
+            headerMetaRow.alignment = .centerY
+            headerMetaRow.distribution = .fill
+            headerMetaRow.spacing = 5
+            headerMetaRow.detachesHiddenViews = true
+            headerMetaRow.isHidden = true
+
+            let headerStack = NSStackView(views: [headerRow, headerMetaRow])
+            headerStack.orientation = .vertical
+            headerStack.alignment = .leading
+            headerStack.spacing = 4
+            headerStack.detachesHiddenViews = true
+            cardView.expansionHeader = headerStack
 
             let subtitleLabel = NSTextField(labelWithString: "")
             subtitleLabel.textColor = BoardColors.textWhite(alpha: 0.68)
@@ -1183,7 +1210,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             contextLabel = context
             let summary = BannerSummaryView(frame: .zero)
             collapsedSummary = summary
-            let textStack = NSStackView(views: [headerRow, subtitleLabel, context, summary, bodyLabel, mediaPreview, attBox])
+            let textStack = NSStackView(views: [headerStack, subtitleLabel, context, summary, bodyLabel, mediaPreview, attBox])
             textColumn = textStack
             textStack.translatesAutoresizingMaskIntoConstraints = false
             textStack.orientation = .vertical
@@ -1211,7 +1238,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 textStack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -Self.sideInset),
                 textStack.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: Self.textTopInset),
                 textStack.bottomAnchor.constraint(lessThanOrEqualTo: contentHost.bottomAnchor, constant: -Self.textBottomInset),
-                headerRow.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+                headerStack.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+                headerRow.widthAnchor.constraint(equalTo: headerStack.widthAnchor),
+                headerMetaRow.widthAnchor.constraint(lessThanOrEqualTo: headerStack.widthAnchor),
                 subtitleLabel.widthAnchor.constraint(equalTo: textStack.widthAnchor),
                 context.widthAnchor.constraint(equalTo: textStack.widthAnchor),
                 summary.widthAnchor.constraint(equalTo: textStack.widthAnchor),
@@ -1228,6 +1257,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             self.persistentCountBox = countBox
             self.persistentCountLabel = countLbl
             self.persistentHeaderRow = headerRow
+            self.persistentHeaderMetaRow = headerMetaRow
+            self.persistentHeaderStack = headerStack
             self.persistentSnoozeButton = bannerSnoozeButton
             self.persistentCloseButton = closeButton
             self.persistentBadgeBox = badgeBox
@@ -1349,6 +1380,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 threadBadgeBox.isHidden = true
             }
         }
+        relayoutHeaderRows(spacing: canExpand ? 3 : 6)
 
         let privacyMasked = settings.masksNotificationContent
         // A coalescing transition can still hold pixels from the previous, unmasked banner.
@@ -1692,8 +1724,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             return chrome + viewport
         }
         var rows: [CGFloat] = []
-        if let headerRow = persistentHeaderRow {
-            rows.append(headerRow.fittingSize.height)
+        if let headerContainer = persistentHeaderStack ?? persistentHeaderRow {
+            rows.append(headerContainer.fittingSize.height)
         }
         if let subtitle = persistentSubtitleLabel, !subtitle.isHidden {
             rows.append(subtitle.intrinsicContentSize.height)
@@ -1814,10 +1846,69 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     // MARK: - Context Menu (Board Parity)
 
+    private func relayoutHeaderRows(spacing: CGFloat) {
+        guard let headerRow = persistentHeaderRow,
+              let metaRow = persistentHeaderMetaRow,
+              let titleLabel = persistentTitleLabel else { return }
+        let leadingMeta: [NSView] = [persistentBadgeBox, persistentThreadBadgeBox].compactMap { $0 }
+        let trailingMeta: [NSView] = [persistentCountBox, chevron, persistentTimeLabel].compactMap { $0 }
+        let allMeta = leadingMeta + trailingMeta
+        let actionControls: [NSView] = [
+            copyButton,
+            onSnoozeRequested != nil ? persistentSnoozeButton : nil,
+            persistentCloseButton,
+        ].compactMap { $0 }
+
+        var fixedWidth: CGFloat = 0
+        var visibleFixedCount = 0
+        for view in allMeta + actionControls where !view.isHidden {
+            fixedWidth += ceil(view.fittingSize.width)
+            visibleFixedCount += 1
+        }
+        let totalSpacing = spacing * CGFloat(visibleFixedCount)
+        let minTitleWidth: CGFloat = 64
+        let shouldSplit = (fixedWidth + totalSpacing + minTitleWidth) > textColumnWidth
+
+        if shouldSplit {
+            for view in allMeta where view.superview !== metaRow {
+                if view.superview === headerRow { headerRow.removeArrangedSubview(view) }
+                metaRow.addArrangedSubview(view)
+            }
+            for (index, view) in allMeta.enumerated()
+            where index >= metaRow.arrangedSubviews.count || metaRow.arrangedSubviews[index] !== view {
+                metaRow.removeArrangedSubview(view)
+                metaRow.insertArrangedSubview(view, at: min(index, metaRow.arrangedSubviews.count))
+            }
+            metaRow.isHidden = allMeta.allSatisfy(\.isHidden)
+        } else {
+            metaRow.isHidden = true
+            for view in leadingMeta {
+                if view.superview === metaRow { metaRow.removeArrangedSubview(view) }
+                if view.superview !== headerRow {
+                    let titleIndex = headerRow.arrangedSubviews.firstIndex(of: titleLabel) ?? 0
+                    headerRow.insertArrangedSubview(view, at: titleIndex)
+                }
+            }
+            for view in trailingMeta.reversed() {
+                if view.superview === metaRow { metaRow.removeArrangedSubview(view) }
+                if view.superview !== headerRow {
+                    let titleIndex = headerRow.arrangedSubviews.firstIndex(of: titleLabel) ?? 0
+                    headerRow.insertArrangedSubview(view, at: min(titleIndex + 1, headerRow.arrangedSubviews.count))
+                }
+            }
+            let expectedOrder = leadingMeta + [titleLabel] + trailingMeta
+            for (index, view) in expectedOrder.enumerated()
+            where index >= headerRow.arrangedSubviews.count || headerRow.arrangedSubviews[index] !== view {
+                headerRow.removeArrangedSubview(view)
+                headerRow.insertArrangedSubview(view, at: min(index, headerRow.arrangedSubviews.count))
+            }
+        }
+    }
+
     private func updateHeaderHelp() {
         let toggle = canExpand ? (isExpanded ? "클릭하여 접기" : "클릭하여 펼치기") : nil
         let hide = onHideBannerStackRequested == nil ? nil : "위로 쓸어 새 알림까지 모두 가리기"
-        persistentHeaderRow?.toolTip = [toggle, hide].compactMap { $0 }.joined(separator: " · ")
+        (persistentHeaderStack ?? persistentHeaderRow)?.toolTip = [toggle, hide].compactMap { $0 }.joined(separator: " · ")
     }
 
     private var vipActionTitle: String {
