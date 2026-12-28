@@ -720,4 +720,44 @@ struct ReadSyncAndFilterTests {
             #expect(result.effects.contains(.scheduleNextSnoozeWake(at: nil)))
         }
     }
+
+    @Test func truncatedNormalRoomRulesApplyAndUndoAgainstFullTitle() {
+        let roomFull = String(repeating: "가", count: 140)
+        let room128 = String(roomFull.prefix(128))
+        let (engine, store) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+
+        let truncatedMsg = message(1, title: room128, body: "처음 메시지")
+        engine.show(truncatedMsg)
+        #expect(engine.snapshot.cards.count == 1)
+
+        // Hide using OS-truncated room title, then deliver full-title room & child thread.
+        engine.hideChannel(title: room128)
+        #expect(engine.snapshot.cards.isEmpty)
+
+        let fullMsg = message(2, title: roomFull, body: "전체 제목 메시지")
+        let childThread = ThreadIdentity(channelId: "901", parentRoom: roomFull, topic: "하위 글타래")
+        let threadMsg = message(3, title: "\(roomFull) | 하위 글타래", thread: childThread, body: "글타래 답글")
+        engine.showBatch([fullMsg, threadMsg], bypassFilter: false)
+        #expect(engine.snapshot.cards.isEmpty)
+
+        // Undo with full room title should remove the truncated hidden key.
+        engine.undoMuteChannel(title: roomFull)
+        #expect(store.load().hiddenChannelTitles.isEmpty)
+
+        // Temporary mute with truncated title -> full title blocked -> undo with full title clears key.
+        engine.show(truncatedMsg)
+        engine.muteChannelTemporarily(title: room128, duration: 600)
+        #expect(engine.snapshot.cards.isEmpty)
+        engine.show(fullMsg)
+        #expect(engine.snapshot.cards.isEmpty)
+        engine.undoTemporaryMuteChannel(title: roomFull)
+        #expect(store.load().mutedUntilByTitle.isEmpty)
+
+        // VIP with truncated title -> applies to full room & child thread -> toggle off with full title.
+        engine.toggleVIPChannel(title: room128)
+        #expect(store.load().isVIPChannel(title: roomFull))
+        #expect(store.load().isVIPChannel(title: threadMsg.title, thread: childThread))
+        engine.toggleVIPChannel(title: roomFull)
+        #expect(store.load().vipChannelTitles.isEmpty)
+    }
 }

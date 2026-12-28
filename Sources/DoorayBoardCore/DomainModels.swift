@@ -703,6 +703,7 @@ extension DoorayNotification {
             || (conversationChannelId != other.conversationChannelId
                 && (channelIdInferredFromTitle || other.channelIdInferredFromTitle)) {
             guard ChannelTitleMatcher.completeTitlesMatch(title, other.title)
+                || (thread == nil && other.thread == nil && ChannelTitleMatcher.titlesMatch(title, other.title))
                 || (thread.map {
                     ChannelTitleMatcher.matchesThreadTitleVariant(candidateTitle: title, targetTitle: other.title, thread: $0)
                 } ?? false)

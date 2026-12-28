@@ -719,4 +719,37 @@ struct ParsingAndClassificationTests {
         #expect(card.isThread)
         #expect(card.threadComponents?.parentRoom == "[팀] 플랫폼개발")
     }
+
+    @Test("Truncated 128 UTF-16 normal-room titles match full titles symmetrically without loosening sibling threads")
+    func truncatedNormalRoomTitlesMatchSymmetrically() {
+        let roomFull = String(repeating: "가", count: 140)
+        let room128 = String(roomFull.prefix(128))
+        #expect(room128.utf16.count == 128)
+
+        #expect(ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: roomFull, targetTitle: room128))
+        #expect(ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: room128, targetTitle: roomFull))
+        #expect(ChannelTitleMatcher.matchesRoomOrParent(
+            candidateTitle: "\(roomFull) | 스레드 주제",
+            targetTitle: room128,
+            thread: ThreadIdentity(channelId: "301", parentRoom: roomFull, topic: "스레드 주제")
+        ))
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let osNote = DoorayNotification(
+            recId: 10, title: room128, subtitle: nil, body: "동일한 메시지 본문", deliveredDate: now, isTest: false
+        )
+        let logNote = DoorayNotification(
+            recId: 0, title: roomFull, subtitle: nil, body: "동일한 메시지 본문", deliveredDate: now, isTest: false, channelId: "501"
+        )
+        #expect(osNote.matchesDelivery(of: logNote, within: 5))
+        #expect(logNote.matchesDelivery(of: osNote, within: 5))
+
+        // Regression guard: sibling threads with short (< 10 char) topic must stay distinct.
+        let siblingThread = ThreadIdentity(channelId: "302", parentRoom: roomFull, topic: "짧은주제")
+        #expect(!ChannelTitleMatcher.matchesRoomOrParent(
+            candidateTitle: "\(roomFull) | 짧은주제",
+            targetTitle: "\(roomFull) | 짧은주제 2",
+            thread: siblingThread
+        ))
+    }
 }

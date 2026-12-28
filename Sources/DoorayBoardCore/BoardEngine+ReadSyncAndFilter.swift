@@ -511,7 +511,7 @@ extension BoardEngine {
             }
             guard item.thread == nil, let thread, let parentId = thread.parentChannelId,
                   DeepLinkValidator.isStrictAsciiDigits(parentId),
-                  ChannelTitleMatcher.completeTitlesMatch(title, thread.parentRoom) else { return false }
+                  ChannelTitleMatcher.titlesMatch(title, thread.parentRoom) else { return false }
             return isDistinct(parentId, tenantHost: tenantHost)
         }
         func competingDelivery(_ other: DoorayNotification) -> Bool {
@@ -532,7 +532,9 @@ extension BoardEngine {
             || readSyncWatcher?.isTitleMappingAmbiguous(title) == true
             || directoryTitleConflicts()
             || (!ownsTitleMapping
-                && settings.cachedAmbiguousTitles.contains { ChannelTitleMatcher.completeTitlesMatch(title, $0) })
+                && settings.cachedAmbiguousTitles.contains {
+                    ChannelTitleMatcher.matchesTitleSettingKey($0, title: title, thread: item.thread)
+                })
             || _snapshot.recentNotifications.contains(where: competingDelivery)
             || bannerNotifications.contains(where: competingDelivery)
             || pausedArrivals.contains(where: competingDelivery)

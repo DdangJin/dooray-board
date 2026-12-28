@@ -1021,16 +1021,16 @@ public enum ChannelTitleMatcher {
     public static func matchesRoomOrParent(
         candidateTitle: String, targetTitle: String, thread: ThreadIdentity? = nil
     ) -> Bool {
-        if completeTitlesMatch(candidateTitle, targetTitle) { return true }
-        guard let thread else { return false }
-        return completeTitlesMatch(thread.parentRoom, targetTitle)
+        guard let thread else { return titlesMatch(candidateTitle, targetTitle) }
+        return completeTitlesMatch(candidateTitle, targetTitle)
+            || titlesMatch(thread.parentRoom, targetTitle)
             || matchesThreadTitleVariant(candidateTitle: candidateTitle, targetTitle: targetTitle, thread: thread)
     }
 
     /// Match a stored rule for the conversation itself, not one inherited from its parent.
     static func matchesTitleSettingKey(_ key: String, title: String, thread: ThreadIdentity?) -> Bool {
+        guard let thread else { return titlesMatch(title, key) }
         if completeTitlesMatch(title, key) { return true }
-        guard let thread else { return false }
         return matchesThreadTitleVariant(candidateTitle: title, targetTitle: key, thread: thread)
     }
 
