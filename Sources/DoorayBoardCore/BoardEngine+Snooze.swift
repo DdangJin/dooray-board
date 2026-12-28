@@ -272,6 +272,38 @@ extension BoardEngine {
         return admitBoardRecoveryLocked(card, preserving: recovered, to: &effects)
     }
 
+    func wakeSnoozesForVerifiedRoomArrivalLocked(
+        _ message: DoorayNotification, mode: DisplayMode, to effects: inout [BoardEffect]
+    ) -> Bool {
+        guard let room = message.verifiedMuteChannelId, let sequence = message.channelSeq else { return false }
+        var woke = false
+        for index in _snapshot.snoozedCards.indices.reversed() {
+            let card = _snapshot.snoozedCards[index].card
+            guard card.conversationAnchor?.verifiedMuteChannelId == room,
+                  matchesCardConversationLocked(card, item: message),
+                  card.retainedMessages.allSatisfy({ retained in
+                      guard !retained.containsLocalReceipt(matching: message) else { return false }
+                      // Sequence orders verified messages even when OS notification dates tie.
+                      if let previous = retained.channelSeq, previous > 0 { return previous < sequence }
+                      return retained.deliveredDate < message.deliveredDate
+                  }) else { continue }
+            if mode == .banner {
+                guard restoreSnoozedBannerLocked(card, groupPriority: min(card.highestPriority, message.priority),
+                                                preserving: [message.id], to: &effects) != nil else { continue }
+            } else {
+                guard admitBoardRecoveryLocked(card, to: &effects) != nil else { continue }
+            }
+            _snapshot.snoozedCards.remove(at: index)
+            logMessagesLocked(card.retainedMessages, category: "board", event: "snoozeWoke", reason: "newMessage")
+            woke = true
+        }
+        if woke {
+            sortAndCapCardsLocked(effects: &effects)
+            effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked()))
+        }
+        return woke
+    }
+
     @discardableResult
     func wakeSnoozedMentionLocked(
         at index: Int, message: DoorayNotification, settings: SettingsSnapshot, to effects: inout [BoardEffect]

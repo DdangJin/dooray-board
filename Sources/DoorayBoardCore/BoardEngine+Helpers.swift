@@ -291,7 +291,7 @@ extension BoardEngine {
         effects.insert(.replaceBannerReceiptRow(split.previous, with: replacements), at: oldDismissal)
     }
 
-    // A second source is not a new arrival, but newly discovered attachment mentions can wake a snooze.
+    // Correlation updates a receipt, but newly verified room or attachment mention evidence can wake a snooze.
     public func correlateReply(_ reply: DoorayNotification, with notificationID: UUID) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
@@ -334,6 +334,9 @@ extension BoardEngine {
         let settings = settingsStore.load()
         let now = clock.now()
         let boardCountBeforeMerge = _snapshot.cards.count
+        let canWakeForRoomArrival = isRoomCorrelation && !_snapshot.snoozedCards.isEmpty
+            && canPresentBackgroundAlertsLocked && !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar)
+        var verifiedRoomArrival: DoorayNotification?
         var matched = false
         var mergedForLog: DoorayNotification?
         var resolvedReads: [UUID: UInt64] = [:]
@@ -393,7 +396,7 @@ extension BoardEngine {
             if let identity { return messages.firstIndex { matchesReceipt($0, id: identity) } }
             return item.matchingDeliveryIndex(in: messages, batch: batch)
         }
-        func merge(_ messages: inout [DoorayNotification], matchingIndex: Int? = nil) -> (
+        func merge(_ messages: inout [DoorayNotification], matchingIndex: Int? = nil, onActiveSurface: Bool = false) -> (
             index: Int, changed: Bool, previousRoom: String?, split: FoldedReceiptSplit?, previousPriority: PriorityTier
         )? {
             guard let index = matchingIndex ?? match(in: messages) else { return nil }
@@ -408,14 +411,20 @@ extension BoardEngine {
                 }
                 split = nil
             }
-            let previousPriority = messages[index].priority
-            let merged = mergeMessage(messages[index])
+            let original = messages[index]
+            let merged = mergeMessage(original)
+            if onActiveSurface && canWakeForRoomArrival && original.recId > 0 && original.replayReadStamp == nil,
+               original.conversationChannelId == nil || original.channelIdInferredFromTitle,
+               let verifiedRoom = item.verifiedMuteChannelId, merged.verifiedMuteChannelId == verifiedRoom,
+               let sequence = item.channelSeq, sequence > 0, merged.channelSeq == sequence {
+                verifiedRoomArrival = merged
+            }
             if logger != nil, mergedForLog == nil || (mergedForLog?.channelSeq == nil && merged.channelSeq != nil) {
                 mergedForLog = merged
             }
-            let changed = split != nil || merged != messages[index]
+            let changed = split != nil || merged != original
             messages[index] = merged
-            return (index, changed, previousRoom, split, previousPriority)
+            return (index, changed, previousRoom, split, original.priority)
         }
         func mutedChannel(_ message: DoorayNotification) -> Bool {
             settings.isChannelMuted(message, at: now)
@@ -459,7 +468,9 @@ extension BoardEngine {
         var updatedBannerID: UUID?
         var splitBanner: FoldedReceiptSplit?
         if let matchingBanner,
-           let (index, changed, previousRoom, split, _) = merge(&bannerNotifications, matchingIndex: matchingBanner), changed {
+           let (index, changed, previousRoom, split, _) = merge(
+               &bannerNotifications, matchingIndex: matchingBanner, onActiveSurface: settings.displayMode == .banner
+           ), changed {
             splitBanner = split
             if let split {
                 inheritBannerAdmissionLocked(split)
@@ -550,8 +561,9 @@ extension BoardEngine {
                 matched = true
                 continue
             }
-            guard let (messageIndex, changed, previousRoom, split, _) = merge(&_snapshot.cards[index].retainedMessages),
-                  changed else { continue }
+            guard let (messageIndex, changed, previousRoom, split, _) = merge(
+                &_snapshot.cards[index].retainedMessages, onActiveSurface: settings.displayMode == .dedicatedBoard
+            ), changed else { continue }
             let message = _snapshot.cards[index].retainedMessages[messageIndex]
             let previous = before.retainedMessages[messageIndex]
             routingChanged = routingChanged || previous.channelId != message.channelId || previous.thread != message.thread
@@ -615,6 +627,20 @@ extension BoardEngine {
             } else if let updatedBannerID, canPresentBackgroundAlertsLocked, !_snapshot.isBannerStackHidden,
                let message = bannerNotifications.first(where: { $0.id == updatedBannerID }) {
                 effects.append(.updateBanner(message))
+            }
+        }
+        if let message = verifiedRoomArrival, !isResolvedRead(message) {
+            // Read sync, filtering and capacity can remove the receipt after its room was resolved.
+            func retainsArrival(_ row: DoorayNotification) -> Bool {
+                row.id == message.id && row.verifiedMuteChannelId == message.verifiedMuteChannelId
+                    && row.channelSeq == message.channelSeq
+            }
+            let stillActive = settings.displayMode == .banner
+                ? bannerNotifications.contains(where: retainsArrival)
+                : _snapshot.cards.contains { $0.retainedMessages.contains(where: retainsArrival) }
+            if stillActive, wakeSnoozesForVerifiedRoomArrivalLocked(message, mode: settings.displayMode, to: &effects) {
+                if settings.displayMode == .dedicatedBoard { boardChanged = true }
+                else { countChanged = true }
             }
         }
         if (boardChanged || routingChanged) && settings.displayMode == .dedicatedBoard

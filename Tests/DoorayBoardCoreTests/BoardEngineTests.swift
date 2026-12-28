@@ -1030,6 +1030,145 @@ struct BoardEngineTests {
         }
     }
 
+    enum VerifiedRoomSnoozeOutcome: CaseIterable {
+        case unread, duplicateSequence, olderSequence, read, filtered, replay, paused, pausedArrival, locked
+        case otherRoom, otherAccount, sameReceipt, noSequence
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], VerifiedRoomSnoozeOutcome.allCases)
+    func lateVerifiedRoomArrivalWakesSnooze(mode: DisplayMode, outcome: VerifiedRoomSnoozeOutcome) throws {
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, toastDuration: 0,
+                                                       mutedKeywords: ["Exclude this note"]), readSyncWatcher: watcher)
+        let engine = h.engine
+        func notification(_ record: Int64, channel: String? = nil, sequence: Int64? = nil,
+                          generation: UInt64 = 0) -> DoorayNotification {
+            let title = record == 1 && outcome == .unread ? "Previous Room Name" : "Example Room"
+            var message = DoorayNotification(recId: record, title: title, subtitle: nil,
+                                             body: "Note \(record)", sender: "Sender", priority: .group,
+                                             deliveredDate: h.clock.now(), isTest: false, channelId: channel,
+                                             channelSeq: sequence)
+            message.roomReadAccountGeneration = generation
+            return message
+        }
+        func active() -> [DoorayNotification] {
+            mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+        }
+        let first = outcome == .sameReceipt ? notification(1)
+            : notification(1, channel: "201", sequence: outcome == .read ? nil : 5)
+        engine.show(first)
+        let snoozeID = mode == .banner ? first.id : try #require(engine.snapshot.cards.first?.id)
+        engine.snoozeCard(cardId: snoozeID, duration: 60)
+        let original = try #require(engine.snapshot.snoozedCards.first)
+        if outcome != .unread { h.clock.advance(by: 1) }
+        let generation: UInt64 = outcome == .otherAccount ? 1 : 0
+        let receipt = outcome == .sameReceipt ? first : notification(2, generation: generation)
+        if outcome == .pausedArrival { h.store.update { $0.isPaused = true } }
+        if outcome != .sameReceipt { engine.show(receipt) }
+        if outcome == .paused { h.store.update { $0.isPaused = true } }
+        if outcome == .replay {
+            let cardID = mode == .banner ? receipt.id : try #require(engine.snapshot.cards.first?.id)
+            engine.dismissCard(cardId: cardID)
+            engine.replayNotification(id: receipt.id)
+        }
+        if outcome == .read {
+            engine.markRoomsRead([RoomReadReceipt(channelId: "201", through: 6, unsequencedThrough: nil)],
+                                 tenantHost: nil, accountGeneration: 0)
+        }
+        if outcome == .locked { engine.setScreenLocked(true) }
+        try #require(engine.snapshot.snoozedCards == [original])
+        let wasActive = outcome != .pausedArrival && outcome != .sameReceipt && !(outcome == .locked && mode == .banner)
+        try #require(active().map(\.id) == (wasActive ? [receipt.id] : []))
+        let sequence: Int64?
+        switch outcome {
+        case .noSequence: sequence = nil
+        case .duplicateSequence: sequence = 5
+        case .olderSequence: sequence = 4
+        default: sequence = 6
+        }
+        var verified = notification(0, channel: outcome == .otherRoom ? "202" : "201",
+                                    sequence: sequence, generation: generation)
+        if outcome == .filtered {
+            verified.attachment = NotificationAttachment(title: "Exclude this note", text: nil, titleLink: nil, colorHex: nil)
+        }
+
+        let effects = engine.correlateReply(verified, with: receipt.id)
+        let staysActive = wasActive && outcome != .read && outcome != .filtered
+        if outcome == .unread {
+            #expect(engine.snapshot.snoozedCards.isEmpty)
+            #expect(effects.contains(.scheduleNextSnoozeWake(at: nil)))
+            #expect(Set(active().map(\.id)) == [first.id, receipt.id])
+            #expect(active().count == 2)
+            #expect(Set(presented(effects)) == (mode == .banner ? [first.id] : []))
+            if mode == .dedicatedBoard {
+                #expect(engine.snapshot.cards.count == 1)
+                #expect(effects.last { if case .renderBoard = $0 { return true }; return false } == .renderBoard(engine.snapshot))
+            } else {
+                let updated = try #require(effects.firstIndex {
+                    if case .updateBanner(let row) = $0 { return row.id == receipt.id }; return false
+                })
+                let restored = try #require(effects.firstIndex {
+                    if case .showBanner(let row) = $0 { return row.id == first.id }; return false
+                })
+                #expect(updated < restored)
+            }
+            let id = mode == .banner ? receipt.id : try #require(engine.snapshot.cards.first?.id)
+            engine.snoozeCard(cardId: id, duration: 120)
+        } else {
+            #expect(engine.snapshot.snoozedCards.map(\.wakeAt) == [original.wakeAt])
+            #expect(presented(effects).isEmpty)
+            #expect(active().map(\.id) == (staysActive ? [receipt.id] : []))
+        }
+        if staysActive {
+            let resolved = outcome == .unread
+                ? engine.snapshot.snoozedCards.flatMap(\.card.messages).first { $0.id == receipt.id }
+                : active().first
+            #expect(resolved?.channelId == verified.channelId)
+            #expect(resolved?.channelSeq == verified.channelSeq)
+        }
+        let snoozes = engine.snapshot.snoozedCards
+        let duplicate = engine.correlateReply(verified, with: receipt.id)
+        #expect(presented(duplicate).isEmpty)
+        #expect(engine.snapshot.snoozedCards == snoozes)
+        #expect(!effects.contains(.notifyPromotedToMention))
+    }
+
+    @Test(arguments: [false, true])
+    func lateVerifiedRoomArrivalRestoresPinnedBannerOnlyWithBoardCapacity(fullBoard: Bool) throws {
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, toastDuration: 0),
+                            readSyncWatcher: watcher)
+        let engine = h.engine
+        var first = makeNotif(recId: 1, title: "Example Room", body: "Sender: Earlier note",
+                              deliveredDate: h.clock.now(), channelId: "201")
+        first.roomReadAccountGeneration = 0
+        first.channelSeq = 5
+        engine.show(first)
+        let firstCard = try #require(engine.snapshot.cards.first?.id)
+        engine.togglePin(cardId: firstCard)
+        engine.snoozeCard(cardId: firstCard, duration: 60)
+        let original = try #require(engine.snapshot.snoozedCards.first)
+        let pins = try fillPinnedBoard(engine, now: h.clock.now(), count: fullBoard ? 30 : 29)
+        engine.setDisplayMode(.banner)
+        h.clock.advance(by: 1)
+        var receipt = makeNotif(recId: 2, title: first.title, body: "Sender: Later note", deliveredDate: h.clock.now())
+        receipt.roomReadAccountGeneration = 0
+        engine.show(receipt)
+        var verified = DoorayNotification(recId: 0, title: receipt.title, subtitle: nil, body: receipt.cleanBody,
+                                         sender: receipt.sender, priority: .group, deliveredDate: receipt.deliveredDate,
+                                         isTest: false, channelId: "201", channelSeq: 6)
+        verified.roomReadAccountGeneration = 0
+
+        let effects = engine.correlateReply(verified, with: receipt.id)
+        #expect(presented(effects) == (fullBoard ? [] : [first.id]))
+        #expect(Set(engine.bannerNotifications.map(\.id)) == (fullBoard ? [receipt.id] : [receipt.id, first.id]))
+        #expect(engine.snapshot.snoozedCards == (fullBoard ? [original] : []))
+        #expect(Set(engine.snapshot.cards.map(\.id)) == (fullBoard ? pins : pins.union([firstCard])))
+        #expect(engine.snapshot.cards.allSatisfy { $0.isPinned })
+    }
+
     @Test(arguments: ["muted split", "muted single", "unmuted split"])
     func undoCorrelatedMuteKeepsDistinctCardIDs(scenario: String) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
