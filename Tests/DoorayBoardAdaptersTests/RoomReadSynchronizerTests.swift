@@ -3143,6 +3143,95 @@ struct RoomReadSynchronizerTests {
         }
     }
 
+    enum LateRoomDelivery: CaseIterable {
+        case caughtUp, competingRoom, accountChanged, clockChanged, expiredEvidence, largeDirectory
+    }
+
+    @Test("A first OS delivery after reconnect checks the earlier socket sequence in fresh logs",
+          arguments: LateRoomDelivery.allCases)
+    func firstDeliveryAfterReconnect(scenario: LateRoomDelivery) throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let notifications = NotificationCenter()
+            let readClock = ReadClock(clock: clock, notificationCenter: notifications, elapsed: clock.elapsed)
+            let account = LockedBox(UInt64(0))
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, readClock: readClock, callbackQueue: nil, apiHostProvider: { Self.host },
+                accountScopeProvider: { _ in .init(generation: account.value) }
+            )
+            watcher.seedForTesting()
+            let h = Harness(clock: clock, directoryWatcher: watcher, readClockGeneration: watcher.captureReadClockGeneration,
+                            publish: { rooms, update, generation, done in
+                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: account.value,
+                                          update: update, originatingClockGeneration: generation, published: done)
+                watcher.syncForTesting()
+            })
+            h.fetcher.directory.value = [
+                h.room("1", title: "Room 1", seq: 11, read: 10),
+                h.room("2", title: "Room 2", seq: 9, read: 0),
+            ]
+            if scenario == .largeDirectory {
+                h.fetcher.directory.value?.append(contentsOf: (3...6).map { h.room("\($0)", title: "Room \($0)", seq: 1, read: 0) })
+            }
+            h.send(.connected)
+            clock.advance(by: 6)
+            let at = clock.now()
+            h.send(.message(channelId: "1", seq: 11))
+            let delay: TimeInterval = scenario == .clockChanged ? 4 : scenario == .expiredEvidence ? 31 : 6
+            clock.advance(by: delay)
+            h.send(.disconnected)
+            if scenario == .accountChanged {
+                account.value = 1
+                h.accountGeneration.value = 1
+                watcher.readIncrementalForTesting()
+            }
+            if scenario == .clockChanged {
+                notifications.post(name: .NSSystemClockDidChange, object: nil)
+            }
+            for _ in 0..<2 {
+                h.send(.connected)
+                h.send(.disconnected)
+            }
+            h.send(.connected)
+            let date = scenario == .clockChanged ? clock.now() : at
+            let older = entry(10, room: "1", at: date)
+            h.fetcher.pages.value = ["1": page(older), "2": page()]
+            let delivery = h.delivery(1, "Room 1", "홍길동: 기록", at: date)
+            h.resolve(delivery)
+            if scenario == .clockChanged {
+                h.scheduler.advance(by: 6) { h.sync.flushForTesting() }
+            }
+            if scenario == .expiredEvidence || scenario == .largeDirectory {
+                #expect(h.fetcher.logRequests.elements.isEmpty)
+                #expect(h.identifiedDeliveries.elements.isEmpty)
+                return
+            }
+            #expect(h.fetcher.logRequests.elements == ["1", "2"])
+            if scenario == .accountChanged || scenario == .clockChanged {
+                #expect(h.identifiedDeliveries.elements == [delivery.id])
+                #expect(h.identified.elements.compactMap(\.channelSeq) == [10])
+                return
+            }
+
+            #expect(h.identifiedDeliveries.elements.isEmpty)
+            h.send(.disconnected)
+            h.send(.connected)
+            #expect(h.fetcher.logRequests.elements == ["1", "2", "1", "2"])
+            #expect(h.identifiedDeliveries.elements.isEmpty)
+
+            h.fetcher.pages.value["1"] = page(entry(11, room: "1", at: date), older)
+            if scenario == .competingRoom {
+                h.fetcher.pages.value["2"] = page(entry(9, room: "2", at: date))
+            }
+            h.send(.disconnected)
+            h.send(.connected)
+            #expect(h.fetcher.logRequests.elements == ["1", "2", "1", "2", "1", "2"])
+            #expect(h.identifiedDeliveries.elements == (scenario == .caughtUp ? [delivery.id] : []))
+            #expect(h.identified.elements.compactMap(\.channelSeq) == (scenario == .caughtUp ? [11] : []))
+        }
+    }
+
     enum QueuedDisconnect: CaseIterable {
         case beforeWindowEnd, beforeWindowEndSmallDirectory, afterWindowEnd, afterWindowEndWithQueuedMatch
     }

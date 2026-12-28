@@ -315,7 +315,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var directoryReadPositions: [String: Int64] = [:]
     private var failedReads: [String: ReadFailure] = [:]
 
-    // Deliveries outlive connections only within the same confirmed account.
+    // Deliveries and recent socket evidence outlive connections only within the same confirmed account.
     private var unidentified: [Unidentified] = []
     private var isIdentifying = false
     private var deferredIdentification: ((RoomReadSynchronizer) -> Void)?
@@ -366,7 +366,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                   delivery.recId > 0, !delivery.isTest, !delivery.hasUnverifiedTenantOrigin, delivery.thread == nil,
                   delivery.channelId == nil || delivery.channelIdInferredFromTitle,
                   !delivery.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            self.synchronizeIdentificationClock()
+            let now = self.synchronizeIdentificationClock()?.date ?? self.clock.now()
             guard received?.generation == self.identificationClockGeneration else { return }
             if let received, let boundary = received.generationBeganAt {
                 // A delayed record dated outside the current wall-clock era cannot
@@ -385,7 +385,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             }
             sample.attachment = nil
             var item = Unidentified(delivery: sample, accountGeneration: generation)
-            if sample.tenantHost == self.tenantHost {
+            if sample.tenantHost == self.directoryHost, generation == self.directoryGeneration {
+                self.pruneMessageWindows(at: now)
                 if let incompleteThrough = self.incompleteMessageHistoryThrough, sample.deliveredDate <= incompleteThrough {
                     item.hasIncompleteMessageHistory = true
                 } else {
@@ -482,8 +483,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         if evidenceChanged { identifyNext() }
     }
 
-    private func retainMessageWindow(_ window: ClosedRange<Date>, for room: String, seq: Int64?, receivedAt: Date) {
-        let expiry = receivedAt.addingTimeInterval(Self.matchWindow - Self.messageRetention)
+    private func pruneMessageWindows(at now: Date) {
+        let expiry = now.addingTimeInterval(Self.matchWindow - Self.messageRetention)
         var incompleteThrough = incompleteMessageHistoryThrough
         recentMessageWindows.removeAll { message in
             let end = message.window.upperBound
@@ -491,6 +492,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             incompleteThrough = max(incompleteThrough ?? end, end)
             return true
         }
+        incompleteMessageHistoryThrough = incompleteThrough
+    }
+
+    private func retainMessageWindow(_ window: ClosedRange<Date>, for room: String, seq: Int64?, receivedAt: Date) {
+        pruneMessageWindows(at: receivedAt)
 
         // Activity without sequences can share overlapping windows. Sequence evidence can
         // share only an identical window, or it would apply outside its message's time range.
@@ -508,10 +514,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             let oldestEnd = recentMessageWindows[oldest].window.upperBound
             if oldestEnd <= window.upperBound { recentMessageWindows[oldest] = (room, window, seq) }
             let discardedEnd = min(oldestEnd, window.upperBound)
-            incompleteThrough = max(incompleteThrough ?? discardedEnd, discardedEnd)
+            // A delivery reaching back into discarded history might be missing a candidate.
+            incompleteMessageHistoryThrough = max(incompleteMessageHistoryThrough ?? discardedEnd, discardedEnd)
         }
-        // A delivery reaching back into discarded history might be missing a candidate.
-        incompleteMessageHistoryThrough = incompleteThrough
     }
 
     func flushForTesting() {
@@ -539,13 +544,15 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         return sample
     }
 
-    private func resetIdentification() {
+    private func resetIdentification(retainingMessageHistory: Bool = false) {
         isIdentifying = false
         deferredIdentification = nil
         identifyWake?.token.cancel()
         identifyWake = nil
-        recentMessageWindows.removeAll()
-        incompleteMessageHistoryThrough = nil
+        if !retainingMessageHistory {
+            recentMessageWindows.removeAll()
+            incompleteMessageHistoryThrough = nil
+        }
     }
 
     private func reset(
@@ -553,6 +560,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     ) {
         let sample = synchronizeIdentificationClock()
         let sameClock = clockGeneration == identificationClockGeneration
+        // Keep the observed sequence floor, not proof of continuous coverage
+        // across a disconnect. Do not reuse any previous connection's log result.
+        let retainingMessageHistory = sameClock && verifiesAccountOwnedTitles && directoryGeneration != nil
+            && (accountGeneration == nil || (tenantHost == directoryHost && accountGeneration == directoryGeneration))
+        if retainingMessageHistory { pruneMessageWindows(at: receivedAt) }
         if sameClock, verifiesAccountOwnedTitles, let observingMessagesSince, let previousAccount = self.accountGeneration {
             for index in unidentified.indices
             where unidentified[index].delivery.tenantHost == self.tenantHost && unidentified[index].accountGeneration == previousAccount {
@@ -596,7 +608,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         retry?.cancel()
         retry = nil
         titledRooms.removeAll()
-        resetIdentification()
+        resetIdentification(retainingMessageHistory: retainingMessageHistory)
         for index in unidentified.indices {
             // Keep the delivery and bounded evidence, not the previous connection's log result.
             unidentified[index].queuedResolution = nil
