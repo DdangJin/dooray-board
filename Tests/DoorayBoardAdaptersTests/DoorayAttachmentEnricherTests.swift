@@ -847,6 +847,32 @@ struct DoorayAttachmentEnricherTests {
         return try #require(reply)
     }
 
+    @Test("Only numerical send times identify attachment and media matches",
+          arguments: ["false", "true", "0", "1", "1.25"])
+    func numericSendTimeMatchesAttachmentAndMedia(wireTime: String) throws {
+        let milliseconds = Double(wireTime) ?? (wireTime == "true" ? 1 : 0)
+        let deliveredAt = Date(timeIntervalSince1970: milliseconds / 1000)
+        let photo = DoorayNotification(recId: 1, title: "Fixture", subtitle: nil, body: "[사진] fixture.png",
+                                       deliveredDate: deliveredAt, isTest: false, channelId: "12")
+        let sticker = DoorayNotification(recId: 2, title: "Fixture", subtitle: nil, body: "[스티커]",
+                                         deliveredDate: deliveredAt, isTest: false, channelId: "12")
+        let data = Data(#"""
+        [
+          {"sentAt":\#(wireTime),"text":"[사진] fixture.png","attachments":[{"title":"Fixture attachment"}],
+           "file":{"id":"81","fileName":"fixture.png","mimeType":"image/png"}},
+          {"sentAt":\#(wireTime),"type":5,"text":"{\"stickerPackId\":2,\"stickerId\":\"3\"}"}
+        ]
+        """#.utf8)
+        let logs = try #require(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        let numeric = Double(wireTime) != nil
+        let enricher = DoorayAttachmentEnricher()
+        #expect(enricher.matchAttachment(in: logs, for: photo)?.title == (numeric ? "Fixture attachment" : nil))
+        #expect(MediaPreview.path(in: logs, for: photo, channelId: "12")
+            == (numeric ? "/messenger/v2/api/channel/12/file/81" : nil))
+        #expect(MediaPreview.path(in: logs, for: sticker, channelId: "12")
+            == (numeric ? "/messenger/v1/api/stickers/2/3?size=large" : nil))
+    }
+
     @Test("matchAttachment honors 120s window, normalized mention match, 15s empty-text fallback, and mismatch rejection")
     func matchAttachmentParity() {
         let enricher = DoorayAttachmentEnricher()
@@ -2330,7 +2356,7 @@ struct DoorayAttachmentEnricherTests {
                     "seq": 8,
                     "readSeq": 3,
                     "unreadCount": 5,
-                    "updatedAt": \#(t2Ms)
+                    "updatedAt": true
                   }
             """#
             let secondThread = #"""
@@ -2367,6 +2393,7 @@ struct DoorayAttachmentEnricherTests {
                     "8001006": {"seq": 8, "type": 0, "sentAt": \#(t2Ms), "text": "{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":true}}"},
                     "8001010": {"channelId": null, "seq": 8, "sentAt": \#(t2Ms), "text": "Wrong null reference"},
                     "8001011": {"channelId": 7001001, "seq": 8, "sentAt": \#(t2Ms), "text": "Wrong numeric reference"},
+                    "8001012": {"channelId": "7001001", "seq": 9, "sentAt": false, "text": "Invalid reply time"},
                     "8002001": {"id": "8002001", "channelId": "5001002", "seq": 4, "type": 0, "senderId": "9002", "sentAt": \#(t1Ms), "text": "{\"type\":\"joinMember\",\"joinMember\":{\"host\":\"9002\",\"members\":[\"9001\"]}}", "attachments": [{"title":"표시하면 안 되는 원글"}]},
                     "8002002": {"id": "8002002", "channelId": "7001002", "seq": 2, "type": 4, "senderId": "9002", "sentAt": \#(t1Ms), "text": "report.pdf", "file": {"fileName": "report.pdf", "mimeType": "application/pdf"}}
                   }
@@ -2470,7 +2497,9 @@ struct DoorayAttachmentEnricherTests {
             #expect(snapshot.threads[0].channelId == "7001001")
             #expect(snapshot.threads[0].isFollowing)
             #expect(snapshot.threads[0].viewerId == "9001")
+            #expect(snapshot.threads[0].updatedAt == baseTime)
             #expect(!snapshot.threads[1].isFollowing)
+            #expect(snapshot.threads[1].updatedAt == baseTime.addingTimeInterval(-60))
             #expect(snapshot.threads[0].parentChannelTitle == "[팀] 서비스 배포")
             #expect(snapshot.threads[0].rootMessageText == "검토: 완료")
             #expect(snapshot.threads[0].title == nil)

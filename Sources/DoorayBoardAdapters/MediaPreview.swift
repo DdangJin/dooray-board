@@ -22,10 +22,10 @@ final class MediaPreview: @unchecked Sendable {
         let delivered = item.deliveredDate.timeIntervalSince1970 * 1000
         for log in logs {
             guard DoorayChannelLogEntry.matchesChannel(in: log, expected: channelId),
-                  let sent = log["sentAt"] as? NSNumber else { continue }
+                  let sent = DoorayChannelLogEntry.wireTimestampMilliseconds(log["sentAt"]) else { continue }
             if let logID, log["id"] as? String != logID { continue }
             if let sequence, DoorayChannelLogEntry.positiveSequence(in: log) != sequence { continue }
-            let delta = abs(sent.doubleValue - delivered)
+            let delta = abs(sent - delivered)
             guard delta <= 5000 else { continue }
             if let sender = item.sender, !matchesSender(sender, in: log, acceptsPhotoAlias: acceptsPhotoAlias) { continue }
             // Never follow a prefixUrl or file URL supplied by a message with the session cookie.

@@ -52,6 +52,13 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
         return Int64(text)
     }
 
+    static func wireTimestampMilliseconds(_ value: Any?) -> Double? {
+        // JSONSerialization bridges Boolean literals to NSNumber as well.
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let milliseconds = number.doubleValue
+        return milliseconds.isFinite ? milliseconds : nil
+    }
+
     public var displayText: String {
         // Dooray also sends the filename as text for uploads without a caption.
         if let fileName, !fileName.isEmpty, text.isEmpty || text == fileName {
@@ -1282,7 +1289,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
 
         for log in logs {
-            guard DoorayChannelLogEntry.matchesChannel(in: log, expected: channelId) else { continue }
+            guard DoorayChannelLogEntry.matchesChannel(in: log, expected: channelId),
+                  let sentMs = DoorayChannelLogEntry.wireTimestampMilliseconds(log["sentAt"]) else { continue }
             let logChannelId = log["channelId"] as? String
             let embeddedID = log["id"] as? String
             let embeddedSequence = DoorayChannelLogEntry.positiveSequence(in: log)
@@ -1306,7 +1314,6 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 guard (rowID != nil && rowID == owned.id)
                     || (rowSequence != nil && rowSequence == owned.sequence) else { continue }
             }
-            guard let sentMs = Self.parseTimestampMs(log["sentAt"]) else { continue }
             let sentAt = sentMs / 1000.0
             let delta = abs(sentAt - deliveredAt)
             let recent = sentAt <= deliveredAt && delta <= Self.attachmentBurstWindow
@@ -2042,13 +2049,6 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
     }
 
-    private static func parseTimestampMs(_ raw: Any?) -> Double? {
-        if let d = raw as? Double { return d }
-        if let n = raw as? Int64 { return Double(n) }
-        if let n = raw as? Int { return Double(n) }
-        return nil
-    }
-
     private static func decodeWAPIResult(from data: Data?) -> [String: Any]? {
         guard let data,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -2143,7 +2143,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             return lhs.sentAt < rhs.sentAt
         }
 
-        let updatedAt = Self.parseTimestampMs(item["updatedAt"])
+        let updatedAt = DoorayChannelLogEntry.wireTimestampMilliseconds(item["updatedAt"])
             .map { Date(timeIntervalSince1970: $0 / 1000.0) } ?? clock.now()
         let rawTitle = item["title"] as? String
         let viewerId = (item["memberId"] as? String).flatMap {
@@ -2198,7 +2198,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         referencedLogId: String? = nil
     ) -> DoorayChannelLogEntry? {
         guard DoorayChannelLogEntry.matchesChannel(in: log, expected: fallbackChannelId),
-              let sentMs = Self.parseTimestampMs(log["sentAt"]) else {
+              let sentMs = DoorayChannelLogEntry.wireTimestampMilliseconds(log["sentAt"]) else {
             return nil
         }
         let seq = DoorayChannelLogEntry.wireSequence(log["seq"]) ?? 0

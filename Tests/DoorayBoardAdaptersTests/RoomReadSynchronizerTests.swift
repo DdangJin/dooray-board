@@ -3667,18 +3667,21 @@ struct RoomReadSynchronizerTests {
     }
 
     @Test("HTTP logs must rule out a competing match before assigning the room",
-          arguments: ["missing timestamp", "same body", "different body"])
+          arguments: ["missing timestamp", "false timestamp", "true timestamp", "same body", "different body"])
     func decodedLogUniqueness(evidence: String) async throws {
         let h = Harness(sharedTitles: ["홍길동": ["201", "202"]])
         let at = h.clock.now()
         let ms = Int64(at.timeIntervalSince1970 * 1000)
         let match = #"{"seq":8,"sentAt":\#(ms),"senderName":"홍길동","text":"확인했습니다"}"#
         let separate = #"{"seq":8,"sentAt":\#(ms),"senderName":"홍길동","text":"다른 말"}"#
-        let incomplete = #"{"seq":8,"senderName":"홍길동","text":"확인했습니다"}"#
-        h.fetcher.pages.value = try await decodedLogPages([
-            "201": [match],
-            "202": [evidence == "missing timestamp" ? incomplete : evidence == "same body" ? match : separate],
-        ])
+        let competing = switch evidence {
+        case "missing timestamp": #"{"seq":8,"senderName":"홍길동","text":"확인했습니다"}"#
+        case "false timestamp": #"{"seq":8,"sentAt":false,"senderName":"홍길동","text":"확인했습니다"}"#
+        case "true timestamp": #"{"seq":8,"sentAt":true,"senderName":"홍길동","text":"확인했습니다"}"#
+        case "same body": match
+        default: separate
+        }
+        h.fetcher.pages.value = try await decodedLogPages(["201": [match], "202": [competing]])
         h.send(.connected)
 
         let delivery = h.delivery(1, "홍길동", "확인했습니다", at: at)
@@ -3915,6 +3918,28 @@ struct RoomReadSynchronizerTests {
         let cutoff = complete && hasPrev == "false" ? unreadAt.addingTimeInterval(-1) : nil
         #expect(h.applied.elements.map(\.receipt) == [
             RoomReadReceipt(channelId: "101", through: 8, unsequencedThrough: cutoff),
+        ])
+    }
+
+    @Test("A Boolean send time on either side of the read cursor permits only a sequence receipt",
+          arguments: [false, true], ["false", "true", nil] as [String?])
+    func decodedLogUnreadCutoffRejectsBooleanTime(isReadRow: Bool, wireTime: String?) async throws {
+        let h = Harness()
+        let unreadAt = h.clock.now().addingTimeInterval(-15)
+        let ms = Int64(unreadAt.timeIntervalSince1970 * 1000)
+        let readTime = (isReadRow ? wireTime : nil) ?? String(ms - 10_000)
+        let unreadTime = (isReadRow ? nil : wireTime) ?? String(ms)
+        let read = #"{"seq":8,"sentAt":\#(readTime),"text":"Read fixture"}"#
+        let unread = #"{"seq":9,"sentAt":\#(unreadTime),"text":"Unread fixture"}"#
+        h.fetcher.pages.value = try await decodedLogPages(["101": [read, unread]])
+        h.send(.connected)
+        h.fetcher.details.value["101"] = h.room("101", seq: 9, read: 8)
+        h.send(.read(channelId: "101", through: 8))
+
+        #expect(h.fetcher.logRequests.elements == ["101"])
+        #expect(h.applied.elements.map(\.receipt) == [
+            RoomReadReceipt(channelId: "101", through: 8,
+                            unsequencedThrough: wireTime == nil ? unreadAt.addingTimeInterval(-1) : nil),
         ])
     }
 
