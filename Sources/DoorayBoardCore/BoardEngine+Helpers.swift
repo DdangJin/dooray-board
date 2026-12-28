@@ -448,6 +448,7 @@ extension BoardEngine {
             }
             // A verified room lookup can identify an image whose OS body is just the caption.
             if isRoomCorrelation && item.isCaptionedPhoto { merged.isCaptionedPhoto = true }
+            applyKnownRevisionLocked(to: &merged)
             if (original.channelSeq != merged.channelSeq || room(of: original) != room(of: merged)),
                let revision = readRevision(merged) {
                 resolvedReads[merged.id] = revision
@@ -870,6 +871,7 @@ extension BoardEngine {
         let existingIDs = Set(candidates.map(\.id))
         for raw in fallbackCandidates {
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
+            applyKnownRevisionLocked(to: &item)
             if item.attachment == nil { item.attachment = attachmentCache[item.id]?.metadata }
             item = reclassifyNotification(item, rule: settings.mentionRule)
             if let index = item.matchingDeliveryIndex(in: candidates, batch: fallbackCandidates) {
@@ -894,6 +896,7 @@ extension BoardEngine {
 
     func prepareForReplayLocked(_ raw: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
         var replayed = resolveChannelIdIfMissingLocked(raw, settings: settings)
+        applyKnownRevisionLocked(to: &replayed)
         replayed.replayReadStamp = .init(
             sequenceRevision: sequenceReadRevision, clockGeneration: readSyncWatcher?.captureReadClockGeneration(),
             date: clock.now()

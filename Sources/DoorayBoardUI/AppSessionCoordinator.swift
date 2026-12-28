@@ -305,6 +305,14 @@ public final class AppSessionCoordinator {
                 self.applyNotificationEffects { self.engine.showBatch(items, bypassFilter: false) }
             }
         }
+        threadReplyWatcher?.onMessageChange = { [weak self] change, tenantHost, accountGeneration in
+            Self.dispatchToMain { [weak self] in
+                guard let self else { return }
+                self.applyNotificationEffects {
+                    self.engine.applyMessageChange(change, tenantHost: tenantHost, accountGeneration: accountGeneration)
+                }
+            }
+        }
         threadReplyWatcher?.onThreadRead = { [weak self] channelId, seq, knownTitles, cutoff, tenantHost, accountGeneration in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }

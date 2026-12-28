@@ -17,6 +17,8 @@ struct RoomReadSynchronizerTests {
         let directory = LockedBox<[DoorayRoomSummary]?>([])
         let details = LockedBox<[String: DoorayRoomSummary]>([:])
         let pages = LockedBox<[String: DoorayChannelLogsPage]>([:])
+        /// Returned instead of `pages` when more than 100 rows are requested.
+        let widePages = LockedBox<[String: DoorayChannelLogsPage]>([:])
         let names = LockedBox<[String: String]>([:])
         let threads = LockedBox<[DoorayThreadChannelSummary]>([])
         let requests = LockedArray<String>()
@@ -64,7 +66,7 @@ struct RoomReadSynchronizerTests {
         ) {
             logRequests.append(channelId)
             logLimits.append(limit)
-            let page = pages.value[channelId]
+            let page = (limit > 100 ? widePages.value[channelId] : nil) ?? pages.value[channelId]
             if heldLogRoom.value == channelId {
                 heldLog.withLock { $0 = { completion(page) } }
             } else {
@@ -3264,6 +3266,67 @@ struct RoomReadSynchronizerTests {
             let requests = h.fetcher.logRequests.elements.count
             h.scheduler.advance(by: 60, drain: flush)
             #expect(h.fetcher.logRequests.elements.count == requests)
+        }
+    }
+
+    @Test("A renamed room is reloaded at once, so messages under its new name are identified")
+    func renamedRoomIsReloaded() throws {
+        try withBoard { h, board, flush in
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: flush)
+            var loads = h.completeLists.elements.count
+            // The same name, a thread or another unlisted channel gives no reason to reload.
+            h.send(.renamed(channelId: "201", title: "서버 도구"))
+            h.send(.renamed(channelId: "880", title: "글타래"))
+            #expect(h.completeLists.elements.count == loads)
+
+            h.fetcher.directory.withLock { rooms in
+                rooms = rooms?.map { $0.channelId == "201" ? h.room("201", title: "서버 도구 2팀", seq: 9, read: 4) : $0 }
+            }
+            h.send(.renamed(channelId: "201", title: "서버 도구 2팀"))
+            loads += 1
+            #expect(h.completeLists.elements.count == loads)
+            let at = h.clock.now()
+            h.fetcher.pages.value = ["201": page(wireEntry(10, room: "201", sender: "902", at: at, text: "새 이름으로 온 말"))]
+            h.send(.message(channelId: "201", seq: 10))
+            let delivery = h.delivery(1, "서버 도구 2팀", "김개발: 새 이름으로 온 말", at: at)
+            _ = board.showBatch([delivery], bypassFilter: false)
+            h.resolve(delivery)
+            h.scheduler.advance(by: 6, drain: flush)
+            #expect(board.snapshot.cards.first?.messages.first?.channelId == "201")
+            #expect(h.completeLists.elements.count == loads)
+
+            // A failed reload is retried, because no further event will report the new name.
+            let renamed = h.fetcher.directory.value
+            h.fetcher.directory.value = nil
+            h.send(.renamed(channelId: "201", title: "서버 도구 3팀"))
+            h.fetcher.directory.value = renamed
+            h.scheduler.advance(by: 61, drain: flush)
+            #expect(h.completeLists.elements.count == loads + 1)
+        }
+    }
+
+    @Test("A long parent room is searched further only when its recent messages hold no thread", arguments: [false, true])
+    func threadTraceWidens(isRecent: Bool) throws {
+        try withBoard { h, _, flush in
+            let candidates = LockedArray<String>()
+            h.sync.onThreadCandidates = { ids, _ in candidates.append(contentsOf: ids) }
+            h.send(.connected)
+            h.scheduler.advance(by: 60, drain: flush)
+            h.send(.disconnected)
+            let at = h.clock.now()
+            var root = wireEntry(5, room: "201", sender: "902", at: at.addingTimeInterval(-86_400), text: "점검 일정")
+            root.threadChannelId = "880"
+            root.threadUpdatedAt = at
+            let recent = wireEntry(900, room: "201", sender: "902", at: at.addingTimeInterval(-60), text: "다른 글")
+            h.fetcher.pages.value = ["201": page(hasPrev: true, isRecent ? root : recent)]
+            h.fetcher.widePages.value = ["201": page(root, recent)]
+            h.resolve(h.delivery(1, "서버 도구 | 점검 일정", "김개발: 답글입니다", at: at))
+            h.scheduler.advance(by: 60, drain: flush)
+            h.send(.connected)
+            h.scheduler.advance(by: 60, drain: flush)
+            #expect(candidates.elements == ["880"])
+            #expect(h.fetcher.logLimits.elements == (isRecent ? [100] : [100, 1_000]))
         }
     }
 

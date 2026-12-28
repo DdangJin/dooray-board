@@ -25,6 +25,11 @@ enum VIPActionLabel {
     }
 }
 
+extension DoorayNotification {
+    /// The one line that stands for the message. A change outranks the attachment title that otherwise leads.
+    var leadingText: String { revision == nil ? attachment?.title ?? cleanBody : annotatedBody }
+}
+
 enum MessageCopy {
     static func conversation(_ messages: some Sequence<DoorayNotification>, title: String, calendar: Calendar) -> String {
         var result = "[\(ChannelTitleMatcher.displayTitle(title))]"
@@ -32,8 +37,8 @@ enum MessageCopy {
             let time = message.isTest ? "테스트" : BoardFormatters.formatTime(message.deliveredDate, calendar: calendar)
             result += "\n(\(time)) "
             if let sender = message.sender, !sender.isEmpty { result += "\(sender): " }
-            result += message.cleanBody
-            var needsBreak = !message.cleanBody.isEmpty
+            result += message.annotatedBody
+            var needsBreak = !message.annotatedBody.isEmpty
             if let title = message.attachment?.title, !title.isEmpty {
                 if needsBreak { result += "\n" }
                 result += title
@@ -51,9 +56,9 @@ enum MessageCopy {
         var header = "[\(ChannelTitleMatcher.displayTitle(conversationTitle))]"
         if let sender = message.sender, !sender.isEmpty {
             header += " \(sender)"
-            if !message.cleanBody.isEmpty { header += ":" }
+            if !message.annotatedBody.isEmpty { header += ":" }
         }
-        if !message.cleanBody.isEmpty { header += " \(message.cleanBody)" }
+        if !message.annotatedBody.isEmpty { header += " \(message.annotatedBody)" }
         if let title = message.attachment?.title, !title.isEmpty { header += "\n\(title)" }
         if let text = message.attachment?.text, !text.isEmpty { header += "\n\(text)" }
         return header
@@ -109,7 +114,7 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
                 priority: card.highestPriority,
                 isPinned: card.isPinned,
                 sender: latest?.sender,
-                body: latest?.cleanBody ?? "",
+                body: latest?.annotatedBody ?? "",
                 attachment: latest?.attachment,
                 relativeTimeText: relativeTimeText,
                 visualDecayAlpha: decayAlpha,
@@ -190,7 +195,7 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
         }
         parts.append("\(prioLabel) 알림 \(card.totalMessageCount)건")
         let latest = card.messages.first
-        let snippetRaw = latest?.attachment?.title ?? latest?.cleanBody ?? ""
+        let snippetRaw = latest?.leadingText ?? ""
         let snippet = snippetRaw
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -218,7 +223,7 @@ public struct DefaultBannerPresenter: BannerPresenterProtocol {
             notificationId: notification.id,
             title: notification.title,
             sender: notification.sender,
-            body: notification.cleanBody,
+            body: notification.annotatedBody,
             priority: notification.priority,
             attachment: notification.attachment,
             accessibilityLabel: Self.accessibilitySummary(
@@ -247,9 +252,9 @@ public struct DefaultBannerPresenter: BannerPresenterProtocol {
         }
         let bodyText: String
         if let sender = notification.sender, !sender.isEmpty {
-            bodyText = notification.cleanBody.isEmpty ? sender : "\(sender): \(notification.cleanBody)"
+            bodyText = notification.annotatedBody.isEmpty ? sender : "\(sender): \(notification.annotatedBody)"
         } else {
-            bodyText = notification.cleanBody
+            bodyText = notification.annotatedBody
         }
         let attSummaryPart = notification.attachment?.title.map { " · \($0)" } ?? ""
         return bodyText.isEmpty

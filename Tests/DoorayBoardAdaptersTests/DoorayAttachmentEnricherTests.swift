@@ -1173,6 +1173,44 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    @Test("A page fetched after an edit and a deletion still shows what was delivered", .timeLimit(.minutes(1)))
+    func pageFetchedAfterChanges() async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "originals-\(UUID().uuidString.lowercased()).example.invalid"
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('\(host)', 'SESSION', 'fixture', 1, 1);")
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: configuration)
+            defer { session.invalidateAndCancel() }
+            StubURLProtocol.register(host: host) { request in
+                (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"""
+                {"header":{"isSuccessful":true},"result":{"content":{"hasPrev":false,"logs":[
+                  {"id":"m5","channelId":"201","seq":5,"flags":2,"type":0,"senderId":"901","sentAt":1796173205000,"text":"회의는 4시입니다"}
+                ]}}}
+                """#.utf8))
+            }
+            defer { StubURLProtocol.unregister(host: host) }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session, callbackQueue: nil
+            )
+            func original(_ seq: Int64, _ text: String) -> [String: Any] {
+                ["id": "m\(seq)", "channelId": "201", "seq": seq, "text": text, "type": 0, "flags": 0,
+                 "senderId": "901", "sentAt": 1_796_173_200_000 + seq * 1_000]
+            }
+            enricher.recentOriginals.record(original(5, "회의는 3시입니다"), channelId: "201", seq: 5)
+            enricher.recentOriginals.record(original(6, "지운 말"), channelId: "201", seq: 6)
+            enricher.recentOriginals.markDeleted(channelId: "201", seq: 6)
+            let page: DoorayChannelLogsPage? = await withCheckedContinuation { continuation in
+                enricher.fetchRecentChannelLogs(channelId: "201") { continuation.resume(returning: $0) }
+            }
+            #expect(page?.entries.map(\.text) == ["회의는 3시입니다", "지운 말"])
+        }
+    }
+
     @Test("An attachment attempt in the inferred room cannot suppress the same delivery in the verified room")
     func attachmentAttemptFollowsCorrectedRoom() async throws {
         try await withTempDirectoryAsync { dir in

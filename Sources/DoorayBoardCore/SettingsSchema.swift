@@ -401,6 +401,17 @@ package struct TitleMappingScope: Equatable, Sendable {
     }
 }
 
+/// Threads seen recently, by last activity, so that a restart can follow them again. Belongs to one account.
+package struct KnownThreads: Equatable, Sendable {
+    package let accountDiscriminator: String
+    package var activityById: [String: Date]
+
+    package init(accountDiscriminator: String, activityById: [String: Date]) {
+        self.accountDiscriminator = accountDiscriminator
+        self.activityById = activityById
+    }
+}
+
 public struct SettingsSnapshot: Equatable, Sendable {
     public var displayMode: DisplayMode
     public var filterMode: FilterMode
@@ -415,6 +426,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var cachedAmbiguousTitles: Set<String>
     package var cachedServerOnlyTitles: Set<String> = []
     package var cachedTitleMappingScope: TitleMappingScope?
+    package var knownThreads: KnownThreads?
     public var doorayMemberId: String?
     public var targetDisplayName: String?
     public var targetDisplayId: UInt32?

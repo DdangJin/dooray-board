@@ -14,6 +14,8 @@ public enum ThreadSocketEvent: Equatable, Sendable {
     case message(channelId: String, seq: Int64? = nil)
     case unfollowed(channelId: String)
     case read(channelId: String, through: Int64)
+    case messageChanged(MessageChange)
+    case renamed(channelId: String, title: String)
     case disconnected
 }
 
@@ -172,7 +174,10 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         case authorization, handshakeTimeout, pongTimeout, send, receive, peerClosed
     }
 
+    private static let maxEditedTextLength = 10_000
+
     private let logger: (any LoggerPort)?
+    private let originals: RecentOriginals?
     private let authorize: @Sendable () async -> (request: URLRequest, memberId: String)?
     private let sleep: @Sendable (Duration) async -> Void
     private let transportFactory: ThreadSocketTransportFactory
@@ -187,12 +192,14 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
 
     init(
         logger: (any LoggerPort)? = nil,
+        originals: RecentOriginals? = nil,
         authorize: @escaping @Sendable () async -> (request: URLRequest, memberId: String)?,
         sleep: @escaping @Sendable (Duration) async -> Void = { try? await Task.sleep(for: $0) },
         transportFactory: @escaping ThreadSocketTransportFactory = ThreadSocket.liveTransportFactory,
         heartbeatFactory: @escaping ThreadSocketHeartbeatFactory = ThreadSocket.liveHeartbeatFactory
     ) {
         self.logger = logger
+        self.originals = originals
         self.authorize = authorize
         self.sleep = sleep
         self.transportFactory = transportFactory
@@ -312,8 +319,8 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         markConnected(token: token)
         guard token == generation else { return }
         let decoded = switch message {
-        case let .string(text): Self.decode(Data(text.utf8), memberId: connection.memberId, logger: logger)
-        case let .data(data): Self.decode(data, memberId: connection.memberId, logger: logger)
+        case let .string(text): Self.decode(Data(text.utf8), memberId: connection.memberId, logger: logger, originals: originals)
+        case let .data(data): Self.decode(data, memberId: connection.memberId, logger: logger, originals: originals)
         @unknown default: (pong: false, events: [ThreadSocketEvent]())
         }
         if decoded.pong, connection.awaitingPong {
@@ -355,12 +362,16 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
     }
 
     private enum Inbound {
-        case channelLogCreate, channelCreate, threadChannelMemberJoin, threadChannelMemberLeave, channelMemberReadSeqUpdate
+        case channelLogCreate, channelLogUpdate, channelLogDelete, channelCreate, channelUpdate
+        case threadChannelMemberJoin, threadChannelMemberLeave, channelMemberReadSeqUpdate
 
         init?(normalized: String) {
             switch normalized {
             case "channellogcreate": self = .channelLogCreate
+            case "channellogupdate": self = .channelLogUpdate
+            case "channellogdelete": self = .channelLogDelete
             case "channelcreate": self = .channelCreate
+            case "channelupdate": self = .channelUpdate
             case "threadchannelmemberjoin": self = .threadChannelMemberJoin
             case "threadchannelmemberleave": self = .threadChannelMemberLeave
             case "channelmemberreadsequpdate": self = .channelMemberReadSeqUpdate
@@ -369,7 +380,9 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         }
     }
 
-    static func decode(_ data: Data, memberId: String, logger: (any LoggerPort)? = nil) -> (pong: Bool, events: [ThreadSocketEvent]) {
+    static func decode(
+        _ data: Data, memberId: String, logger: (any LoggerPort)? = nil, originals: RecentOriginals? = nil
+    ) -> (pong: Bool, events: [ThreadSocketEvent]) {
         guard let frame = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let type = frame["type"] as? String else { return (false, []) }
         let action: String
@@ -385,12 +398,12 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         let payload = frame["content"] is NSNull ? frame["contents"] : frame["content"] ?? frame["contents"]
         let events: [ThreadSocketEvent]
         if let row = payload as? [String: Any] {
-            guard let event = decodeRow(row, kind: inbound, memberId: memberId) else { return (false, []) }
+            guard let event = decodeRow(row, kind: inbound, memberId: memberId, originals: originals) else { return (false, []) }
             events = [event]
         } else if let rows = payload as? [Any] {
             events = rows.compactMap { raw in
                 guard let row = raw as? [String: Any] else { return nil }
-                return decodeRow(row, kind: inbound, memberId: memberId)
+                return decodeRow(row, kind: inbound, memberId: memberId, originals: originals)
             }
         } else {
             return (false, [])
@@ -414,25 +427,42 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
                         "channelId": .id(id), "readSeq": .number(seq),
                     ])
                 // Ordinary rooms are far busier than threads. The heartbeat record carries their count instead.
-                case .connected, .disconnected, .message: break
+                case .connected, .disconnected, .message, .messageChanged, .renamed: break
                 }
             }
         }
         return (false, events)
     }
 
-    private static func decodeRow(_ row: [String: Any], kind: Inbound, memberId: String) -> ThreadSocketEvent? {
+    private static func decodeRow(
+        _ row: [String: Any], kind: Inbound, memberId: String, originals: RecentOriginals?
+    ) -> ThreadSocketEvent? {
         guard let channelId = row["channelId"] as? String,
               DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else { return nil }
         switch kind {
         case .channelLogCreate:
             let seq = DoorayChannelLogEntry.positiveSequence(in: row)
+            // The user's own messages are never delivered as notifications.
+            if let originals, let seq, row["senderId"] as? String != memberId {
+                originals.record(row, channelId: channelId, seq: seq)
+            }
             // Only a thread's log names a parent room.
             guard let parent = row["parentChannelId"], !(parent is NSNull) else {
                 return .message(channelId: channelId, seq: seq)
             }
             guard DoorayDeepLinkResolver.isStrictAsciiDigits(parent as? String) else { return nil }
             return .changed(channelId: channelId, seq: seq)
+        case .channelLogUpdate:
+            guard let seq = DoorayChannelLogEntry.positiveSequence(in: row), let text = editedText(of: row) else { return nil }
+            return .messageChanged(MessageChange(channelId: channelId, seq: seq, kind: .edited(text)))
+        case .channelLogDelete:
+            guard let seq = DoorayChannelLogEntry.positiveSequence(in: row) else { return nil }
+            originals?.markDeleted(channelId: channelId, seq: seq)
+            return .messageChanged(MessageChange(channelId: channelId, seq: seq, kind: .deleted))
+        case .channelUpdate:
+            guard let title = (row["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty else { return nil }
+            return .renamed(channelId: channelId, title: title)
         case .channelCreate:
             guard row["type"] as? String == "thread" else { return nil }
         case .threadChannelMemberJoin:
@@ -447,5 +477,16 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             return .read(channelId: channelId, through: through)
         }
         return .changed(channelId: channelId)
+    }
+
+    /// The new text as a notification would show it.
+    private static func editedText(of row: [String: Any]) -> String? {
+        guard ServerLogContent.isEdited(row), case .message(let content) = ServerLogContent.resolve(row),
+              let raw = content["text"] as? String,
+              raw != DoorayChannelLogEntry.fileName(in: content["file"] as? [String: Any]) else { return nil }
+        let text = MessageParser.cleanBodyPreservingPrefix(
+            MessageParser.prepareServerLogText(raw, normalizeMentions: DoorayTextNormalizer.normalizeMentions)
+        )
+        return text.isEmpty ? nil : String(text.prefix(maxEditedTextLength))
     }
 }

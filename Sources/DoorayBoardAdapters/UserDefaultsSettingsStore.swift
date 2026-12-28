@@ -4,6 +4,7 @@ import Foundation
 /// Preserves 100% round-trip compatibility with the legacy 27 UserDefaults keys (ADR-0005).
 public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStorePort {
     private static let titleMappingScopeKey = "cachedTitleMappingScope"
+    private static let knownThreadsKey = "knownThreads"
     private static let serverOnlyTitlesKey = "cachedServerOnlyTitles"
     private let defaults: UserDefaults
     private let lock = NSRecursiveLock()
@@ -249,6 +250,12 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
                 accountDiscriminator: encoded["accountDiscriminator"] as? String
             )
         }
+        if let encoded = defaults.dictionary(forKey: Self.knownThreadsKey),
+           let account = encoded["accountDiscriminator"] as? String {
+            snapshot.knownThreads = KnownThreads(
+                accountDiscriminator: account, activityById: encoded["activityById"] as? [String: Date] ?? [:]
+            )
+        }
         return snapshot
     }
 
@@ -304,6 +311,14 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
                 defaults.set(encoded, forKey: Self.titleMappingScopeKey)
             } else {
                 defaults.removeObject(forKey: Self.titleMappingScopeKey)
+            }
+        }
+        if previous == nil || previous?.knownThreads != snapshot.knownThreads {
+            if let threads = snapshot.knownThreads {
+                defaults.set(["accountDiscriminator": threads.accountDiscriminator, "activityById": threads.activityById] as [String: Any],
+                             forKey: Self.knownThreadsKey)
+            } else {
+                defaults.removeObject(forKey: Self.knownThreadsKey)
             }
         }
         if previous == nil || previous?.doorayMemberId != snapshot.doorayMemberId {

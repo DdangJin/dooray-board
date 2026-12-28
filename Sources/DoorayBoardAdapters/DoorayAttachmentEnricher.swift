@@ -290,6 +290,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     private let enrichQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.enrich", qos: .utility)
     private let mediaPreview = MediaPreview()
+    let recentOriginals = RecentOriginals()
     private let cookieLock = NSLock()
     private let redirectDelegate = NoRedirectSessionDelegate()
     private let session: URLSession
@@ -943,6 +944,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     public func purgeCachesOnMemoryPressure(critical: Bool) {
         if critical {
             attachmentDeliveryLock.withLock { criticalAttachmentGeneration &+= 1 }
+            recentOriginals.removeAll()
         }
         cookieLock.withLock {
             cachedCookie = nil
@@ -1911,7 +1913,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     public func makeThreadEventStream() -> any ThreadEventStreaming {
-        ThreadSocket(logger: logger, authorize: { [weak self] in await self?.authorizeThreadSocket() })
+        ThreadSocket(logger: logger, originals: recentOriginals, authorize: { [weak self] in await self?.authorizeThreadSocket() })
     }
 
     func authorizeThreadSocket() async -> (request: URLRequest, memberId: String)? {
@@ -2204,7 +2206,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
         var mergedById: [String: DoorayChannelLogEntry] = [:]
         for (logId, rawLog) in channelLogMap where rawLog["channelId"] as? String == channelId {
-            if let entry = parseChannelLogEntry(rawLog, fallbackChannelId: channelId, referencedLogId: logId) {
+            let original = recentOriginals.restoringText(of: rawLog, channelId: channelId)
+            if let entry = parseChannelLogEntry(original, fallbackChannelId: channelId, referencedLogId: logId) {
                 mergedById[entry.id] = entry
             }
         }
@@ -2439,6 +2442,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         enrichment: EnrichmentKey? = nil,
         completion: @escaping (_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void
     ) {
+        let recentOriginals = recentOriginals
+        let completion = { (logs: [[String: Any]]?, hasPrev: Bool, didSucceed: Bool) in
+            completion(logs.map { recentOriginals.restore($0, channelId: channelId, hasPrev: hasPrev) }, hasPrev, didSucceed)
+        }
         if !bypassLogCache, let cached = cachedLogs(channelId: channelId, limit: limit, requiredAccount: requiredAccount) {
             completion(cached.logs, cached.hasPrev, true)
             return

@@ -527,7 +527,7 @@ extension BoardEngine {
     }
 
     func recentHistorySnippet(for item: DoorayNotification) -> String {
-        let body = item.cleanBody.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = item.annotatedBody.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         return body.isEmpty ? item.attachment?.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" : body
     }
 
@@ -848,6 +848,10 @@ extension BoardEngine {
             updatePausedCatchUpSnapshotLocked()
         } else {
             prunePausedArrivalsLocked { _ in false }
+        }
+        if critical {
+            messageRevisions.removeAll()
+            messageRevisionOrder.removeAll()
         }
         let maxHandledIds = critical ? 500 : 1000
         if countedHandledMessageOrder.count > maxHandledIds {

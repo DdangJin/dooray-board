@@ -144,7 +144,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 generation = socketMemberId.flatMap {
                     attachmentEnricher.confirmedRoomAccountGeneration(forHost: tenantHost, memberId: $0)
                 }
-            case .disconnected, .read:
+            case .disconnected, .read, .renamed:
                 generation = nil
             }
             roomReadSynchronizer.handle(signal, tenantHost: tenantHost, connectedAccountGeneration: generation)

@@ -251,6 +251,8 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public private(set) var body: String
     public var sender: String?
     public var cleanBody: String
+    /// Set when the message was edited or deleted after delivery.
+    public var revision: MessageRevision?
     // A learned broadcast survives a mention override but does not apply to replacement text.
     private var learnedStandaloneBroadcastBody: String?
     var hasLearnedStandaloneBroadcast: Bool { learnedStandaloneBroadcastBody == cleanBody }
@@ -501,6 +503,7 @@ extension DoorayNotification {
         bytes += attachment?.text?.utf8.count ?? 0
         bytes += attachment?.extraSearchableText?.utf8.count ?? 0
         bytes += attachment?.titleLink?.utf8.count ?? 0
+        bytes += revision?.editedText?.utf8.count ?? 0
         return bytes
     }
 
@@ -528,7 +531,8 @@ extension DoorayNotification {
         // A verified DM has no sender prefix, so one parsed from its OS text belongs to the message.
         let serverReply = other.recId == 0 && (other.isThread || other.isVerifiedDirectMessage)
         if let sender = other.sender, result.sender == nil || serverReply { result.sender = sender }
-        if !other.cleanBody.isEmpty
+        // Server text read after an edit must not replace the delivered text it is shown beside.
+        if !other.cleanBody.isEmpty, other.cleanBody != revision?.editedText
             && (cleanBody.isEmpty || (serverReply && (!hasUploadName || other.hasUploadName || other.isCaptionedPhoto))) {
             result.cleanBody = other.cleanBody
             result.isCaptionedPhoto = other.isCaptionedPhoto

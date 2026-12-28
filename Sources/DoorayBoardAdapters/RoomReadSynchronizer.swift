@@ -7,6 +7,7 @@ public enum RoomSyncSignal: Equatable, Sendable {
     case read(channelId: String, through: Int64)
     /// A room received a message.
     case message(channelId: String, seq: Int64? = nil)
+    case renamed(channelId: String, title: String)
 }
 
 public struct DoorayRoomSummary: Equatable, Sendable {
@@ -126,7 +127,11 @@ public struct ServerRoom: Equatable, Sendable {
     }
 
     /// Without a title, no notification can be matched to this room by name.
-    var hasTitle: Bool { title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }
+    var hasTitle: Bool { trimmedTitle != nil }
+
+    var trimmedTitle: String? {
+        title.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
+    }
 }
 
 public enum RoomDirectoryUpdate: Sendable {
@@ -153,6 +158,8 @@ public enum RoomReadPublication: Sendable {
 /// For a title-only delivery, verify the message in one room's log rather than trusting the directory title.
 public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private static let maxLogs: Int64 = 100
+    // A busy room can receive more than a page of messages after the one its thread hangs from.
+    private static let maxThreadTraceLogs = 1_000
     private static let directoryCutoffBatchSize = 16
     private static let directoryCutoffBatchDelay: TimeInterval = 1
     private static let maxUnlistedReads = 256
@@ -326,7 +333,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var directoryRecoveryPending = false
     private var retry: (any SchedulerToken)?
     // A room with a title delivers under it, so it is never the source of a title that no room has.
-    private var titledRooms: Set<String> = []
+    private var titledRooms: [String: String] = [:]
     private var smallDirectory: Set<String>?
     private var directOpponents: [String: DirectOpponent]?
     private var observingMessagesSince: Date?
@@ -423,7 +430,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                     item.hasIncompleteMessageHistory = true
                 } else {
                     for message in self.recentMessageWindows
-                    where self.verifiesAccountOwnedTitles || !self.titledRooms.contains(message.room) {
+                    where self.verifiesAccountOwnedTitles || self.titledRooms[message.room] == nil {
                         _ = item.recordMessage(in: message.room, during: message.window, seq: message.seq)
                     }
                 }
@@ -451,6 +458,16 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 self.synchronizeIdentificationClock()
                 guard generation == self.identificationClockGeneration else { return }
                 self.recordMessage(in: id, seq: seq, at: receivedAt)
+            }
+        case .renamed(let id, let title):
+            let connection = connectionLock.withLock { latestConnection }
+            queue.async { [weak self] in
+                guard let self, self.connection == connection, self.tenantHost == tenantHost, self.isCurrentConnection,
+                      self.directoryReadPositions.isListed(id), self.titledRooms[id] != title else { return }
+                // No later event repeats the new name, so a failed reload has to be retried.
+                self.directoryRecoveryPending = true
+                self.directoryReloadDue = true
+                self.lookUpNextRead()
             }
         case .connected, .disconnected:
             let (connection, receivedAt, generation) = connectionLock.withLock {
@@ -500,7 +517,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         // prevents publication, but evidence queued before the boundary still belongs
         // to the closing connection and must be counted before reset certifies it.
         guard let accountGeneration, accountGenerationProvider(tenantHost) == accountGeneration,
-              verifiesAccountOwnedTitles || pendingPublications > 0 || !titledRooms.contains(id) else { return }
+              verifiesAccountOwnedTitles || pendingPublications > 0 || titledRooms[id] == nil else { return }
         let window = receivedAt.addingTimeInterval(-Self.matchWindow)...receivedAt.addingTimeInterval(Self.matchWindow)
         retainMessageWindow(window, for: id, seq: seq, receivedAt: receivedAt)
         var evidenceChanged = false
@@ -835,7 +852,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 sync.hasCompleteTitles = update == .complete
                 sync.scheduleMembershipRecheck()
                 if sync.hasCompleteTitles {
-                    sync.titledRooms = Set(served.lazy.filter(\.hasTitle).map(\.receipt.channelId))
+                    sync.titledRooms = served.reduce(into: [:]) { $0[$1.receipt.channelId] = $1.trimmedTitle }
                     sync.smallDirectory = served.count <= Self.maxCandidates
                         ? Set(served.lazy.map(\.receipt.channelId)) : nil
                     if sync.verifiesAccountOwnedTitles {
@@ -1030,8 +1047,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 sync.failedReads[id] = nil
             }
             if includesTitle && sync.hasCompleteTitles {
-                if room.hasTitle { sync.titledRooms.insert(id) } else { sync.titledRooms.remove(id) }
-                let title = room.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = room.trimmedTitle
+                sync.titledRooms[id] = title
                 for index in sync.unidentified.indices {
                     let item = sync.unidentified[index]
                     if item.rooms.contains(id) || item.delivery.title.trimmingCharacters(in: .whitespacesAndNewlines) == title {
@@ -1136,9 +1153,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     // Messenger no longer records the threads it notified about, and the socket reports only
     // those that change while connected. The parent room's log still links each root message to its thread.
     // Those links only select candidates: the thread watcher verifies the reply and its read position.
-    private func traceThread(of id: UUID, through parents: [String]) {
+    private func traceThread(of id: UUID, through parents: [String], limit: Int = Int(maxLogs)) {
         let generation = identificationClockGeneration
-        fetchLogs(of: parents, limit: Int(Self.maxLogs), into: [:], clockGeneration: generation) { sync, pages in
+        fetchLogs(of: parents, limit: limit, into: [:], clockGeneration: generation) { sync, pages in
             guard let index = sync.unidentified.firstIndex(where: { $0.delivery.id == id }) else { return }
             let item = sync.unidentified[index]
             let earliest = item.delivery.deliveredDate.addingTimeInterval(-Self.matchWindow)
@@ -1152,6 +1169,10 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 return
             }
             let failed = pages.count < parents.count
+            if !failed, limit < Self.maxThreadTraceLogs, pages.values.contains(where: \.hasPrev) {
+                sync.traceThread(of: id, through: parents, limit: Self.maxThreadTraceLogs)
+                return
+            }
             sync.postponeIdentification(at: index, reason: failed ? "fetchFailed" : "noThread", candidates: parents.count)
             if failed, item.attempts == 1 {
                 sync.unidentified[index].retryAt = sync.clock.now().addingTimeInterval(Self.identifyRetryDelay)
@@ -1265,7 +1286,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         }
         if verifiesAccountOwnedTitles { return (titled.union(item.messageRooms), closesAt) }
         // Once full, the retained set cannot prove completeness even if a room now has a title.
-        let rooms = item.messageRooms.count > Self.maxCandidates ? item.messageRooms : item.messageRooms.subtracting(titledRooms)
+        let rooms = item.messageRooms.count > Self.maxCandidates ? item.messageRooms : item.messageRooms.subtracting(titledRooms.keys)
         return (rooms, closesAt)
     }
 

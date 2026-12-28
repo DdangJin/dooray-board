@@ -2011,7 +2011,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 snippet = ""
             } else {
                 let latest = card.messages.first
-                let rawSnippet = (latest?.attachment?.title ?? latest?.cleanBody ?? "")
+                let rawSnippet = (latest?.leadingText ?? "")
                     .replacingOccurrences(of: "\n", with: " ")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 snippet = rawSnippet.isEmpty ? "" : " — \(String(rawSnippet.prefix(34)))"

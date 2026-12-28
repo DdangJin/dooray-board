@@ -177,6 +177,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         let channelId: String
         let accountGeneration: UInt64?
     }
+    var messageRevisions: [MessageKey: MessageRevision] = [:]
+    var messageRevisionOrder: [MessageKey] = []
+    let maxMessageRevisions = 200
     // Sequence reads and explicit replays must be ordered even when the clock does not advance.
     var sequenceReadRevision: UInt64 = 0
     struct SequenceReadCursor {
@@ -375,7 +378,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 id: notif.id,
                 title: notif.title,
                 priority: destination.priority,
-                snippet: notif.cleanBody.replacingOccurrences(of: "\n", with: " "),
+                snippet: notif.annotatedBody.replacingOccurrences(of: "\n", with: " "),
                 thread: notif.thread
             )) { return (items, totalCount) }
         }
@@ -385,7 +388,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 id: card.id,
                 title: card.title,
                 priority: card.highestPriority,
-                snippet: card.retainedMessages.first?.cleanBody.replacingOccurrences(of: "\n", with: " ") ?? "",
+                snippet: card.retainedMessages.first?.annotatedBody.replacingOccurrences(of: "\n", with: " ") ?? "",
                 thread: card.thread
             )) { break }
         }
@@ -460,6 +463,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             return effects
         }
 
+        var notifications = notifications
+        for index in notifications.indices { applyKnownRevisionLocked(to: &notifications[index]) }
         let settings = settingsStore.load()
         let mentionRule = settings.mentionRule
         let now = clock.now()

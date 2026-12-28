@@ -3,6 +3,8 @@ import Foundation
 
 public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
     private static let maxRecoveryLogs = 100
+    private static let maxKnownThreads = 40
+    private static let knownThreadLifetime: TimeInterval = 3 * 86_400
 
     private struct TrackedThread {
         let channelId: String
@@ -140,6 +142,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let maxPendingReads = 200
     private var expectedSequences: [String: Int64] = [:]
     private var heldReplies: [PendingReplyCandidate] = []
+    private var knownThreads: KnownThreads?
     private let settingsStore: any SettingsStorePort
     private let memberIdProvider: @Sendable () -> String?
     private let activeChannelIdProvider: @Sendable () -> String?
@@ -167,6 +170,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var _needsInitialThreadRead: (@Sendable (String, Int64, String?, UInt64?) -> Bool)?
     private var _onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?, UInt64?) -> Void)?
     private var _onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
+    private var _onMessageChange: (@Sendable (MessageChange, String?, UInt64?) -> Void)?
     private var _onRoomSyncSignal: (@Sendable (RoomSyncSignal, String?, String?) -> Void)?
     private var generation: UInt64 = 0
     private var _recentNotifications: [DoorayNotification] = []
@@ -249,6 +253,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     public var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)? {
         get { stateLock.withLock { _onDeliveryMatched } }
         set { stateLock.withLock { _onDeliveryMatched = newValue } }
+    }
+
+    public var onMessageChange: (@Sendable (MessageChange, String?, UInt64?) -> Void)? {
+        get { stateLock.withLock { _onMessageChange } }
+        set { stateLock.withLock { _onMessageChange = newValue } }
     }
 
     /// Called in socket order on this watcher's queue, with the tenant that owns the socket.
@@ -353,6 +362,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         startupThreadCandidates = nil
         updateSocketLocked()
         currentViewerId = nil
+        knownThreads = nil
         feedBaselined = false
         resetAccountStateLocked()
     }
@@ -538,6 +548,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             currentViewerId = memberId
             socketConnected = true
             emitRoomSyncSignal(.connected)
+            restoreKnownThreadsLocked(for: memberId)
             // A reconnect does not guarantee replay. Reconcile known IDs, never open the overview.
             if feedInFlight {
                 resumeFeedAfterRequest = true
@@ -595,6 +606,19 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 return
             }
             publishSocketReadLocked(channelId: id, through: seq, thread: thread, refreshDetail: true)
+        case .messageChanged(let change):
+            guard socketConnected, let handler = stateLock.withLock({ _onMessageChange }) else { return }
+            let host = tenantHost
+            let account = accountGeneration
+            dispatchCallback { handler(change, host, account) }
+        case .renamed(let id, let title):
+            guard socketConnected else { return }
+            emitRoomSyncSignal(.renamed(channelId: id, title: title))
+            // A thread's deliveries carry its parent's name, so the old one no longer matches.
+            for thread in feedThreads.values where thread.channelId == id || thread.parentChannelId == id {
+                enqueueDetailLocked(thread.channelId)
+            }
+            refreshPendingLocked()
         }
     }
 
@@ -1271,7 +1295,41 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             resolveAndEmitRepliesLocked(replies, seedEntries: seedEntries, parentChannels: received)
             drainLogQueueLocked()
         }
+        rememberThreadsLocked(snapshot.threads)
         scheduleSafetyTimerLocked()
+    }
+
+    // Messenger lists the threads it notified about only in an overview whose request can mark them as seen.
+    // Remember their IDs instead, so that a restart can match and clear deliveries from them.
+    private func restoreKnownThreadsLocked(for memberId: String) {
+        guard let tenantHost else { return }
+        let account = DoorayDeepLinkResolver.accountDiscriminator(host: tenantHost, memberId: memberId)
+        guard knownThreads?.accountDiscriminator != account else { return }
+        let saved = settingsStore.load().knownThreads
+        let expiry = clock.now().addingTimeInterval(-Self.knownThreadLifetime)
+        let activity = saved?.accountDiscriminator == account ? saved?.activityById.filter { $0.value >= expiry } : nil
+        for id in activity?.keys.sorted() ?? [] where feedThreads[id] == nil { enqueueDetailLocked(id) }
+        knownThreads = KnownThreads(accountDiscriminator: account, activityById: activity ?? [:])
+    }
+
+    private func rememberThreadsLocked(_ threads: [DoorayThreadChannelSummary]) {
+        guard let previous = knownThreads else { return }
+        let expiry = clock.now().addingTimeInterval(-Self.knownThreadLifetime)
+        var activity = previous.activityById
+        for thread in threads {
+            // An hour of precision is enough to rank threads and keeps busy ones from saving on every reply.
+            if let known = activity[thread.channelId], thread.updatedAt < known.addingTimeInterval(3_600) { continue }
+            activity[thread.channelId] = thread.updatedAt
+        }
+        activity = activity.filter { $0.value >= expiry }
+        if activity.count > Self.maxKnownThreads {
+            let recent = activity.sorted { ($0.value, $0.key) > ($1.value, $1.key) }.prefix(Self.maxKnownThreads)
+            activity = Dictionary(uniqueKeysWithValues: recent.map { ($0.key, $0.value) })
+        }
+        guard activity != previous.activityById else { return }
+        let updated = KnownThreads(accountDiscriminator: previous.accountDiscriminator, activityById: activity)
+        knownThreads = updated
+        settingsStore.update { $0.knownThreads = updated }
     }
 
     private func collectRepliesLocked(

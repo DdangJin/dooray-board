@@ -168,6 +168,9 @@ public final class BoardCardView: AccessibleCardContainerView {
         let priority: PriorityTier
         let sender: String
         let displayBody: String
+        let revision: MessageRevision?
+        let isSingleLine: Bool
+        let highContrast: Bool
         let timeZoneIdentifier: String
     }
     private var formattedMessageCache: [MessageTextCacheKey: NSAttributedString] = [:]
@@ -377,7 +380,8 @@ public final class BoardCardView: AccessibleCardContainerView {
             let label = messageFields[slot].label
             label.attributedStringValue = formatMessageAttributedString(
                 message: msg, displayBody: msg.cleanBody, fontSize: messageFontSize(primary: index == 0),
-                isPrimary: index == 0, isBotCard: priority == .bot, showTimeCue: count > 1
+                isPrimary: index == 0, isBotCard: priority == .bot, showTimeCue: count > 1,
+                maxLines: label.maximumNumberOfLines
             )
             messageFields[slot] = MessageField(label: label, id: msg.id, timeCue: count > 1 ? msg.deliveredDate : nil)
         }
@@ -1179,23 +1183,25 @@ public final class BoardCardView: AccessibleCardContainerView {
                     maxLines = 2
                 }
 
-                let hasBodyOrSender = !displayBody.isEmpty || !(msg.sender ?? "").isEmpty
+                let hasBodyOrSender = !displayBody.isEmpty || msg.revision != nil || !(msg.sender ?? "").isEmpty
                 if hasBodyOrSender || !hasAttachment {
                     let msgLabel = reusable.removeValue(forKey: msg.id) ?? BitmapTextField(wrappingLabelWithString: "")
+                    let labelLines = hasAttachment ? min(maxLines, 2) : maxLines
                     msgLabel.attributedStringValue = formatMessageAttributedString(
                         message: msg,
                         displayBody: displayBody,
                         fontSize: fontSize,
                         isPrimary: isPrimaryMsg,
                         isBotCard: prio == .bot,
-                        showTimeCue: visibleMessages.count > 1
+                        showTimeCue: visibleMessages.count > 1,
+                        maxLines: labelLines
                     )
                     messageFields.append(MessageField(
                         label: msgLabel, id: msg.id, timeCue: visibleMessages.count > 1 ? msg.deliveredDate : nil
                     ))
                     msgLabel.usesSingleLineMode = false
                     msgLabel.lineBreakMode = .byTruncatingTail
-                    msgLabel.maximumNumberOfLines = hasAttachment ? min(maxLines, 2) : maxLines
+                    msgLabel.maximumNumberOfLines = labelLines
                     msgLabel.isSelectable = false
                     msgLabel.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
@@ -1912,8 +1918,10 @@ public final class BoardCardView: AccessibleCardContainerView {
         fontSize: CGFloat,
         isPrimary: Bool,
         isBotCard: Bool,
-        showTimeCue: Bool = false
+        showTimeCue: Bool = false,
+        maxLines: Int
     ) -> NSAttributedString {
+        let highContrast = motionInputProvider().increaseContrast
         let key = MessageTextCacheKey(
             messageId: message.id,
             deliveredDate: message.deliveredDate,
@@ -1924,6 +1932,9 @@ public final class BoardCardView: AccessibleCardContainerView {
             priority: message.priority,
             sender: message.sender ?? "",
             displayBody: displayBody,
+            revision: message.revision,
+            isSingleLine: maxLines == 1,
+            highContrast: highContrast,
             timeZoneIdentifier: calendar.timeZone.identifier
         )
         if let cached = formattedMessageCache[key] {
@@ -1947,18 +1958,19 @@ public final class BoardCardView: AccessibleCardContainerView {
                 .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
                 .foregroundColor: senderColor,
             ]
-            let senderText = displayBody.isEmpty ? sender : "\(sender)  "
+            let senderText = displayBody.isEmpty && message.revision == nil ? sender : "\(sender)  "
             result.append(NSAttributedString(string: senderText, attributes: senderAttr))
         }
 
-        if !displayBody.isEmpty {
+        if !displayBody.isEmpty || message.revision != nil {
             result.append(
-                mentionBuilder.attributedString(
-                    text: displayBody,
+                mentionBuilder.messageBody(
+                    message, body: displayBody, layout: maxLines == 1 ? .singleLine : .limited,
                     baseFont: NSFont.systemFont(ofSize: fontSize, weight: .regular),
-                    baseColor: bodyColor
+                    baseColor: bodyColor, highContrast: highContrast
                 )
             )
+            if maxLines != 1 { MentionAttributedTextBuilder.truncatingOriginal(in: result, of: message) }
         }
         if formattedMessageCache.count > 120 {
             formattedMessageCache.removeAll()

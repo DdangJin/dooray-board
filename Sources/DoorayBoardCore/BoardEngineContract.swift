@@ -146,6 +146,8 @@ public protocol BoardEngineProtocol: AnyObject {
     @discardableResult
     func applyAttachment(notificationId: UUID, channelId: String?, attachment: NotificationAttachment) -> (applied: Bool, effects: [BoardEffect])
     @discardableResult
+    func applyMessageChange(_ change: MessageChange, tenantHost: String?, accountGeneration: UInt64?) -> [BoardEffect]
+    @discardableResult
     func markChannelRead(
         channelId: String, knownTitles: Set<String>, before cutoffDate: Date?, tenantHost: String?, accountGeneration: UInt64?
     ) -> [BoardEffect]

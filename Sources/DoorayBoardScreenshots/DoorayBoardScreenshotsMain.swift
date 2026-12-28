@@ -131,6 +131,18 @@ struct DoorayBoardScreenshotsMain {
         )
         let boardThread = ThreadIdentity(channelId: "103", parentRoom: "백엔드 개발팀", topic: "아키텍처 논의")
         let boardThreadTitle = "\(boardThread.parentRoom) | \(boardThread.topic)"
+        var editedReply = NotificationClassifier.makeNotification(
+            recId: 104,
+            title: boardThreadTitle,
+            subtitle: nil,
+            body: "최인프라: 캐시 워밍업 배치 14:10에 자동 실행 예약했습니다.",
+            deliveredDate: now.addingTimeInterval(-780),
+            isTest: false,
+            channelId: boardThread.channelId,
+            rule: rule,
+            thread: boardThread
+        )
+        editedReply.revision = MessageRevision(editedText: "캐시 워밍업 배치 14:20에 자동 실행 예약했습니다.")
         let multiGroupThread = ChannelCard(
             channelId: boardThread.channelId,
             title: boardThreadTitle,
@@ -146,17 +158,7 @@ struct DoorayBoardScreenshotsMain {
                     rule: rule,
                     thread: boardThread
                 ),
-                NotificationClassifier.makeNotification(
-                    recId: 104,
-                    title: boardThreadTitle,
-                    subtitle: nil,
-                    body: "최인프라: 캐시 워밍업 배치 14:20에 자동 실행 예약했습니다.",
-                    deliveredDate: now.addingTimeInterval(-780),
-                    isTest: false,
-                    channelId: boardThread.channelId,
-                    rule: rule,
-                    thread: boardThread
-                ),
+                editedReply,
                 NotificationClassifier.makeNotification(
                     recId: 1030,
                     title: boardThreadTitle,

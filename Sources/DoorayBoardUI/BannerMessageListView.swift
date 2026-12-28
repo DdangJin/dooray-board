@@ -379,9 +379,9 @@ private final class BannerMessageRowView: NSView {
                   attachment?.previewData != nil || attachment?.validLinkURL != nil {
             title = "첨부"
         }
-        body.attributedStringValue = mentionBuilder.attributedString(
-            text: original, baseFont: .systemFont(ofSize: round(13 * fontScale)),
-            baseColor: BoardColors.textPrimary
+        body.attributedStringValue = mentionBuilder.messageBody(
+            message, body: original, layout: .full, baseFont: .systemFont(ofSize: round(13 * fontScale)),
+            baseColor: BoardColors.textPrimary, highContrast: highContrast
         )
         attachmentTitle.attributedStringValue = mentionBuilder.attributedString(
             text: title, baseFont: .systemFont(ofSize: round(12 * fontScale), weight: .semibold),

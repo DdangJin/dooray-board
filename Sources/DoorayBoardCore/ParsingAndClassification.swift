@@ -39,6 +39,9 @@ package enum ServerLogContent {
         }
     }
 
+    /// A link preview updates the row as well, but only the sender's own edit sets this flag.
+    package static func isEdited(_ row: [String: Any]) -> Bool { integer(row["flags"]) == 2 }
+
     package static func integer(_ value: Any?) -> Int? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
         return number as? Int

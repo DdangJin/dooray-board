@@ -122,6 +122,7 @@ public protocol ThreadReplyWatcherPort: AnyObject {
     var onThreadsConfirmed: (@Sendable (_ threads: [ThreadIdentity], _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
     var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)? { get set }
     var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
+    var onMessageChange: (@Sendable (_ change: MessageChange, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
     var onThreadReadThrough: (@Sendable (_ channelId: String, _ seq: Int64, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
 
     func start()
@@ -145,6 +146,11 @@ public extension ThreadReplyWatcherPort {
     var recentNotifications: [DoorayNotification] { [] }
 
     var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    var onMessageChange: (@Sendable (_ change: MessageChange, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? {
         get { nil }
         set {}
     }

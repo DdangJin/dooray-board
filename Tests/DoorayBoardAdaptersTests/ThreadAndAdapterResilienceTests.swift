@@ -4589,6 +4589,88 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
+    @Test("Edits, deletions and renames pass through while connected, and a renamed parent refreshes its threads")
+    func changedMessagesAndRenames() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream, apiHostProvider: { "board.example.invalid" }, accountGenerationProvider: { 3 })
+        defer { h.watcher.stop() }
+        let changes = LockedArray<MessageChange>()
+        let signals = LockedArray<RoomSyncSignal>()
+        h.watcher.onMessageChange = { change, host, account in
+            #expect(host == "board.example.invalid" && account == 3)
+            changes.append(change)
+        }
+        h.watcher.onRoomSyncSignal = { signal, _, _ in signals.append(signal) }
+        h.fetcher.setThreadSnapshot(.init(threads: [
+            .init(isFollowing: true, viewerId: nil, channelId: "9101", parentChannelId: "9100",
+                  parentChannelTitle: "개발팀", parentChannelOpponentId: nil, parentChannelLogId: "800",
+                  rootMessageText: "점검", title: nil, seq: 5, readSeq: 5, unreadCount: 0, updatedAt: h.clock.now(),
+                  recentEntries: []),
+        ]))
+        h.watcher.seedThreadCandidates(["9101"], tenantHost: "board.example.invalid")
+        h.start()
+        let change = MessageChange(channelId: "9101", seq: 5, kind: .deleted)
+        stream.send(.messageChanged(change))
+        h.watcher.flushForTesting()
+        #expect(changes.elements.isEmpty)
+        stream.send(.connected(memberId: "42"))
+        stream.send(.messageChanged(change))
+        h.watcher.flushForTesting()
+        #expect(changes.elements == [change])
+
+        let details = h.fetcher.requestedChannels.elements.count
+        stream.send(.renamed(channelId: "77", title: "관계없는 방"))
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.requestedChannels.elements.count == details)
+        stream.send(.renamed(channelId: "9100", title: "새 부모 방"))
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.requestedChannels.elements.dropFirst(details).contains(["9101"]))
+        #expect(signals.elements.suffix(2) == [
+            .renamed(channelId: "77", title: "관계없는 방"), .renamed(channelId: "9100", title: "새 부모 방"),
+        ])
+    }
+
+    @Test("Known threads are followed again after a restart, only for the same account and only while recent",
+          arguments: ["same", "otherMember", "old"])
+    func knownThreadsSurviveRestart(scenario: String) {
+        let settings = MemSettings()
+        let host = "board.example.invalid"
+        func run(member: String, after delay: TimeInterval = 0, _ body: (WatcherHarness) -> Void) {
+            let stream = Events()
+            let h = WatcherHarness(stream: stream, settings: settings, apiHostProvider: { host }, accountGenerationProvider: { 0 })
+            defer { h.watcher.stop() }
+            h.clock.advance(by: delay)
+            h.start()
+            stream.send(.connected(memberId: member))
+            h.watcher.flushForTesting()
+            body(h)
+        }
+        run(member: "42") { h in
+            #expect(h.fetcher.requestedChannels.elements.flatMap { $0 }.isEmpty)
+            h.setFeed(5, read: 5)
+            h.watcher.seedThreadCandidates(["9101"], tenantHost: host)
+            h.watcher.flushForTesting()
+            #expect(h.watcher.trackedThreadIdsForTesting == ["9101"])
+        }
+        #expect(settings.load().knownThreads?.activityById.keys.sorted() == ["9101"])
+        #expect(settings.load().knownThreads?.accountDiscriminator.contains("42") == false)
+        run(member: scenario == "otherMember" ? "43" : "42", after: scenario == "old" ? 4 * 86_400 : 60) { h in
+            #expect(h.fetcher.requestedChannels.elements.flatMap { $0 } == (scenario == "same" ? ["9101"] : []))
+        }
+    }
+
+    @Test("Known thread IDs survive in the saved preferences until they are removed")
+    func knownThreadsPersist() {
+        let (suiteName, defaults) = makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let known = KnownThreads(accountDiscriminator: "scope", activityById: ["9101": Date(timeIntervalSince1970: 1_800_000_000)])
+        UserDefaultsSettingsStore(defaults: defaults).update { $0.knownThreads = known }
+        let reopened = UserDefaultsSettingsStore(defaults: defaults)
+        #expect(reopened.load().knownThreads == known)
+        reopened.update { $0.knownThreads = nil }
+        #expect(UserDefaultsSettingsStore(defaults: defaults).load().knownThreads == nil)
+    }
+
     @Test("A resolved reply survives transient detail failure unless read or unfollowed",
           arguments: ["unread", "read", "unfollowed"])
     func unreadReplySurvivesDetailFailureDuringSenderResolution(disposition: String) {

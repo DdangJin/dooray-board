@@ -144,7 +144,7 @@ public enum CardSummaryPolicy {
         for message in card.retainedMessages where isSubstantive(message) {
             count += 1
             if count >= minMessageCount { return true }
-            length += message.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).count
+            length += message.currentBody.trimmingCharacters(in: .whitespacesAndNewlines).count
             length += message.attachment?.title?.count ?? 0
             length += message.attachment?.text?.count ?? 0
             if length >= (count == 1 ? minCombinedLength : minMultiMessageCombinedLength) { return true }
@@ -229,7 +229,7 @@ public enum CardSummaryPolicy {
         // Compact is a prefix of this newest-first window; only attachment visibility varies
         // independently of these messages and their full prompt fields.
         for message in recent.reversed() {
-            let body = sanitizeForPrompt(message.cleanBody)
+            let body = sanitizeForPrompt(message.currentBody)
             let mention = message.priority == .mention
             let indicatesIssue = !mention && promptBodyIndicatesIssue(body)
             hasher.combine(message.id)
@@ -239,6 +239,7 @@ public enum CardSummaryPolicy {
             hasher.combine(max(1, message.repeatCount))
             hasher.combine(mention)
             hasher.combine(indicatesIssue)
+            hasher.combine(message.revision?.isDeleted == true)
 
             if let attachment = message.attachment, attachment.hasContent {
                 let text = [attachment.title, attachment.text]
@@ -258,7 +259,7 @@ public enum CardSummaryPolicy {
     private static func isSubstantive(_ message: DoorayNotification) -> Bool {
         // Preview bytes never reach the prompt, so their arrival cannot change its message window.
         if message.attachment?.title?.isEmpty == false || message.attachment?.text?.isEmpty == false { return true }
-        return !message.hasMediaPlaceholder && !isTrivialAcknowledgment(message.cleanBody)
+        return !message.hasMediaPlaceholder && !isTrivialAcknowledgment(message.currentBody)
     }
 
     private static func promptExcerpt(_ text: String, limit: Int) -> String {

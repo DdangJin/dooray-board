@@ -7,7 +7,7 @@ extension BannerPanel {
               let latest = displayMessages.last, !latest.isTest else { return nil }
         var messages: [DoorayNotification] = []
         for message in displayMessages.reversed() where !message.isTest {
-            let body = message.hasMediaPlaceholder ? nil : Self.summaryText(message.cleanBody, isCaption: message.isCaptionedPhoto)
+            let body = message.hasMediaPlaceholder ? nil : Self.summaryText(message.currentBody, isCaption: message.isCaptionedPhoto)
             let title = Self.summaryText(message.attachment?.title)
             let text = Self.summaryText(message.attachment?.text)
             guard body != nil || title != nil || text != nil else { continue }
@@ -21,6 +21,7 @@ extension BannerPanel {
                 channelId: message.channelId, attachment: attachment, repeatCount: message.repeatCount
             )
             input.isCaptionedPhoto = message.isCaptionedPhoto
+            if message.revision?.isDeleted == true { input.revision = MessageRevision(isDeleted: true) }
             messages.append(input)
             if messages.count == 6 { break }
         }
@@ -43,7 +44,7 @@ extension BannerPanel {
         return zip(oldMessages, newMessages).allSatisfy { old, new in
             old.id == new.id && old.channelId == new.channelId
                 && old.title == new.title && old.sender == new.sender && old.priority == new.priority
-                && old.repeatCount <= new.repeatCount && didNotShrink(old.cleanBody, new.cleanBody)
+                && old.revision == new.revision && old.repeatCount <= new.repeatCount && didNotShrink(old.cleanBody, new.cleanBody)
                 && didNotShrink(old.attachment?.title, new.attachment?.title)
                 && didNotShrink(old.attachment?.text, new.attachment?.text)
         }

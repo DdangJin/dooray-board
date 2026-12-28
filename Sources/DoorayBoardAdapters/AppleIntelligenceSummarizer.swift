@@ -326,7 +326,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         var lines: [String] = ["대화방: \(CardSummaryPolicy.sanitizeForPrompt(title))", "메시지:"]
         for msg in window.reversed() {
             let sender = CardSummaryPolicy.promptSender(msg.sender, isBotCard: isBotCard)
-            let rawBody = CardSummaryPolicy.sanitizeForPrompt(msg.cleanBody)
+            let rawBody = CardSummaryPolicy.sanitizeForPrompt(msg.currentBody)
             let clippedBody = rawBody.count > maxBodyChars ? String(rawBody.prefix(maxBodyChars - 1)) + "…" : rawBody
             var entry = "- \(sender): \(clippedBody)"
             if msg.repeatCount > 1 {
@@ -342,6 +342,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
                     entry += " [첨부: \(clippedAtt)]"
                 }
             }
+            if msg.revision?.isDeleted == true { entry += " [삭제됨]" }
             if msg.priority == .mention {
                 entry += " [멘션]"
             } else if CardSummaryPolicy.promptBodyIndicatesIssue(rawBody) {

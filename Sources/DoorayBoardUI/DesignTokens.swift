@@ -189,6 +189,9 @@ public enum BoardColors {
     public static let mentionHighlightBackground: NSColor =
         NSColor.systemOrange.withAlphaComponent(0.24)
 
+    static let editedLabel: NSColor = NSColor.systemYellow.blended(withFraction: 0.35, of: .white) ?? .white
+    static let deletedLabel: NSColor = NSColor.systemRed.blended(withFraction: 0.45, of: .white) ?? .white
+
     public static let oledBlack: NSColor = NSColor(calibratedWhite: 0.0, alpha: 1.0)
 
     public static func backdrop(opacity: BackdropOpacityOption, reduceTransparency: Bool) -> NSColor {
@@ -251,6 +254,77 @@ public struct MentionAttributedTextBuilder: Sendable {
             }
         }
         return attr
+    }
+}
+
+/// How much room a surface has for a message that was edited or deleted.
+enum RevisedBodyLayout {
+    /// The latest text comes first, because the end of the line may be cut off.
+    case singleLine
+    /// The original takes one line, so that a long one cannot push the latest text out of sight.
+    case limited
+    case full
+}
+
+extension MentionAttributedTextBuilder {
+    /// The message as it was delivered, plus what the sender changed since.
+    /// `body` is what the surface shows of the delivered text; it is empty when a preview stands in for it.
+    @MainActor
+    func messageBody(
+        _ message: DoorayNotification, body: String, layout: RevisedBodyLayout,
+        baseFont: NSFont, baseColor: NSColor, highContrast: Bool
+    ) -> NSAttributedString {
+        guard let revision = message.revision else {
+            return attributedString(text: body, baseFont: baseFont, baseColor: baseColor)
+        }
+        let retired: [NSAttributedString.Key: Any] = [
+            .font: baseFont,
+            .foregroundColor: BoardColors.textWhite(alpha: highContrast ? 0.88 : 0.62),
+        ]
+        func struck(_ text: String) -> NSAttributedString {
+            NSAttributedString(string: text, attributes: retired.merging(
+                [.strikethroughStyle: NSUnderlineStyle.single.rawValue], uniquingKeysWith: { $1 }
+            ))
+        }
+
+        let result = NSMutableAttributedString(string: revision.label, attributes: [
+            .font: NSFont.systemFont(ofSize: baseFont.pointSize, weight: .semibold),
+            .foregroundColor: revision.isDeleted ? BoardColors.deletedLabel : BoardColors.editedLabel,
+        ])
+        if !body.isEmpty {
+            result.append(NSAttributedString(string: "  ", attributes: retired))
+            result.append(revision.isDeleted ? struck(message.currentBody)
+                : attributedString(text: message.currentBody, baseFont: baseFont, baseColor: baseColor))
+        }
+        guard !body.isEmpty, let before = message.supersededBody else { return result }
+
+        let original = NSMutableAttributedString(string: "수정 전  ", attributes: retired)
+        switch layout {
+        case .singleLine:
+            original.append(struck(before))
+            result.append(NSAttributedString(string: "  (", attributes: retired))
+            result.append(original)
+            result.append(NSAttributedString(string: ")", attributes: retired))
+            return result
+        case .limited:
+            original.append(struck(before.split(whereSeparator: \.isNewline).joined(separator: " ")))
+        case .full:
+            original.append(struck(before))
+        }
+        original.append(NSAttributedString(string: "\n", attributes: retired))
+        original.append(result)
+        return original
+    }
+
+    /// Keeps the first of several paragraphs on one line once everything before it is in place.
+    @MainActor
+    static func truncatingOriginal(in text: NSMutableAttributedString, of message: DoorayNotification) {
+        guard message.supersededBody != nil else { return }
+        let lineBreak = (text.string as NSString).range(of: "\n")
+        guard lineBreak.location != NSNotFound else { return }
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: NSMaxRange(lineBreak)))
     }
 }
 

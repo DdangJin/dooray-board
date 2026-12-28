@@ -1444,7 +1444,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 let media = notification.mediaKind != nil || notification.attachment?.previewData != nil
                 let item = media ? previous.last { $0.mediaKind == nil && $0.attachment?.previewData == nil } : previous.last
                 if let item {
-                    let text = item.cleanBody.isEmpty ? (item.attachment?.title ?? item.attachment?.text ?? "") : item.cleanBody
+                    let text = item.annotatedBody.isEmpty ? (item.attachment?.title ?? item.attachment?.text ?? "") : item.annotatedBody
                     line = (item.sender?.isEmpty == false ? "\(item.sender!): " : "") + Self.singleLine(text)
                 }
             }
@@ -1457,7 +1457,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         persistentMediaPreview?.animates = persistentMediaPreview?.image != nil && !MotionPolicy.shouldReduceMotion(input: motionInput)
         let hasPreview = persistentMediaPreview?.image != nil
         let visibleBody = hasPreview && !notification.isCaptionedPhoto ? "" : notification.cleanBody
-        let hasBannerBody = !visibleBody.isEmpty || ((!grouped || !hasPreview) && !(notification.sender ?? "").isEmpty)
+        let hasBannerBody = !visibleBody.isEmpty || notification.revision != nil
+            || ((!grouped || !hasPreview) && !(notification.sender ?? "").isEmpty)
         if let bodyLabel = persistentBodyLabel {
             bodyLabel.maximumNumberOfLines = compact || grouped ? 1 : 3
             if privacyMasked {
@@ -1476,19 +1477,21 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 let attrBody = NSMutableAttributedString()
                 if let sender = notification.sender, !sender.isEmpty {
                     let senderColor = BoardColors.senderColor(priority: notification.priority, isPrimary: true)
-                    let senderText = visibleBody.isEmpty ? sender : "\(sender): "
+                    let senderText = visibleBody.isEmpty && notification.revision == nil ? sender : "\(sender): "
                     attrBody.append(NSAttributedString(string: senderText, attributes: [
                         .font: NSFont.systemFont(ofSize: round(13 * mult), weight: .semibold),
                         .foregroundColor: senderColor,
                     ]))
                 }
-                if !visibleBody.isEmpty {
-                    attrBody.append(mentionBuilder.attributedString(
-                        text: visibleBody,
+                let singleLine = bodyLabel.maximumNumberOfLines == 1
+                if !visibleBody.isEmpty || notification.revision != nil {
+                    attrBody.append(mentionBuilder.messageBody(
+                        notification, body: visibleBody, layout: singleLine ? .singleLine : .limited,
                         baseFont: bodyFont,
-                        baseColor: bodyColor
+                        baseColor: bodyColor, highContrast: motionInput.increaseContrast
                     ))
                 }
+                if !singleLine { MentionAttributedTextBuilder.truncatingOriginal(in: attrBody, of: notification) }
                 bodyLabel.attributedStringValue = Self.limitingParagraphs(attrBody, to: bodyLabel.maximumNumberOfLines)
             } else {
                 bodyLabel.isHidden = true
