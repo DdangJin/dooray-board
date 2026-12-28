@@ -411,15 +411,49 @@ extension BoardEngine {
             return (beforePriority != updated.priority || split != nil, upgradedToMention ? updated : nil)
         }
 
-        func finishBannerUpdate(at index: Int, reportPromotion: Bool = true, to effects: inout [BoardEffect]) {
+        func finishBannerUpdate(at index: Int, to effects: inout [BoardEffect]) {
             let (changed, promoted) = updateBanner(at: index, to: &effects)
             if changed {
                 let countEffect = BoardEffect.notifyActiveCountChanged(visibleCountLocked)
                 if !effects.contains(countEffect) { effects.append(countEffect) }
             }
-            if reportPromotion, let promoted {
+            if let promoted {
                 appendActiveMentionPromotionEffects(isTest: promoted.isTest, to: &effects)
             }
+        }
+
+        func updateSnoozedCopy(at index: Int, messageIndex: Int, to effects: inout [BoardEffect])
+            -> (removed: Bool, promoted: DoorayNotification?) {
+            let split = isolateForAttachment(&_snapshot.snoozedCards[index].card.retainedMessages, at: messageIndex)
+            cacheAttachmentLocked(attachment, for: notificationId)
+            let promoted = attachAndReclassifyLocked(
+                &_snapshot.snoozedCards[index].card.retainedMessages[messageIndex], attachment: attachment, rule: rule
+            )
+            let updated = _snapshot.snoozedCards[index].card.retainedMessages[messageIndex]
+            let isVIP = _snapshot.snoozedCards[index].card.isVIP || settings.isVIPChannel(
+                title: _snapshot.snoozedCards[index].card.title, thread: _snapshot.snoozedCards[index].card.thread
+            )
+            if !_snapshot.snoozedCards[index].card.isPinned
+                && shouldRemoveMessageLocked(updated, settings: settings, isVIP: isVIP, category: "board") {
+                _snapshot.snoozedCards[index].card.retainedMessages.remove(at: messageIndex)
+                if _snapshot.snoozedCards[index].card.retainedMessages.isEmpty {
+                    _snapshot.snoozedCards.remove(at: index)
+                    controlsChanged = true
+                    effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked()))
+                } else {
+                    clearCardSummary(&_snapshot.snoozedCards[index].card)
+                    if split != nil { sortAndCapMessagesLocked(in: &_snapshot.snoozedCards[index].card) }
+                }
+                return (true, nil)
+            }
+            let regrouped = regroupEnrichedBotReceiptLocked(in: &_snapshot.snoozedCards[index].card, at: messageIndex)
+            if split != nil || regrouped {
+                sortAndCapMessagesLocked(in: &_snapshot.snoozedCards[index].card)
+                clearCardSummary(&_snapshot.snoozedCards[index].card)
+            } else {
+                boundCardRetentionLocked(&_snapshot.snoozedCards[index].card)
+            }
+            return (false, promoted ? updated : nil)
         }
 
         // 1. Active board cards
@@ -475,6 +509,13 @@ extension BoardEngine {
                     _snapshot.pulseHighPriority = upgradedToMention
                 }
 
+                // A replay leaves its original receipt in the snooze. Update it without waking the group.
+                for sIdx in _snapshot.snoozedCards.indices.reversed() {
+                    if let mIdx = _snapshot.snoozedCards[sIdx].card.retainedMessages.firstIndex(where: matchesRequest) {
+                        _ = updateSnoozedCopy(at: sIdx, messageIndex: mIdx, to: &effects)
+                    }
+                }
+
                 // A pin protects the board card, not the separately presented banner.
                 let bannerChanged = bannerNotifications.firstIndex(where: matchesRequest)
                     .map { updateBanner(at: $0, to: &effects).changed } ?? false
@@ -497,53 +538,19 @@ extension BoardEngine {
         // 2. Snoozed cards
         for sIdx in _snapshot.snoozedCards.indices {
             if let mIdx = _snapshot.snoozedCards[sIdx].card.retainedMessages.firstIndex(where: matchesRequest) {
-                let split = isolateForAttachment(&_snapshot.snoozedCards[sIdx].card.retainedMessages, at: mIdx)
-                cacheAttachmentLocked(attachment, for: notificationId)
-                let upgradedToMention = attachAndReclassifyLocked(
-                    &_snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx],
-                    attachment: attachment,
-                    rule: rule
-                )
-                let promotedMsg = _snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx]
-
                 var effects: [BoardEffect] = []
-                let cardIsVIP = _snapshot.snoozedCards[sIdx].card.isVIP || settings.isVIPChannel(title: _snapshot.snoozedCards[sIdx].card.title, thread: _snapshot.snoozedCards[sIdx].card.thread)
-                if !_snapshot.snoozedCards[sIdx].card.isPinned
-                    && shouldRemoveMessageLocked(promotedMsg, settings: settings, isVIP: cardIsVIP, category: "board") {
-                    _snapshot.snoozedCards[sIdx].card.retainedMessages.remove(at: mIdx)
-                    if _snapshot.snoozedCards[sIdx].card.retainedMessages.isEmpty {
-                        _snapshot.snoozedCards.remove(at: sIdx)
-                        controlsChanged = true
-                        effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked()))
-                    } else {
-                        clearCardSummary(&_snapshot.snoozedCards[sIdx].card)
-                        if split != nil { sortAndCapMessagesLocked(in: &_snapshot.snoozedCards[sIdx].card) }
-                    }
-                    if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
-                        effects.append(.renderBoard(_snapshot))
-                    }
-                    if let bIdx = bannerNotifications.firstIndex(where: matchesRequest) {
-                        finishBannerUpdate(at: bIdx, to: &effects)
-                    }
-                    return result(true, effects)
+                let updated = updateSnoozedCopy(at: sIdx, messageIndex: mIdx, to: &effects)
+                let bannerIndex = bannerNotifications.firstIndex(where: matchesRequest)
+                // A receipt already visible after replay gets its own update, not a conversation wake.
+                var wakeWasBlocked = false
+                if let promoted = updated.promoted, bannerIndex == nil,
+                   !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
+                    wakeWasBlocked = !wakeSnoozedMentionLocked(at: sIdx, message: promoted, settings: settings, to: &effects)
                 }
-                let regrouped = regroupEnrichedBotReceiptLocked(in: &_snapshot.snoozedCards[sIdx].card, at: mIdx)
-                if split != nil || regrouped {
-                    sortAndCapMessagesLocked(in: &_snapshot.snoozedCards[sIdx].card)
-                    clearCardSummary(&_snapshot.snoozedCards[sIdx].card)
-                } else {
-                    boundCardRetentionLocked(&_snapshot.snoozedCards[sIdx].card)
+                if let bannerIndex {
+                    finishBannerUpdate(at: bannerIndex, to: &effects)
                 }
-                let shouldWake = upgradedToMention && !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar)
-                let woke = shouldWake
-                    && wakeSnoozedMentionLocked(at: sIdx, message: promotedMsg, settings: settings, to: &effects)
-                // A replay can show a banner even when its pinned card cannot wake.
-                // A successful banner wake already presents and cues the revised receipt.
-                if !woke || settings.displayMode != .banner,
-                   let bIdx = bannerNotifications.firstIndex(where: matchesRequest) {
-                    finishBannerUpdate(at: bIdx, reportPromotion: !woke, to: &effects)
-                }
-                if shouldWake, !woke,
+                if updated.removed || wakeWasBlocked,
                    settings.displayMode == .dedicatedBoard, !_snapshot.isScreenLocked, !settings.isBoardHidden {
                     effects.append(.renderBoard(_snapshot))
                 }

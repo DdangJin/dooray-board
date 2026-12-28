@@ -42,15 +42,33 @@ extension BoardEngine {
                 effects.removeSubrange(effectStart...)
             }
         }
-        for message in card.retainedMessages.reversed() where message.id != preferredID {
-            guard let banner = upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
-                                                  preserving: preserved, to: &effects) else { return nil }
+        func restore(_ message: DoorayNotification) -> Bool {
+            var restored = message
+            if !message.foldedReceipts.isEmpty {
+                // A receipt independently recalled from this burst is already resident.
+                // Replace its standalone row with the restored burst, preserving each receipt once.
+                for index in bannerNotifications.indices.reversed() where
+                    restored.sharesFoldedDelivery(with: bannerNotifications[index]) {
+                    let visible = bannerNotifications[index]
+                    restored.mergeFoldedReceipts(from: visible, limit: maxReceiptsPerCardRow)
+                    if visible.id != restored.id {
+                        bannerNotifications.remove(at: index)
+                        effects.append(.dismissBanner(visible.id))
+                    }
+                }
+            } else if let visible = bannerNotifications.first(where: { $0.id == message.id && $0.foldedReceipts.isEmpty }) {
+                restored = message.mergingDelivery(visible, rule: settingsStore.load().mentionRule)
+            }
+            guard let banner = upsertBannerLocked(restored, groupPriority: priority, userRequested: userRequested,
+                                                  preserving: preserved, to: &effects) else { return false }
             appendBannerPresentationLocked(banner, to: &effects)
+            return true
+        }
+        for message in card.retainedMessages.reversed() where message.id != preferredID {
+            guard restore(message) else { return nil }
         }
         if let preferredID, let message = card.retainedMessages.first(where: { $0.id == preferredID }) {
-            guard let banner = upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
-                                                  preserving: preserved, to: &effects) else { return nil }
-            appendBannerPresentationLocked(banner, to: &effects)
+            guard restore(message) else { return nil }
         }
         let targetID: UUID
         if card.isPinned {

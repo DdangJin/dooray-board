@@ -1030,6 +1030,79 @@ struct BoardEngineTests {
         }
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
+    func recentReplayKeepsVerifiedConversationSnoozed(mode: DisplayMode, pinned: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, mentionKeywords: ["@Demo"], toastDuration: 0
+        ))
+        let engine = h.engine
+        let start = h.clock.now()
+        func reply(_ sequence: Int64, body: String) -> DoorayNotification {
+            DoorayNotification(
+                recId: sequence, title: "Example room", subtitle: nil, body: body,
+                deliveredDate: start.addingTimeInterval(TimeInterval(sequence)), isTest: false,
+                channelId: "201", channelSeq: sequence
+            )
+        }
+        func visible() -> [DoorayNotification] {
+            mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+        }
+
+        let a = reply(1, body: "Earlier reply")
+        let b = reply(2, body: "[사진]")
+        engine.showBatch([a, b], bypassFilter: false)
+        let card = try #require(engine.snapshot.cards.first)
+        if pinned { engine.togglePin(cardId: card.id) }
+        engine.snoozeCard(cardId: card.id, duration: 60)
+        engine.setDisplayMode(mode)
+        let original = try #require(engine.snapshot.snoozedCards.first)
+        try #require(original.card.isPinned == pinned)
+
+        h.clock.advance(by: 3)
+        engine.replayNotification(id: b.id)
+        #expect(engine.snapshot.snoozedCards == [original])
+        #expect(visible().map(\.id) == [b.id])
+
+        engine.replayNotification(id: b.id)
+        engine.show(b)
+        #expect(engine.snapshot.snoozedCards == [original])
+        #expect(visible().map(\.id) == [b.id])
+
+        let attachment = NotificationAttachment(title: "Example photo", text: "@Demo updated detail", titleLink: nil, colorHex: nil)
+        let completion = engine.applyAttachment(notificationId: b.id, channelId: "201", attachment: attachment)
+        #expect(completion.effects.filter { $0 == .notifyPromotedToMention }.count == 1)
+        #expect(visible().filter { $0.id == b.id }.map(\.attachment) == [attachment])
+        #expect(engine.snapshot.snoozedCards.map(\.wakeAt) == [original.wakeAt])
+        #expect(engine.snapshot.snoozedCards.flatMap(\.card.messages).filter { $0.id == b.id }.map(\.attachment) == [attachment])
+
+        // An explicit wake, unlike recall, brings back the rest of the group.
+        let currentSnooze = try #require(engine.snapshot.snoozedCards.first)
+        engine.wakeSnoozedCard(cardId: currentSnooze.id)
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        #expect(Set(visible().map(\.id)) == [a.id, b.id])
+        #expect(visible().count == 2)
+        #expect(visible().filter { $0.id == b.id }.map(\.attachment) == [attachment])
+
+        let liveCardID = mode == .banner ? b.id : try #require(engine.snapshot.cards.first?.id)
+        engine.snoozeCard(cardId: liveCardID, duration: 120)
+        let renewed = try #require(engine.snapshot.snoozedCards.first)
+        #expect(renewed.card.isPinned == pinned)
+        #expect(renewed.wakeAt == h.clock.now().addingTimeInterval(120))
+        engine.replayNotification(id: b.id)
+        #expect(engine.snapshot.snoozedCards == [renewed])
+        #expect(visible().map(\.id) == [b.id])
+
+        // A fresh unread arrival still wakes the snooze and merges the replayed copy.
+        h.clock.advance(by: 1)
+        let c = reply(3, body: "New unread reply")
+        engine.show(c)
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        #expect(Set(visible().map(\.id)) == [a.id, b.id, c.id])
+        #expect(visible().count == 3)
+        #expect(visible().filter { $0.id == b.id }.map(\.attachment) == [attachment])
+        if pinned { #expect(engine.snapshot.cards.filter(\.isPinned).count == 1) }
+    }
+
     enum VerifiedRoomSnoozeOutcome: CaseIterable {
         case unread, duplicateSequence, olderSequence, read, filtered, replay, paused, pausedArrival, locked
         case otherRoom, otherAccount, sameReceipt, noSequence
@@ -6797,6 +6870,39 @@ struct BoardEngineTests {
         try #require(card.messages.map(\.repeatCount) == [2])
         engine.snoozeCard(cardId: card.id, duration: 60)
         return (older, newer)
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
+    func recentReplayOfFoldedReceiptWakesExactlyOnce(mode: DisplayMode, resnooze: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let (older, newer) = try snoozeFoldedBotBurst(engine, now: h.clock.now())
+        engine.setDisplayMode(mode)
+        let original = try #require(engine.snapshot.snoozedCards.first)
+        func visible() -> [DoorayNotification] {
+            mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+        }
+
+        engine.replayNotification(id: newer.id)
+        #expect(visible().map(\.id) == [newer.id])
+        #expect(engine.snapshot.snoozedCards == [original])
+        if resnooze {
+            let visibleID = mode == .banner ? newer.id : try #require(engine.snapshot.cards.first?.id)
+            engine.snoozeCard(cardId: visibleID, duration: 120)
+            #expect(visible().isEmpty)
+            #expect(engine.snapshot.snoozedCards.map(\.wakeAt) == [h.clock.now().addingTimeInterval(120)])
+        }
+
+        let pending = try #require(engine.snapshot.snoozedCards.first)
+        engine.wakeSnoozedCard(cardId: pending.id)
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        var receipts: [UUID] = []
+        for row in visible() {
+            row.forEachReceipt { receipts.append($0.id) }
+        }
+        #expect(receipts.count == 2)
+        #expect(Set(receipts) == [older.id, newer.id])
+        #expect(visible().map(\.repeatCount) == [2])
     }
 
     @Test("Replay and redelivery do not inflate a visible bot burst", arguments: [true, false])

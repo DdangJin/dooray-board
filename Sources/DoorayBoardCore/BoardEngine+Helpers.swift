@@ -1356,17 +1356,12 @@ extension BoardEngine {
         bannerNotifications.removeAll { groupIds.contains($0.id) }
     }
 
-    func wakeMatchingBannerSnoozesLocked(
-        _ item: DoorayNotification,
-        userRequested: Bool = false, preserving protectedIDs: Set<UUID> = [],
-        to effects: inout [BoardEffect]
-    ) -> Bool {
+    func wakeMatchingBannerSnoozesLocked(_ item: DoorayNotification, to effects: inout [BoardEffect]) -> Bool {
         var wokeAny = false
         while let idx = _snapshot.snoozedCards.firstIndex(where: { matchesCardConversationLocked($0.card, item: item) }) {
             let entry = _snapshot.snoozedCards[idx]
             guard restoreSnoozedBannerLocked(
-                entry.card, groupPriority: min(entry.card.highestPriority, item.priority),
-                userRequested: userRequested, preserving: protectedIDs, to: &effects
+                entry.card, groupPriority: min(entry.card.highestPriority, item.priority), to: &effects
             ) != nil else { break }
             _snapshot.snoozedCards.remove(at: idx)
             wokeAny = true

@@ -629,12 +629,14 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 continue
             }
 
-            for entry in _snapshot.snoozedCards where snoozeWakeTargets[entry.id] == nil
-                && matchesCardConversationLocked(entry.card, item: item) {
-                // Leave a snoozed pin pending rather than displace an existing pin.
-                if entry.card.isPinned, findCardIndexLocked(item) == nil,
-                   _snapshot.cards.lazy.filter(\.isPinned).count >= maxBoardCards { continue }
-                snoozeWakeTargets[entry.id] = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
+            if origin != .replay {
+                for entry in _snapshot.snoozedCards where snoozeWakeTargets[entry.id] == nil
+                    && matchesCardConversationLocked(entry.card, item: item) {
+                    // Leave a snoozed pin pending rather than displace an existing pin.
+                    if entry.card.isPinned, findCardIndexLocked(item) == nil,
+                       _snapshot.cards.lazy.filter(\.isPinned).count >= maxBoardCards { continue }
+                    snoozeWakeTargets[entry.id] = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
+                }
             }
 
             let (cardId, wasCoalesced, replayRowID) = upsertBoardNotificationLocked(
@@ -835,9 +837,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 continue
             }
 
-            if !keepReplayBatch, wakeMatchingBannerSnoozesLocked(
-                item, userRequested: origin == .replay, to: &presentationEffects
-            ) {
+            if origin != .replay, wakeMatchingBannerSnoozesLocked(item, to: &presentationEffects) {
                 wokeSnoozed = true
             }
 
@@ -873,13 +873,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
         if canPresent, keepReplayBatch {
             enforceBannerCapacityLocked(preserving: replayBannerIDs, to: &effects)
-            for item in replayCandidates where isRecentNotificationVisibleLocked(item, displayMode: .banner) {
-                if wakeMatchingBannerSnoozesLocked(
-                    item, userRequested: true, preserving: replayBannerIDs, to: &presentationEffects
-                ) {
-                    wokeSnoozed = true
-                }
-            }
         }
 
         if wokeSnoozed {
