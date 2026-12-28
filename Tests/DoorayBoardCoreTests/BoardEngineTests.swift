@@ -1103,6 +1103,110 @@ struct BoardEngineTests {
         if pinned { #expect(engine.snapshot.cards.filter(\.isPinned).count == 1) }
     }
 
+    enum ThreadAttachmentEntry: CaseIterable {
+        case explicitCorrelation, dualDelivery
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], ThreadAttachmentEntry.allCases.flatMap { entry in
+        [false, true].flatMap { pinned in [false, true].map { replay in (entry, pinned, replay) } }
+    })
+    func lateThreadAttachmentKeepsReplayedConversationSnoozed(
+        mode: DisplayMode, scenario: (entry: ThreadAttachmentEntry, pinned: Bool, replay: Bool)
+    ) throws {
+        let (entry, pinned, replay) = scenario
+        let rule = MentionRule(keywords: ["@Demo"])
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, mentionKeywords: rule.keywords, toastDuration: 0,
+            playSoundOnHighPriority: true
+        ))
+        let engine = h.engine
+        let thread = ThreadIdentity(channelId: "201", parentRoom: "Example room", topic: "Thread")
+        func reply(recId: Int64, body: String, sequence: Int64? = nil,
+                   attachment: NotificationAttachment? = nil) -> DoorayNotification {
+            NotificationClassifier.makeNotification(
+                recId: recId, title: "Example room | Thread", subtitle: nil, body: body,
+                deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId,
+                attachment: attachment, rule: rule, explicitSender: "Sender", inferSenderFromBody: false,
+                thread: thread, channelSeq: sequence
+            )
+        }
+        func visible() -> [DoorayNotification] {
+            mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+        }
+        let older = reply(recId: 1, body: "Earlier reply", sequence: 1)
+        let os = reply(recId: 2, body: "Reply to replay")
+        engine.showBatch([older, os], bypassFilter: false)
+        let card = try #require(engine.snapshot.cards.first)
+        if pinned { engine.togglePin(cardId: card.id) }
+        engine.snoozeCard(cardId: card.id, duration: 60)
+        engine.setDisplayMode(mode)
+        let original = try #require(engine.snapshot.snoozedCards.first)
+        try #require(original.card.isPinned == pinned)
+        try #require(visible().isEmpty)
+
+        h.clock.advance(by: 1)
+        let attachment = NotificationAttachment(title: "Example file", text: "@Demo review",
+                                                titleLink: nil, colorHex: nil)
+        let server = reply(recId: 0, body: os.body, sequence: 2, attachment: attachment)
+        func complete() -> [BoardEffect] {
+            switch entry {
+            case .explicitCorrelation: engine.correlateReply(server, with: os.id)
+            case .dualDelivery: engine.show(server)
+            }
+        }
+        try #require(server.priority == .mention && os.priority == .group)
+        if replay {
+            #expect(!engine.replayNotification(id: os.id).contains(.playHighPrioritySound))
+            try #require(visible().map(\.id) == [os.id])
+        }
+
+        let effects = complete()
+        #expect(effects.filter { $0 == .playHighPrioritySound }.count == (replay ? 0 : 1))
+        #expect(effects.filter { $0 == .notifyPromotedToMention }.count == (replay ? 0 : 1))
+        let row = try #require(visible().first { $0.id == os.id })
+        #expect(row.priority == .mention && row.channelSeq == 2)
+        #expect(row.attachment == attachment && row.deliveredDate == os.deliveredDate)
+        if !replay {
+            #expect(engine.snapshot.snoozedCards.isEmpty)
+            #expect(Set(visible().map(\.id)) == [older.id, os.id])
+            #expect(visible().count == 2)
+            if pinned { #expect(engine.snapshot.cards.filter(\.isPinned).count == 1) }
+            let duplicate = complete()
+            #expect(!duplicate.contains(.notifyPromotedToMention))
+            #expect(!duplicate.contains(.playHighPrioritySound))
+            #expect(presented(duplicate).isEmpty)
+            return
+        }
+
+        #expect(presented(effects).isEmpty)
+        #expect(!effects.contains { if case .scheduleNextSnoozeWake = $0 { true } else { false } })
+        #expect(visible().map(\.id) == [os.id])
+        if mode == .banner { #expect(effects.contains(.updateBanner(row))) }
+        let retained = try #require(engine.snapshot.snoozedCards.first)
+        #expect(engine.snapshot.snoozedCards.count == 1)
+        #expect(retained.id == original.id && retained.wakeAt == original.wakeAt && retained.card.isPinned == pinned)
+        #expect(Set(retained.card.messages.map(\.id)) == [older.id, os.id])
+        let snoozed = try #require(retained.card.messages.first { $0.id == os.id })
+        #expect(snoozed.priority == .mention && snoozed.channelSeq == 2 && snoozed.attachment == attachment)
+
+        let duplicate = complete()
+        #expect(!duplicate.contains(.notifyPromotedToMention))
+        #expect(!duplicate.contains(.playHighPrioritySound))
+        #expect(presented(duplicate).isEmpty)
+        #expect(engine.snapshot.snoozedCards == [retained])
+        #expect(visible().map(\.id) == [os.id])
+
+        h.clock.advance(by: 1)
+        let fresh = reply(recId: 3, body: "@Demo New unread reply", sequence: 3)
+        let arrival = engine.show(fresh)
+        #expect(arrival.filter { $0 == .playHighPrioritySound }.count == 1)
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        #expect(Set(visible().map(\.id)) == [older.id, os.id, fresh.id])
+        #expect(visible().count == 3)
+        #expect(visible().first { $0.id == os.id }?.attachment == attachment)
+        if pinned { #expect(engine.snapshot.cards.filter(\.isPinned).count == 1) }
+    }
+
     enum VerifiedRoomSnoozeOutcome: CaseIterable {
         case unread, duplicateSequence, olderSequence, read, filtered, replay, paused, pausedArrival, locked
         case otherRoom, otherAccount, sameReceipt, noSequence

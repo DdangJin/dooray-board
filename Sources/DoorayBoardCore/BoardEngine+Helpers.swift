@@ -337,6 +337,9 @@ extension BoardEngine {
         let canWakeForRoomArrival = isRoomCorrelation && !_snapshot.snoozedCards.isEmpty
             && canPresentBackgroundAlertsLocked && !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar)
         var verifiedRoomArrival: DoorayNotification?
+        let canPromoteSnoozedMention = item.recId == 0 && item.isThread && item.attachment != nil
+            && !_snapshot.snoozedCards.isEmpty
+        var activeReplayedReceiptIDs: Set<UUID> = []
         var matched = false
         var mergedForLog: DoorayNotification?
         var resolvedReads: [UUID: UInt64] = [:]
@@ -413,6 +416,9 @@ extension BoardEngine {
             }
             let original = messages[index]
             let merged = mergeMessage(original)
+            if onActiveSurface && canPromoteSnoozedMention && original.replayReadStamp != nil {
+                activeReplayedReceiptIDs.insert(original.id)
+            }
             if onActiveSurface && canWakeForRoomArrival && original.recId > 0 && original.replayReadStamp == nil,
                original.conversationChannelId == nil || original.channelIdInferredFromTitle,
                let verifiedRoom = item.verifiedMuteChannelId, merged.verifiedMuteChannelId == verifiedRoom,
@@ -513,8 +519,7 @@ extension BoardEngine {
         var snoozeRemoved = false
         var snoozedMentions: [DoorayNotification] = []
         func recordSnoozedPromotion(_ message: DoorayNotification, from previousPriority: PriorityTier) {
-            if item.recId == 0, item.isThread, item.attachment != nil,
-               previousPriority != .mention, message.priority == .mention,
+            if canPromoteSnoozedMention, previousPriority != .mention, message.priority == .mention,
                NotificationClassifier.attachmentMentionsUser(message.attachment, rule: settings.mentionRule) {
                 snoozedMentions.append(message)
             }
@@ -707,9 +712,10 @@ extension BoardEngine {
             matched = true
         }
 
-        // Restore the group after retiring reads and admitting newly eligible receipts.
+        // An active replay receives the enrichment without waking its snoozed group.
+        // Restore the other groups only after reads and correlation have settled.
         if !snoozedMentions.isEmpty, !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
-            for message in snoozedMentions where !isResolvedRead(message) {
+            for message in snoozedMentions where !activeReplayedReceiptIDs.contains(message.id) && !isResolvedRead(message) {
                 guard let index = _snapshot.snoozedCards.firstIndex(where: {
                     $0.card.retainedMessages.contains { $0.id == message.id }
                 }) else { continue }
