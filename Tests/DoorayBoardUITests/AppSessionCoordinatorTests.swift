@@ -829,6 +829,38 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    private final class CapturedSnoozeScheduler: @unchecked Sendable, SchedulerPort {
+        final class Wake: @unchecked Sendable, SchedulerToken {
+            let delay: TimeInterval
+            private var action: (@Sendable () -> Void)?
+
+            init(delay: TimeInterval, action: @escaping @Sendable () -> Void) {
+                self.delay = delay
+                self.action = action
+            }
+
+            func cancel() { action = nil }
+
+            func fire() {
+                let action = self.action
+                cancel()
+                action?()
+            }
+        }
+
+        private(set) var wakes: [Wake] = []
+
+        func scheduleOnce(after delay: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            let wake = Wake(delay: delay, action: action)
+            wakes.append(wake)
+            return wake
+        }
+
+        func scheduleRepeating(interval: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            InlineScheduler().scheduleRepeating(interval: interval, action: action)
+        }
+    }
+
     private final class MemorySettings: @unchecked Sendable, SettingsStorePort {
         var current: SettingsSnapshot
         init(_ initial: SettingsSnapshot) { self.current = initial }
@@ -911,9 +943,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
             return isFocusActive
         }
 
-        func publishFocusState(_ active: Bool) {
+        func publishFocusState(_ active: Bool, notify: Bool = true) {
             isFocusActive = active
-            onFocusStateChanged?(active)
+            if notify { deliverFocusCallback() }
+        }
+
+        func deliverFocusCallback() {
+            onFocusStateChanged?(isFocusActive)
         }
     }
 
@@ -1232,7 +1268,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         canResolveDeepLink: Bool = true,
         makeFocusWatcher: ((FixedClock) -> any FocusModeWatcherPort)? = nil,
         roomResolver: (any RoomResolverPort)? = nil,
-        makeReadSyncWatcher: ((FixedClock, MemorySettings) -> any ReadSyncWatcherPort)? = nil
+        makeReadSyncWatcher: ((FixedClock, MemorySettings) -> any ReadSyncWatcherPort)? = nil,
+        scheduler: any SchedulerPort = InlineScheduler()
     ) -> Harness {
         let clock = FixedClock(now)
         let cal = FixedCalendar()
@@ -1268,7 +1305,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             clock: clock,
             calendar: cal,
             settingsStore: settings,
-            scheduler: InlineScheduler(),
+            scheduler: scheduler,
             deepLinkResolver: canResolveDeepLink ? FakeDeepLinkResolver() : nil,
             workspace: workspace,
             readSyncWatcher: readSyncWatcher,
@@ -3073,6 +3110,83 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testScheduledSnoozeWaitsForFocusEvenWhenCallbackIsHeld() throws {
+        for (active, syncEnabled, focusOverride) in [
+            (true, true, false), (false, true, false), (true, false, false), (true, true, true)
+        ] {
+            let context = "focus=\(active), sync=\(syncEnabled), override=\(focusOverride)"
+            let scheduler = CapturedSnoozeScheduler()
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .banner, toastDuration: 0, syncWithMacOSFocus: syncEnabled
+            ), scheduler: scheduler)
+            defer { h.overlay.stop() }
+            h.coordinator.initializeFocusState()
+            let note = bannerNote(1, "Scheduled review", room: "101")
+            h.coordinator.handleWatcherEvent(.notifications([note]))
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [note.id], context)
+            h.coordinator.applyEffects(h.engine.snoozeCard(cardId: note.id, duration: 60))
+            let wake = try XCTUnwrap(scheduler.wakes.last)
+            let deferred = h.engine.snapshot.snoozedCards
+            XCTAssertEqual(deferred.count, 1, context)
+            XCTAssertEqual(wake.delay, 60, context)
+            h.clock.current = h.clock.now().addingTimeInterval(wake.delay)
+            let overrideUntil = h.clock.now().addingTimeInterval(300)
+            h.settings.update {
+                $0.quietHoursOverrideUntil = overrideUntil
+                if focusOverride { $0.focusSyncOverrideUntil = overrideUntil }
+            }
+            h.focusWatcher.publishFocusState(active, notify: false)
+            XCTAssertFalse(h.settings.load().isMacOSFocusActive, context)
+            XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty, context)
+
+            wake.fire()
+
+            let paused = active && syncEnabled && !focusOverride
+            XCTAssertEqual(h.settings.load().isMacOSFocusActive, active && syncEnabled, context)
+            XCTAssertEqual(h.engine.snapshot.snoozedCards.map(\.id), paused ? deferred.map(\.id) : [], context)
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), paused ? [] : [note.id], context)
+            XCTAssertEqual(h.settings.load().quietHoursOverrideUntil, overrideUntil, context)
+            XCTAssertEqual(h.settings.load().focusSyncOverrideUntil, focusOverride ? overrideUntil : nil, context)
+            h.focusWatcher.deliverFocusCallback()
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), paused ? [] : [note.id], context)
+            let alreadyPresented = h.overlay.activeBannerPanelsForTesting.first
+            h.focusWatcher.publishFocusState(false)
+            XCTAssertTrue(h.engine.snapshot.snoozedCards.isEmpty, context)
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [note.id], context)
+            if !paused { XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.first === alreadyPresented, context) }
+            XCTAssertEqual(scheduler.wakes.count, 1, context)
+            XCTAssertEqual(h.settings.load().quietHoursOverrideUntil, overrideUntil, context)
+        }
+    }
+
+    func testMaintenanceAndPauseExpiryWaitForPendingFocusBeforeWakingSnoozes() {
+        for maintenance in [true, false] {
+            let context = maintenance ? "maintenance" : "pause timer"
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .banner, toastDuration: 0, syncWithMacOSFocus: true
+            ))
+            defer { h.overlay.stop() }
+            h.coordinator.initializeFocusState()
+            let note = bannerNote(1, "Review after pause", room: "101")
+            h.coordinator.handleWatcherEvent(.notifications([note]))
+            h.coordinator.applyEffects(h.engine.snoozeCard(cardId: note.id, duration: 60))
+            h.coordinator.pause(minutes: 1)
+            h.clock.current = h.clock.now().addingTimeInterval(61)
+            h.focusWatcher.publishFocusState(true, notify: false)
+
+            if maintenance { h.coordinator.handleAutoExpireTick() }
+            else { h.coordinator.handlePauseStateTransition() }
+
+            XCTAssertEqual(h.engine.snapshot.snoozedCards.count, 1, context)
+            XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty, context)
+            h.focusWatcher.deliverFocusCallback()
+            XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty, context)
+            h.focusWatcher.publishFocusState(false)
+            XCTAssertTrue(h.engine.snapshot.snoozedCards.isEmpty, context)
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [note.id], context)
+        }
+    }
+
     func testUnlockKeepsDueSnoozeQueuedWhenFocusActivationIsPending() {
         for (focusActive, syncEnabled) in [(true, true), (false, true), (true, false)] {
             let scenario = "unlock focus=\(focusActive), sync=\(syncEnabled)"
@@ -3652,6 +3766,62 @@ final class AppSessionCoordinatorTests: XCTestCase {
                     XCTAssertTrue(presented().contains { $0.id == queued.id }, context)
                     XCTAssertEqual(h.workspace.soundCount, beforeReplay + 1, "Explicit replay cue: \(context)")
                 }
+            }
+        }
+    }
+
+    func testLateAttachmentMentionChecksFocusEvenWhenCallbackIsHeld() async throws {
+        for mode in [DisplayMode.dedicatedBoard, .banner] {
+            for (active, syncEnabled, focusOverride) in [
+                (true, true, false), (false, true, false), (true, false, false), (true, true, true)
+            ] {
+                let context = "\(mode), focus=\(active), sync=\(syncEnabled), override=\(focusOverride)"
+                let settings = SettingsSnapshot(
+                    displayMode: mode, filterMode: .priorityAll, mentionKeywords: ["@dev"],
+                    toastDuration: 0, syncWithMacOSFocus: syncEnabled, playSoundOnHighPriority: true
+                )
+                let h = makeHarness(initialSettings: settings)
+                defer { h.overlay.stop() }
+                h.coordinator.initializeFocusState()
+                h.enricher.deferEnrichment = true
+                let webhook = NotificationClassifier.makeNotification(
+                    recId: 1, title: "Dooray! News", subtitle: nil, body: "build-job",
+                    deliveredDate: h.clock.now(), isTest: false, channelId: "9002",
+                    rule: settings.mentionRule
+                )
+                let attachment = NotificationAttachment(title: "Build", text: "@dev review", titleLink: nil, colorHex: nil)
+                func presented() -> [DoorayNotification] {
+                    mode == .banner ? h.overlay.presentedBannerDeliveries : h.engine.snapshot.cards.flatMap(\.messages)
+                }
+
+                h.coordinator.handleWatcherEvent(.notifications([webhook]))
+                XCTAssertEqual(presented().map(\.priority), [.bot], context)
+                let panel = h.overlay.activeBannerPanelsForTesting.first
+                let overrideUntil = h.clock.now().addingTimeInterval(300)
+                h.settings.update {
+                    $0.quietHoursOverrideUntil = overrideUntil
+                    if focusOverride { $0.focusSyncOverrideUntil = overrideUntil }
+                }
+                h.focusWatcher.publishFocusState(active, notify: false)
+                XCTAssertFalse(h.settings.load().isMacOSFocusActive, context)
+
+                try h.enricher.complete(webhook.id, with: attachment)
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async { continuation.resume() }
+                }
+
+                XCTAssertEqual(presented().map(\.id), [webhook.id], context)
+                XCTAssertEqual(presented().map(\.priority), [.mention], context)
+                XCTAssertEqual(presented().first?.attachment, attachment, context)
+                let expectedSounds = active && syncEnabled && !focusOverride ? 0 : 1
+                XCTAssertEqual(h.settings.load().isMacOSFocusActive, active && syncEnabled, context)
+                XCTAssertEqual(h.workspace.soundCount, expectedSounds, context)
+                h.focusWatcher.deliverFocusCallback()
+                h.focusWatcher.publishFocusState(false)
+                XCTAssertEqual(h.workspace.soundCount, expectedSounds, context)
+                XCTAssertEqual(presented().map(\.id), [webhook.id], context)
+                if mode == .banner { XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.first === panel, context) }
+                XCTAssertEqual(h.settings.load().quietHoursOverrideUntil, overrideUntil, context)
             }
         }
     }

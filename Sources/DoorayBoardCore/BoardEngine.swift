@@ -192,6 +192,21 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
     }
 
+    private var _onScheduledSnoozeWake: (@Sendable () -> Void)?
+    /// The app session owns scheduled admission so it can reconcile Focus before the engine mutates.
+    package var onScheduledSnoozeWake: (@Sendable () -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onScheduledSnoozeWake
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            _onScheduledSnoozeWake = newValue
+        }
+    }
+
     public var snapshot: BoardSnapshot {
         lock.lock()
         defer { lock.unlock() }

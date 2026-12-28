@@ -107,9 +107,15 @@ public final class AppSessionCoordinator {
 
     public func wire() {
         self.lastEffectivePauseState = settingsStore.load().isEffectivelyPaused(at: clock.now(), calendar: calendar.calendar)
-        engine.onScheduledEffects = { [weak self] effects in
+        engine.onScheduledSnoozeWake = { [weak self] in
             Self.dispatchToMain { [weak self] in
-                self?.applyEffects(effects)
+                guard let self else { return }
+                if self.reconcileObservedFocusState() {
+                    // A transition already handles due snoozes when presentation is allowed.
+                    self.handlePauseStateTransition(refreshStatus: true)
+                } else {
+                    self.applyEffects(self.engine.wakeDueSnoozedCards())
+                }
             }
         }
 
@@ -263,7 +269,7 @@ public final class AppSessionCoordinator {
         focusWatcher.onFocusStateChanged = { [weak self] _ in
             Self.dispatchToMain { [weak self] in
                 guard let self, self.reconcileObservedFocusState() else { return }
-                self.handlePauseStateTransition()
+                self.handlePauseStateTransition(refreshStatus: true)
             }
         }
 
@@ -380,11 +386,14 @@ public final class AppSessionCoordinator {
                     DispatchQueue.main.async { [weak self] in
                         MainActor.assumeIsolated {
                             guard let self, self.attachmentRequestGeneration == generation else { return }
+                            let focusChanged = self.reconcileObservedFocusState()
                             let resolvedAtt = att ?? NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil)
                             let (_, applyAttEffects) = self.engine.applyAttachment(
                                 notificationId: notifId, channelId: channelId, attachment: resolvedAtt
                             )
                             self.applyEffects(applyAttEffects)
+                            // Filter or promote the enriched receipt before resuming deferred presentation.
+                            if focusChanged { self.handlePauseStateTransition(refreshStatus: true) }
                         }
                     }
                 }
@@ -652,8 +661,7 @@ public final class AppSessionCoordinator {
     public func handleClockChanged() {
         // A wall-clock jump can cross an assertion's end before its timer fires.
         refreshSyncedFocusState()
-        handlePauseStateTransition()
-        applyEffects(engine.wakeDueSnoozedCards())
+        handlePauseStateTransition(refreshStatus: true)
         refreshCalendarLabels()
     }
 
@@ -765,21 +773,25 @@ public final class AppSessionCoordinator {
     }
 
     public func handleAutoExpireTick() {
+        // Pruning can free a slot and restore a due snooze itself.
+        let focusChanged = reconcileObservedFocusState()
         pruneExpiredNotifications()
-        applyEffects(engine.wakeDueSnoozedCards())
         let settings = settingsStore.load()
         if settings.syncWithMacOSFocus {
             focusWatcher.checkIfChanged()
         }
         let now = clock.now()
         let cal = calendar.calendar
-        if settings.hasExpiredPauseTimer(at: now)
+        if focusChanged || settings.hasExpiredPauseTimer(at: now)
             || settings.isEffectivelyPaused(at: now, calendar: cal) != lastEffectivePauseState {
-            handlePauseStateTransition()
+            handlePauseStateTransition(refreshStatus: true)
+        } else {
+            applyEffects(engine.wakeDueSnoozedCards())
         }
     }
 
     public func handlePauseStateTransition() {
+        reconcileObservedFocusState()
         handlePauseStateTransition(refreshStatus: true)
     }
 

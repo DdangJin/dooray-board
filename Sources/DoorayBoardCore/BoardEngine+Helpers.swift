@@ -1922,6 +1922,11 @@ extension BoardEngine {
         let delay = max(0.5, earliest.timeIntervalSince(clock.now()))
         snoozeWakeToken = scheduler.scheduleOnce(after: delay) { [weak self] in
             guard let self else { return }
+            // The getter releases the engine lock before the handler reads Focus or calls the engine.
+            if let wake = self.onScheduledSnoozeWake {
+                wake()
+                return
+            }
             let effects = self.wakeDueSnoozedCards()
             if !effects.isEmpty {
                 self.onScheduledEffects?(effects)
