@@ -132,9 +132,10 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
     }
 
-    private let timeoutSeconds: TimeInterval
+    private static let timeout: Duration = .seconds(15)
     private let debounceSeconds: TimeInterval
     private let queueUptime: @Sendable () -> TimeInterval
+    private let waitForTimeout: @Sendable () async throws -> Void
     private let overrideAvailability: SummarizerAvailability?
     private let customInferencer: (@Sendable (InferenceRequest, Bool) async throws -> String?)?
     private let structuredInferencer: (@Sendable (InferenceRequest, Bool) async throws -> CardSummaryResult?)?
@@ -151,9 +152,9 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
 
     public init(logger: (any LoggerPort)? = nil) {
         self.logger = logger
-        self.timeoutSeconds = 15.0
         self.debounceSeconds = 4.0
         self.queueUptime = Self.systemUptime
+        self.waitForTimeout = Self.sleepUntilTimeout
         self.overrideAvailability = nil
         self.customInferencer = nil
         self.structuredInferencer = nil
@@ -161,40 +162,21 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         self.isInferenceThrottled = Self.shouldThrottleInference
     }
 
-    public convenience init(
-        logger: (any LoggerPort)? = nil,
-        timeoutSeconds: TimeInterval = 15.0,
-        debounceSeconds: TimeInterval = 0.0,
-        availabilityOverride: SummarizerAvailability? = nil,
-        inferencer: (@Sendable (InferenceRequest, Bool) async throws -> String?)? = nil,
-        structuredInferencer: (@Sendable (InferenceRequest, Bool) async throws -> CardSummaryResult?)? = nil
-    ) {
-        self.init(
-            logger: logger,
-            timeoutSeconds: timeoutSeconds,
-            debounceSeconds: debounceSeconds,
-            availabilityOverride: availabilityOverride,
-            inferencer: inferencer,
-            structuredInferencer: structuredInferencer,
-            observeStandbyReservation: nil
-        )
-    }
-
     init(
         logger: (any LoggerPort)? = nil,
-        timeoutSeconds: TimeInterval = 15.0,
         debounceSeconds: TimeInterval = 0.0,
         availabilityOverride: SummarizerAvailability? = nil,
         inferencer: (@Sendable (InferenceRequest, Bool) async throws -> String?)? = nil,
         structuredInferencer: (@Sendable (InferenceRequest, Bool) async throws -> CardSummaryResult?)? = nil,
         observeStandbyReservation: (@Sendable () -> Void)? = nil,
         throttleOverride: (@Sendable () -> Bool)? = nil,
-        queueUptime: @escaping @Sendable () -> TimeInterval = AppleIntelligenceSummarizer.systemUptime
+        queueUptime: @escaping @Sendable () -> TimeInterval = AppleIntelligenceSummarizer.systemUptime,
+        waitForTimeout: @escaping @Sendable () async throws -> Void = AppleIntelligenceSummarizer.sleepUntilTimeout
     ) {
         self.logger = logger
-        self.timeoutSeconds = max(0.05, timeoutSeconds)
         self.debounceSeconds = max(0.0, debounceSeconds)
         self.queueUptime = queueUptime
+        self.waitForTimeout = waitForTimeout
         self.overrideAvailability = availabilityOverride
         self.customInferencer = inferencer
         self.structuredInferencer = structuredInferencer
@@ -537,7 +519,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
 
     private func startInferenceLocked(_ next: PendingEntry) {
         let generation = purgeGeneration
-        let timeoutNs = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000)
+        let waitForTimeout = waitForTimeout
         let custom = customInferencer
         let structured = structuredInferencer
         let card = next.card
@@ -573,7 +555,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             let inferenceStart = ContinuousClock.now
             do {
                 // The inference may outlive its timeout; measure the worker, not the waiter.
-                let rawResult = try await Self.runWithTimeout(nanoseconds: timeoutNs) { [weak self] in
+                let rawResult = try await Self.runWithTimeout(after: waitForTimeout) { [weak self] in
                     if let structured {
                         let finish = self?.logger?.beginMemoryMeasurement(.aiInference)
                         defer { finish?() }
@@ -657,8 +639,10 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         logger.log("ai", "summaryFailed", level: .warning, fields: fields)
     }
 
+    @Sendable static func sleepUntilTimeout() async throws { try await Task.sleep(for: timeout) }
+
     private static func runWithTimeout<T: Sendable>(
-        nanoseconds: UInt64,
+        after timeout: @escaping @Sendable () async throws -> Void,
         operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
         let race = TimeoutRaceState<T>()
@@ -674,7 +658,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
                 }
                 let timeoutTask = Task.detached(priority: .utility) {
                     do {
-                        try await Task.sleep(nanoseconds: nanoseconds)
+                        try await timeout()
                         race.resolve(.failure(SummaryTimeoutError()))
                     } catch {
                         // Cancelled cleanly when operation won or caller cancelled.

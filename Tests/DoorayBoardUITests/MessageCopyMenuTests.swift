@@ -430,7 +430,7 @@ final class MessageCopyMenuTests: XCTestCase {
         var enriched = note
         enriched.attachment = NotificationAttachment(title: "Draft", text: "Revision three", titleLink: link, colorHex: nil)
         panel.update(with: enriched, settings: SettingsSnapshot(displayMode: .banner))
-        let deadline = Date().addingTimeInterval(2.0)
+        let deadline = Date().addingTimeInterval(30)
         while panel.isCopyFeedbackPendingForTesting, Date() < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }

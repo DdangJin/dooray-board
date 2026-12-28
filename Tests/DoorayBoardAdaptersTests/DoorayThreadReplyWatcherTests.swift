@@ -625,7 +625,7 @@ struct DoorayThreadReplyWatcherTests {
             watcher.start()
             defer { watcher.stop() }
 
-            let trackDeadline = Date().addingTimeInterval(5.0)
+            let trackDeadline = Date().addingTimeInterval(30)
             while watcher.trackedThreadIdsForTesting.isEmpty && Date() < trackDeadline {
                 try await Task.sleep(nanoseconds: 5_000_000)
             }

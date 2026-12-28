@@ -21,7 +21,8 @@ final class BannerSummaryTests: XCTestCase {
             XCTAssertLessThanOrEqual(label.frame.maxX, size.width)
             XCTAssertLessThanOrEqual(label.frame.maxY, size.height)
         }
-        XCTAssertEqual(label.frame, tag.bounds.insetBy(dx: 6, dy: 1))
+        XCTAssertGreaterThanOrEqual(label.frame.width, label.fittedFrameSize.width)
+        XCTAssertEqual(label.frame.midX, tag.bounds.midX, accuracy: 0.5)
     }
 
     func testLongSummaryKeepsTagBesideTitleAndWrapsAcrossFullWidth() throws {

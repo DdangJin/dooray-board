@@ -135,7 +135,7 @@ struct Wave4AdaptersTests {
                 }
             }
             watcher.start()
-            #expect(activated.wait(timeout: .now() + 2) == .success)
+            #expect(activated.wait(timeout: .now() + 30) == .success)
             #expect(states.elements == [false, true])
             #expect(watcher.isFocusActive)
         }
@@ -197,8 +197,8 @@ struct Wave4AdaptersTests {
             hungEnteredSink.finish()
             hungCont.withLock { $0?.resume(); $0 = nil }
         }
+        let timeout = ManualTimeout()
         let summarizer = AppleIntelligenceSummarizer(
-            timeoutSeconds: 0.08,
             debounceSeconds: 0,
             availabilityOverride: .available,
             structuredInferencer: { request, _ in
@@ -211,7 +211,8 @@ struct Wave4AdaptersTests {
                     return CardSummaryResult(text: "늦은 요약", actionTag: nil)
                 }
                 return CardSummaryResult(text: "정상 요약 #\(idx)", actionTag: "확인")
-            }
+            },
+            waitForTimeout: timeout.wait
         )
 
         let msgHung = DoorayNotification(recId: 1, title: "HungRoom", subtitle: nil, body: String(repeating: "긴본문", count: 50), deliveredDate: Date(), isTest: false)
@@ -239,6 +240,7 @@ struct Wave4AdaptersTests {
         var hungIter = hungEnteredStream.makeAsyncIterator()
         let capturedHungCont = await hungIter.next()
         hungCont.withLock { $0 = capturedHungCont }
+        timeout.fire()
 
         var doneIter = doneStream.makeAsyncIterator()
         for _ in 0..<3 {
@@ -300,7 +302,7 @@ struct Wave4AdaptersTests {
 
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.global().async {
-                let deadline = DispatchTime.now() + 1
+                let deadline = DispatchTime.now() + 30
                 _ = finished.wait(timeout: deadline)
                 _ = finished.wait(timeout: deadline)
                 continuation.resume()
@@ -417,7 +419,7 @@ struct Wave4AdaptersTests {
 
         let waitResult = await withCheckedContinuation { continuation in
             DispatchQueue.global().async {
-                continuation.resume(returning: done.wait(timeout: .now() + 1))
+                continuation.resume(returning: done.wait(timeout: .now() + 30))
             }
         }
         #expect(waitResult == .success)

@@ -1,5 +1,5 @@
 import Darwin
-import DoorayBoardAdapters
+@testable import DoorayBoardAdapters
 import DoorayBoardCore
 import Foundation
 import Testing
@@ -267,8 +267,8 @@ struct AdaptersHarnessTests {
             blockerReleaseSink.finish()
         }
 
+        let timeout = ManualTimeout()
         let summarizer = AppleIntelligenceSummarizer(
-            timeoutSeconds: 0.25,
             availabilityOverride: .available,
             inferencer: { request, _ in
                 startedOrder.append(request.fingerprint)
@@ -280,11 +280,12 @@ struct AdaptersHarnessTests {
                     return "첫 번째 완료"
                 }
                 if request.fingerprint == "slow-fp" {
-                    try await Task.sleep(nanoseconds: 1_000_000_000)
-                    return "느린 요약"
+                    timeout.fire()
+                    try await waitUntilCancelled()
                 }
                 return "요약: \(request.fingerprint)"
-            }
+            },
+            waitForTimeout: timeout.wait
         )
 
         #expect(summarizer.availability == .available)
@@ -359,23 +360,23 @@ struct AdaptersHarnessTests {
         #expect(slowResult == nil)
     }
 
-    @Test("Milestone 2/8: AppleIntelligenceSummarizer structured outcome returns actionTag, timedOut on timeout, and transientSkip on cancellation")
+    @Test("Milestone 2/8: AppleIntelligenceSummarizer structured outcome returns actionTag, timedOut on timeout, and transientSkip on cancellation", .timeLimit(.minutes(1)))
     func summarizerStructuredOutcomeAndTransientSkip() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let logger = StubLogger()
         let cancelOnStart = LockedBox<(@Sendable () -> Void)?>(nil)
+        let timeout = ManualTimeout()
         let summarizer = AppleIntelligenceSummarizer(
             logger: logger,
-            timeoutSeconds: 0.15,
             debounceSeconds: 0.0,
             availabilityOverride: .available,
             structuredInferencer: { request, _ in
                 if request.fingerprint == "cancel-fp" { cancelOnStart.value?() }
-                if request.fingerprint == "timeout-fp" || request.fingerprint == "cancel-fp" {
-                    try await Task.sleep(nanoseconds: 500_000_000)
-                }
+                if request.fingerprint == "timeout-fp" { timeout.fire() }
+                if request.fingerprint == "timeout-fp" || request.fingerprint == "cancel-fp" { try await waitUntilCancelled() }
                 return CardSummaryResult(text: "배포 일정 확인 요청", actionTag: "답장 필요")
-            }
+            },
+            waitForTimeout: timeout.wait
         )
 
         let msg = DoorayNotification(
@@ -391,23 +392,16 @@ struct AdaptersHarnessTests {
         )
         let card = ChannelCard(channelId: "c-1", title: "릴리즈방", messages: [msg])
 
-        let outcomeBox = LockedBox<CardSummaryOutcome?>(nil)
-        summarizer.summarizeWithOutcome(card: card, fingerprint: "ok-fp") { _, _, outcome in
-            outcomeBox.withLock { $0 = outcome }
+        func outcome(of fingerprint: String) async -> CardSummaryOutcome {
+            await withCheckedContinuation { continuation in
+                summarizer.summarizeWithOutcome(card: card, fingerprint: fingerprint) { _, _, outcome in
+                    continuation.resume(returning: outcome)
+                }
+            }
         }
-        for _ in 0..<60 where outcomeBox.value == nil {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(outcomeBox.value == .success(CardSummaryResult(text: "배포 일정 확인 요청", actionTag: "답장 필요")))
+        #expect(await outcome(of: "ok-fp") == .success(CardSummaryResult(text: "배포 일정 확인 요청", actionTag: "답장 필요")))
 
-        let timeoutBox = LockedBox<CardSummaryOutcome?>(nil)
-        summarizer.summarizeWithOutcome(card: card, fingerprint: "timeout-fp") { _, _, outcome in
-            timeoutBox.withLock { $0 = outcome }
-        }
-        for _ in 0..<60 where timeoutBox.value == nil {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(timeoutBox.value == .timedOut)
+        #expect(await outcome(of: "timeout-fp") == .timedOut)
         let failure = logger.messages.first { $0.contains("event=summaryFailed") }
         #expect(failure?.contains("reason=timeout") == true)
         // Whether the machine was busy can only be told at the moment of failure.
@@ -415,17 +409,10 @@ struct AdaptersHarnessTests {
             #expect(failure?.contains(field) == true, "\(field)")
         }
 
-        let cancelBox = LockedBox<CardSummaryOutcome?>(nil)
         cancelOnStart.value = { [weak summarizer] in
             summarizer?.cancelSummary(forCardId: card.id)
         }
-        summarizer.summarizeWithOutcome(card: card, fingerprint: "cancel-fp") { _, _, outcome in
-            cancelBox.withLock { $0 = outcome }
-        }
-        for _ in 0..<60 where cancelBox.value == nil {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(cancelBox.value == .transientSkip)
+        #expect(await outcome(of: "cancel-fp") == .transientSkip)
 
         // Milestone 8: bot prompt uses "봇" fallback sender & multi-message trivial-ack filter drops noise
         let botMsg = DoorayNotification(

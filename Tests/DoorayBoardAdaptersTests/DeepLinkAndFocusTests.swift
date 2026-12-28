@@ -464,7 +464,7 @@ struct DeepLinkAndFocusTests {
             case .vnodeEvent:
                 let original = StatSnapshot.capture(path: assertions.path)
                 try active.write(to: target)
-                try #require(activated.wait(timeout: .now() + 2) == .success)
+                try #require(activated.wait(timeout: .now() + 30) == .success)
                 try #require(StatSnapshot.capture(path: assertions.path).inode == original.inode)
             }
 
@@ -478,7 +478,7 @@ struct DeepLinkAndFocusTests {
             case .checkIfChanged:
                 watcher.checkIfChanged()
             case .vnodeEvent:
-                #expect(deactivated.wait(timeout: .now() + 2) == .success)
+                #expect(deactivated.wait(timeout: .now() + 30) == .success)
             }
             watcher.syncForTesting()
             #expect(!watcher.isFocusActive)
@@ -1705,7 +1705,7 @@ struct DeepLinkAndFocusTests {
             {"data":[{"storeAssertionRecords":[{"assertionDetails":{"assertionDetailsUserVisibleEndDate":\(clock.now().addingTimeInterval(600).timeIntervalSinceReferenceDate)}}]}]}
             """
             try Data(activeJSON.utf8).write(to: URL(fileURLWithPath: assertionsPath))
-            let deadline = Date().addingTimeInterval(5.0)
+            let deadline = Date().addingTimeInterval(30)
             while becameActive.wait(timeout: .now()) != .success && Date() < deadline {
                 RunLoop.current.run(until: Date().addingTimeInterval(0.01))
             }

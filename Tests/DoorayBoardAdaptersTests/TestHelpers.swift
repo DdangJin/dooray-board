@@ -416,3 +416,51 @@ final class NoRedirectTestDelegate: NSObject, URLSessionTaskDelegate, @unchecked
         completionHandler(nil)
     }
 }
+
+/// A summary timeout that fires only when the test says so. A real deadline of a few hundred milliseconds
+/// also expires for a healthy request when other tests keep the machine busy.
+final class ManualTimeout: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isDue = false
+    private var waiter: CheckedContinuation<Void, any Error>?
+
+    /// Expires the request in progress, even if its timer has not started waiting yet.
+    func fire() {
+        let waiter = lock.withLock {
+            let waiter = self.waiter
+            self.waiter = nil
+            isDue = waiter == nil
+            return waiter
+        }
+        waiter?.resume()
+    }
+
+    @Sendable func wait() async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let result: Result<Void, any Error>? = lock.withLock {
+                    if Task.isCancelled { return .failure(CancellationError()) }
+                    if isDue {
+                        isDue = false
+                        return .success(())
+                    }
+                    waiter = continuation
+                    return nil
+                }
+                if let result { continuation.resume(with: result) }
+            }
+        } onCancel: {
+            let waiter = lock.withLock {
+                let waiter = self.waiter
+                self.waiter = nil
+                return waiter
+            }
+            waiter?.resume(throwing: CancellationError())
+        }
+    }
+}
+
+/// Holds an inference until its caller gives up on it.
+func waitUntilCancelled() async throws -> Never {
+    while true { try await Task.sleep(for: .seconds(3_600)) }
+}

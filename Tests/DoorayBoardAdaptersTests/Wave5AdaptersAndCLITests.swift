@@ -1,6 +1,6 @@
 import CoreFoundation
 import Darwin
-import DoorayBoardAdapters
+@testable import DoorayBoardAdapters
 import DoorayBoardCore
 import Foundation
 import Testing
@@ -78,17 +78,18 @@ struct Wave5AdaptersAndCLITests {
             isTest: false,
             channelId: "ch-race"
         )
+        let timeout = ManualTimeout()
         let summarizer = AppleIntelligenceSummarizer(
-            timeoutSeconds: 0.04,
             debounceSeconds: 0.0,
             availabilityOverride: .available,
             structuredInferencer: { request, _ in
                 if request.fingerprint.hasSuffix("-even") {
                     return CardSummaryResult(text: "즉시 완료 요약", actionTag: nil)
                 }
-                try await Task.sleep(nanoseconds: 500_000_000)
-                return CardSummaryResult(text: "지연 완료 요약", actionTag: nil)
-            }
+                timeout.fire()
+                try await waitUntilCancelled()
+            },
+            waitForTimeout: timeout.wait
         )
 
         for idx in 0..<24 {

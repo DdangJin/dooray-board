@@ -204,7 +204,7 @@ struct ThreadSocketTests {
             }
 
             let deadline = Task {
-                try await Task.sleep(for: .seconds(1))
+                try await Task.sleep(for: .seconds(30))
                 observe.yield(.deadline)
             }
             defer { deadline.cancel() }

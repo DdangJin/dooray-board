@@ -21,13 +21,13 @@ final class BannerActionTagView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override var intrinsicContentSize: NSSize {
-        let size = label.intrinsicContentSize
-        return NSSize(width: ceil(size.width) + 12, height: ceil(size.height) + 2)
+        let size = label.fittedFrameSize
+        return NSSize(width: ceil(size.width) + 8, height: ceil(size.height) + 2)
     }
 
     override func layout() {
         super.layout()
-        let content = bounds.insetBy(dx: 6, dy: 1)
+        let content = bounds.insetBy(dx: 4, dy: 1)
         label.frame = content.isNull ? .zero : content
     }
 

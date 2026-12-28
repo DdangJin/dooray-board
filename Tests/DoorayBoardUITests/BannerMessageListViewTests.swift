@@ -54,6 +54,19 @@ final class BannerMessageListViewTests: XCTestCase {
         XCTAssertEqual(offset(in: list), bottom(of: list), accuracy: 0.5)
     }
 
+    func testTimesAndSummaryLabelsAreNotCutOffAtAnyFontScale() {
+        for scale in stride(from: 0.7, through: 1.6, by: 0.1) {
+            let list = makeList()
+            let builder = MentionAttributedTextBuilder(matcher: DefaultMentionRangeMatcher(), rule: SettingsSnapshot().mentionRule)
+            list.update(messages: makeMessages(count: 3), width: 300, fontScale: scale, calendar: calendar, mentionBuilder: builder,
+                        reduceMotion: true, summary: CardSummaryResult(text: "회의 시간이 바뀌었습니다.", actionTag: "일정 변경"))
+            guard let document = list.documentView else { return XCTFail("missing document") }
+            document.layoutSubtreeIfNeeded()
+            for view in document.subviews { view.layoutSubtreeIfNeeded(); view.subviews.forEach { $0.layoutSubtreeIfNeeded() } }
+            XCTAssertEqual(LayoutAudit.clippedViews(in: document, container: document), [], "scale \(scale)")
+        }
+    }
+
     func testLateSummaryKeepsVisibleMessageOffset() throws {
         let list = makeList()
         let messages = makeMessages(count: 20)

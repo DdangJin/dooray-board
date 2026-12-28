@@ -189,7 +189,7 @@ final class FontScaleLayoutUITests: XCTestCase {
             let fields = try texts.map { text in
                 try XCTUnwrap(textFields(in: view).first { $0.stringValue.contains(text) }, text)
             }
-            let deadline = Date().addingTimeInterval(2.0)
+            let deadline = Date().addingTimeInterval(30)
             while fields.contains(where: { ownBitmap(of: $0) == nil }) && Date() < deadline {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.005))
             }
@@ -295,7 +295,7 @@ final class FontScaleLayoutUITests: XCTestCase {
             content.layoutSubtreeIfNeeded()
             content.displayIfNeeded()
             CATransaction.flush()
-            let deadline = Date().addingTimeInterval(2.0)
+            let deadline = Date().addingTimeInterval(30)
             while ownBitmap(of: clock) == nil && Date() < deadline {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.005))
             }

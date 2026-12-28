@@ -395,8 +395,18 @@ private final class BitmapTextLayer: CALayer {
 // MARK: - Layout Audit (testing hooks)
 
 @MainActor
+extension NSView {
+    /// The frame that shows the whole content. `intrinsicContentSize` describes the alignment rectangle,
+    /// which for a text field leaves out the padding that its frame needs on both sides.
+    var fittedFrameSize: NSSize {
+        frame(forAlignmentRect: NSRect(origin: .zero, size: intrinsicContentSize)).size
+    }
+}
+
+@MainActor
 enum LayoutAudit {
-    /// Visible text fields, buttons and images under `root` that spill outside `container` or are squeezed below one text line.
+    /// Visible text fields, buttons and images under `root` that spill outside `container` or are squeezed below one text line,
+    /// and plain containers that ask to hug their content but are wider than it.
     static func clippedViews(in root: NSView, container: NSView) -> [String] {
         var issues: [String] = []
         visit(root, container: container, issues: &issues)
@@ -421,13 +431,17 @@ enum LayoutAudit {
                     issues.append("compressed: \(name)")
                 }
                 let truncates = [.byTruncatingTail, .byTruncatingMiddle, .byTruncatingHead].contains(label.lineBreakMode)
-                if !truncates, label.cell?.wraps != true, view.frame.width + 1 < label.intrinsicContentSize.width {
+                if !truncates, label.cell?.wraps != true, view.frame.width + 0.5 < label.fittedFrameSize.width {
                     issues.append("cut off: \(name)")
                 }
             }
             if view.frame.width < 0.5 {
                 issues.append("collapsed: \(name)")
             }
+        }
+        if type(of: view) == NSView.self, view.contentHuggingPriority(for: .horizontal) == .required,
+           !view.subviews.isEmpty, view.frame.width > view.fittingSize.width + 1 {
+            issues.append("stretched: \(describe(view))")
         }
         for sub in view.subviews {
             visit(sub, container: container, issues: &issues)

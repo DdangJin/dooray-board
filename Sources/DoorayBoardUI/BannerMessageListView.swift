@@ -232,7 +232,7 @@ final class BannerSummaryView: NSView {
         }
         actionBadge.configure(summary.actionTag, scale: fontScale, highContrast: highContrast)
 
-        let titleSize = title.intrinsicContentSize
+        let titleSize = title.fittedFrameSize
         let tagSize = actionBadge.isHidden ? .zero : actionBadge.intrinsicContentSize
         let titleHeight = ceil(titleSize.height)
         let headerHeight = max(titleHeight, tagSize.height)
@@ -338,7 +338,7 @@ private final class BannerMessageRowView: NSView {
         timestamp.textColor = BoardColors.textWhite(alpha: highContrast ? 0.94 : 0.75)
 
         // Every formatted HH:mm has the same measured width as 00:00 with fixed-width digits.
-        let timeSize = timestamp.intrinsicContentSize
+        let timeSize = timestamp.fittedFrameSize
         let padding: CGFloat = 6
         timestamp.frame = NSRect(x: 0, y: padding, width: ceil(timeSize.width), height: ceil(timeSize.height))
         let textX = timestamp.frame.maxX + 8

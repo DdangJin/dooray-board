@@ -274,6 +274,29 @@ final class BoardMediaTests: XCTestCase {
         )
     }
 
+    func testBadgesHugTheirTextAtEveryScale() {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        var message = DoorayNotification(
+            recId: 1, title: "개발팀", subtitle: nil, body: "짧은 글", sender: "김개발", priority: .group,
+            deliveredDate: now, isTest: false, channelId: "101",
+            attachment: NotificationAttachment(title: "제목", text: "내용", titleLink: "https://example.com", colorHex: nil, extraCount: 1)
+        )
+        message.repeatCount = 2
+        let card = ChannelCard(channelId: "101", title: "개발팀", messages: [message], summaryText: "짧은 요약",
+                               summaryActionTag: "승인 필요", isVIP: true)
+        for (scale, height) in [(CardScale.hero, 600.0), (.large, 420), (.medium, 320), (.compact, 260)] {
+            for width in [420.0, 940] {
+                let view = BoardCardView(
+                    frame: NSRect(x: 0, y: 0, width: width, height: height), card: card, isHighlighted: false, scale: scale,
+                    isDense: false, motionInputProvider: { AccessibilityMotionInput(reduceMotion: true, reduceTransparency: true) },
+                    nowProvider: { now }, onActivate: { _ in }, onDismiss: {}, onMute: { _ in }, onTogglePin: {},
+                    onOpenAttachmentLink: { _ in }
+                )
+                XCTAssertEqual(view.layoutIssuesForTesting, [], "\(scale) at \(width)")
+            }
+        }
+    }
+
     private func update(_ view: BoardCardView, card: ChannelCard, dense: Bool, privacy: Bool = false) {
         view.configure(
             frame: view.frame, card: card, isHighlighted: false, scale: dense ? .compact : .medium,

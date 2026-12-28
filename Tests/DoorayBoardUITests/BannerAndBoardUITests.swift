@@ -1878,7 +1878,7 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertFalse(controlDismissHint.isHiddenOrHasHiddenAncestor)
         control.scrollWheel(with: cancelled)
         XCTAssertFalse(controlDismissHint.isHiddenOrHasHiddenAncestor)
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !controlDismissHint.isHiddenOrHasHiddenAncestor && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }

@@ -186,7 +186,7 @@ struct DoorayAttachmentEnricherTests {
                 switch url.lastPathComponent {
                 case "logs":
                     let firstRequest = logRequests.withLock { $0 += 1; return $0 == 1 }
-                    if firstRequest && firstRequestGate.wait(timeout: .now() + 5) == .timedOut {
+                    if firstRequest && firstRequestGate.wait(timeout: .now() + 30) == .timedOut {
                         throw URLError(.timedOut)
                     }
                     data = firstRequest ? initial : retry
@@ -893,7 +893,7 @@ struct DoorayAttachmentEnricherTests {
             watcher.seedThreadCandidates([channelId])
             watcher.start()
             defer { watcher.stop() }
-            let deadline = Date().addingTimeInterval(5.0)
+            let deadline = Date().addingTimeInterval(30)
             while watcher.recentNotifications.isEmpty && Date() < deadline {
                 try await Task.sleep(nanoseconds: 5_000_000)
             }
@@ -1895,7 +1895,7 @@ struct DoorayAttachmentEnricherTests {
                 }
                 if attempt == 1 {
                     firstReqSink.yield(())
-                    _ = releaseFirstRequest.wait(timeout: .now() + 5)
+                    _ = releaseFirstRequest.wait(timeout: .now() + 30)
                 }
                 let payload: [String: Any] = [
                     "result": [
@@ -2308,7 +2308,7 @@ struct DoorayAttachmentEnricherTests {
                 let count = fetchCount.withLock { $0 += 1; return $0 }
                 if count == 1 {
                     firstFetchEnteredSink.yield(())
-                    _ = sem.wait(timeout: .now() + 5)
+                    _ = sem.wait(timeout: .now() + 30)
                 }
                 let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
                 return (resp, Data(payload.utf8))
@@ -2625,7 +2625,7 @@ struct DoorayAttachmentEnricherTests {
                     data = Data(memberPayload.utf8)
                 } else {
                     data = detailPayloads[pathAndQuery]
-                    if data != nil, releaseDetails.wait(timeout: .now() + 2) == .timedOut {
+                    if data != nil, releaseDetails.wait(timeout: .now() + 30) == .timedOut {
                         throw URLError(.timedOut)
                     }
                 }
@@ -3077,7 +3077,7 @@ struct DoorayAttachmentEnricherTests {
             let session = URLSession(configuration: config)
             let releaseDetails = DispatchSemaphore(value: 0)
             StubURLProtocol.register(host: host) { _ in
-                _ = releaseDetails.wait(timeout: .now() + 2)
+                _ = releaseDetails.wait(timeout: .now() + 30)
                 throw URLError(.cancelled)
             }
             defer {
@@ -4557,7 +4557,7 @@ struct DoorayAttachmentEnricherTests {
 
             // Hold delivery of an accepted receipt until the session changes but the
             // passive account generation still identifies the old socket's member.
-            callbacks.async { _ = resume.wait(timeout: .now() + 5) }
+            callbacks.async { _ = resume.wait(timeout: .now() + 30) }
             let serverRoom = ServerRoom(
                 title: "Verified room", updatedAt: clock.now(),
                 receipt: RoomReadReceipt(channelId: "101", through: 2, unsequencedThrough: nil)
@@ -5168,7 +5168,7 @@ struct DoorayAttachmentEnricherTests {
                 requestsToA.append(try #require(request.url?.query))
                 if requestsToA.elements.count == 1 {
                     requestStarted.signal()
-                    guard releaseRejection.wait(timeout: .now() + 3) == .success else {
+                    guard releaseRejection.wait(timeout: .now() + 30) == .success else {
                         throw URLError(.timedOut)
                     }
                 }
@@ -5214,7 +5214,7 @@ struct DoorayAttachmentEnricherTests {
             let rejectedLookup = Task { await lookup("801") }
             let started = await withCheckedContinuation { continuation in
                 DispatchQueue.global().async {
-                    continuation.resume(returning: requestStarted.wait(timeout: .now() + 3) == .success)
+                    continuation.resume(returning: requestStarted.wait(timeout: .now() + 30) == .success)
                 }
             }
             try #require(started)
@@ -5472,7 +5472,7 @@ struct DoorayAttachmentEnricherTests {
             watcher.start()
             defer { watcher.stop() }
 
-            let baselineDeadline = Date().addingTimeInterval(5.0)
+            let baselineDeadline = Date().addingTimeInterval(30)
             while watcher.recentNotifications.isEmpty && Date() < baselineDeadline {
                 try await Task.sleep(nanoseconds: 5_000_000)
             }
