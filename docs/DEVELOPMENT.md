@@ -249,6 +249,9 @@ accuracy of either.
 
 ### Release publication
 
+Run `gh workflow run release.yml --ref main -f dry_run=true` to rehearse the selected commit without creating a tag or release. The read-only rehearsal downloads the Universal DMG artifact and checks its size and SHA-256 after all tests succeed. Artifacts expire after one day.
+Manual runs default to rehearsal. To publish manually, supply an existing version tag and explicitly set `dry_run=false`. Version tag pushes still publish automatically.
+
 The macOS version bump checks the files it moves out of the way, and both publication and rollback refuse to replace a file that appears in a live path. If a newly written file is removed before rollback, the script restores the original into the vacant path. The five files are not replaced as a group: wait for the bump to finish before building or packaging. When automatic recovery cannot safely restore a file, the script reports the directory containing the retained files.
 If only the removal of temporary files fails, the script warns with the remaining directory's path and preserves the bump's exit status.
 

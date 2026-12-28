@@ -2379,6 +2379,13 @@ SWIFT
     verify_case invalid-object push "$(git rev-parse HEAD:marker)" 'resolve the tag push event SHA'
     verify_case manual workflow_dispatch "$original" pass
 
+    : > "$GITHUB_OUTPUT"
+    DRY_RUN=true TAG_NAME='' EVENT_NAME=workflow_dispatch EVENT_SHA="$replacement" \
+        bash -e "$verify" > "$work/log" 2>&1 || { cat "$work/log" >&2; exit 1; }
+    [[ $(<"$GITHUB_OUTPUT") == "$(printf 'tag=v%s\nsha=%s' "$version" "$replacement")" ]] || exit 1
+    DRY_RUN=true TAG_NAME='' verify_case wrong-dispatch-sha workflow_dispatch "$original" 'does not match the dispatch commit'
+    DRY_RUN=false TAG_NAME='' verify_case untagged-publication workflow_dispatch "$replacement" 'requires a tag'
+
     max=9223372036854775807
     overflow=9223372036854775808
     version_files=(README.md AGENTS.md docs/PARITY_MATRIX.md docs/USAGE.md Sources/DoorayBoardCore/DomainModels.swift)
@@ -2425,7 +2432,7 @@ SWIFT
         failed=1
     done
     [[ "$failed" == 0 ]] || exit 1
-    printf 'Release tag verification: 10 cases passed.\n'
+    printf 'Release source verification: 13 cases passed.\n'
 )
 
 # A failed version bump restores its own writes without overwriting other edits.
@@ -2904,6 +2911,8 @@ SH
     }
     extract_step 'Verify tag and downloaded package' > "$work/verify.sh"
     extract_step 'Upload GitHub Release assets' > "$work/publish.sh"
+    extract_step 'Check Universal DMG size and checksum' > "$work/rehearse.sh"
+    [[ -s "$work/rehearse.sh" ]] || exit 1
     [[ -s "$work/verify.sh" && -s "$work/publish.sh" ]] || { echo 'Release publication shell steps missing' >&2; exit 1; }
     /usr/bin/ruby -ryaml - "$ROOT/.github/workflows/release.yml" <<'RUBY'
 jobs = YAML.load_file(ARGV.fetch(0)).fetch("jobs")
@@ -2916,8 +2925,13 @@ abort "Release checks must execute every script" unless test.fetch("steps").any?
   step["run"] == '${{ matrix.script }}' && !step["continue-on-error"] && !step["if"]
 end
 publish = jobs.fetch("publish")
-abort "Publish must wait for all checks and the DMG" unless
-  publish.fetch("needs").sort == %w[package test verify] && !publish["if"]
+rehearse = jobs.fetch("rehearse")
+[publish, rehearse].each do |job|
+  abort "Release must wait for all checks and the DMG" unless job.fetch("needs").sort == %w[package test verify]
+end
+abort "Dry run must not publish" unless publish["if"] == "github.event_name == 'push' || github.event.inputs.dry_run == 'false'"
+abort "Rehearsal must be read-only" unless rehearse["if"] == "inputs.dry_run" &&
+  jobs.select { |_, job| job.dig("permissions", "contents") == "write" }.keys == ["publish"]
 RUBY
 
     cd "$work"
@@ -2931,6 +2945,13 @@ RUBY
     (cd dist && shasum -a 256 "$dmg" > SHA256SUMS.txt)
     export original_digest
     original_digest=$(shasum -a 256 "dist/$dmg" | cut -d ' ' -f 1)
+    (
+        cd dist
+        /bin/bash ../rehearse.sh
+        printf 'changed\n' >> "$dmg"
+        if /bin/bash ../rehearse.sh > /dev/null 2>&1; then exit 1; fi
+        printf 'synthetic release image\n' > "$dmg"
+    )
     jq -n --arg tag "$TAG_NAME" --arg sha "$EXPECTED_SHA" --arg digest "$original_digest" '
         {id: 42, tag_name: $tag, target_commitish: $sha, draft: true, prerelease: false,
          author: {login: "github-actions[bot]"},
