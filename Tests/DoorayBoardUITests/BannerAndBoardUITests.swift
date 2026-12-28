@@ -2060,10 +2060,12 @@ final class BannerAndBoardUITests: XCTestCase {
                 isTest: false,
                 channelId: "ch-\(idx)"
             )
-            let older = (0..<overflow).map { offset in
-                DoorayNotification(
-                    recId: Int64(idx * 10 + 3 + offset), title: msg1.title, subtitle: nil,
-                    body: "Older update \(offset)", deliveredDate: now.addingTimeInterval(Double(-offset - 1)),
+            let older = (0..<overflow).map { offset -> DoorayNotification in
+                let recordID = Int64(idx * 10 + 3 + offset)
+                let deliveredDate = now.addingTimeInterval(Double(-offset - 1))
+                return DoorayNotification(
+                    recId: recordID, title: msg1.title, subtitle: nil,
+                    body: "Older update \(offset)", deliveredDate: deliveredDate,
                     isTest: false, channelId: msg1.channelId
                 )
             }

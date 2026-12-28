@@ -1680,7 +1680,7 @@ final class EndToEndContractTests: XCTestCase {
             XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
         }
 
-        @MainActor func exercise(_ menu: NSMenu) throws {
+        let exercise: @MainActor (NSMenu) throws -> Void = { menu in
             let openRoom = try XCTUnwrap(menu.items.first)
             let row = try rowActions(in: menu)
             let link = try XCTUnwrap(row.item(withTitle: "첨부 링크 열기"))
