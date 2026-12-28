@@ -7,6 +7,7 @@ case ${BASH_SOURCE[0]} in
 esac
 CDPATH= cd -- "${script_path%/*}/"
 source_dir=$PWD
+command -v jq >/dev/null || { echo 'jq is required for the first-push documentation tests.' >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 for name in $(git rev-parse --local-env-vars); do unset "$name"; done

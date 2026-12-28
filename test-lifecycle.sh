@@ -24,6 +24,7 @@ chmod +x "$tmp/bin/sha256sum"
 export PATH="$tmp/bin:$PATH"
 
 if [[ $# == 0 ]]; then
+    command -v jq >/dev/null || { echo 'jq is required for the release publication tests.' >&2; exit 1; }
     /bin/bash "$ROOT/Tests/test-cli-diagnostics.sh"
     /bin/bash "$ROOT/test-lifecycle-build.sh"
 elif [[ $# != 2 || ( $1 != install-launchagent && $1 != uninstall ) ]]; then
