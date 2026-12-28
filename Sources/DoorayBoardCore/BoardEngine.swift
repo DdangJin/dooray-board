@@ -492,7 +492,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
-                if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
+                if settings.isNotificationMutedByKeyword(item, isVIP: isVIP) {
                     deferKeywordFilteredDeliveryLocked(item, origin: origin, category: "app")
                     continue
                 }
@@ -597,7 +597,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     logDecisionLocked("board", "filtered", item: item, reason: "mutedChannel")
                     continue
                 }
-                if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
+                if settings.isNotificationMutedByKeyword(item, isVIP: isVIP) {
                     deferKeywordFilteredDeliveryLocked(item, origin: origin, category: "board")
                     continue
                 }
@@ -790,7 +790,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     logDecisionLocked("toast", "filtered", item: item, reason: "mutedChannel")
                     continue
                 }
-                if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
+                if settings.isNotificationMutedByKeyword(item, isVIP: isVIP) {
                     deferKeywordFilteredDeliveryLocked(item, origin: origin, category: "toast")
                     continue
                 }

@@ -590,7 +590,8 @@ extension BoardEngine {
         let settings = settingsStore.load()
         guard settings.displayMode == .dedicatedBoard, !settings.isBoardHidden, !_snapshot.isScreenLocked else { return [] }
         // Unlike the global replay action, a titled header control must not choose another target.
-        guard _snapshot.dismissedHistory.isEmpty, let target = _snapshot.nextReplayableNotification, target.id == id else {
+        guard _snapshot.dismissedHistory.isEmpty,
+              let target = _snapshot.nextReplayableNotification(settings: settings, at: clock.now()), target.id == id else {
             return [.renderBoard(_snapshot)]
         }
         return showBatchLocked([prepareForReplayLocked(target, settings: settings)], bypassFilter: true, origin: .replay)

@@ -239,7 +239,7 @@ extension BoardEngine {
                 continue
             }
             let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
-            if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
+            if settings.isNotificationMutedByKeyword(item, isVIP: isVIP) {
                 removePendingEnrichmentLocked(id)
             } else if item.recId > 0, let thread = item.thread, thread != previous.thread, isVIP,
                       !settings.filterMode.allows(previous.priority),
@@ -348,8 +348,8 @@ extension BoardEngine {
                 && (titleChanged || previous.attachment?.text != updated.attachment?.text
                     || previous.attachment?.extraSearchableText != updated.attachment?.extraSearchableText) {
                 let isVIP = settings.isVIPChannel(title: updated.title, thread: updated.thread)
-                controlsChanged = isNotificationMutedByKeywordLocked(previous, settings: settings, isVIP: isVIP)
-                    != isNotificationMutedByKeywordLocked(updated, settings: settings, isVIP: isVIP)
+                controlsChanged = settings.isNotificationMutedByKeyword(previous, isVIP: isVIP)
+                    != settings.isNotificationMutedByKeyword(updated, isVIP: isVIP)
             }
         }
 

@@ -5930,15 +5930,15 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.visibleCount, 1)
     }
 
-    func testBoardHeaderRecallsTheRoomNamedAfterAlreadyReadArrival() throws {
-        func recallButton(in view: NSView) -> PillActionButton? {
-            if let button = view as? PillActionButton,
-               button.toolTip?.contains("사라진 최근 알림 다시 보기") == true {
-                return button
-            }
-            return view.subviews.lazy.compactMap(recallButton(in:)).first
+    private func boardRecallButton(in view: NSView) -> PillActionButton? {
+        if let button = view as? PillActionButton,
+           button.toolTip?.hasPrefix("사라진 최근 알림 다시 보기:") == true {
+            return button
         }
+        return view.subviews.lazy.compactMap(boardRecallButton(in:)).first
+    }
 
+    func testBoardHeaderRecallsTheRoomNamedAfterAlreadyReadArrival() throws {
         for (incomingID, paused, importFallback) in [
             (nil as Int64?, false, false), (1, false, false), (3, false, false), (3, true, false),
             (nil, false, true)
@@ -5951,7 +5951,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             if paused { h.coordinator.toggleManualPause() }
             let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
             let content = try XCTUnwrap(board.contentView)
-            let button = try XCTUnwrap(recallButton(in: content))
+            let button = try XCTUnwrap(boardRecallButton(in: content))
             XCTAssertTrue(button.toolTip?.contains("'Room 42'") == true)
 
             func pointerEvent(_ type: NSEvent.EventType) throws -> NSEvent {
@@ -5999,6 +5999,90 @@ final class AppSessionCoordinatorTests: XCTestCase {
             XCTAssertTrue(button.accessibilityPerformPress())
             XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [expected.id])
         }
+    }
+
+    func testBoardHeaderSkipsLateAttachmentExclusion() async throws {
+        for readBeforeCompletion in [false, true] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard, mutedKeywords: ["[ad]"]))
+            defer { h.overlay.stop() }
+            h.enricher.deferEnrichment = true
+            let eligible = bannerNote(1, "Review", room: "41")
+            let excluded = bannerNote(2, "[사진]", room: "42")
+            h.coordinator.handleWatcherEvent(.notifications([eligible]))
+            h.coordinator.handleReadSyncEvent(.allRead)
+            let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
+
+            let button = try XCTUnwrap(boardRecallButton(in: XCTUnwrap(board.contentView)))
+            XCTAssertTrue(button.toolTip?.contains(eligible.title) == true)
+
+            h.coordinator.handleWatcherEvent(.notifications([excluded]))
+            if readBeforeCompletion {
+                h.coordinator.handleReadSyncEvent(.allRead)
+                XCTAssertTrue(button.toolTip?.contains(excluded.title) == true)
+            } else {
+                XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [excluded.id])
+            }
+            try h.enricher.complete(excluded.id, with: NotificationAttachment(
+                title: "[ad] Renewal", text: nil, titleLink: nil, colorHex: nil
+            ))
+            await drainSummaryCallbacks()
+
+            XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+            XCTAssertTrue(h.engine.snapshot.dismissedHistory.isEmpty)
+            XCTAssertTrue(button.toolTip?.contains(eligible.title) == true, button.toolTip ?? "")
+            XCTAssertTrue(button.accessibilityPerformPress())
+            XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [eligible.id])
+        }
+    }
+
+    func testBoardHeaderRejectsRetainedTargetExcludedBeforeRedraw() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard, mutedKeywords: ["[ad]"]))
+        defer { h.overlay.stop() }
+        h.enricher.deferEnrichment = true
+        let excluded = bannerNote(2, "[사진]", room: "42")
+        h.coordinator.handleWatcherEvent(.notifications([excluded]))
+        h.coordinator.handleReadSyncEvent(.allRead)
+        let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
+
+        let button = try XCTUnwrap(boardRecallButton(in: XCTUnwrap(board.contentView)))
+        XCTAssertTrue(button.toolTip?.contains(excluded.title) == true)
+
+        // Keep the presented button unchanged until the next render.
+        _ = h.engine.applyAttachment(notificationId: excluded.id, channelId: excluded.channelId, attachment: NotificationAttachment(
+            title: "[ad] Renewal", text: nil, titleLink: nil, colorHex: nil
+        ))
+        XCTAssertTrue(button.accessibilityPerformPress())
+        XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+        XCTAssertTrue(button.isHidden)
+    }
+
+    func testBoardHeaderRecallMasksThreadTopicForEitherProtectionSetting() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let thread = ThreadIdentity(channelId: "41", parentRoom: "Example room", topic: "Example topic")
+        let note = DoorayNotification(
+            recId: 1, title: "\(thread.parentRoom) | \(thread.topic)", subtitle: nil, body: "Review",
+            deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId, thread: thread
+        )
+        h.coordinator.handleWatcherEvent(.notifications([note]))
+        h.coordinator.handleReadSyncEvent(.allRead)
+
+        let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let button = try XCTUnwrap(boardRecallButton(in: XCTUnwrap(board.contentView)))
+        XCTAssertTrue(button.toolTip?.contains(thread.topic) == true)
+
+        h.coordinator.togglePrivacyMode()
+        XCTAssertTrue(button.toolTip?.contains(thread.parentRoom) == true)
+        XCTAssertFalse(button.toolTip?.contains(thread.topic) == true)
+        h.coordinator.togglePrivacyMode()
+        XCTAssertTrue(button.toolTip?.contains(thread.topic) == true)
+
+        h.coordinator.toggleHideFromScreenSharing()
+        XCTAssertEqual(board.sharingType, .none)
+        XCTAssertTrue(button.toolTip?.contains(thread.parentRoom) == true)
+        XCTAssertFalse(button.toolTip?.contains(thread.topic) == true)
+        XCTAssertTrue(button.accessibilityPerformPress())
+        XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [note.id])
     }
 
     func testQueuedMentionDoesNotPulseBoardWhileDisplaySleeps() throws {

@@ -68,10 +68,20 @@ public struct BoardSnapshot: Equatable, Sendable {
     }
 
     public var nextReplayableNotification: DoorayNotification? {
-        if let missingRoom = recentNotifications.first(where: { !isRoomVisible(for: $0) }) {
-            return missingRoom
+        nextReplayableNotification(in: recentNotifications)
+    }
+
+    package func nextReplayableNotification(settings: SettingsSnapshot, at now: Date) -> DoorayNotification? {
+        nextReplayableNotification(in: recentNotifications.lazy.filter { !settings.excludesRecentNotification($0, at: now) })
+    }
+
+    private func nextReplayableNotification(in candidates: some Sequence<DoorayNotification>) -> DoorayNotification? {
+        var missingReceipt: DoorayNotification?
+        for item in candidates {
+            if !isRoomVisible(for: item) { return item }
+            if missingReceipt == nil, !isNotificationVisible(item) { missingReceipt = item }
         }
-        return recentNotifications.first(where: { !isNotificationVisible($0) })
+        return missingReceipt
     }
 }
 

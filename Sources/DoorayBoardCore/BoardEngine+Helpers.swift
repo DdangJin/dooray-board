@@ -770,14 +770,8 @@ extension BoardEngine {
         settings: SettingsSnapshot
     ) {
         let now = clock.now()
-        func excluded(_ item: DoorayNotification, applyPriorityFilter: Bool) -> Bool {
-            if settings.isChannelMuted(item, at: now) { return true }
-            let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
-            return isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP)
-                || (applyPriorityFilter && !isVIP && !settings.filterMode.allows(item.priority))
-        }
         guard !fallbackCandidates.isEmpty else {
-            candidates.removeAll { excluded($0, applyPriorityFilter: false) }
+            candidates.removeAll { settings.excludesRecentNotification($0, at: now) }
             return
         }
 
@@ -794,7 +788,7 @@ extension BoardEngine {
                 candidates.append(item)
             }
         }
-        candidates.removeAll { excluded($0, applyPriorityFilter: !existingIDs.contains($0.id)) }
+        candidates.removeAll { settings.excludesRecentNotification($0, at: now, applyPriorityFilter: !existingIDs.contains($0.id)) }
         candidates.sort { $0.deliveredDate > $1.deliveredDate }
         if candidates.count > maxRecentNotifications {
             candidates.removeLast(candidates.count - maxRecentNotifications)
@@ -924,22 +918,6 @@ extension BoardEngine {
         }
         pausedArrivals.removeAll(where: shouldRemove)
         updatePausedCatchUpSnapshotLocked()
-    }
-
-    func isNotificationMutedByKeywordLocked(
-        _ item: DoorayNotification,
-        settings: SettingsSnapshot,
-        isVIP: Bool
-    ) -> Bool {
-        guard !item.isTest, !isVIP, item.priority != .mention else { return false }
-        guard !settings.mutedKeywords.isEmpty else { return false }
-        let combined = [
-            item.cleanBody,
-            item.attachment?.title ?? "",
-            item.attachment?.text ?? "",
-            item.attachment?.extraSearchableText ?? "",
-        ].joined(separator: "\n")
-        return settings.matchesMutedKeyword(text: combined)
     }
 
     func recordMutedCardForUndoLocked(_ card: ChannelCard) {

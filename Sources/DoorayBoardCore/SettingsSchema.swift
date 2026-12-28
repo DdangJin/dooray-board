@@ -703,6 +703,26 @@ public struct SettingsSnapshot: Equatable, Sendable {
         return false
     }
 
+    func isNotificationMutedByKeyword(_ item: DoorayNotification, isVIP: Bool) -> Bool {
+        guard !item.isTest, !isVIP, item.priority != .mention, !mutedKeywords.isEmpty else { return false }
+        let combined = [
+            item.cleanBody,
+            item.attachment?.title ?? "",
+            item.attachment?.text ?? "",
+            item.attachment?.extraSearchableText ?? "",
+        ].joined(separator: "\n")
+        return matchesMutedKeyword(text: combined)
+    }
+
+    func excludesRecentNotification(
+        _ item: DoorayNotification, at now: Date, applyPriorityFilter: Bool = false
+    ) -> Bool {
+        if isChannelMuted(item, at: now) { return true }
+        let isVIP = isVIPChannel(title: item.title, thread: item.thread)
+        return isNotificationMutedByKeyword(item, isVIP: isVIP)
+            || (applyPriorityFilter && !isVIP && !filterMode.allows(item.priority))
+    }
+
     public func activeTemporaryMutes(at now: Date) -> [(title: String, until: Date)] {
         mutedUntilByTitle
             .filter { $0.value > now }

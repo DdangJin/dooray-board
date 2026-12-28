@@ -734,11 +734,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     func refreshRecallHistory(_ recentNotifications: [DoorayNotification]) {
-        let previous = snapshot.dismissedHistory.isEmpty ? snapshot.nextReplayableNotification : nil
+        let now = nowProvider()
+        let previous = snapshot.dismissedHistory.isEmpty
+            ? snapshot.nextReplayableNotification(settings: settings, at: now) : nil
         snapshot.recentNotifications = recentNotifications
         guard snapshot.dismissedHistory.isEmpty else { return }
-        let current = snapshot.nextReplayableNotification
-        if previous?.id != current?.id || previous?.title != current?.title || previous?.thread != current?.thread {
+        let current = snapshot.nextReplayableNotification(settings: settings, at: now)
+        let target: HeaderRecoveryTarget? = current.map { .recent($0.id) }
+        if headerRecoveryTarget != target || previous?.title != current?.title || previous?.thread != current?.thread {
             refreshHeaderControls()
         }
     }
@@ -747,7 +750,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let now = nowProvider()
         let title = Self.resolvedDisplayTitle(settings: settings, displays: displaysProvider())
         let undo = snapshot.dismissedHistory.first
-        let recall = undo == nil ? snapshot.nextReplayableNotification : nil
+        let recall = undo == nil ? snapshot.nextReplayableNotification(settings: settings, at: now) : nil
         let recoveryTarget: HeaderRecoveryTarget? = undo.map { .dismissed($0.id) } ?? recall.map { .recent($0.id) }
         if headerRecoveryTarget != recoveryTarget {
             headerView.cancelUndoPress()

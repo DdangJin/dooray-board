@@ -332,15 +332,19 @@ public final class AppSessionCoordinator {
         // Deliveries can reach the main queue before the watcher's callback.
         if reconcileObservedFocusState() { handlePauseStateTransition(refreshStatus: false) }
         let effects = update()
-        // Already-read and paused deliveries can change the recall control without changing any card.
+        refreshBoardRecallIfNeeded(after: effects)
+        // Recent history and paused arrivals can change without an active-count effect.
+        applyEffects(effects, refreshStatus: true)
+    }
+
+    private func refreshBoardRecallIfNeeded(after effects: [BoardEffect]) {
+        // Deliveries and enrichment can change recall without changing any card.
         if overlayCoordinator.isBoardPresented, !effects.contains(where: {
             if case .renderBoard = $0 { return true }
             return false
         }) {
             overlayCoordinator.refreshBoardRecall(from: engine.snapshot)
         }
-        // Recent history and paused arrivals can change without an active-count effect.
-        applyEffects(effects, refreshStatus: true)
     }
 
     public func initializeFocusState() {
@@ -391,6 +395,7 @@ public final class AppSessionCoordinator {
                             let (_, applyAttEffects) = self.engine.applyAttachment(
                                 notificationId: notifId, channelId: channelId, attachment: resolvedAtt
                             )
+                            if !applyAttEffects.isEmpty { self.refreshBoardRecallIfNeeded(after: applyAttEffects) }
                             self.applyEffects(applyAttEffects)
                             // Filter or promote the enriched receipt before resuming deferred presentation.
                             if focusChanged { self.handlePauseStateTransition(refreshStatus: true) }

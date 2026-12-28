@@ -883,7 +883,7 @@ extension BoardEngine {
             logDecisionLocked(category, "filterRemoved", item: item, reason: "priority")
             return true
         }
-        guard isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) else { return false }
+        guard settings.isNotificationMutedByKeyword(item, isVIP: isVIP) else { return false }
         logDecisionLocked(category, "filterRemoved", item: item, reason: "mutedKeyword")
         return true
     }
