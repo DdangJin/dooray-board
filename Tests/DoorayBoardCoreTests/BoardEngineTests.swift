@@ -3426,6 +3426,123 @@ struct BoardEngineTests {
         #expect(h.scheduler.pendingCount == 0)
     }
 
+    enum BoardRankCorrection: CaseIterable {
+        case attachmentExclusion, attachmentMentionRetraction, keywordFilter, mentionRule, vipRule
+        case threadConfirmation, roomMute, autoExpiry, learnedBroadcast, batchReplacement
+    }
+
+    @Test(arguments: BoardRankCorrection.allCases, [false, true])
+    func weakerBoardSurvivorRetriesRecovery(change: BoardRankCorrection, muteUndo: Bool) throws {
+        let title = "Resident | Topic"
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, mentionKeywords: ["@김개발", "type"],
+            autoExpireOption: change == .autoExpiry ? .minutes30 : .off,
+            vipChannelTitles: change == .vipRule ? [title] : [],
+            mutedKeywords: change == .attachmentExclusion ? ["private marker"] : []
+        ))
+        let engine = h.engine
+        let now = h.clock.now()
+        let deferred = makeNotif(recId: 1, title: change == .autoExpiry ? "Deferred" : "Deferred | Topic",
+                                 body: change == .autoExpiry ? "Earlier note" : "Sender: Earlier note",
+                                 deliveredDate: now.addingTimeInterval(-10), channelId: "1")
+        try #require(deferred.priority == (change == .autoExpiry ? .dm : .group))
+        engine.show(deferred)
+        let deferredID = try #require(engine.snapshot.cards.first?.id)
+        let muteTarget = try #require(engine.roomMuteTarget(for: deferred))
+        if muteUndo {
+            _ = engine.muteRoom(muteTarget)
+        } else {
+            engine.snoozeCard(cardId: deferredID, duration: 60)
+        }
+
+        let pins = try fillPinnedBoard(engine, now: now, count: 29)
+        var old = makeNotif(recId: 2, title: change == .autoExpiry ? "Resident" : title,
+                            body: change == .autoExpiry ? "Surviving message" : "Sender: Surviving message",
+                            deliveredDate: now.addingTimeInterval(-20), channelId: "2")
+        try #require(old.priority == (change == .autoExpiry ? .dm : .group))
+        if change == .roomMute { old.channelIdInferredFromTitle = true }
+        let laterBody: String
+        switch change {
+        case .mentionRule: laterBody = "Sender: @김개발 Read this"
+        case .keywordFilter: laterBody = "Sender: private marker"
+        case .threadConfirmation: laterBody = #"Sender: {"type":0,"text":"Ordinary reply"}"#
+        case .learnedBroadcast, .batchReplacement: laterBody = "커스텀알람"
+        default: laterBody = "Sender: Later message"
+        }
+        let losesPriorityOrVIP = [.vipRule, .mentionRule, .threadConfirmation, .attachmentMentionRetraction,
+                                 .learnedBroadcast, .batchReplacement].contains(change)
+        let isBroadcast = change == .learnedBroadcast || change == .batchReplacement
+        let later = makeNotif(recId: 3, title: isBroadcast ? "Resident" : title, body: laterBody,
+                              deliveredDate: losesPriorityOrVIP ? now.addingTimeInterval(-15) : now,
+                              channelId: "2", rule: MentionRule(keywords: ["@김개발", "type"]))
+        if isBroadcast { try #require(later.priority == .dm) }
+        if change == .autoExpiry { try #require(later.priority == .group) }
+        engine.showBatch([old, later])
+        if change == .attachmentMentionRetraction {
+            let mention = NotificationAttachment(title: "@김개발", text: nil, titleLink: nil, colorHex: nil)
+            try #require(engine.applyAttachment(notificationId: later.id, channelId: "2", attachment: mention).applied)
+        }
+        let resident = try #require(engine.snapshot.cards.first { !$0.isPinned })
+        try #require(resident.messages.map(\.id) == [later.id, old.id])
+        if muteUndo {
+            _ = engine.undoRoomMute(muteTarget, temporarily: false)
+        } else {
+            h.scheduler.advance(by: 60)
+            try #require(engine.snapshot.snoozedCards.count == 1)
+        }
+        try #require(Set(engine.snapshot.cards.map(\.id)) == pins.union([resident.id]))
+        try #require(h.scheduler.pendingCount == 0)
+
+        let effects: [BoardEffect]
+        switch change {
+        case .attachmentExclusion, .attachmentMentionRetraction:
+            let attachment = NotificationAttachment(title: change == .attachmentExclusion ? "private marker" : "ordinary",
+                                                    text: nil, titleLink: nil, colorHex: nil)
+            let result = engine.applyAttachment(notificationId: later.id, channelId: "2", attachment: attachment)
+            #expect(result.applied)
+            effects = result.effects
+        case .keywordFilter:
+            h.store.update { $0.mutedKeywords = ["private marker"] }
+            effects = engine.applyFilterChanges()
+        case .mentionRule:
+            h.store.update { $0.mentionKeywords = [] }
+            effects = engine.reclassifyAll()
+        case .vipRule:
+            effects = engine.removeVIPRule(title: title)
+        case .threadConfirmation:
+            effects = engine.confirmThreads([ThreadIdentity(channelId: "2", parentRoom: "Resident", topic: "Topic")])
+        case .roomMute:
+            effects = engine.muteRoom(.conversation("2"))
+        case .autoExpiry:
+            h.clock.set(now.addingTimeInterval(1_801))
+            effects = engine.pruneExpiredNotifications()
+        case .learnedBroadcast, .batchReplacement:
+            let broadcast = makeNotif(recId: 4, title: "Another room", body: laterBody, deliveredDate: now, channelId: "3")
+            if change == .batchReplacement {
+                let replacement = makeNotif(recId: 5, title: "New | Topic", body: "Sender: A new note",
+                                            deliveredDate: now, channelId: "4")
+                effects = engine.showBatch([broadcast, replacement])
+                let active = engine.snapshot.cards.filter { !$0.isPinned }
+                #expect(active.flatMap(\.messages).map(\.id) == [replacement.id])
+                #expect(Set(engine.snapshot.cards.filter(\.isPinned).map(\.id)) == pins)
+                #expect(engine.snapshot.snoozedCards.count == (muteUndo ? 0 : 1))
+                #expect(effects.last == .renderBoard(engine.snapshot))
+                #expect(h.scheduler.pendingCount == 0)
+                engine.dismissCard(cardId: try #require(active.first?.id))
+                #expect(Set(engine.snapshot.cards.map(\.id)) == pins.union([deferredID]))
+                return
+            }
+            effects = engine.show(broadcast)
+        }
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pins.union([deferredID]))
+        let restored = engine.snapshot.cards.first { $0.id == deferredID }
+        #expect(restored?.messages.map(\.id) == [deferred.id])
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        #expect(effects.filter { $0 == .scheduleNextSnoozeWake(at: nil) }.count == (muteUndo ? 0 : 1))
+        #expect(effects.last == .renderBoard(engine.snapshot))
+        #expect(h.scheduler.pendingCount == 0)
+    }
+
     @Test(arguments: ["manual", "due", "bulk", "mention", "new delivery"])
     func wakeOnPinnedBoardRetainsSnoozeUntilRoomOpens(action: String) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, mentionKeywords: ["@Demo"]))

@@ -295,11 +295,12 @@ extension BoardEngine {
     public func correlateReply(_ reply: DoorayNotification, with notificationID: UUID) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
+        let admission = boardRecoveryAdmissionLocked()
         var recoveryNeeded = false
         var effects: [BoardEffect] = []
         _ = mergeDeliveredLocked(reply, matchedID: notificationID, recoveryNeeded: &recoveryNeeded, effects: &effects)
-        if recoveryNeeded {
-            retryDueBannerSnoozesLocked(to: &effects)
+        if recoveryNeeded { retryDueBannerSnoozesLocked(to: &effects) }
+        if recoveryNeeded || boardRecoveryOpportunityLocked(since: admission) {
             retryBoardRecoveriesLocked(to: &effects)
         }
         return effects
@@ -543,7 +544,6 @@ extension BoardEngine {
 
         var boardChanged = false
         var routingChanged = false
-        var beforeBoardOrders: [UUID: BoardCardOrder] = [:]
         for index in _snapshot.cards.indices.reversed() {
             let before = _snapshot.cards[index]
             if wasFolded(in: before) {
@@ -552,11 +552,6 @@ extension BoardEngine {
             }
             guard let (messageIndex, changed, previousRoom, split, _) = merge(&_snapshot.cards[index].retainedMessages),
                   changed else { continue }
-            if !recoveryNeeded && !before.isPinned
-                && (hasDueSnooze || (settings.displayMode == .dedicatedBoard
-                    && mutedCardRestoreBuffer.contains(where: \.undoRequested))) {
-                beforeBoardOrders[before.id] = BoardCardOrder(before)
-            }
             let message = _snapshot.cards[index].retainedMessages[messageIndex]
             let previous = before.retainedMessages[messageIndex]
             routingChanged = routingChanged || previous.channelId != message.channelId || previous.thread != message.thread
@@ -700,10 +695,6 @@ extension BoardEngine {
         // finish admitting their arrivals before retrying any background recovery.
         if !recoveryNeeded {
             recoveryNeeded = _snapshot.cards.count < boardCountBeforeMerge
-                || (!beforeBoardOrders.isEmpty && _snapshot.cards.contains { card in
-                    guard !card.isPinned, let prior = beforeBoardOrders[card.id] else { return false }
-                    return prior < BoardCardOrder(card)
-                })
             if !recoveryNeeded && compareBanners {
                 if bannerNotifications.count < beforeBannerCount {
                     recoveryNeeded = true
@@ -1595,6 +1586,30 @@ extension BoardEngine {
             }
         }
         _snapshot.cards = merged
+    }
+
+    struct BoardRecoveryAdmission {
+        let count: Int
+        let unpinnedRanks: [UUID: BoardCardOrder]
+    }
+
+    func boardRecoveryAdmissionLocked() -> BoardRecoveryAdmission {
+        var ranks: [UUID: BoardCardOrder] = [:]
+        if _snapshot.displayMode == .dedicatedBoard,
+           mutedCardRestoreBuffer.contains(where: \.undoRequested)
+            || _snapshot.snoozedCards.first.map({ $0.wakeAt <= clock.now() }) == true {
+            for card in _snapshot.cards where !card.isPinned { ranks[card.id] = BoardCardOrder(card) }
+        }
+        return BoardRecoveryAdmission(count: _snapshot.cards.count, unpinnedRanks: ranks)
+    }
+
+    func boardRecoveryOpportunityLocked(since before: BoardRecoveryAdmission) -> Bool {
+        if _snapshot.cards.count < before.count { return true }
+        guard !before.unpinnedRanks.isEmpty else { return false }
+        return _snapshot.cards.contains { card in
+            guard !card.isPinned, let prior = before.unpinnedRanks[card.id] else { return false }
+            return prior < BoardCardOrder(card)
+        }
     }
 
     struct BoardCardOrder: Comparable {

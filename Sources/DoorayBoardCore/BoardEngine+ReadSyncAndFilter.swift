@@ -258,11 +258,7 @@ extension BoardEngine {
 
         var effects: [BoardEffect] = []
         var boardChanged = false
-        var weakenedBoardAdmission = false
-        let boardCountBeforeRead = _snapshot.cards.count
-        let checkBoardAdmission = retryRecoveries && _snapshot.displayMode == .dedicatedBoard
-            && (mutedCardRestoreBuffer.contains(where: \.undoRequested)
-                || _snapshot.snoozedCards.first.map { $0.wakeAt <= clock.now() } == true)
+        let admission = retryRecoveries ? boardRecoveryAdmissionLocked() : nil
         // Read sync must not mutate replay history. Bound suppression to IDs in the recent list.
         if !readRecentIDs.isEmpty {
             readRecentIDs.formIntersection(_snapshot.recentNotifications.lazy.map(\.id))
@@ -297,8 +293,6 @@ extension BoardEngine {
             _snapshot.cards[idx] = updated
             if updated.retainedMessages.isEmpty {
                 autoExpireGraceByCardId.removeValue(forKey: beforeCard.id)
-            } else if checkBoardAdmission && !weakenedBoardAdmission && !beforeCard.isPinned {
-                weakenedBoardAdmission = BoardCardOrder(beforeCard) < BoardCardOrder(updated)
             }
         }
         if boardChanged {
@@ -383,11 +377,12 @@ extension BoardEngine {
             if boardChanged {
                 sortAndCapCardsLocked(effects: &effects)
             }
-            if retryRecoveries {
-                let freedBoardSlot = _snapshot.cards.count < boardCountBeforeRead
+            if let admission {
                 // A pinned wake in banner mode needs space on both surfaces.
-                if removedBannerRows || freedBoardSlot { retryDueBannerSnoozesLocked(to: &effects) }
-                if freedBoardSlot || weakenedBoardAdmission { retryBoardRecoveriesLocked(to: &effects) }
+                if removedBannerRows || _snapshot.cards.count < admission.count {
+                    retryDueBannerSnoozesLocked(to: &effects)
+                }
+                if boardRecoveryOpportunityLocked(since: admission) { retryBoardRecoveriesLocked(to: &effects) }
             }
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
@@ -756,7 +751,7 @@ extension BoardEngine {
 
     private func removeMutedChannelStateLocked(_ target: RoomMuteTarget) -> [BoardEffect] {
         var effects: [BoardEffect] = []
-        let boardCountBeforeMute = _snapshot.cards.count
+        let admission = boardRecoveryAdmissionLocked()
         let groupedIDs: Set<UUID>
         switch target {
         case .title:
@@ -842,11 +837,12 @@ extension BoardEngine {
         for removedBanner in removedBanners {
             effects.append(.dismissBanner(removedBanner.id))
         }
-        let freedBoardSlot = _snapshot.cards.count < boardCountBeforeMute
-        if !removedBanners.isEmpty || freedBoardSlot { retryDueBannerSnoozesLocked(to: &effects) }
+        if !removedBanners.isEmpty || _snapshot.cards.count < admission.count {
+            retryDueBannerSnoozesLocked(to: &effects)
+        }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
-        if freedBoardSlot { retryBoardRecoveriesLocked(to: &effects) }
+        if boardRecoveryOpportunityLocked(since: admission) { retryBoardRecoveriesLocked(to: &effects) }
         return effects
     }
 
@@ -960,9 +956,19 @@ extension BoardEngine {
         return effects
     }
 
-    func applyFilterChangesLocked(retryBoardRecoveries: Bool = false) -> [BoardEffect] {
+    func applyFilterChangesLocked(
+        retryBoardRecoveries: Bool = false, boardAdmissionBeforeChange: BoardRecoveryAdmission? = nil
+    ) -> [BoardEffect] {
+        let admission = boardAdmissionBeforeChange ?? boardRecoveryAdmissionLocked()
+        var effects = applyFilterAndRenderLocked()
+        if retryBoardRecoveries || boardRecoveryOpportunityLocked(since: admission) {
+            retryBoardRecoveriesLocked(to: &effects)
+        }
+        return effects
+    }
+
+    func applyFilterAndRenderLocked() -> [BoardEffect] {
         let settings = settingsStore.load()
-        let boardCountBeforeFilter = _snapshot.cards.count
         var effects = pruneStateForFilterLocked()
         retryDueBannerSnoozesLocked(to: &effects)
 
@@ -974,9 +980,6 @@ extension BoardEngine {
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
-        if retryBoardRecoveries || _snapshot.cards.count < boardCountBeforeFilter {
-            retryBoardRecoveriesLocked(to: &effects)
-        }
         return effects
     }
 
@@ -986,6 +989,7 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         let rule = settingsStore.load().mentionRule
+        let admission = boardRecoveryAdmissionLocked()
         var cancelledEffects: [BoardEffect] = []
         for cIdx in _snapshot.cards.indices {
             let beforeCard = _snapshot.cards[cIdx]
@@ -1051,7 +1055,7 @@ extension BoardEngine {
                 pausedArrivals[idx] = reclassifyNotification(pausedArrivals[idx], rule: rule)
             }
         }
-        var effects = cancelledEffects + applyFilterChangesLocked()
+        var effects = cancelledEffects + applyFilterChangesLocked(boardAdmissionBeforeChange: admission)
         if !_snapshot.isScreenLocked, settingsStore.load().displayMode != .dedicatedBoard {
             for banner in bannerNotifications where changedBannerIds.contains(banner.id) || banner.priority == .mention {
                 appendBannerPresentationLocked(banner, to: &effects)
@@ -1106,6 +1110,7 @@ extension BoardEngine {
         let cutoff = now.addingTimeInterval(-expireOpt.seconds)
         let keepP1 = settings.keepHighPriorityOnAutoExpire
 
+        let admission = boardRecoveryAdmissionLocked()
         var effects: [BoardEffect] = [.notifyActiveCountChanged(visibleCountLocked)]
         var removedReceipts = false
         for idx in _snapshot.cards.indices {
@@ -1125,13 +1130,11 @@ extension BoardEngine {
             boundCardRetentionLocked(&updated)
             _snapshot.cards[idx] = updated
         }
-        let beforeCards = _snapshot.cards.count
         _snapshot.cards.removeAll { $0.retainedMessages.isEmpty }
-        let removedCards = beforeCards - _snapshot.cards.count
         let liveCardIds = Set(_snapshot.cards.map(\.id))
         autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveCardIds.contains($0.key) }
 
-        guard removedReceipts || removedCards > 0 else {
+        guard removedReceipts else {
             if rolledOver && settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
                 return [.renderBoard(_snapshot)]
             }
@@ -1145,7 +1148,7 @@ extension BoardEngine {
             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
         }
         effects.append(.renderBoard(_snapshot))
-        if removedCards > 0 { retryBoardRecoveriesLocked(to: &effects) }
+        if boardRecoveryOpportunityLocked(since: admission) { retryBoardRecoveriesLocked(to: &effects) }
         return effects
     }
 }

@@ -418,18 +418,32 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     func showBatchLocked(
         _ notifications: [DoorayNotification],
         bypassFilter: Bool,
-        origin: BatchOrigin
+        origin: BatchOrigin,
+        boardAdmissionBeforeBatch: BoardRecoveryAdmission? = nil
     ) -> [BoardEffect] {
         let recordInRecentHistory = origin != .replay
-        guard !notifications.isEmpty else { return [] }
+        guard !notifications.isEmpty else {
+            guard let admission = boardAdmissionBeforeBatch,
+                  boardRecoveryOpportunityLocked(since: admission) else { return [] }
+            var effects: [BoardEffect] = []
+            retryBoardRecoveriesLocked(to: &effects)
+            return effects
+        }
 
         let settings = settingsStore.load()
         let now = clock.now()
-        let boardCountBeforeBatch = _snapshot.cards.count
         var recoveryNeeded = false
         _ = rolloverDailyCountIfNeededLocked(now: now)
         _snapshot.displayMode = settings.displayMode
         _snapshot.isBoardHidden = settings.isBoardHidden
+        let admission = boardAdmissionBeforeBatch ?? (origin == .correlation ? nil : boardRecoveryAdmissionLocked())
+        func finishBoardRecovery(to effects: inout [BoardEffect]) {
+            // Correlated receipts can be admitted by an inner batch. Let the outer transaction
+            // finish processing all new deliveries before retrying background recovery.
+            if let admission, recoveryNeeded || boardRecoveryOpportunityLocked(since: admission) {
+                retryBoardRecoveriesLocked(to: &effects)
+            }
+        }
 
         if !bypassFilter && settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
             var recordedCount = 0
@@ -513,7 +527,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     }
                 }
             }
-            if recoveryNeeded || _snapshot.cards.count < boardCountBeforeBatch { retryBoardRecoveriesLocked(to: &pausedEffects) }
+            finishBoardRecovery(to: &pausedEffects)
             return pausedEffects
         }
 
@@ -636,16 +650,17 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         guard acceptedCount > 0 else {
             if boardDirty {
                 if settings.filterMode != .priorityAll {
-                    return effects + applyFilterChangesLocked(retryBoardRecoveries: recoveryNeeded || _snapshot.cards.count < boardCountBeforeBatch)
-                }
-                sortAndCapCardsLocked(effects: &effects)
-                effects.append(.notifyActiveCountChanged(visibleCountLocked))
-                if !_snapshot.isScreenLocked && !settings.isBoardHidden {
-                    syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
-                    effects.append(.renderBoard(_snapshot))
+                    effects += applyFilterAndRenderLocked()
+                } else {
+                    sortAndCapCardsLocked(effects: &effects)
+                    effects.append(.notifyActiveCountChanged(visibleCountLocked))
+                    if !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                        syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+                        effects.append(.renderBoard(_snapshot))
+                    }
                 }
             }
-            if recoveryNeeded || _snapshot.cards.count < boardCountBeforeBatch { retryBoardRecoveriesLocked(to: &effects) }
+            finishBoardRecovery(to: &effects)
             return effects
         }
 
@@ -694,7 +709,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             logger?.log("board", "renderRequested", level: .debug, fields: ["cardCount": .number(_snapshot.cards.count), "acceptedCount": .number(acceptedCount)])
             effects.append(.renderBoard(_snapshot))
         }
-        if recoveryNeeded || _snapshot.cards.count < boardCountBeforeBatch { retryBoardRecoveriesLocked(to: &effects) }
+        finishBoardRecovery(to: &effects)
         return effects
     }
 

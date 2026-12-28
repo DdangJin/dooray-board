@@ -76,6 +76,7 @@ extension BoardEngine {
     {
         let settings = settingsStore.load()
         let now = clock.now()
+        let admission = boardRecoveryAdmissionLocked()
         var backfilled: [DoorayNotification] = []
         var effects: [BoardEffect] = []
         var changed = false
@@ -261,7 +262,6 @@ extension BoardEngine {
         }
         guard changed else { return ([], []) }
         updatePausedCatchUpSnapshotLocked()
-        let boardCountBeforeReconcile = _snapshot.cards.count
         repartitionBoardCardsLocked(settings: settings, to: &effects)
         for i in _snapshot.cards.indices.reversed() {
             guard let latest = _snapshot.cards[i].retainedMessages.first, muted(latest) else { continue }
@@ -271,7 +271,7 @@ extension BoardEngine {
             recordMutedCardForUndoLocked(card)
             autoExpireGraceByCardId.removeValue(forKey: card.id)
         }
-        effects += applyFilterChangesLocked(retryBoardRecoveries: _snapshot.cards.count < boardCountBeforeReconcile)
+        effects += applyFilterAndRenderLocked()
         if canPresentBackgroundAlertsLocked {
             for item in bannerNotifications where changedBanners.contains(item.id) { effects.append(.updateBanner(item)) }
         }
@@ -280,7 +280,7 @@ extension BoardEngine {
                 effects.append(.requestAttachmentEnrichment(notification: item, channelId: mapping.id))
             }
         }
-        effects += showBatchLocked(newlyVIP, bypassFilter: false, origin: .enrichment)
+        effects += showBatchLocked(newlyVIP, bypassFilter: false, origin: .enrichment, boardAdmissionBeforeBatch: admission)
         return (backfilled, effects)
     }
 
@@ -414,6 +414,7 @@ extension BoardEngine {
         // 1. Active board cards
         for cIdx in _snapshot.cards.indices {
             if let mIdx = _snapshot.cards[cIdx].retainedMessages.firstIndex(where: matchesRequest) {
+                let admission = boardRecoveryAdmissionLocked()
                 let beforePriority = _snapshot.cards[cIdx].highestPriority
                 let beforeCard = _snapshot.cards[cIdx].isSummarizing || !inFlightSummaryFingerprints.isEmpty
                     || _snapshot.cards[cIdx].summaryText != nil || _snapshot.cards[cIdx].summaryActionTag != nil
@@ -432,14 +433,12 @@ extension BoardEngine {
                 let cardIsVIP = _snapshot.cards[cIdx].isVIP || settings.isVIPChannel(title: _snapshot.cards[cIdx].title, thread: _snapshot.cards[cIdx].thread)
                 let removedBoardMessage = !_snapshot.cards[cIdx].isPinned
                     && shouldRemoveMessageLocked(updatedMsg, settings: settings, isVIP: cardIsVIP, category: "board")
-                let removedCard: Bool
                 let boardChanged: Bool
                 if removedBoardMessage {
                     if let beforeCard { cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects) }
                     _snapshot.cards[cIdx].retainedMessages.remove(at: mIdx)
                     clearCardSummary(&_snapshot.cards[cIdx])
-                    removedCard = _snapshot.cards[cIdx].retainedMessages.isEmpty
-                    if removedCard {
+                    if _snapshot.cards[cIdx].retainedMessages.isEmpty {
                         _snapshot.cards.remove(at: cIdx)
                         autoExpireGraceByCardId.removeValue(forKey: cardId)
                     } else if split != nil {
@@ -448,7 +447,6 @@ extension BoardEngine {
                     sortAndCapCardsLocked(effects: &effects)
                     boardChanged = true
                 } else {
-                    removedCard = false
                     let regrouped = regroupEnrichedBotReceiptLocked(in: &_snapshot.cards[cIdx], at: mIdx)
                     if split != nil || regrouped {
                         sortAndCapMessagesLocked(in: &_snapshot.cards[cIdx])
@@ -477,7 +475,7 @@ extension BoardEngine {
                     syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
                     effects.append(.renderBoard(_snapshot))
                 }
-                if removedCard { retryBoardRecoveriesLocked(to: &effects) }
+                if boardRecoveryOpportunityLocked(since: admission) { retryBoardRecoveriesLocked(to: &effects) }
                 if !removedBoardMessage && upgradedToMention {
                     appendActiveMentionPromotionEffects(isTest: updatedMsg.isTest, to: &effects)
                 }
