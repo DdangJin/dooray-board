@@ -311,9 +311,10 @@ jobs:
           release="$(find_release)"
           verify_remote_tag
           if [[ "$release" == '{}' ]]; then
-            gh release create "$TAG_NAME" --draft --verify-tag --target "$EXPECTED_SHA" \
-              --title "DoorayBoard ${TAG_NAME}" --notes-file "$NOTES_FILE"
-            release="$(find_release)"
+            # The release list can omit a draft created moments ago; keep the response instead.
+            release="$(jq -n --arg tag "$TAG_NAME" --arg sha "$EXPECTED_SHA" --rawfile body "$NOTES_FILE" \
+              '{tag_name: $tag, target_commitish: $sha, name: "DoorayBoard \($tag)", body: $body, draft: true, prerelease: false}' |
+              gh api "$releases" --method POST --input -)"
           fi
           release_id="$(jq -er '.id | select(type == "number" and . > 0 and floor == .)' <<< "$release")"
           state="$(jq -er '.draft | if type == "boolean" then tostring else error("invalid draft state") end' <<< "$release")"

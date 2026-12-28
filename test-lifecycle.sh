@@ -2974,6 +2974,8 @@ case "$1 $2" in
             exit 0
         fi
         if [[ $CASE == malformed-list ]]; then printf '[{}]\n'; exit 0; fi
+        # GitHub can leave a release out of the list right after creating it.
+        if [[ $CASE == stale-list ]] && grep -q '^create' mutations; then printf '[[]]\n'; exit 0; fi
         if [[ $CASE == duplicate ]]; then jq -s 'map([.])' "$state" "$state"
         elif [[ -f remote/latest && -f "$state" ]]; then
             jq -s '[[.[0]], [.[1]]]' "$state" remote/latest
@@ -3051,12 +3053,15 @@ case "$1 $2" in
             cat "$state"
         fi
         ;;
-    'release create')
-        [[ $# == 11 && $3 == "$TAG_NAME" && $4 == --draft && $5 == --verify-tag &&
-           $6 == --target && $7 == "$EXPECTED_SHA" && $8 == --title &&
-           $9 == "DoorayBoard $TAG_NAME" && ${10} == --notes-file && ! -e "$state" ]] || exit 1
+    "api $release")
+        [[ $# == 6 && $3 == --method && $4 == POST && $5 == --input && $6 == - && ! -e "$state" ]] || exit 1
+        request=$(cat)
+        jq -e --arg tag "$TAG_NAME" --arg sha "$EXPECTED_SHA" '
+            .tag_name == $tag and .target_commitish == $sha and .name == "DoorayBoard \($tag)" and
+            .draft == true and .prerelease == false' <<< "$request" >/dev/null || exit 1
         echo create >> mutations
-        jq --rawfile notes "${11}" '.body = $notes' owned.json > "$state"
+        jq --argjson request "$request" '.body = $request.body' owned.json > "$state"
+        cat "$state"
         ;;
     *) printf 'Unexpected gh call: %s %s\n' "$1" "$2" >&2; exit 99 ;;
 esac
@@ -3109,6 +3114,9 @@ SH
     assert_published_pair
     seed_release absent
     publish_case lightweight '' "$all_writes"
+    assert_published_pair
+    seed_release absent
+    publish_case stale-list '' "$all_writes"
     assert_published_pair
 
     for race in moved-during-publish concurrent-publish; do
