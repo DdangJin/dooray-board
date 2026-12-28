@@ -289,7 +289,7 @@ struct PresenterTests {
     func mentionAttributedTextBuilderHighlights() {
         let builder = MentionAttributedTextBuilder(
             matcher: DefaultMentionRangeMatcher(),
-            rule: MentionRule(keywords: ["김개발"], includeChannelMention: true)
+            rule: MentionRule(keywords: ["김개발", "OPS OPS", "@dev"], includeChannelMention: true)
         )
         let baseFont = NSFont.systemFont(ofSize: 14, weight: .regular)
         let baseColor = NSColor.white
@@ -304,6 +304,21 @@ struct PresenterTests {
         let kwRange = (mentionAttr.string as NSString).range(of: "김개발")
         #expect(mentionAttr.attribute(.backgroundColor, at: allRange.location, effectiveRange: nil) != nil)
         #expect(mentionAttr.attribute(.backgroundColor, at: kwRange.location, effectiveRange: nil) != nil)
+
+        let text = "🧪 xOPS ops OPS!"
+        let overlap = builder.attributedString(text: text, baseFont: baseFont, baseColor: baseColor)
+        let expected = (text as NSString).range(of: "ops OPS")
+        var highlightRange = NSRange()
+        #expect(overlap.string == text)
+        #expect(overlap.attribute(.backgroundColor, at: expected.location, effectiveRange: &highlightRange) != nil)
+        #expect(highlightRange == expected)
+
+        for rejected in ["xOPS OPS", "@developer"] {
+            let attr = builder.attributedString(text: rejected, baseFont: baseFont, baseColor: baseColor)
+            for index in 0..<attr.length {
+                #expect(attr.attribute(.backgroundColor, at: index, effectiveRange: nil) == nil)
+            }
+        }
     }
 
     @Test("CardScale metrics scale with the font multiplier and dense mode")

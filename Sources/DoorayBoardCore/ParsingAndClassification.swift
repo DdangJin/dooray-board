@@ -245,6 +245,8 @@ public enum MessageParser {
 // MARK: - Mention Highlighting & Classification
 
 public struct MentionHighlighter: MentionRangeMatching, Sendable {
+    private static let channelTokens = ["@channel", "@all"]
+
     public init() {}
 
     public func matchRanges(in text: String, rule: MentionRule) -> [TextRange] {
@@ -255,32 +257,24 @@ public struct MentionHighlighter: MentionRangeMatching, Sendable {
         guard !text.isEmpty else { return [] }
         var ranges: [TextRange] = []
 
-        for kw in rule.keywords {
-            let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            let needsBoundary = needsWordBoundary(for: trimmed)
+        func appendMatches(for token: String, needsBoundary: Bool) {
             var searchStart = text.startIndex
-            while searchStart < text.endIndex,
-                  let found = text.range(of: trimmed, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
-                if !needsBoundary || isTokenBoundary(text, range: found) {
-                    let nsRange = NSRange(found, in: text)
-                    ranges.append(TextRange(utf16Location: nsRange.location, utf16Length: nsRange.length))
-                }
+            while let found = firstMatch(of: token, in: text, from: searchStart, needsBoundary: needsBoundary) {
+                let nsRange = NSRange(found, in: text)
+                ranges.append(TextRange(utf16Location: nsRange.location, utf16Length: nsRange.length))
                 searchStart = found.upperBound
             }
         }
 
+        for kw in rule.keywords {
+            let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            appendMatches(for: trimmed, needsBoundary: needsWordBoundary(for: trimmed))
+        }
+
         if rule.includeChannelMention {
-            for token in ["@channel", "@all"] {
-                var searchStart = text.startIndex
-                while searchStart < text.endIndex,
-                      let found = text.range(of: token, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
-                    if isTokenBoundary(text, range: found) {
-                        let nsRange = NSRange(found, in: text)
-                        ranges.append(TextRange(utf16Location: nsRange.location, utf16Length: nsRange.length))
-                    }
-                    searchStart = found.upperBound
-                }
+            for token in channelTokens {
+                appendMatches(for: token, needsBoundary: true)
             }
         }
 
@@ -316,29 +310,28 @@ public struct MentionHighlighter: MentionRangeMatching, Sendable {
         for kw in rule.keywords {
             let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            let needsBoundary = needsWordBoundary(for: trimmed)
-            var searchStart = text.startIndex
-            while searchStart < text.endIndex,
-                  let found = text.range(of: trimmed, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
-                if !needsBoundary || isTokenBoundary(text, range: found) {
-                    return true
-                }
-                searchStart = found.upperBound
+            if firstMatch(of: trimmed, in: text, from: text.startIndex, needsBoundary: needsWordBoundary(for: trimmed)) != nil {
+                return true
             }
         }
-        if rule.includeChannelMention {
-            for token in ["@channel", "@all"] {
-                var searchStart = text.startIndex
-                while searchStart < text.endIndex,
-                      let found = text.range(of: token, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
-                    if isTokenBoundary(text, range: found) {
-                        return true
-                    }
-                    searchStart = found.upperBound
-                }
-            }
+        return rule.includeChannelMention && channelTokens.contains {
+            firstMatch(of: $0, in: text, from: text.startIndex, needsBoundary: true) != nil
         }
-        return false
+    }
+
+    private static func firstMatch(
+        of token: String, in text: String, from start: String.Index, needsBoundary: Bool
+    ) -> Range<String.Index>? {
+        var searchStart = start
+        while searchStart < text.endIndex,
+              let found = text.range(of: token, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
+            if !needsBoundary || isTokenBoundary(text, range: found) {
+                return found
+            }
+            // A rejected match can overlap a later match with valid boundaries.
+            searchStart = text.unicodeScalars.index(after: found.lowerBound)
+        }
+        return nil
     }
 
     private static func needsWordBoundary(for keyword: String) -> Bool {

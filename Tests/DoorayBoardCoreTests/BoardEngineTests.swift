@@ -4821,6 +4821,33 @@ struct BoardEngineTests {
         #expect(replay.first { $0.id == os.id }?.attachment == history.attachment)
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func overlappingMentionPassesPriorityFilter(mode: DisplayMode) {
+        let settings = SettingsSnapshot(displayMode: mode, filterMode: .dmAndMentionOnly,
+                                        includeChannelMention: true, mentionKeywords: ["OPS OPS", "@dev"])
+        let h = makeHarness(settings: settings)
+        let examples: [(body: String, priority: PriorityTier)] = [
+            ("OPS OPS", .mention),
+            ("🧪 xOPS OPS OPS", .mention),
+            ("xOPS OPS", .group),
+            ("dev@all.com", .group),
+            ("@developer", .group),
+        ]
+        var expectedIDs: [UUID] = []
+        for (index, example) in examples.enumerated() {
+            let note = makeNotif(recId: Int64(index + 1), title: "Team room \(index)", body: "Sender: \(example.body)",
+                                 deliveredDate: h.clock.now(), channelId: "\(index + 100)", rule: settings.mentionRule)
+            #expect(note.priority == example.priority)
+            let effects = h.engine.show(note)
+            if mode == .banner {
+                #expect(presented(effects) == (example.priority == .mention ? [note.id] : []))
+            }
+            if example.priority == .mention { expectedIDs.append(note.id) }
+        }
+        let deliveries = mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)
+        #expect(Set(deliveries.map(\.id)) == Set(expectedIDs))
+    }
+
     @Test(arguments: [true, false])
     func readBetweenSourcesPreventsLateAttachmentFromRevivingFilteredReply(explicitCorrelation: Bool) {
         let h = makeHarness(settings: SettingsSnapshot(filterMode: .dmAndMentionOnly, mentionKeywords: ["@담당"]))
