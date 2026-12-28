@@ -730,7 +730,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
 
                 let recovering = failure != nil && failure?.exhaustedOn != sync.connection
                 let hasLiveRead = liveReads.contains(id)
-                positions[id] = previous.map { max(room.readSeq ?? $0, $0) } ?? room.readSeq
+                positions[id] = previous.map { max(through ?? $0, $0) } ?? through
                 if needsDetail, let minimum {
                     if recovering && !hasLiveRead { directoryReads.append(.detail(id: id, requested: minimum)) }
                 } else if !hasCutoff, let read = room.readSeq {

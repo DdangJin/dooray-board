@@ -1030,6 +1030,130 @@ struct RoomReadSynchronizerTests {
         #expect(h.completeLists.elements == [true, true, false])
     }
 
+    enum DirectoryReadBaseline: CaseIterable {
+        case omittedReadSeq, laggingReadSeq, noPriorPosition, withdrawn, sequencesOnly
+    }
+
+    @Test("Reconnect compares a partial read against the effective sequence published by the full directory",
+          arguments: DirectoryReadBaseline.allCases)
+    func reconnectUsesPublishedDirectoryReadPosition(baseline: DirectoryReadBaseline) throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let notifications = NotificationCenter()
+            let readClock = ReadClock(clock: clock, notificationCenter: notifications, elapsed: clock.elapsed)
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, readClock: readClock, scheduler: scheduler, callbackQueue: nil,
+                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
+            )
+            let events = LockedArray<ReadSyncEvent>()
+            watcher.onEvent = { events.append($0) }
+            watcher.seedForTesting()
+
+            let fetcher = StubFetcher()
+            let holdPublication = LockedBox(baseline == .withdrawn || baseline == .sequencesOnly)
+            let heldPublication = LockedBox<(@Sendable () -> Void)?>(nil)
+            let publications = LockedArray<RoomReadPublication>()
+            let sync = RoomReadSynchronizer(
+                fetcher: fetcher, clock: clock, scheduler: scheduler, callbackQueue: nil,
+                directoryWatcher: watcher, accountGenerationProvider: { _ in 0 },
+                readClockGeneration: watcher.captureReadClockGeneration
+            ) { rooms, update, host, owner, generation, isCurrent, done in
+                let publish: @Sendable () -> Void = {
+                    watcher.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner, update: update,
+                                              isCurrent: isCurrent, originatingClockGeneration: generation) { result in
+                        publications.append(result)
+                        done(result)
+                    }
+                    watcher.syncForTesting()
+                }
+                if holdPublication.value {
+                    heldPublication.value = publish
+                } else {
+                    publish()
+                }
+            }
+            func send(_ signal: RoomSyncSignal) {
+                sync.handle(signal, tenantHost: Self.host, connectedAccountGeneration: 0)
+                sync.flushForTesting()
+            }
+            func receipt(_ through: Int64?, cutoff: Date?, directory: Bool = true) -> ReadSyncEvent {
+                .roomsRead([RoomReadReceipt(channelId: "101", through: through, unsequencedThrough: cutoff)],
+                           tenantHost: Self.host, accountGeneration: 0, replacesDirectory: directory)
+            }
+            func isRead(at date: Date) -> Bool {
+                watcher.isAlreadyRead(channelId: "101", title: "Room", deliveredDate: date,
+                                      tenantHost: Self.host, accountGeneration: 0)
+            }
+
+            let initial = clock.now()
+            fetcher.directory.value = [DoorayRoomSummary(
+                channelId: "101", title: "Room", seq: 9, readSeq: baseline == .laggingReadSeq ? 7 : nil,
+                unreadCount: baseline == .noPriorPosition ? 1 : 0, updatedAt: initial
+            )]
+            send(.connected)
+            if holdPublication.value {
+                let release = try #require(heldPublication.value)
+                holdPublication.value = false
+                if baseline == .withdrawn {
+                    send(.disconnected)
+                } else {
+                    notifications.post(name: .NSSystemClockDidChange, object: nil)
+                }
+                release()
+                sync.flushForTesting()
+            }
+            switch baseline {
+            case .withdrawn:
+                #expect(events.elements.isEmpty)
+                #expect(publications.elements == [.rejected])
+            case .noPriorPosition:
+                #expect(events.elements == [receipt(nil, cutoff: nil)])
+                #expect(publications.elements == [.accepted])
+            case .sequencesOnly:
+                #expect(events.elements == [receipt(9, cutoff: nil)])
+                #expect(publications.elements == [.sequencesOnly])
+            default:
+                #expect(events.elements == [receipt(9, cutoff: initial)])
+                #expect(publications.elements == [.accepted])
+            }
+            #expect(fetcher.logRequests.elements.isEmpty)
+
+            send(.disconnected)
+            clock.advance(by: 30)
+            let firstUnreadAt = clock.now()
+            // A lagging field must not mistake the already-published sequence for a new read.
+            // A sequence-only publication still needs to recover its unapplied cutoff.
+            let read: Int64 = baseline == .laggingReadSeq || baseline == .sequencesOnly ? 9 : 10
+            fetcher.directory.value = [DoorayRoomSummary(
+                channelId: "101", title: "Room", seq: read + 1, readSeq: read,
+                unreadCount: 1, updatedAt: firstUnreadAt
+            )]
+            fetcher.pages.value["101"] = page(
+                entry(read, room: "101", at: firstUnreadAt.addingTimeInterval(-5)),
+                entry(read + 1, room: "101", at: firstUnreadAt)
+            )
+            events.removeAll()
+            send(.connected)
+
+            let shouldRecover = baseline == .omittedReadSeq || baseline == .sequencesOnly
+            let cutoff = firstUnreadAt.addingTimeInterval(-1)
+            let expectedLogs = shouldRecover ? ["101"] : []
+            #expect(events.elements == [receipt(read, cutoff: nil)] +
+                    (shouldRecover ? [receipt(read, cutoff: cutoff, directory: false)] : []))
+            #expect(isRead(at: cutoff) == shouldRecover)
+            #expect(!isRead(at: firstUnreadAt))
+            #expect(fetcher.logRequests.elements == expectedLogs)
+
+            send(.disconnected)
+            send(.connected)
+            scheduler.advance(by: 180, drain: sync.flushForTesting)
+            #expect(fetcher.requests.elements == ["all", "all", "all"])
+            #expect(fetcher.logRequests.elements == expectedLogs)
+        }
+    }
+
     enum InterruptedSocketRead: CaseIterable {
         case detail, log, publication, queued, omittedCursor, profileSwitch, failedRecovery
     }
