@@ -3850,6 +3850,197 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    private enum RoomRetryEvent: Sendable {
+        case request(DeferredWAPIResponse.Response)
+        case directory
+        case failed
+        case resolved(channel: String?, delivery: UUID)
+    }
+
+    private struct RoomRetryLogger: LoggerPort {
+        let events: AsyncStream<RoomRetryEvent>.Continuation
+
+        func log(_ event: LogEvent) {
+            if event.category == "read-sync", event.name == "roomUnidentified" { events.yield(.failed) }
+        }
+    }
+
+    @Test("A reconnect identifies from its own log request, not a retired request with the same limit",
+          .timeLimit(.minutes(1)), arguments: [false, true])
+    func identificationRetriesUseFreshTransport(switchAccount: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "room-retry-\(UUID().uuidString.lowercased()).example.invalid"
+            let db = dir.appendingPathComponent("Cookies")
+            writeProfileSessionFixture(db, host: host, fixture: "first")
+            let profile = "/messenger/v1/api/members/me"
+            let directory = "/messenger/v1/api/channels"
+            let lookup = "/messenger/v1/api/channel/101/logs"
+            let control = "/messenger/v1/api/channel/102/logs"
+            let member = LockedBox("910")
+            let paths = LockedArray<String>()
+            let controlRequests = LockedBox(0)
+            let (events, event) = AsyncStream<RoomRetryEvent>.makeStream()
+            let handler: @Sendable (DeferredWAPIResponse.Response) -> Void = { response in
+                let request = response.transport.request
+                let url = request.url!
+                let query = url.lastPathComponent == "logs" ? (url.query.map { "?\($0)" } ?? "") : ""
+                paths.append(url.path + query)
+                switch url.path {
+                case profile:
+                    do { response.send(try Self.profileFixture(request, member: member.value).1) }
+                    catch { response.fail(.cannotParseResponse) }
+                case directory:
+                    response.send(#"{"result":{"contents":[{"channelId":"101","type":"private","title":"Fixture room","seq":3,"readSeq":0,"unreadCount":3}]}}"#)
+                case control where controlRequests.withLock({ $0 += 1; return $0 }) > 2:
+                    Issue.record("Same-scope waiters started an extra transport")
+                    response.send(Data(), status: 500)
+                case lookup, control:
+                    event.yield(.request(response))
+                default:
+                    Issue.record("Unexpected room request")
+                    response.fail(.unsupportedURL)
+                }
+            }
+            DeferredWAPIResponse.held.withLock { $0[host] = handler }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [DeferredWAPIResponse.self, StubURLProtocol.self]
+            let session = URLSession(configuration: configuration)
+            defer {
+                session.invalidateAndCancel()
+                DeferredWAPIResponse.held.withLock { $0[host] = nil }
+                event.finish()
+            }
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: db.path, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
+                clock: clock, callbackQueue: nil
+            )
+            try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
+            let account = try #require(enricher.confirmedRoomAccountGeneration(forHost: host))
+            let scope = RoomRequestScope(host: host, accountGeneration: account, logConnectionID: UUID())
+            let sync = RoomReadSynchronizer(
+                fetcher: enricher, clock: clock, scheduler: FakeScheduler(clock: clock),
+                logger: RoomRetryLogger(events: event), callbackQueue: nil,
+                accountGenerationProvider: { enricher.confirmedRoomAccountGeneration(forHost: $0) },
+                readClockGeneration: { 0 }, candidates: { _, _ in ["101"] }
+            ) { _, _, _, _, _, _, done in
+                done(.accepted)
+                event.yield(.directory)
+            }
+            sync.onResolved = { message, id in event.yield(.resolved(channel: message.channelId, delivery: id)) }
+            func connect(_ generation: UInt64) {
+                sync.handle(.connected, tenantHost: host, connectedAccountGeneration: generation)
+            }
+            func disconnect() {
+                sync.handle(.disconnected, tenantHost: host)
+            }
+            func delivery(_ recId: Int64, account: UInt64) -> DoorayNotification {
+                var item = NotificationClassifier.makeNotification(
+                    recId: recId, title: "Fixture room", subtitle: nil, body: "Fixture message",
+                    deliveredDate: clock.now(), isTest: false, rule: MentionRule(), explicitSender: "Fixture sender"
+                )
+                item.tenantHost = host
+                item.roomReadAccountGeneration = account
+                return item
+            }
+
+            var next = events.makeAsyncIterator()
+            var expectedPaths = [profile]
+            if !switchAccount {
+                // Same-scope waiters fan out from one transport; an unscoped request
+                // for exactly the same resource remains independent.
+                let (scopedResults, scoped) = AsyncStream<String?>.makeStream()
+                let (unscopedResults, unscoped) = AsyncStream<String?>.makeStream()
+                let completeScoped: @Sendable (DoorayChannelLogsPage?) -> Void = { scoped.yield($0?.entries.first?.text) }
+                enricher.fetchRecentChannelLogs(channelId: "102", limit: 100, roomScope: scope, completion: completeScoped)
+                guard case .request(let scopedRequest) = await next.next() else {
+                    Issue.record("Expected a scoped request"); return
+                }
+                enricher.fetchRecentChannelLogs(channelId: "102", limit: 100, roomScope: scope, completion: completeScoped)
+                enricher.fetchRecentChannelLogs(channelId: "102", limit: 100) { unscoped.yield($0?.entries.first?.text) }
+                guard case .request(let unscopedRequest) = await next.next() else {
+                    Issue.record("Expected an independent unscoped request"); return
+                }
+                scopedRequest.send(#"{"result":{"content":{"hasPrev":false,"logs":[{"seq":1,"sentAt":1800000000000,"text":"Scoped"}]}}}"#)
+                unscopedRequest.send(#"{"result":{"content":{"hasPrev":false,"logs":[{"seq":2,"sentAt":1800000000000,"text":"Unscoped"}]}}}"#)
+                var scopedPages = scopedResults.makeAsyncIterator()
+                var unscopedPages = unscopedResults.makeAsyncIterator()
+                #expect(await unscopedPages.next() == "Unscoped")
+                #expect(await scopedPages.next() == "Scoped")
+                #expect(await scopedPages.next() == "Scoped")
+                expectedPaths += ["\(control)?limit=100", "\(control)?limit=100"]
+                #expect(paths.elements == expectedPaths)
+            }
+
+            let original = delivery(1, account: account)
+            sync.resolve(original)
+            connect(account)
+            guard case .directory = await next.next(),
+                  case .request(let first) = await next.next() else {
+                Issue.record("Expected the first identification request"); return
+            }
+            #expect(first.transport.request.url?.query == "limit=20")
+            first.send(Data(), status: 500)
+            guard case .failed = await next.next() else {
+                Issue.record("Expected the first request to leave the delivery unresolved"); return
+            }
+
+            disconnect()
+            connect(account)
+            guard case .directory = await next.next(),
+                  case .request(let retired) = await next.next() else {
+                Issue.record("Expected the second identification request"); return
+            }
+            #expect(retired.transport.request.url?.query == "limit=100")
+
+            disconnect()
+            let current: DoorayNotification
+            let currentAccount: UInt64
+            if switchAccount {
+                let replacement = dir.appendingPathComponent("Replacement")
+                writeProfileSessionFixture(replacement, host: host, fixture: "second")
+                _ = try FileManager.default.replaceItemAt(db, withItemAt: replacement)
+                member.value = "911"
+                try #require(await enricher.authorizeThreadSocket()?.memberId == "911")
+                currentAccount = try #require(enricher.confirmedRoomAccountGeneration(forHost: host))
+                #expect(currentAccount != account)
+                let stale: DoorayChannelLogsPage? = await withCheckedContinuation { done in
+                    enricher.fetchRecentChannelLogs(channelId: "101", limit: 100, roomScope: scope) { done.resume(returning: $0) }
+                }
+                #expect(stale == nil)
+                current = delivery(2, account: currentAccount)
+                sync.resolve(current)
+            } else {
+                currentAccount = account
+                current = original
+            }
+            connect(currentAccount)
+            guard case .directory = await next.next() else {
+                Issue.record("Expected the new directory before completing the retired request"); return
+            }
+            sync.flushForTesting()
+            _ = enricher.attemptedCountForTesting  // Drain the new log submission before releasing the old page.
+            retired.send(Data(), status: 500)
+            guard case .request(let fresh) = await next.next() else {
+                Issue.record("The retired response consumed the current delivery's identification attempt"); return
+            }
+            let finalLimit = switchAccount ? 20 : 100
+            #expect(fresh.transport.request.url?.query == "limit=\(finalLimit)")
+            fresh.send(#"{"result":{"content":{"hasPrev":false,"logs":[{"seq":3,"sentAt":1800000000000,"senderName":"Fixture sender","text":"Fixture message"}]}}}"#)
+            guard case .resolved(let channel, let id) = await next.next() else {
+                Issue.record("The fresh page must identify the delivery"); return
+            }
+            #expect(channel == "101")
+            #expect(id == current.id)
+            sync.flushForTesting()
+            _ = enricher.attemptedCountForTesting
+            expectedPaths += [directory, "\(lookup)?limit=20", directory, "\(lookup)?limit=100"]
+            if switchAccount { expectedPaths.append(profile) }
+            expectedPaths += [directory, "\(lookup)?limit=\(finalLimit)"]
+            #expect(paths.elements == expectedPaths)
+        }
+    }
+
     enum RoomFollowup: CaseIterable {
         case names, cutoff
     }

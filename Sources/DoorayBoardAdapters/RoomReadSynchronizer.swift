@@ -81,10 +81,16 @@ public struct DoorayRoomSummary: Equatable, Sendable {
 public struct RoomRequestScope: Sendable {
     public let host: String
     public let accountGeneration: UInt64
+    let logConnectionID: UUID?
 
     public init(host: String, accountGeneration: UInt64) {
+        self.init(host: host, accountGeneration: accountGeneration, logConnectionID: nil)
+    }
+
+    init(host: String, accountGeneration: UInt64, logConnectionID: UUID?) {
         self.host = host
         self.accountGeneration = accountGeneration
+        self.logConnectionID = logConnectionID
     }
 }
 
@@ -267,11 +273,12 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
 
     // A connection owns everything below. Results from an earlier one are dropped.
     private var connection: UInt64 = 0
+    private var logConnectionID: UUID?
     private var accountGeneration: UInt64?
     private var tenantHost: String?
     private var roomRequestScope: RoomRequestScope? {
         guard let tenantHost, let accountGeneration else { return nil }
-        return RoomRequestScope(host: tenantHost, accountGeneration: accountGeneration)
+        return RoomRequestScope(host: tenantHost, accountGeneration: accountGeneration, logConnectionID: logConnectionID)
     }
     private var isCurrentConnection: Bool {
         guard let accountGeneration else { return false }
@@ -580,6 +587,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         smallDirectory = nil
         directOpponents = nil
         self.connection = connection
+        logConnectionID = accountGeneration.map { _ in UUID() }
         self.accountGeneration = accountGeneration
         self.tenantHost = tenantHost
         isLoadingDirectory = false

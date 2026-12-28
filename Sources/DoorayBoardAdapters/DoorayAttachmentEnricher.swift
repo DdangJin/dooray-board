@@ -310,6 +310,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let limit: Int
         let generation: UInt64
         let requiredAccount: String?
+        let roomConnectionID: UUID?
     }
 
     private struct ChannelLogsWaiter {
@@ -647,7 +648,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         // Join an ongoing fetch so its earlier deliveries match first. Only an exact
         // text match is strong enough to claim a row without looking for fresher logs.
         let request = ChannelLogsRequest(
-            channelId: key.channelId, limit: Self.enrichmentLogLimit, generation: generation, requiredAccount: requiredAccount
+            channelId: key.channelId, limit: Self.enrichmentLogLimit, generation: generation,
+            requiredAccount: requiredAccount, roomConnectionID: nil
         )
         if notification.mediaKind == nil, inFlightByChannel[request] == nil,
            let cached = cachedLogs(channelId: key.channelId, limit: 0, requiredAccount: requiredAccount),
@@ -1659,7 +1661,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return
             }
             self.fetchChannelLogsPayloadOnQueue(
-                channelId: channelId, limit: limit, bypassLogCache: bypassLogCache, tenant: tenant, requiredAccount: requiredAccount
+                channelId: channelId, limit: limit, bypassLogCache: bypassLogCache, tenant: tenant,
+                requiredAccount: requiredAccount, roomConnectionID: roomScope?.logConnectionID
             ) { [weak self] logs, hasPrev, didSucceed in
                 guard let self, didSucceed, let logs else {
                     if let cbQueue {
@@ -2355,6 +2358,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         bypassLogCache: Bool,
         tenant: Tenant,
         requiredAccount: String? = nil,
+        roomConnectionID: UUID? = nil,
         enrichment: EnrichmentKey? = nil,
         completion: @escaping (_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void
     ) {
@@ -2363,9 +2367,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             return
         }
 
-        // A scoped room lookup must not join an unscoped request that can retry on rotation.
+        // A scoped room lookup must not join an unscoped request that can retry on rotation
+        // or a request from an earlier socket connection, even for the same account.
         let coalesceKey = ChannelLogsRequest(
-            channelId: channelId, limit: limit, generation: purgeGeneration, requiredAccount: requiredAccount
+            channelId: channelId, limit: limit, generation: purgeGeneration,
+            requiredAccount: requiredAccount, roomConnectionID: roomConnectionID
         )
         let waiter = ChannelLogsWaiter(completion: completion, enrichment: enrichment)
         inFlightByChannel[coalesceKey, default: []].append(waiter)
