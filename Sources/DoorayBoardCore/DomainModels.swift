@@ -282,6 +282,17 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     private var learnedStandaloneBroadcastBody: String?
     var hasLearnedStandaloneBroadcast: Bool { learnedStandaloneBroadcastBody == cleanBody }
     public var priority: PriorityTier
+    // Live adapter metadata, consumed before filtering; never retained in history.
+    package struct QueuedMentionClassification: Equatable, Sendable {
+        let rule: MentionRule
+        let requiresMention: Bool
+
+        package init(rule: MentionRule, requiresMention: Bool = false) {
+            self.rule = rule
+            self.requiresMention = requiresMention
+        }
+    }
+    package var queuedMentionClassification: QueuedMentionClassification?
     public private(set) var deliveredDate: Date
     public let isTest: Bool
     public var channelId: String?
@@ -366,6 +377,15 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
 }
 
 extension DoorayNotification {
+    func acceptingQueuedMentionClassification(rule: MentionRule) -> Self? {
+        guard let queued = queuedMentionClassification else { return self }
+        var item = self
+        item.queuedMentionClassification = nil
+        guard queued.rule != rule else { return item }
+        item.priority = NotificationClassifier.priority(for: item, rule: rule)
+        return queued.requiresMention && item.priority != .mention ? nil : item
+    }
+
     func hasSameConversationScope(as other: Self) -> Bool {
         isTest == other.isTest && tenantHost == other.tenantHost
             && roomReadAccountGeneration == other.roomReadAccountGeneration

@@ -446,6 +446,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
 
         let settings = settingsStore.load()
+        let mentionRule = settings.mentionRule
         let now = clock.now()
         var recoveryNeeded = false
         _ = rolloverDailyCountIfNeededLocked(now: now)
@@ -467,7 +468,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             var dummyDirty = false
             var pausedEffects: [BoardEffect] = []
             for raw in notifications {
-                var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
+                guard let accepted = raw.acceptingQueuedMentionClassification(rule: mentionRule) else { continue }
+                var item = resolveChannelIdIfMissingLocked(accepted, settings: settings)
                 recordRecentTitleLocked(item)
                 if origin == .delivery || origin == .enrichment {
                     if mergeDeliveredLocked(item, batch: notifications, recoveryNeeded: &recoveryNeeded, effects: &pausedEffects) { continue }
@@ -569,7 +571,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var updatedBannerNotifications: [DoorayNotification] = []
 
         for raw in notifications {
-            var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
+            guard let accepted = raw.acceptingQueuedMentionClassification(rule: mentionRule) else { continue }
+            var item = resolveChannelIdIfMissingLocked(accepted, settings: settings)
             recordRecentTitleLocked(item)
             if origin == .delivery || origin == .enrichment {
                 if mergeDeliveredLocked(item, batch: notifications, recoveryNeeded: &recoveryNeeded, effects: &effects) { continue }
@@ -746,6 +749,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     ) -> [BoardEffect] {
         let recordInRecentHistory = origin != .replay
         let keepReplayBatch = origin == .replay && notifications.count > 1
+        let mentionRule = settings.mentionRule
         let canPresent = canPresentBackgroundAlertsLocked
         var recoveryNeeded = false
         var effects: [BoardEffect] = []
@@ -759,7 +763,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var updatedBannerNotifications: [DoorayNotification] = []
 
         for raw in notifications {
-            var item = keepReplayBatch ? raw : resolveChannelIdIfMissingLocked(raw, settings: settings)
+            guard let accepted = raw.acceptingQueuedMentionClassification(rule: mentionRule) else { continue }
+            var item = keepReplayBatch ? accepted : resolveChannelIdIfMissingLocked(accepted, settings: settings)
             recordRecentTitleLocked(item)
             if origin == .delivery || origin == .enrichment {
                 if mergeDeliveredLocked(

@@ -108,6 +108,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private struct ResolvedReply: Sendable {
         let item: DoorayNotification
+        let requiresMention: Bool
         let followEpoch: UInt64
         let state: ReplyState
 
@@ -1551,7 +1552,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                   let state = feedThreads[id]?.replyState,
                   let item = makeNotification(for: candidate.entry, nameMap: nameMap, mentionRule: mentionRule,
                                               resolvedSender: candidate.resolvedSender) else { return nil }
-            return ResolvedReply(item: item, followEpoch: candidate.followEpoch, state: state)
+            return ResolvedReply(item: item, requiresMention: candidate.entry.isBotMessage,
+                                 followEpoch: candidate.followEpoch, state: state)
         }
         let deliveries: [ResolvedReply]
         if recentOSNotifications.isEmpty {
@@ -1589,6 +1591,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 var item = reply.item
                 if let identity = reply.state.identity {
                     item.thread = identity
+                }
+                if !item.hasDirectMemberMention {
+                    item.queuedMentionClassification = .init(rule: mentionRule, requiresMention: reply.requiresMention)
                 }
                 return item
             }
@@ -1688,7 +1693,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             _recentNotifications.removeAll()
             recentNotificationsSession = session
         }
-        for item in newItems {
+        for var item in newItems {
+            item.queuedMentionClassification = nil
             _recentNotifications.removeAll { $0.matchesDelivery(of: item, within: osNotificationSuppressionWindow) }
             _recentNotifications.append(item)
         }

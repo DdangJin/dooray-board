@@ -142,6 +142,61 @@ struct AdaptersEndToEndTests {
         #expect(updated.summaryActionTag == "완료")
     }
 
+    @MainActor
+    @Test(arguments: [false, true], [false, true])
+    func queuedOSArrivalUsesMentionRuleAtAdmission(removeKeyword: Bool, customFactory: Bool) async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = dir.appendingPathComponent("db").path
+        let keyword = "release"
+        let clock = FakeClock()
+        let scheduler = FakeScheduler(clock: clock)
+        let store = InMemorySettingsStore(initial: SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .dmAndMentionOnly, mentionKeywords: removeKeyword ? [keyword] : []
+        ))
+        let engine = BoardEngine(clock: clock, calendar: FakeCalendar(), settingsStore: store, scheduler: scheduler)
+        let explicitPriorityFactory: UserNotedWatcher.NotificationFactory = { recId, title, subtitle, body, date in
+            DoorayNotification(recId: recId, title: title, subtitle: subtitle, body: body, sender: "Reviewer",
+                               priority: .dm, deliveredDate: date, isTest: false)
+        }
+        let watcher = UserNotedWatcher(
+            dbDirPath: dir.path, clock: clock, scheduler: scheduler, settingsStore: store,
+            notificationFactory: customFactory ? explicitPriorityFactory : nil
+        )
+        let emitted = LockedArray<DoorayNotification>()
+        watcher.onEvent = { event in
+            guard case .notifications(let items) = event else { return }
+            emitted.append(contentsOf: items)
+            engine.showBatch(items)
+        }
+        withTempSQLiteDB(at: db) { conn in
+            execSQLite(conn, "CREATE TABLE app (app_id INTEGER PRIMARY KEY, identifier TEXT);")
+            execSQLite(conn, "CREATE TABLE record (rec_id INTEGER PRIMARY KEY, app_id INTEGER, delivered_date REAL, data BLOB);")
+            execSQLite(conn, "INSERT INTO app VALUES (1, 'com.dooray.messenger');")
+        }
+        watcher.pollOnceForTesting()
+        withTempSQLiteDB(at: db) { conn in
+            insertTestRecord(conn, recId: 1, appId: 1, deliveredDate: clock.now(),
+                             data: makeNotifPlist(title: "Project Room", subtitle: "", body: "Reviewer: release checklist"))
+        }
+        watcher.pollOnceForTesting()
+        let queued = try #require(watcher.latestNotification)
+        #expect(queued.priority == (customFactory ? .dm : (removeKeyword ? .mention : .group)))
+        #expect(emitted.elements.isEmpty)
+
+        store.update { $0.mentionKeywords = removeKeyword ? [] : [keyword] }
+        engine.reclassifyAll()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        #expect(emitted.elements.map(\.id) == [queued.id])
+        let visible = engine.snapshot.cards.flatMap(\.messages)
+        #expect(visible.map(\.id) == (removeKeyword && !customFactory ? [] : [queued.id]))
+        #expect(visible.map(\.priority) == (customFactory ? [.dm] : (removeKeyword ? [] : [.mention])))
+    }
+
     @Test(arguments: [false, true])
     func databaseCanReuseVisibleNotificationRowID(replaceFile: Bool) throws {
         try withTempDirectory { dir in

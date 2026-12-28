@@ -4279,6 +4279,113 @@ struct ThreadAndAdapterResilienceTests {
         #expect((h.emitted.elements.first?.priority == .mention) == !removeKeyword)
     }
 
+    @MainActor
+    @Test(arguments: [false, true], [false, true])
+    func queuedFollowedThreadArrivalUsesMentionRuleAtAdmission(removeKeyword: Bool, changeRule: Bool) async throws {
+        let stream = Events()
+        let settings = MemSettings(SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .dmAndMentionOnly,
+            mentionKeywords: removeKeyword ? ["release"] : []
+        ))
+        let h = WatcherHarness(stream: stream, settings: settings, callbackQueue: .main)
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: settings, scheduler: h.scheduler)
+        let delivered = h.emitted
+        h.watcher.onNotifications = { items in
+            delivered.append(contentsOf: items)
+            board.showBatch(items)
+        }
+        h.setFeed(1, read: 1, viewerId: "42")
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        let att = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil,
+                                         extraSearchableText: "release checklist")
+        let entries = [
+            h.entry(2, sender: nil, body: "release checklist"),
+            DoorayChannelLogEntry(id: "fixture-3", channelId: "9101", seq: 3, type: 0, senderId: "12",
+                                  senderName: nil, sentAt: h.clock.now(), text: "See attached configuration",
+                                  isBotMessage: false, attachment: att),
+            DoorayChannelLogEntry(id: "fixture-4", channelId: "9101", seq: 4, type: 0, senderId: "12",
+                                  senderName: nil, sentAt: h.clock.now(), text: "Direct mention",
+                                  isBotMessage: false, attachment: nil, mentionedMemberIds: ["42"])
+        ]
+        h.fetcher.deferLookups(members: true)
+        h.setFeed(4, read: 1, entries: entries, viewerId: "42")
+        stream.send(.changed(channelId: "9101", seq: 4))
+        h.watcher.flushForTesting()
+        h.fetcher.resolveNames(["12": "Reviewer"])
+        h.watcher.flushForTesting()
+        #expect(delivered.elements.isEmpty)
+        if changeRule {
+            settings.update { $0.mentionKeywords = removeKeyword ? [] : ["release"] }
+            board.reclassifyAll()
+        }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        let queued = delivered.elements.sorted { ($0.channelSeq ?? 0) < ($1.channelSeq ?? 0) }
+        try #require(queued.compactMap(\.channelSeq) == [2, 3, 4])
+        let original: PriorityTier = removeKeyword ? .mention : .group
+        #expect(queued.map(\.priority) == [original, original, .mention])
+        let matches = changeRule != removeKeyword
+        let visible = board.snapshot.cards.flatMap(\.messages)
+        #expect(visible.compactMap(\.channelSeq).sorted() == (matches ? [2, 3, 4] : [4]))
+        #expect(visible.allSatisfy { $0.priority == .mention && $0.sender == "Reviewer" })
+        if matches {
+            #expect(visible.first(where: { $0.channelSeq == 3 })?.attachment == att)
+        }
+    }
+
+    @MainActor
+    @Test
+    func queuedFollowedThreadBotAdmissionAndReplay() async throws {
+        let stream = Events()
+        let settings = MemSettings(SettingsSnapshot(
+            displayMode: .banner, filterMode: .priorityAll, mentionKeywords: ["release"]
+        ))
+        let h = WatcherHarness(stream: stream, settings: settings, callbackQueue: .main)
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: settings, scheduler: h.scheduler)
+        let arrivals = LockedArray<DoorayNotification>()
+        h.watcher.onNotifications = { items in
+            let effects = board.showBatch(items)
+            for case .showBanner(let item) in effects { arrivals.append(item) }
+        }
+        h.setFeed(1, read: 1, viewerId: "42")
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        let entries = [
+            h.entry(2, sender: nil, body: "release checkpoint"),
+            DoorayChannelLogEntry(id: "fixture-3", channelId: "9101", seq: 3, type: 0, senderId: nil,
+                                  senderName: "Build Bot", sentAt: h.clock.now(), text: "release build complete",
+                                  isBotMessage: true, attachment: nil)
+        ]
+        h.fetcher.deferLookups(members: true)
+        h.setFeed(3, read: 1, entries: entries, viewerId: "42")
+        stream.send(.changed(channelId: "9101", seq: 3))
+        h.watcher.flushForTesting()
+        h.fetcher.resolveNames(["12": "Build Bot"])
+        h.watcher.flushForTesting()
+        settings.update { $0.mentionKeywords = [] }
+        board.reclassifyAll()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(arrivals.elements.compactMap(\.channelSeq) == [2])
+        #expect(arrivals.elements.map(\.priority) == [.bot])
+        #expect(arrivals.elements.map(\.sender) == ["Build Bot"])
+        let explicit = try #require(h.watcher.recentNotifications.first { $0.channelSeq == 3 })
+        let replay = board.replayNotification(id: explicit.id, fallbackCandidates: h.watcher.recentNotifications)
+        #expect(replay.contains { effect in
+            if case .showBanner(let item) = effect { return item.id == explicit.id && item.priority == .bot }
+            return false
+        })
+    }
+
     @Test("A hole between list entries survives failed and empty backfills")
     func middleGapIsRetriedWithoutRedelivery() {
         let h = WatcherHarness()

@@ -115,7 +115,6 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private let apiHostProvider: (@Sendable () -> String?)?
     private let accountGenerationProvider: (@Sendable () -> UInt64)?
     private var lastScannedOrigin: CaptureOrigin?
-    private var currentBatchMentionRule: MentionRule?
 
     private enum CaptureOrigin: Equatable {
         case live(host: String?, accountGeneration: UInt64?)
@@ -749,7 +748,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private func recordRecentNotifications(_ newItems: [DoorayNotification]) {
         guard !newItems.isEmpty else { return }
         statusLock.lock()
-        for item in newItems {
+        for var item in newItems {
+            item.queuedMentionClassification = nil
             _recentNotifications.removeAll { existing in
                 existing.hasSameLocalDelivery(as: item)
             }
@@ -852,8 +852,10 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         case .unverified: (tenantHost, accountGeneration) = (nil, nil)
         }
         var tenantDiscriminator: String?
-        currentBatchMentionRule = usesCustomFactory ? nil : (settingsStore?.load().mentionRule ?? MentionRule())
-        defer { currentBatchMentionRule = nil }
+        let mentionRule = usesCustomFactory ? nil : (settingsStore?.load().mentionRule ?? MentionRule())
+        let queuedClassification = seedLimit == nil ? mentionRule.map {
+            DoorayNotification.QueuedMentionClassification(rule: $0)
+        } : nil
 
         var results: [DoorayNotification] = []
         var checkpoint: RecordCursor?
@@ -874,7 +876,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                 if let rewind, rewind.skips(recId: recId, deliveredSec: deliveredSec, record: record) { continue }
                 guard remainingSeedRows > 0 else { continue }
                 remainingSeedRows -= 1
-                if var item = parseNotificationRow(stmt: stmt, recId: recId, deliveredSec: deliveredSec) {
+                if var item = parseNotificationRow(stmt: stmt, recId: recId, deliveredSec: deliveredSec, mentionRule: mentionRule) {
+                    item.queuedMentionClassification = queuedClassification
                     if results.isEmpty {
                         tenantDiscriminator = tenantHost.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
                     }
@@ -894,7 +897,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         return .success((items: results, cursor: checkpoint, boundary: boundary))
     }
 
-    private func parseNotificationRow(stmt: OpaquePointer, recId: Int64, deliveredSec: TimeInterval) -> DoorayNotification? {
+    private func parseNotificationRow(
+        stmt: OpaquePointer, recId: Int64, deliveredSec: TimeInterval, mentionRule: MentionRule?
+    ) -> DoorayNotification? {
         let deliveredDate = deliveredSec > 0 ? Date(timeIntervalSinceReferenceDate: deliveredSec) : clock.now()
 
         guard let blobPtr = sqlite3_column_blob(stmt, 2) else {
@@ -916,7 +921,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             // The classifier normalizes prose; upload labels carry literal filename whitespace.
             let body = req["body"] as? String ?? ""
 
-            if !usesCustomFactory, let rule = currentBatchMentionRule {
+            if let mentionRule {
                 return NotificationClassifier.makeNotification(
                     recId: recId,
                     title: title,
@@ -924,7 +929,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                     body: body,
                     deliveredDate: deliveredDate,
                     isTest: false,
-                    rule: rule
+                    rule: mentionRule
                 )
             }
             return notificationFactory(recId, title, subtitle, body, deliveredDate)

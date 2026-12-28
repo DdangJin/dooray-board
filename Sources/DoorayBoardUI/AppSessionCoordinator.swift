@@ -500,6 +500,7 @@ public final class AppSessionCoordinator {
             guard roomResolver != nil || threadReplyWatcher != nil else { return }
             let recent = engine.snapshot.recentNotifications
             for var item in items where !item.hasUnverifiedTenantOrigin {
+                item.queuedMentionClassification = nil
                 if item.channelIdInferredFromTitle {
                     item.channelId = nil
                     item.channelIdInferredFromTitle = false
