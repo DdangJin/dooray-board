@@ -347,12 +347,14 @@ struct AdaptersHarnessTests {
     func summarizerStructuredOutcomeAndTransientSkip() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let logger = StubLogger()
+        let cancelOnStart = LockedBox<(@Sendable () -> Void)?>(nil)
         let summarizer = AppleIntelligenceSummarizer(
             logger: logger,
             timeoutSeconds: 0.15,
             debounceSeconds: 0.0,
             availabilityOverride: .available,
             structuredInferencer: { request, _ in
+                if request.fingerprint == "cancel-fp" { cancelOnStart.value?() }
                 if request.fingerprint == "timeout-fp" || request.fingerprint == "cancel-fp" {
                     try await Task.sleep(nanoseconds: 500_000_000)
                 }
@@ -398,11 +400,12 @@ struct AdaptersHarnessTests {
         }
 
         let cancelBox = LockedBox<CardSummaryOutcome?>(nil)
+        cancelOnStart.value = { [weak summarizer] in
+            summarizer?.cancelSummary(forCardId: card.id)
+        }
         summarizer.summarizeWithOutcome(card: card, fingerprint: "cancel-fp") { _, _, outcome in
             cancelBox.withLock { $0 = outcome }
         }
-        try await Task.sleep(nanoseconds: 15_000_000)
-        summarizer.cancelSummary(forCardId: card.id)
         for _ in 0..<60 where cancelBox.value == nil {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
