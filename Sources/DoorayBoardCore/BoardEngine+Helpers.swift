@@ -7,14 +7,65 @@ extension BoardEngine {
         _snapshot.displayMode == .dedicatedBoard ? _snapshot.cards.count : bannerGroupsLocked.count
     }
 
-    func recordFailedSummaryLocked(_ fingerprint: String) {
-        guard !failedSummaryFingerprints.contains(fingerprint) else { return }
-        if failedSummaryFingerprints.count >= 100, !failedSummaryFingerprintOrder.isEmpty {
-            let oldest = failedSummaryFingerprintOrder.removeFirst()
-            failedSummaryFingerprints.remove(oldest)
+    package func isAwaitingSummaryRetry(fingerprint: String) -> Bool {
+        lock.withLock {
+            if case .retryAfter = summaryFailures[fingerprint] { true } else { false }
         }
-        failedSummaryFingerprints.insert(fingerprint)
-        failedSummaryFingerprintOrder.append(fingerprint)
+    }
+
+    /// A timeout usually means the Mac was busy, so it gets one later attempt; other failures would repeat.
+    func recordFailedSummaryLocked(_ fingerprint: String, timedOut: Bool) {
+        if let previous = summaryFailures[fingerprint] {
+            if previous == .retrying { summaryFailures[fingerprint] = .final }
+            return
+        }
+        if summaryFailureOrder.count >= 100 {
+            summaryFailures[summaryFailureOrder.removeFirst()] = nil
+        }
+        summaryFailureOrder.append(fingerprint)
+        summaryFailures[fingerprint] = timedOut ? .retryAfter(clock.now().addingTimeInterval(60)) : .final
+        if timedOut { rescheduleSummaryRetryLocked() }
+    }
+
+    func clearSummaryFailuresLocked() {
+        summaryFailures.removeAll()
+        summaryFailureOrder.removeAll()
+        rescheduleSummaryRetryLocked()
+    }
+
+    private func rescheduleSummaryRetryLocked() {
+        summaryRetryToken?.cancel()
+        summaryRetryToken = nil
+        let earliest = summaryFailures.values.compactMap { failure -> Date? in
+            if case .retryAfter(let date) = failure { date } else { nil }
+        }.min()
+        guard let earliest else { return }
+        let delay = max(0.5, earliest.timeIntervalSince(clock.now()))
+        summaryRetryToken = scheduler.scheduleOnce(after: delay) { [weak self] in
+            guard let self else { return }
+            let effects = self.retryDueSummaries()
+            if !effects.isEmpty {
+                self.onScheduledEffects?(effects)
+            }
+        }
+    }
+
+    private func retryDueSummaries() -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let now = clock.now()
+        for (fingerprint, failure) in summaryFailures {
+            if case .retryAfter(let date) = failure, date <= now { summaryFailures[fingerprint] = .retrying }
+        }
+        rescheduleSummaryRetryLocked()
+        let settings = settingsStore.load()
+        // Out of view, the next reveal requests whatever is now allowed.
+        guard settings.displayMode == .dedicatedBoard, !_snapshot.isScreenLocked, !settings.isBoardHidden else { return [] }
+        var effects: [BoardEffect] = []
+        let changed = syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+        if changed { effects.insert(.renderBoard(_snapshot), at: 0) }
+        return effects
     }
 
     func resolveChannelIdIfMissingLocked(_ notification: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
@@ -208,7 +259,10 @@ extension BoardEngine {
                 }
             } else {
                 // Stale-While-Revalidate: keep existing summaryText/summaryActionTag until refreshed
-                if !inFlightSummaryFingerprints.contains(fp) && !failedSummaryFingerprints.contains(fp) {
+                let failure = summaryFailures[fp]
+                if !inFlightSummaryFingerprints.contains(fp) && (failure == nil || failure == .retrying) {
+                    // Logged here because a retry that fell due out of view is requested by a later reveal.
+                    if failure == .retrying { logger?.log("ai", "summaryRetried") }
                     if _snapshot.cards[i].isSummarizing {
                         _snapshot.cards[i].isSummarizing = false
                         changedAny = true

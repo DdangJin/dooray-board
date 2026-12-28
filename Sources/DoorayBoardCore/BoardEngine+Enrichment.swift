@@ -608,7 +608,8 @@ extension BoardEngine {
         fingerprint: String,
         summary: String?,
         actionTag: String? = nil,
-        isTransientFailure: Bool
+        isTransientFailure: Bool,
+        timedOut: Bool = false
     ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
@@ -639,7 +640,7 @@ extension BoardEngine {
         }
 
         if !isTransientFailure {
-            recordFailedSummaryLocked(fingerprint)
+            recordFailedSummaryLocked(fingerprint, timedOut: timedOut)
         }
         if _snapshot.cards[idx].isSummarizing {
             _snapshot.cards[idx].isSummarizing = false
@@ -655,8 +656,7 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        failedSummaryFingerprints.removeAll()
-        failedSummaryFingerprintOrder.removeAll()
+        clearSummaryFailuresLocked()
         let settings = settingsStore.load()
         let isVisible = settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden
         // Enabling out of view must leave the request for the next reveal. Disabling still

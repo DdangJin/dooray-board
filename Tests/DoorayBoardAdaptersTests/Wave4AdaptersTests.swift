@@ -248,7 +248,7 @@ struct Wave4AdaptersTests {
 
         let hungOutcomes = outcomes.elements.filter { $0.0 == hungCard.id }.map(\.1)
         let okOutcomes = outcomes.elements.filter { $0.0 == okCard.id }.map(\.1)
-        #expect(hungOutcomes == [.failed])
+        #expect(hungOutcomes == [.timedOut])
         #expect(okOutcomes.count == 2)
         for out in okOutcomes {
             if case .success(let res) = out {

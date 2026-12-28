@@ -736,8 +736,7 @@ extension BoardEngine {
                 _snapshot.cards[i].isSummarizing = false
                 summaryDisplayChanged = true
             }
-            failedSummaryFingerprints.removeAll()
-            failedSummaryFingerprintOrder.removeAll()
+            clearSummaryFailuresLocked()
             var liveIds: Set<UUID> = []
             for card in _snapshot.cards { liveIds.formUnion(card.retainedMessages.map(\.id)) }
             for entry in _snapshot.snoozedCards { liveIds.formUnion(entry.card.retainedMessages.map(\.id)) }

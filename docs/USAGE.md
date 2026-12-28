@@ -333,6 +333,9 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 `unknownTitle`이 많으면 `[read-sync] event=directoryLoaded`에서 제목 없는 단체 대화방(`untitledRooms`)과 상대 이름을 얻지 못한 1:1 대화방(`unnamedDirect`)의 수를 확인하세요. 그런 방을 읽으면 `event=roomRead`에 `hasTitle=false`가 남습니다.
 두 경우 모두 방을 찾으면 `[read-sync] event=roomIdentified`가 남습니다. 찾지 못하면 `roomUnidentified`와 이유가 남습니다: 같은 내용이 여러 방에 있음(`sharedBody`), 일치하는 메시지 없음(`noMatch`), 조회 실패(`fetchFailed`).
 
+**AI 요약 실패:** `[ai] event=summaryFailed`의 `reason=timeout`은 15초 안에 요약이 끝나지 않았다는 뜻입니다. 약 1분 뒤 한 번 다시 시도하면 `summaryRetried`가 남습니다.
+함께 남는 `load1m`(1분 부하 평균)이 `cores`보다 훨씬 크거나 `memoryPressure`가 `normal`이 아니면 Mac이 바빴던 상태입니다. `swapUsedMiB`는 디스크로 밀려난 메모리 양입니다.
+
 **`event=messageAnomaly` 확인:** 이 경고에는 본문, 발신자, 대화방 이름이나 ID를 기록하지 않습니다.
 
 | `source` | `reason` | 해석 |

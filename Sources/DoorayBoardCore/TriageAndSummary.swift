@@ -84,6 +84,7 @@ public enum CardSummaryOutcome: Equatable, Sendable {
     case success(CardSummaryResult)
     case transientSkip
     case failed
+    case timedOut
 }
 
 public enum CardSummaryPolicy {

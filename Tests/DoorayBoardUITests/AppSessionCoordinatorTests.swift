@@ -3158,6 +3158,20 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertNil(panel.summaryResult)
     }
 
+    func testBoardSummaryTimeoutReachesTheEngineAsRetryable() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+        defer { h.overlay.stop() }
+        h.summarizer.deferred = true
+        for (index, outcome) in [CardSummaryOutcome.timedOut, .failed].enumerated() {
+            h.coordinator.applyEffects(h.engine.show(bannerNote(Int64(index + 1), String(repeating: "가", count: 200 + index))))
+            let call = try XCTUnwrap(h.summarizer.calls.last)
+            XCTAssertEqual(h.summarizer.calls.count, index + 1)
+            h.summarizer.replies[index](outcome)
+            await drainSummaryCallbacks()
+            XCTAssertEqual(h.engine.isAwaitingSummaryRetry(fingerprint: call.fingerprint), outcome == .timedOut)
+        }
+    }
+
     func testBannerSummaryExcludesAcknowledgmentWithVariationSelector() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: true))
         defer { h.overlay.stop() }

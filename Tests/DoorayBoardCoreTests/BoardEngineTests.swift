@@ -5021,6 +5021,69 @@ struct BoardEngineTests {
         #expect(hAll.engine.snapshot.recentNotifications.count == 5)
     }
 
+    private final class ScheduledEffects: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [BoardEffect] = []
+        func append(_ effects: [BoardEffect]) { lock.withLock { stored += effects } }
+        var elements: [BoardEffect] { lock.withLock { stored } }
+    }
+
+    private func summaryRequests(_ effects: [BoardEffect]) -> [(cardId: UUID, fingerprint: String)] {
+        effects.compactMap { if case .requestCardSummary(let card, let fingerprint) = $0 { (card.id, fingerprint) } else { nil } }
+    }
+
+    @Test("A summary that timed out is requested once more after a minute, then given up until the card changes")
+    func timedOutSummaryIsRetriedOnce() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+        let scheduled = ScheduledEffects()
+        h.engine.onScheduledEffects = { scheduled.append($0) }
+        func arrive(_ recId: Int64, _ title: String) -> [BoardEffect] {
+            h.engine.show(makeNotif(recId: recId, title: title, body: String(repeating: "긴 업무 보고 내용입니다. ", count: 12),
+                                    deliveredDate: h.clock.now(), channelId: title))
+        }
+        func fail(_ request: (cardId: UUID, fingerprint: String), timedOut: Bool) {
+            h.engine.applyCardSummary(cardId: request.cardId, fingerprint: request.fingerprint, summary: nil,
+                                      isTransientFailure: false, timedOut: timedOut)
+        }
+
+        let first = try #require(summaryRequests(arrive(1, "방A")).first)
+        fail(first, timedOut: true)
+        h.scheduler.advance(by: 30)
+        // A second card times out later, so it is due later too.
+        let second = try #require(summaryRequests(arrive(2, "방B")).first)
+        #expect(second.cardId != first.cardId)
+        fail(second, timedOut: true)
+        // Unrelated arrivals must not bring the retry forward.
+        #expect(summaryRequests(h.engine.show(makeNotif(recId: 3, title: "방C", body: "짧은 인사", deliveredDate: h.clock.now(), channelId: "방C"))).isEmpty)
+        #expect(scheduled.elements.isEmpty)
+
+        h.scheduler.advance(by: 30)
+        #expect(summaryRequests(scheduled.elements).map(\.fingerprint) == [first.fingerprint])
+        h.scheduler.advance(by: 30)
+        #expect(summaryRequests(scheduled.elements).map(\.fingerprint) == [first.fingerprint, second.fingerprint])
+
+        fail(first, timedOut: true)
+        fail(second, timedOut: false)
+        h.scheduler.advance(by: 600)
+        #expect(summaryRequests(scheduled.elements).count == 2)
+        #expect(summaryRequests(arrive(4, "방A")).count == 1, "new content starts over")
+    }
+
+    @Test("A retry that falls due while the board is hidden waits for it to be shown")
+    func timedOutSummaryRetryWaitsForVisibleBoard() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+        let scheduled = ScheduledEffects()
+        h.engine.onScheduledEffects = { scheduled.append($0) }
+        let request = try #require(summaryRequests(h.engine.show(makeNotif(
+            recId: 1, title: "방A", body: String(repeating: "긴 업무 보고 내용입니다. ", count: 12), deliveredDate: h.clock.now(), channelId: "방A"
+        ))).first)
+        h.engine.applyCardSummary(cardId: request.cardId, fingerprint: request.fingerprint, summary: nil, isTransientFailure: false, timedOut: true)
+        h.engine.setBoardHidden(true)
+        h.scheduler.advance(by: 120)
+        #expect(scheduled.elements.isEmpty)
+        #expect(summaryRequests(h.engine.setBoardHidden(false)).map(\.fingerprint) == [request.fingerprint])
+    }
+
     @Test("Step 1: attachment.title invalidates summary fingerprint, unhide triggers summary, failure backs off, and activateCard merge renders")
     func step1SummaryAndStateInvariants() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)

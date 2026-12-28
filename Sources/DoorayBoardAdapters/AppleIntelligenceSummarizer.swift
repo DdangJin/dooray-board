@@ -346,7 +346,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             switch outcome {
             case .success(let res):
                 completion(cardId, fp, res.text)
-            case .transientSkip, .failed:
+            case .transientSkip, .failed, .timedOut:
                 completion(cardId, fp, nil)
             }
         }
@@ -533,6 +533,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             )
 
             var outcome: CardSummaryOutcome = .failed
+            let inferenceStart = ContinuousClock.now
             do {
                 // The inference may outlive its timeout; measure the worker, not the waiter.
                 let rawResult = try await Self.runWithTimeout(nanoseconds: timeoutNs) { [weak self] in
@@ -558,10 +559,10 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             } catch is CancellationError {
                 outcome = .transientSkip
             } catch is SummaryTimeoutError {
-                self?.logger?.log("ai", "summaryFailed", level: .warning, fields: ["reason": "timeout"])
-                outcome = .failed
+                self?.logSummaryFailure(reason: "timeout", since: inferenceStart)
+                outcome = .timedOut
             } catch {
-                self?.logger?.log("ai", "summaryFailed", level: .warning, fields: ["reason": "inference"])
+                self?.logSummaryFailure(reason: "inference", since: inferenceStart)
                 outcome = .failed
             }
 
@@ -607,6 +608,14 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         let session = standbySessionObj
         standbySessionObj = nil
         return session.map { StandbySessionBox($0) }
+    }
+
+    private func logSummaryFailure(reason: LogValue, since start: ContinuousClock.Instant) {
+        guard let logger else { return }
+        var fields = SystemLoad.logFields()
+        fields["reason"] = reason
+        fields["elapsedMs"] = .number(Int((ContinuousClock.now - start) / .milliseconds(1)))
+        logger.log("ai", "summaryFailed", level: .warning, fields: fields)
     }
 
     private static func runWithTimeout<T: Sendable>(
