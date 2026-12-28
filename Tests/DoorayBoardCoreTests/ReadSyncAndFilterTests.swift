@@ -293,7 +293,8 @@ struct ReadSyncAndFilterTests {
         let replies = (1...10).map { message(Int64($0), seq: Int64($0), thread: thread) }
         engine.showBatch(replies, bypassFilter: false)
         let original = try #require(engine.snapshot.cards.first)
-        try #require(original.messages.compactMap(\.channelSeq) == Array((3...10).reversed()).map(Int64.init))
+        let expectedSequences = Array((Int64(3)...10).reversed())
+        try #require(original.messages.compactMap(\.channelSeq) == expectedSequences)
         try #require(original.totalMessageCount == 10)
         if snoozed { engine.snoozeCard(cardId: original.id, duration: 600) }
 
@@ -448,7 +449,8 @@ struct ReadSyncAndFilterTests {
         engine.showBatch(replies, bypassFilter: false)
 
         let card = try #require(engine.snapshot.cards.first)
-        #expect(card.messages.map(\.channelSeq) == Array((253...260).reversed()).map(Int64.init))
+        let expectedSequences = (Int64(253)...260).reversed().map(Optional.some)
+        #expect(card.messages.map(\.channelSeq) == expectedSequences)
         #expect(card.totalMessageCount == 256)
 
         engine.markThreadRead(channelId: thread.channelId, through: 5)

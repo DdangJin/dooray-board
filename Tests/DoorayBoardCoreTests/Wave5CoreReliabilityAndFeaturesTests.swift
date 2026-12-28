@@ -359,11 +359,13 @@ struct Wave5CoreReliabilityAndFeaturesTests {
             displayMode: .dedicatedBoard, filterMode: .priorityAll, mentionKeywords: ["@oncall"], isPaused: true
         ))
         let now = h.clock.now()
-        let alerts = (0..<2).map { index in
-            NotificationClassifier.makeNotification(
-                recId: Int64(101 + index), title: "Grafana Alerts", subtitle: nil,
+        let alerts = (0..<2).map { index -> DoorayNotification in
+            let recID = Int64(101 + index)
+            let date = now.addingTimeInterval(TimeInterval(index * 10))
+            return NotificationClassifier.makeNotification(
+                recId: recID, title: "Grafana Alerts", subtitle: nil,
                 body: "Grafana: [FIRING:1] High CPU Usage",
-                deliveredDate: now.addingTimeInterval(TimeInterval(index * 10)), isTest: false,
+                deliveredDate: date, isTest: false,
                 channelId: "802", attachment: nil, rule: MentionRule()
             )
         }

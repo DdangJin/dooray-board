@@ -790,11 +790,13 @@ struct Wave4CoreTests {
     func summaryIdentityLimitsBodyAndWindow() {
         let date = Date(timeIntervalSince1970: 1_796_173_200)
         let longPrefix = String(repeating: "업무 검토 ", count: 50)
-        let messages = (1...7).reversed().map { recId in
-            DoorayNotification(
-                recId: Int64(recId), title: "개발팀", subtitle: nil,
-                body: recId == 7 ? longPrefix + "확인" : "배포 검토",
-                priority: .group, deliveredDate: date.addingTimeInterval(Double(recId)), isTest: false
+        let latestBody = longPrefix + "확인"
+        let messages = (Int64(1)...7).reversed().map { recId -> DoorayNotification in
+            let deliveredDate = date.addingTimeInterval(Double(recId))
+            return DoorayNotification(
+                recId: recId, title: "개발팀", subtitle: nil,
+                body: recId == 7 ? latestBody : "배포 검토",
+                priority: .group, deliveredDate: deliveredDate, isTest: false
             )
         }
         let card = ChannelCard(channelId: nil, title: "개발팀", messages: messages)

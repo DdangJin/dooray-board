@@ -264,7 +264,13 @@ final class MessageCopyMenuTests: XCTestCase {
                     let menu = surface.menu()
                     let items = try surface.copyTitles.map { title in
                         let item = try XCTUnwrap(menu.items.first { $0.title == title })
-                        XCTAssertNotNil(try perform(title, in: menu, capturing: pasteboard), title)
+                        XCTAssertTrue(item.isEnabled, title)
+                        pasteboard.text = nil
+                        // Dispatch directly: this loop checks copy and revocation, not AppKit's menu flash.
+                        let action = try XCTUnwrap(item.action)
+                        let target = try XCTUnwrap(item.target)
+                        XCTAssertTrue(NSApp.sendAction(action, to: target, from: item), title)
+                        XCTAssertNotNil(pasteboard.text, title)
                         return item
                     }
                     let voiceOver = try XCTUnwrap(surface.view.accessibilityCustomActions()?.first { $0.name == "메시지 복사" })

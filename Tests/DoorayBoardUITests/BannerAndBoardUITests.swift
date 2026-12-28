@@ -259,9 +259,10 @@ final class BannerAndBoardUITests: XCTestCase {
         for teardown in ["resign", "lock", "stop", "clear"] {
             let coordinator = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 10))
             defer { coordinator.stop() }
-            let notes = (1...3).map { id in
-                DoorayNotification(recId: Int64(id), title: id < 3 ? "Group" : "Next", subtitle: nil, body: "Text \(id)",
-                                   deliveredDate: Date(), isTest: false, channelId: id < 3 ? "1" : "2")
+            let notes = (Int64(1)...3).map { id -> DoorayNotification in
+                let (title, channelID) = id < 3 ? ("Group", "1") : ("Next", "2")
+                return DoorayNotification(recId: id, title: title, subtitle: nil, body: "Text \(id)",
+                                          deliveredDate: Date(), isTest: false, channelId: channelID)
             }
             coordinator.apply([.showBanner(notes[0]), .showBanner(notes[1])])
             let target = try XCTUnwrap(coordinator.beginBannerNavigation())
@@ -1689,20 +1690,21 @@ final class BannerAndBoardUITests: XCTestCase {
 
     func testBoardCardQuickPeekExpandAndSwipeTriage() throws {
         let now = Date()
-        let messages = (1...5).map { idx in
-            DoorayNotification(
-                recId: Int64(idx),
+        let messages = (Int64(1)...5).reversed().map { idx -> DoorayNotification in
+            let date = now.addingTimeInterval(TimeInterval(idx * 60))
+            return DoorayNotification(
+                recId: idx,
                 title: "플랫폼 개발방",
                 subtitle: nil,
                 body: "김개발: 메시지 #\(idx)",
                 sender: "김개발",
                 cleanBody: "메시지 #\(idx)",
                 priority: .group,
-                deliveredDate: now.addingTimeInterval(TimeInterval(idx * 60)),
+                deliveredDate: date,
                 isTest: true,
                 channelId: "5100"
             )
-        }.sorted { $0.deliveredDate > $1.deliveredDate }
+        }
         let card = ChannelCard(channelId: "5100", title: "플랫폼 개발방", messages: messages)
 
         let host = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: 460, height: 340))

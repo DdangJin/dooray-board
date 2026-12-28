@@ -72,7 +72,7 @@ struct UpdateRelaunchFixture {
             bundleFileIdentity: "\(entry.st_dev):\(entry.st_ino):\(entry.st_birthtimespec.tv_sec)",
             executableEvidence: UpdateExecutableEvidence.token(at: executable)!
         )
-        let mode = CommandLine.arguments.last ?? ""
+        let mode = CommandLine.arguments.dropFirst(2).first ?? ""
         let failNewerInstall = mode.hasPrefix("--failed-install-during-")
         let app = AppDelegate(settingsStore: UserDefaultsSettingsStore(defaults: defaults),
                               logger: ConsoleLogger(filePath: directory.appendingPathComponent("app.log").path),
@@ -129,8 +129,7 @@ struct UpdateRelaunchFixture {
             precondition(process.arguments == ["print", "gui/\(getuid())/\(AppConstants.bundleID)"])
             process.executableURL = URL(fileURLWithPath: "/usr/bin/printf")
             process.arguments = ["%s", output]
-            try process.run()
-            process.waitUntilExit() // Reap the small synthetic producer without signaling it.
+            try process.run() // The production lookup must observe both EOF and successful exit.
         }
         func runHelper(_ process: Process) {
             precondition(process.executableURL?.path == "/bin/bash")
@@ -168,18 +167,20 @@ struct UpdateRelaunchFixture {
             var blocked = false
             do {
                 try await app.relaunchAfterInAppUpdate(installed, runLookup: { process in
+                    // Check before synchronously entering the main queue, not after.
+                    precondition(!Thread.isMainThread, "launchctl probing must not occupy the main thread")
                     let completed = DispatchSemaphore(value: 0)
-                    DispatchQueue.main.sync {
+                    DispatchQueue.main.async {
                         coordinator.installUpdateInApp(newer) { result in
                             precondition(failNewerInstall && result == .failure(.installFailed("fixture failure")))
                             precondition(coordinator.updateStatus == .updateAvailable(newer))
                             completed.signal()
                         }
                         precondition(coordinator.updateStatus == .installing(version: newer.version))
+                        if !failNewerInstall { completed.signal() }
                     }
-                    if failNewerInstall {
-                        precondition(completed.wait(timeout: .now() + .seconds(30)) == .success)
-                    }
+                    precondition(completed.wait(timeout: .now() + .seconds(30)) == .success,
+                                 "the newer install did not reach the expected state during lookup")
                     try runLookup(process, output: output)
                 }, runHelper: runHelper, terminate: terminate)
             } catch {
@@ -244,32 +245,31 @@ struct UpdateRelaunchFixture {
         }
         if CommandLine.arguments.contains("--stalled-stdout") {
             let completeLookingJob = launchdJob(pid: pid, properties: "keepalive | runatload")
+            let writerStarted = DispatchSemaphore(value: 0)
             let releaseWriter = DispatchSemaphore(value: 0)
-            let writerReleased = DispatchSemaphore(value: 0)
-            try await app.relaunchAfterInAppUpdate(installed, runLookup: { process in
-                // Withhold EOF independently of the short-lived producer. A bounded
-                // watchdog releases the descriptor even if the test regresses.
-                let output = process.standardOutput as! Pipe
-                let writer = fcntl(output.fileHandleForWriting.fileDescriptor, F_DUPFD_CLOEXEC, 0)
-                precondition(writer >= 0)
-                DispatchQueue.global().async {
-                    _ = releaseWriter.wait(timeout: .now() + .seconds(30))
-                    _ = close(writer)
-                    writerReleased.signal()
-                }
-                try runLookup(process, output: completeLookingJob)
-            }, runHelper: runHelper, terminate: terminate)
-            let returnedBeforeEOF = await withCheckedContinuation { continuation in
-                DispatchQueue.global().async {
-                    let beforeEOF = writerReleased.wait(timeout: .now()) == .timedOut
-                    if beforeEOF {
-                        releaseWriter.signal()
-                        writerReleased.wait()
+            let (writerResult, writerFinished) = AsyncStream<Bool>.makeStream()
+            do {
+                defer { releaseWriter.signal() }
+                try await app.relaunchAfterInAppUpdate(installed, runLookup: { process in
+                    // Withhold EOF independently of the short-lived producer. A bounded
+                    // watchdog releases the descriptor even if the test regresses.
+                    let output = process.standardOutput as! Pipe
+                    let writer = fcntl(output.fileHandleForWriting.fileDescriptor, F_DUPFD_CLOEXEC, 0)
+                    precondition(writer >= 0)
+                    writerStarted.signal()
+                    DispatchQueue.global().async {
+                        let releasedByTest = releaseWriter.wait(timeout: .now() + .seconds(30)) == .success
+                        _ = close(writer)
+                        writerFinished.yield(releasedByTest)
+                        writerFinished.finish()
                     }
-                    continuation.resume(returning: beforeEOF)
-                }
+                    try runLookup(process, output: completeLookingJob)
+                }, runHelper: runHelper, terminate: terminate)
+                precondition(writerStarted.wait(timeout: .now()) == .success, "expected a real lookup with stdout held open")
             }
-            guard calls == ["helper", "terminate"], returnedBeforeEOF else {
+            var writer = writerResult.makeAsyncIterator()
+            let returnedBeforeEOF = await writer.next()
+            guard calls == ["helper", "terminate"], returnedBeforeEOF == true else {
                 FileHandle.standardError.write(Data("Stalled launchctl stdout: expected helper and termination before EOF, got \(calls)\n".utf8))
                 exit(EXIT_FAILURE)
             }
@@ -285,30 +285,32 @@ struct UpdateRelaunchFixture {
             }
             return
         }
-        try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: unrelated) },
-                                               runHelper: runHelper, terminate: terminate)
-        precondition(calls == ["helper", "terminate"], "a stale plist must not suppress restart")
-
-        calls.removeAll()
-        try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: otherPID) },
-                                               runHelper: runHelper, terminate: terminate)
-        precondition(calls == ["helper", "terminate"], "a loaded job with a different PID does not own this process")
-
-        calls.removeAll()
-        try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: current) },
-                                               runHelper: runHelper, terminate: terminate)
-        precondition(calls == ["terminate"], "a managed instance should let launchd restart it")
-
-        calls.removeAll()
-        do {
+        if mode.isEmpty {
             try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: unrelated) },
-                                                   runHelper: { process in
-                runHelper(process)
-                throw HelperStartFailed()
-            }, terminate: terminate)
-            preconditionFailure("helper startup failure must be reported")
-        } catch is HelperStartFailed {
-            precondition(calls == ["helper"], "keep the current process alive when the helper fails")
+                                                   runHelper: runHelper, terminate: terminate)
+            precondition(calls == ["helper", "terminate"], "a stale plist must not suppress restart")
+
+            calls.removeAll()
+            try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: otherPID) },
+                                                   runHelper: runHelper, terminate: terminate)
+            precondition(calls == ["helper", "terminate"], "a loaded job with a different PID does not own this process")
+
+            calls.removeAll()
+            try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: current) },
+                                                   runHelper: runHelper, terminate: terminate)
+            precondition(calls == ["terminate"], "a managed instance should let launchd restart it")
+
+            calls.removeAll()
+            do {
+                try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: unrelated) },
+                                                       runHelper: { process in
+                    runHelper(process)
+                    throw HelperStartFailed()
+                }, terminate: terminate)
+                preconditionFailure("helper startup failure must be reported")
+            } catch is HelperStartFailed {
+                precondition(calls == ["helper"], "keep the current process alive when the helper fails")
+            }
         }
 
         let parentTimesOut = CommandLine.arguments.contains("--parent-timeout")
@@ -319,15 +321,25 @@ struct UpdateRelaunchFixture {
         let wrongType = CommandLine.arguments.contains("--helper-wrong-type")
         let newlineKey = CommandLine.arguments.first { $0.hasPrefix("--helper-lf-") }?.dropFirst("--helper-lf-".count)
         let helperMetadataChanged = unrelatedIdentifier || wrongType || newlineKey != nil
+        let targetChanged = helperTargetReplaced || helperMetadataChanged || helperExecutableChanged
+        precondition(mode.isEmpty || parentTimesOut || targetChanged, "unrecognized fixture mode: \(mode)")
         let parentMarker = directory.appendingPathComponent("parent-running")
         try Data().write(to: parentMarker)
         let fakeOpen = directory.appendingPathComponent("fake-open")
         try "#!/bin/bash\nprintf '%s\\n' \"$1\"\nexit 23\n".write(to: fakeOpen, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeOpen.path)
         let gate = Pipe()
-        let attemptedBundle = Pipe()
-        let guidance = Pipe()
-        var shell: Process?
+        // Use files so child exit never depends on draining a pipe after the wait.
+        let attemptedBundle = directory.appendingPathComponent("helper.stdout")
+        let guidance = directory.appendingPathComponent("helper.stderr")
+        try Data().write(to: attemptedBundle)
+        try Data().write(to: guidance)
+        let (shellExit, shellFinished) = AsyncStream<Int32>.makeStream()
+        var helper: Process?
+        var handedOff = false
+        defer {
+            if !handedOff { try? gate.fileHandleForWriting.close() }
+        }
         try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: unrelated) },
                                                runHelper: { process in
             precondition(process.executableURL?.path == "/bin/bash")
@@ -337,7 +349,11 @@ struct UpdateRelaunchFixture {
                 IFS= read -r released || exit 98
                 parent_marker=$7
                 kill() { [ -f "$parent_marker" ]; }
-                wait_for_parent() { :; }
+                parent_polls=0
+                wait_for_parent() {
+                    parent_polls=$((parent_polls + 1))
+                    [ "$parent_polls" -le 100 ] || exit 97
+                }
                 show_alert() {
                     for arg do last=$arg; done
                     printf 'alert:%s\\n' "$last" >&2
@@ -349,11 +365,16 @@ struct UpdateRelaunchFixture {
             arguments += [parentMarker.path, fakeOpen.path]
             process.arguments = arguments
             process.standardInput = gate
-            process.standardOutput = attemptedBundle
-            process.standardError = guidance
+            process.standardOutput = try FileHandle(forWritingTo: attemptedBundle)
+            process.standardError = try FileHandle(forWritingTo: guidance)
+            process.terminationHandler = { child in
+                shellFinished.yield(child.terminationStatus)
+                shellFinished.finish()
+            }
             try process.run()
-            shell = process
+            helper = process
         }, terminate: {
+            precondition(helper != nil, "the helper must start before handing off the installed target")
             if helperTargetReplaced { try! replaceBundle() }
             if helperExecutableChanged { try! changeExecutable(overwrite: helperExecutableOverwritten) }
             if helperMetadataChanged {
@@ -371,13 +392,16 @@ struct UpdateRelaunchFixture {
             if !parentTimesOut { try! FileManager.default.removeItem(at: parentMarker) }
             gate.fileHandleForWriting.write(Data("start helper\n".utf8))
             gate.fileHandleForWriting.closeFile()
+            handedOff = true
         })
-        let child = shell!
-        child.waitUntilExit()
-        let openedBundle = String(decoding: attemptedBundle.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        let diagnostic = String(decoding: guidance.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        if helperTargetReplaced || helperMetadataChanged || helperExecutableChanged {
-            guard openedBundle.isEmpty, child.terminationStatus != 0,
+        guard let helper, handedOff else { preconditionFailure("expected the fallback restart helper and handoff") }
+        var shell = shellExit.makeAsyncIterator()
+        guard let status = await shell.next() else { preconditionFailure("missing helper exit status") }
+        precondition(helper.terminationReason == .exit, "the helper must exit normally")
+        let openedBundle = try String(contentsOf: attemptedBundle, encoding: .utf8)
+        let diagnostic = try String(contentsOf: guidance, encoding: .utf8)
+        if targetChanged {
+            guard openedBundle.isEmpty, status != 0,
                   diagnostic.contains("설치 위치"), diagnostic.contains("alert:\(bundle)\n"),
                   !diagnostic.contains("직접 열어 주세요") else {
                 FileHandle.standardError.write(Data("Helper must not open or recommend opening the replaced bundle; opened: \(String(reflecting: openedBundle)), stderr: \(String(reflecting: diagnostic))\n".utf8))
@@ -387,9 +411,9 @@ struct UpdateRelaunchFixture {
         }
         precondition(openedBundle == (parentTimesOut ? "" : "\(bundle)\n"),
                      "the helper must attempt to open the updated bundle only after its parent exits")
-        if child.terminationStatus == 0 || !diagnostic.contains("직접 열어 주세요") || !diagnostic.contains("alert:\(bundle)\n") {
+        if status == 0 || !diagnostic.contains("직접 열어 주세요") || !diagnostic.contains("alert:\(bundle)\n") {
             let reason = parentTimesOut ? "parent timeout" : "open failure"
-            let failure = "Expected manual restart guidance after \(reason); helper exit \(child.terminationStatus), stderr: \(String(reflecting: diagnostic))\n"
+            let failure = "Expected manual restart guidance after \(reason); helper exit \(status), stderr: \(String(reflecting: diagnostic))\n"
             FileHandle.standardError.write(Data(failure.utf8))
             exit(EXIT_FAILURE)
         }

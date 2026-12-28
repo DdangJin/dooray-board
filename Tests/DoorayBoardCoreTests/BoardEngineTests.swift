@@ -595,9 +595,10 @@ struct BoardEngineTests {
             ))
         }
         let accepted = h.logger.messages.filter { $0.contains("[board]") && $0.contains("event=accepted") }
-        #expect(accepted.map { line in
+        let roomKinds = accepted.map { line -> String in
             ["room=sharedTitle", "room=unknownTitle", "room=unverifiedTitle"].first(where: line.contains) ?? "identified"
-        } == ["room=unverifiedTitle", "room=sharedTitle", "room=unknownTitle"])
+        }
+        #expect(roomKinds == ["room=unverifiedTitle", "room=sharedTitle", "room=unknownTitle"])
     }
 
     @Test("Status reads the room counts from the latest room list record")
@@ -4834,14 +4835,18 @@ struct BoardEngineTests {
         #expect(CardSummaryPolicy.promptMessages(for: card).map(\.recId) == [38, 37, 36, 35, 34, 33])
         #expect(CardSummaryPolicy.fingerprint(for: card) == CardSummaryPolicy.fingerprint(for: beforeReplay))
         let selected = paused.suffix(8)
-        #expect(card.messages.map(\.id) == newer.suffix(8 - selected.count).reversed().map(\.id) + selected.reversed().map(\.id))
+        let survivingNewerIDs = newer.suffix(8 - selected.count).reversed().map(\.id)
+        let selectedIDs = selected.reversed().map(\.id)
+        #expect(card.messages.map(\.id) == survivingNewerIDs + selectedIDs)
         #expect(card.messages.count == 8)
         #expect(card.overflowMessageCount == pausedCount)
         #expect(card.messages.last?.deliveredDate == selected.first?.deliveredDate)
         #expect(!h.engine.snapshot.isNotificationVisible(muted))
         if separateRoom {
             let otherCard = try #require(h.engine.snapshot.cards.first { $0.channelId == "202" })
-            #expect(otherCard.messages.map(\.id) == otherNewer.suffix(6).reversed().map(\.id) + other.reversed().map(\.id))
+            let survivingOtherIDs = otherNewer.suffix(6).reversed().map(\.id)
+            let selectedOtherIDs = other.reversed().map(\.id)
+            #expect(otherCard.messages.map(\.id) == survivingOtherIDs + selectedOtherIDs)
             #expect(otherCard.overflowMessageCount == 2)
         }
         let remaining = max(0, pausedCount - 8)
@@ -4855,7 +4860,8 @@ struct BoardEngineTests {
             h.engine.openPausedArrivals()
             let next = try #require(h.engine.snapshot.cards.first { $0.channelId == "101" })
             #expect(next.messages.count == 8)
-            #expect(Array(next.messages.suffix(remaining)).map(\.id) == paused.prefix(remaining).reversed().map(\.id))
+            let remainingIDs = paused.prefix(remaining).reversed().map(\.id)
+            #expect(next.messages.suffix(remaining).map(\.id) == remainingIDs)
             #expect(h.engine.snapshot.pausedArrivalCount == 0)
         }
     }
@@ -4869,7 +4875,8 @@ struct BoardEngineTests {
         }
         h.engine.showBatch(notes)
         #expect(h.engine.snapshot.pausedArrivalCount == 50)
-        #expect(h.engine.snapshot.recentNotifications.map(\.recId) == Array((32...51).reversed()).map(Int64.init))
+        let expectedRecentIDs = Array((Int64(32)...51).reversed())
+        #expect(h.engine.snapshot.recentNotifications.map(\.recId) == expectedRecentIDs)
         h.store.update { $0.isPaused = false }
 
         let limited = h.engine.replayAllDisappeared(maxCount: 1)
@@ -5444,11 +5451,15 @@ struct BoardEngineTests {
         h.engine.showBatch(replies)
         if !osFirst { h.engine.show(os) }
         let recent = h.engine.snapshot.recentNotifications
+        let expectedReplyIDs = Set(replies.map(\.id))
+        let recentReplyIDs = recent.filter { $0.recId == 0 }.map(\.id)
         #expect(recent.first { $0.id == os.id }?.channelSeq == nil)
-        #expect(Set(recent.filter { $0.recId == 0 }.map(\.id)) == Set(replies.map(\.id)))
+        #expect(Set(recentReplyIDs) == expectedReplyIDs)
         #expect(!h.logger.messages.contains { $0.contains("event=deliveryMerged") })
         if mode == .dedicatedBoard {
-            #expect(Set(h.engine.snapshot.cards.flatMap(\.messages).filter { $0.recId == 0 }.map(\.id)) == Set(replies.map(\.id)))
+            let boardMessages = h.engine.snapshot.cards.flatMap(\.messages)
+            let boardReplyIDs = boardMessages.filter { $0.recId == 0 }.map(\.id)
+            #expect(Set(boardReplyIDs) == expectedReplyIDs)
         }
     }
 
@@ -7022,11 +7033,13 @@ struct BoardEngineTests {
     func foldedBotAlertIsNotCountedAgain(replay: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
         let now = h.clock.now()
-        let alerts = (0..<3).map { i in
-            makeNotif(
-                recId: Int64(400 + i), title: "Grafana Alerts",
+        let alerts = (0..<3).map { i -> DoorayNotification in
+            let recID = Int64(400 + i)
+            let date = now.addingTimeInterval(TimeInterval(i * 30))
+            return makeNotif(
+                recId: recID, title: "Grafana Alerts",
                 body: "Grafana: [FIRING:1] High CPU Usage on api-node-01",
-                deliveredDate: now.addingTimeInterval(TimeInterval(i * 30)), channelId: "400"
+                deliveredDate: date, channelId: "400"
             )
         }
         for alert in [alerts[0], alerts[2], alerts[1]] { h.engine.show(alert) }
@@ -8170,7 +8183,9 @@ struct BoardEngineTests {
         }
         #expect(woken.map(\.id) == expected.map(\.id))
         #expect(woken.dropLast(8).allSatisfy { $0.attachment?.previewData == nil && $0.attachment?.text == text })
-        #expect(woken.suffix(8).map { $0.attachment?.previewData } == Array(repeating: preview, count: 8))
+        let latestPreviews = woken.suffix(8).map { $0.attachment?.previewData }
+        let expectedPreviews = [Data?](repeating: preview, count: 8)
+        #expect(latestPreviews == expectedPreviews)
         #expect(engine.snapshot.snoozedCards.isEmpty)
         #expect(engine.visibleCount == 2)
 
