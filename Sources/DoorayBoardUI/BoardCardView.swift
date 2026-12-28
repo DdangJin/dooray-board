@@ -73,6 +73,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     /// Badges on their own line above `title · time`; chosen when one line cannot hold every badge plus a readable title.
     private var isTopRowStacked = false
     private var topRowSingleLineWidth: CGFloat = 0
+    private var badgeRowView: NSStackView?
     private var pinBadgeView: NSView?
     private var vipBadgeView: NSView?
     private var actionRowView: NSStackView?
@@ -681,12 +682,20 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         pinBadgeView?.isHidden = !card.isPinned
         vipBadgeView?.isHidden = !card.isVIP
+        updateBadgeRowVisibility()
 
         pinButton?.setLeadingSymbol(card.isPinned ? "pin.fill" : "pin", animated: false)
         pinButton?.toolTip = card.isPinned ? "상단 고정 해제" : "상단에 고정 (모두 지우기·자동 정리에서 보호)"
 
         updateSummaryStripInPlace()
         layoutSubtreeIfNeeded()
+    }
+
+    /// Without a visible badge, nothing gives the badge line a height, so it could take all the spare height of the card.
+    private func updateBadgeRowVisibility() {
+        guard let badgeRowView else { return }
+        // The last view is the trailing spacer.
+        badgeRowView.isHidden = badgeRowView.arrangedSubviews.dropLast().allSatisfy(\.isHidden)
     }
 
     private func toggleExpanded() {
@@ -708,6 +717,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         expandedScrollViewRef = nil
         mainStackView = nil
         topRowView = nil
+        badgeRowView = nil
         pinBadgeView = nil
         pinBadgeLabelView = nil
         threadBadgeView = nil
@@ -913,6 +923,8 @@ public final class BoardCardView: AccessibleCardContainerView {
             badgeRow.alignment = .centerY
             badgeRow.spacing = topRowSpacing
             badgeRow.detachesHiddenViews = true
+            badgeRowView = badgeRow
+            updateBadgeRowVisibility()
             let titleRow = NSStackView(views: [titleLabel, spacer, timeLabel])
             titleRow.orientation = .horizontal
             titleRow.alignment = .centerY

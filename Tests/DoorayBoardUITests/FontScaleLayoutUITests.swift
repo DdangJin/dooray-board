@@ -42,6 +42,58 @@ final class FontScaleLayoutUITests: XCTestCase {
         return [thread, dm, bot]
     }
 
+    func testNarrowCardWithoutVisibleBadgesKeepsItsTitleAtTheTop() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        var card = ChannelCard(
+            channelId: "304",
+            title: "운영 알림 공유방",
+            messages: [
+                DoorayNotification(recId: 6, title: "운영 알림 공유방", subtitle: nil, body: "김개발: 확인 부탁드립니다", sender: "김개발", cleanBody: "확인 부탁드립니다", priority: .group, deliveredDate: now, isTest: false, channelId: "304"),
+            ]
+        )
+        func makeView(width: CGFloat) -> BoardCardView {
+            BoardCardView(
+                frame: NSRect(x: 0, y: 0, width: width, height: 420), card: card, isHighlighted: false, scale: .large, fontMultiplier: 1.6,
+                motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }, nowProvider: { now },
+                onActivate: { _ in }, onDismiss: {}, onMute: { _ in }, onTogglePin: {}, onOpenAttachmentLink: { _ in }
+            )
+        }
+        let wide = makeView(width: 900)
+        XCTAssertFalse(wide.isTopRowStackedForTesting)
+        let titleHeight = try XCTUnwrap(wide.mainStackRowFramesForTesting.first).height
+
+        let view = makeView(width: 458)
+        XCTAssertTrue(view.isTopRowStackedForTesting, "The card must be narrow enough to put badges on their own line")
+        // Views outside a window never report ambiguous layout.
+        let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView?.addSubview(view)
+        let states: [(name: String, pinned: Bool, vip: Bool)] = [
+            ("initial", false, false), ("pinned", true, false), ("unpinned", false, false),
+            ("VIP", false, true), ("pinned VIP", true, true), ("cleared", false, false),
+        ]
+        for state in states {
+            card.isPinned = state.pinned
+            card.isVIP = state.vip
+            view.configure(
+                frame: view.frame, card: card, isHighlighted: false, scale: .large, isDense: false, isExpanded: false, fontMultiplier: 1.6,
+                useDeepLinkOnCardClick: true, mentionMatcher: DefaultMentionRangeMatcher(), mentionRule: MentionRule()
+            )
+            let topRow = try XCTUnwrap(view.mainStackRowFramesForTesting.first)
+            let mainStack = try XCTUnwrap(view.foregroundContainerForTesting?.subviews.compactMap { $0 as? NSStackView }.first { $0.orientation == .vertical })
+            XCTAssertFalse(mainStack.hasAmbiguousLayout, state.name)
+            if state.pinned || state.vip {
+                XCTAssertGreaterThan(topRow.height, titleHeight + 10, "\(state.name): the badge line sits above the title")
+                XCTAssertLessThan(topRow.height, titleHeight * 2, state.name)
+            } else {
+                XCTAssertEqual(topRow.height, titleHeight, accuracy: 0.5, "\(state.name): no empty badge line above the title")
+            }
+            XCTAssertEqual(view.layoutIssuesForTesting, [], state.name)
+        }
+        XCTAssertEqual(view.contentRebuildCountForTesting, 0, "Badges toggle in place")
+    }
+
     func testBoardCardsHeaderAndTickerLayOutWithoutClippingAcrossFontScaleRange() throws {
         let now = Date(timeIntervalSince1970: 1_796_173_260)
         let snapshot = BoardSnapshot(cards: sampleCards(now: now))
