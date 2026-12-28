@@ -3594,6 +3594,99 @@ struct DoorayAttachmentEnricherTests {
         return (response, try JSONSerialization.data(withJSONObject: ["result": ["content": wire]]))
     }
 
+    @Test("Simulated channel read requires a confirmed profile even when same-host thread REST works",
+          arguments: [false, true])
+    func simulatedChannelReadRequiresProfile(confirmed: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "simulated-read-\(UUID().uuidString.lowercased()).example.invalid"
+            let channel = "201"
+            let db = dir.appendingPathComponent("Cookies")
+            writeProfileSessionFixture(db, host: host, fixture: "fixture-session")
+            let requests = LockedArray<String>()
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                requests.append(url.path)
+                let body: String
+                switch url.path {
+                case "/messenger/v1/api/members/me":
+                    if confirmed { return try Self.profileFixture(request, member: "910") }
+                    body = #"{"result":{"content":{}}}"#
+                case "/messenger/v1/api/channel/\(channel)":
+                    body = #"{"result":{"content":{"type":"thread","channelId":"201","parentChannelId":"90"}}}"#
+                default:
+                    Issue.record("Unexpected synthetic request")
+                    throw URLError(.unsupportedURL)
+                }
+                return (try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)),
+                        Data(body.utf8))
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let resolver = StubDeepLinkResolver(apiHost: host)
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: db.path, deepLinkResolver: resolver, session: session,
+                clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let profile = await enricher.authorizeThreadSocket()
+            try #require(profile?.memberId == (confirmed ? "910" : nil))
+            let detail: DoorayThreadChannelsSnapshot? = await withCheckedContinuation { continuation in
+                enricher.fetchThreadChannels(channelIds: [channel], expectedHost: host) { continuation.resume(returning: $0) }
+            }
+            try #require(detail?.threads.first?.channelId == channel)
+
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
+                callbackQueue: nil, apiHostProvider: { resolver.apiHost },
+                accountScopeProvider: { enricher.observedLogAccount(forHost: $0) }
+            )
+            watcher.seedForTesting()
+            let generation = enricher.observedAccountGeneration
+            let board = BoardEngine(
+                clock: clock, calendar: SystemCalendar(),
+                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+                scheduler: scheduler, readSyncWatcher: watcher
+            )
+            func add(_ id: Int64, generation: UInt64?, test: Bool = false) -> UUID {
+                var alert = DoorayNotification(
+                    recId: id, title: "Room \(id)", subtitle: nil, body: "Fixture \(id)",
+                    deliveredDate: clock.now(), isTest: test, channelId: channel
+                )
+                alert.tenantHost = host
+                alert.roomReadAccountGeneration = generation
+                board.show(alert)
+                return alert.id
+            }
+            func visible() -> Set<UUID> { Set(board.snapshot.cards.flatMap(\.messages).map(\.id)) }
+            func hasLocalCutoff(_ owner: UInt64?) -> Bool {
+                watcher.isAlreadyReadLocally(channelId: channel, deliveredDate: clock.now(),
+                                            tenantHost: host, accountGeneration: owner)
+            }
+            let current = add(1, generation: generation)
+            let unknown = add(2, generation: nil)
+            let test = add(3, generation: nil, test: true)
+            try #require(visible() == [current, unknown, test])
+            try #require(!hasLocalCutoff(generation))
+
+            let observation = watcher.recordSimulatedRead(channelId: channel)
+            #expect(hasLocalCutoff(generation) == confirmed)
+            #expect(!hasLocalCutoff(nil))
+            #expect(observation?.tenantHost == (confirmed ? host : nil))
+            #expect(observation?.accountGeneration == (confirmed ? generation : nil))
+            _ = board.markSimulatedChannelRead(channelId: channel, observation: observation)
+            #expect(visible() == (confirmed ? [unknown] : [current, unknown]))
+            #expect(requests.elements == ["/messenger/v1/api/members/me", "/messenger/v1/api/channel/\(channel)"])
+        }
+    }
+
     enum LegacyLogSessionScenario: CaseIterable {
         case unprofiled, unchanged, sameMember, otherMember, sameMemberBeforeParsing
         case passiveSameMember, passiveOtherMember

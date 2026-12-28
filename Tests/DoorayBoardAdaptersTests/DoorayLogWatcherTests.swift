@@ -1,5 +1,5 @@
 import Darwin
-import DoorayBoardAdapters
+@testable import DoorayBoardAdapters
 import DoorayBoardCore
 import Foundation
 import Testing
@@ -1051,7 +1051,7 @@ struct DoorayLogWatcherTests {
             let host = "fixture.dooray.com"
             let channel = "201"
             let clock = FakeClock()
-            let account = LockedBox(DoorayLogWatcher.AccountScope(generation: 6))
+            let account = LockedBox(DoorayLogWatcher.AccountScope(generation: 6, session: .confirmed(1)))
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: log.path, clock: clock,
                 scheduler: FakeScheduler(clock: clock), callbackQueue: nil,
@@ -1059,7 +1059,7 @@ struct DoorayLogWatcherTests {
             )
             watcher.seedForTesting()
 
-            account.withLock { $0 = .init(generation: 7) }
+            account.withLock { $0 = .init(generation: 7, session: .confirmed(2)) }
             #expect(watcher.recordSimulatedRead(channelId: channel) == nil)
             watcher.readIncrementalForTesting()
             let observedAt = clock.now()
@@ -2261,7 +2261,9 @@ struct DoorayLogWatcherTests {
 
             // 3. 200-entry / 12h lastReadAtByChannel prune
             let oldTime = clock.now()
-            watcher.recordSimulatedRead(channelId: "90001")
+            try append("[info] TenantDataStore.data :: Set\n\"\" -> \"90001\"\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            try #require(watcher.isAlreadyRead(channelId: "90001", title: "없는방", deliveredDate: oldTime))
             clock.advance(by: 43_201) // > 12h
             for idx in 1...205 {
                 try append("[info] TenantDataStore.data :: Set\n\"\" -> \"\(80_000 + idx)\"\n", to: logPath)

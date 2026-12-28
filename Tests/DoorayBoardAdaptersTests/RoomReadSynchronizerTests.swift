@@ -1714,7 +1714,7 @@ struct RoomReadSynchronizerTests {
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
                 clock: clock, scheduler: scheduler, callbackQueue: nil,
-                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
+                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0, session: .confirmed(1)) }
             )
             watcher.seedForTesting()
             let board = BoardEngine(
@@ -1761,7 +1761,9 @@ struct RoomReadSynchronizerTests {
             }
 
             connect([room("101", through: nil), room("102", through: 0), room("103", through: 3)])
-            for id in ["101", "102", "103"] { watcher.recordSimulatedRead(channelId: id) }
+            for id in ["101", "102", "103"] {
+                try #require(watcher.recordSimulatedRead(channelId: id) != nil)
+            }
             try check("101", seq: 1, visible: false) // No server evidence: use the same-account local read.
             try check("102", seq: 1, visible: true) // An explicit zero outweighs the local time.
             try check("103", seq: 3, visible: false)
@@ -2555,7 +2557,7 @@ struct RoomReadSynchronizerTests {
             let log = dir.appendingPathComponent("log.log")
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler, callbackQueue: nil,
-                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
+                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0, session: .confirmed(1)) }
             )
             watcher.start()
             watcher.syncForTesting()
@@ -2662,7 +2664,7 @@ struct RoomReadSynchronizerTests {
                 delivery.channelIdInferredFromTitle = true
                 try #require(NotificationClassifier.shouldEnrich(delivery))
             }
-            watcher.recordSimulatedRead(channelId: "202")
+            try #require(watcher.recordSimulatedRead(channelId: "202") != nil)
             captureEnrichment(board.showBatch([delivery], bypassFilter: false))
             #expect(enrichmentRooms.elements.isEmpty)
             h.resolve(delivery)

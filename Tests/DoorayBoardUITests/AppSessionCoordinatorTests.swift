@@ -6407,6 +6407,62 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertTrue(h.readSyncWatcher.recordedSimulatedReads.isEmpty)
     }
 
+    func testSimulatedChannelReadWithProductionUnprofiledWatcherKeepsRealAlerts() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let host = "simulated-read.example.invalid"
+        let channel = "201"
+        let config = directory.appendingPathComponent("config.json")
+        try #"{"tenantDomains":[{"id":"1","default":true,"domain":"\#(host)"}]}"#
+            .write(to: config, atomically: true, encoding: .utf8)
+        let resolver = DoorayDeepLinkResolver(configPath: config.path)
+        let enricher = DoorayAttachmentEnricher(
+            cookieDBPath: directory.appendingPathComponent("Cookies").path, deepLinkResolver: resolver
+        )
+        let log = directory.appendingPathComponent("log.log")
+        try Data().write(to: log)
+        var capture: DoorayLogWatcher?
+        let h = makeHarness(makeReadSyncWatcher: { clock, settings in
+            let watcher = DoorayLogWatcher(
+                logDirPath: directory.path, logFilePath: log.path, clock: clock,
+                scheduler: InlineScheduler(), settingsStore: settings, callbackQueue: nil,
+                apiHostProvider: { resolver.apiHost },
+                accountScopeProvider: { enricher.observedLogAccount(forHost: $0) }
+            )
+            capture = watcher
+            return watcher
+        })
+        defer { h.overlay.stop() }
+        let watcher = try XCTUnwrap(capture)
+        watcher.seedForTesting()
+        let generation = enricher.observedAccountGeneration
+        XCTAssertTrue(watcher.isCurrentRoutingAccount(tenantHost: host, accountGeneration: generation))
+
+        func alert(_ id: Int64, owner: UInt64?) -> DoorayNotification {
+            var item = DoorayNotification(
+                recId: id, title: "Room \(id)", subtitle: nil, body: "Fixture \(id)",
+                deliveredDate: h.clock.now(), isTest: false, channelId: channel
+            )
+            item.tenantHost = host
+            item.roomReadAccountGeneration = owner
+            return item
+        }
+        func visible() -> Set<UUID> { Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.id)) }
+        let current = alert(601, owner: generation)
+        let unknown = alert(602, owner: nil)
+        h.coordinator.handleWatcherEvent(.notifications([current, unknown]))
+        h.coordinator.handleTestNotification(title: "Demo", body: "Fixture", subtitle: nil, channelId: channel, attachment: nil)
+        XCTAssertTrue([current.id, unknown.id].allSatisfy(visible().contains))
+        XCTAssertTrue(h.engine.snapshot.cards.flatMap(\.messages).contains(where: \.isTest))
+
+        h.coordinator.handleSimulateRead(all: false, channelId: channel)
+        XCTAssertEqual(visible(), [current.id, unknown.id])
+        XCTAssertTrue(h.threadReplyWatcher.readChannelIds.isEmpty)
+        XCTAssertFalse(watcher.isAlreadyReadLocally(channelId: channel, deliveredDate: h.clock.now(),
+                                                    tenantHost: host, accountGeneration: generation))
+    }
+
     func testSimulatedChannelReadUsesObservedAccountAndPreservesLocalControls() {
         let h = makeHarness()
         defer { h.overlay.stop() }

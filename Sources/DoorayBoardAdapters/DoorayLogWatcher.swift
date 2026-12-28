@@ -642,15 +642,15 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let host = currentHost
         return mapLock.withLock {
             guard hasCurrentTenantLocked(host: host) else { return nil }
-            let (observedAt, clockGeneration) = observeReadClockLocked()
             guard let channelId, !channelId.isEmpty else {
-                lastAllReadAt = observedAt
+                lastAllReadAt = observeReadClockLocked().date
                 return nil
             }
+            // A generation alone does not identify an owner in a never-profiled tenant.
+            guard case .confirmed = appliedAccount.session, let tenantHost = appliedHost else { return nil }
+            let (observedAt, clockGeneration) = observeReadClockLocked()
             lastReadAtByChannel[channelId] = observedAt
-            let origin = localReadOriginLocked()
-            guard let tenantHost = origin.host, let accountGeneration = origin.generation else { return nil }
-            return SimulatedChannelRead(tenantHost: tenantHost, accountGeneration: accountGeneration,
+            return SimulatedChannelRead(tenantHost: tenantHost, accountGeneration: appliedAccount.generation,
                                         observedAt: observedAt, clockGeneration: clockGeneration)
         }
     }
