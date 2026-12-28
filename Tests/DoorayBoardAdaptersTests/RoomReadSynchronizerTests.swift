@@ -2771,11 +2771,17 @@ struct RoomReadSynchronizerTests {
     }
 
     enum DirectSenderEvidence: CaseIterable, Sendable {
-        case verified, embeddedMember, group, wrongId, wrongName, missingId, missingName, bot, late
+        case verified, embeddedMember, idOnly, group, wrongId, wrongName, missingId, bot, late
         case conflictingIds, conflictingNames, customName, changedOpponent
         case duplicateTitle, competingRoom, competingUnknownSender, repeated, failedCompetition, truncatedCompetition, laggingCompetition
 
-        var isVerified: Bool { self == .verified || self == .embeddedMember }
+        // Dooray sends only the member ID on rows people write, and repeated text cannot change the room.
+        var isVerified: Bool {
+            switch self {
+            case .verified, .embeddedMember, .idOnly, .duplicateTitle, .repeated: true
+            default: false
+            }
+        }
     }
 
     @Test("A senderless DM opens its room and follows its read cursor only with verified opponent proof",
@@ -2832,7 +2838,7 @@ struct RoomReadSynchronizerTests {
             let ms = Int64(at.timeIntervalSince1970 * 1000) - (evidence == .late ? 6000 : 0)
             let sender: String = switch evidence {
             case .embeddedMember: #","sender":{"member":{"id":"901","name":"\#(title)"}}"#
-            case .missingName: #","senderId":"901""#
+            case .idOnly: #","senderId":"901""#
             case .missingId: #","senderName":"\#(title)""#
             case .wrongId: #","senderId":"902","senderName":"\#(title)""#
             case .wrongName: #","senderId":"901","senderName":"다른 이름""#
@@ -2914,6 +2920,261 @@ struct RoomReadSynchronizerTests {
             #expect(receipt.channelId == "101" && receipt.through == 6)
             board.markRoomsRead([receipt], tenantHost: Self.host, accountGeneration: 0)
             #expect(board.snapshot.cards.isEmpty == evidence.isVerified)
+        }
+    }
+
+    private final class RoomLinks: DeepLinkResolverPort, @unchecked Sendable {
+        var apiHost: String? { RoomReadSynchronizerTests.host }
+        static func url(_ id: String) -> URL { URL(string: "dooray-messenger-pubo://\(RoomReadSynchronizerTests.host)/messenger/channel/\(id)")! }
+        func buildChannelURL(channelId: String?, memberId: String?) -> URL? { channelId.map(Self.url) }
+    }
+
+    /// The account-owned directory, synchronizer and board wired as in the app.
+    private func withBoard(_ body: (Harness, BoardEngine, @escaping () -> Void) throws -> Void) throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil,
+                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
+            )
+            watcher.seedForTesting()
+            let board = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(
+                    displayMode: .dedicatedBoard, useDeepLinkOnCardClick: true
+                )), scheduler: scheduler, deepLinkResolver: RoomLinks(), readSyncWatcher: watcher
+            )
+            let h = Harness(
+                clock: clock, scheduler: scheduler, directoryWatcher: watcher,
+                readClockGeneration: watcher.captureReadClockGeneration,
+                publish: { rooms, update, generation, published in
+                    watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, update: update,
+                                              originatingClockGeneration: generation, published: published)
+                    watcher.syncForTesting()
+                }
+            )
+            h.sync.onResolved = { message, id in
+                h.identified.append(message)
+                h.identifiedDeliveries.append(id)
+                _ = board.correlateReply(message, with: id)
+            }
+            // More rooms than can be checked without evidence that narrows them.
+            h.fetcher.directory.value = [
+                h.room("101", opponent: "901", seq: 9, read: 4), h.room("201", title: "서버 도구", seq: 9, read: 4),
+            ] + (301...306).map { h.room("\($0)", title: "방 \($0)", seq: 1, read: 0) }
+            h.fetcher.names.value = ["901": "홍길동", "902": "김개발"]
+            try body(h, board, h.sync.flushForTesting)
+        }
+    }
+
+    /// A row as the server sends it: people are identified by ID, never by name.
+    private func wireEntry(
+        _ seq: Int64, room: String, sender: String, at date: Date, text: String, type: Int = 0
+    ) -> DoorayChannelLogEntry {
+        DoorayChannelLogEntry(
+            id: "\(seq)", channelId: room, seq: seq, type: type, senderId: sender, senderName: nil,
+            sentAt: date, text: text, isBotMessage: false, attachment: nil
+        )
+    }
+
+    @Test("Messages whose rows carry only a member ID share their room's card, open it and follow its reads")
+    func memberIdRowsIdentifyRooms() throws {
+        try withBoard { h, board, flush in
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: flush)
+            let at = h.clock.now()
+            h.fetcher.pages.value = [
+                "101": page(wireEntry(5, room: "101", sender: "901", at: at, text: "첫 번째 말"),
+                            wireEntry(6, room: "101", sender: "901", at: at.addingTimeInterval(2), text: "두 번째 말")),
+                "201": page(wireEntry(5, room: "201", sender: "902", at: at, text: "확인 가능하실까요?")),
+            ]
+            let items = [
+                h.delivery(1, "홍길동", "첫 번째 말", at: at),
+                h.delivery(2, "홍길동", "두 번째 말", at: at.addingTimeInterval(2)),
+                h.delivery(3, "서버 도구", "김개발: 확인 가능하실까요?", at: at),
+            ]
+            h.send(.message(channelId: "101", seq: 5))
+            h.send(.message(channelId: "201", seq: 5))
+            for item in items {
+                _ = board.showBatch([item], bypassFilter: true)
+                h.resolve(item)
+            }
+            h.clock.advance(by: 2)
+            h.send(.message(channelId: "101", seq: 6))
+            h.scheduler.advance(by: 6, drain: flush)
+
+            #expect(Set(h.identifiedDeliveries.elements) == Set(items.map(\.id)))
+            #expect(board.snapshot.cards.count == 2)
+            let direct = try #require(board.snapshot.cards.first { $0.channelId == "101" })
+            let group = try #require(board.snapshot.cards.first { $0.channelId == "201" })
+            #expect(direct.messages.map(\.channelSeq) == [6, 5])
+            #expect(board.activateCard(cardId: direct.id).contains(.executeActivation(.openDeepLink(RoomLinks.url("101")))))
+            #expect(board.activateCard(cardId: group.id).contains(.executeActivation(.openDeepLink(RoomLinks.url("201")))))
+
+            for (id, left) in [("201", ["101"]), ("101", [])] {
+                board.markRoomsRead([RoomReadReceipt(channelId: id, through: 9, unsequencedThrough: nil)],
+                                    tenantHost: Self.host, accountGeneration: 0)
+                #expect(board.snapshot.cards.compactMap(\.channelId) == left)
+            }
+        }
+    }
+
+    @Test("A sender the server cannot name is accepted only from the room the title names",
+          arguments: ["titled", "untitled", "otherMember"])
+    func unnamedSenderNeedsTheTitledRoom(scenario: String) throws {
+        try withBoard { h, _, flush in
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: flush)
+            let at = h.clock.now()
+            // App replies carry an app ID that the member directory does not know.
+            let sender = scenario == "otherMember" ? "901" : "777"
+            h.fetcher.pages.value = ["201": page(wireEntry(5, room: "201", sender: sender, at: at, text: "작업을 마쳤습니다", type: 6))]
+            h.send(.message(channelId: "201", seq: 5))
+            let delivery = h.delivery(1, scenario == "untitled" ? "이름 바뀐 방" : "서버 도구", "배포 도우미: 작업을 마쳤습니다", at: at)
+            h.resolve(delivery)
+            h.scheduler.advance(by: 6, drain: flush)
+            #expect(h.identified.elements.compactMap(\.channelId) == (scenario == "titled" ? ["201"] : []))
+        }
+    }
+
+    @Test("A colon in a direct message is text, not a sender")
+    func directMessageWithColon() throws {
+        try withBoard { h, board, flush in
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: flush)
+            let at = h.clock.now()
+            let text = "서버 도구: 재시작했습니다"
+            h.fetcher.pages.value = ["101": page(wireEntry(5, room: "101", sender: "901", at: at, text: text))]
+            h.send(.message(channelId: "101", seq: 5))
+            let delivery = h.delivery(1, "홍길동", text, at: at)
+            try #require(delivery.sender == "서버 도구")
+            _ = board.showBatch([delivery], bypassFilter: true)
+            h.resolve(delivery)
+            h.scheduler.advance(by: 6, drain: flush)
+            let card = try #require(board.snapshot.cards.first)
+            #expect(card.channelId == "101")
+            #expect(card.messages.first?.sender == "홍길동" && card.messages.first?.cleanBody == text)
+            #expect(card.messages.first?.priority == .dm)
+        }
+    }
+
+    @Test("A delivery received while disconnected is identified under a title reloaded afterwards",
+          arguments: ["reloaded", "sameTitleTwice", "otherBody", "loadedBefore"])
+    func socketGapUsesFreshDirectoryTitle(scenario: String) throws {
+        try withBoard { h, board, flush in
+            if scenario == "sameTitleTwice" {
+                let twin = h.room("202", title: "서버 도구", seq: 9, read: 4)
+                h.fetcher.directory.withLock { $0?.append(twin) }
+            }
+            if scenario != "loadedBefore" {
+                h.send(.connected)
+                h.scheduler.advance(by: 60, drain: flush)
+                h.send(.disconnected)
+            }
+            h.scheduler.advance(by: 600, drain: flush)
+            let at = h.clock.now()
+            let row = wireEntry(5, room: "201", sender: "902", at: at, text: scenario == "otherBody" ? "다른 말" : "확인 가능하실까요?")
+            let twinRow = wireEntry(5, room: "202", sender: "902", at: at, text: "확인 가능하실까요?")
+            h.fetcher.pages.value = ["201": page(row), "202": page(twinRow)]
+            let delivery = h.delivery(1, "서버 도구", "김개발: 확인 가능하실까요?", at: at)
+            _ = board.showBatch([delivery], bypassFilter: true)
+            // A directory loaded inside the matching window cannot show that the room kept its title.
+            if scenario == "loadedBefore" { h.send(.connected) }
+            h.resolve(delivery)
+            h.scheduler.advance(by: scenario == "loadedBefore" ? 6 : 600, drain: flush)
+            if scenario != "loadedBefore" { h.send(.connected) }
+            #expect(h.identified.elements.compactMap(\.channelId) == (scenario == "reloaded" ? ["201"] : []))
+            #expect(board.snapshot.cards.first?.channelId == (scenario == "reloaded" ? "201" : nil))
+        }
+    }
+
+    @Test("A room seen before a disconnect cannot answer for a title that names another room")
+    func interruptedWindowRequiresTheTitledRoom() throws {
+        try withBoard { h, _, flush in
+            h.send(.connected)
+            h.scheduler.advance(by: 60, drain: flush)
+            let at = h.clock.now()
+            let text = "확인 가능하실까요?"
+            h.fetcher.pages.value = [
+                "201": page(wireEntry(5, room: "201", sender: "902", at: at, text: "다른 말")),
+                "301": page(wireEntry(5, room: "301", sender: "902", at: at, text: text)),
+            ]
+            h.send(.message(channelId: "301", seq: 5))
+            h.resolve(h.delivery(1, "서버 도구", "김개발: \(text)", at: at))
+            h.scheduler.advance(by: 1, drain: flush)
+            h.send(.disconnected)
+            h.scheduler.advance(by: 60, drain: flush)
+            h.send(.connected)
+            #expect(h.fetcher.logRequests.elements == ["201", "301"])
+            #expect(h.identifiedDeliveries.elements.isEmpty)
+        }
+    }
+
+    @Test("A transient lookup failure is retried without waiting for another event", arguments: ["fetchFailed", "truncated", "names", "lagging"])
+    func transientFailureIsRetried(failure: String) throws {
+        try withBoard { h, _, flush in
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: flush)
+            let at = h.clock.now()
+            let row = wireEntry(5, room: "201", sender: "902", at: at, text: "확인 가능하실까요?")
+            switch failure {
+            case "truncated": h.fetcher.pages.value = ["201": page(hasPrev: true, row)]
+            case "lagging": h.fetcher.pages.value = ["201": page(row)]
+            case "names": h.fetcher.pages.value = ["201": page(row)]
+            default: break
+            }
+            // An unlisted title leaves the sender's name as the only proof.
+            if failure == "names" { h.fetcher.names.withLock { $0["902"] = nil } }
+            h.send(.message(channelId: "201", seq: failure == "lagging" ? 6 : 5))
+            let delivery = h.delivery(1, failure == "names" ? "이름 바뀐 방" : "서버 도구", "김개발: 확인 가능하실까요?", at: at)
+            h.resolve(delivery)
+            h.scheduler.advance(by: 5.01, drain: flush)
+            #expect(h.fetcher.logRequests.elements == ["201"])
+            #expect(h.identifiedDeliveries.elements.isEmpty)
+
+            h.fetcher.names.withLock { $0["902"] = "김개발" }
+            h.fetcher.pages.value = ["201": page(row, wireEntry(6, room: "201", sender: "902", at: at.addingTimeInterval(1), text: "다른 말"))]
+            h.scheduler.advance(by: 6, drain: flush)
+            #expect(h.identifiedDeliveries.elements == [delivery.id])
+            #expect(h.fetcher.logLimits.elements == [20, 100])
+            #expect(h.scheduler.pendingCount == 0)
+        }
+    }
+
+    @Test("A failing lookup keeps an attempt for the next read instead of polling")
+    func persistentFailureStopsTimedRetries() throws {
+        try withBoard { h, _, flush in
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: flush)
+            let at = h.clock.now()
+            h.send(.message(channelId: "201", seq: 5))
+            let delivery = h.delivery(1, "서버 도구", "김개발: 확인 가능하실까요?", at: at)
+            h.resolve(delivery)
+            h.scheduler.advance(by: 30, drain: flush)
+            #expect(h.fetcher.logRequests.elements == ["201", "201"])
+
+            h.fetcher.pages.value = ["201": page(wireEntry(5, room: "201", sender: "902", at: at, text: "확인 가능하실까요?"))]
+            h.fetcher.details.value["201"] = h.room("201", title: "서버 도구", seq: 5, read: 5)
+            h.send(.read(channelId: "201", through: 5))
+            #expect(h.identifiedDeliveries.elements == [delivery.id])
+        }
+    }
+
+    @Test("A delivery with no room to check records why, once")
+    func missingEvidenceIsRecordedOnce() throws {
+        try withBoard { h, _, flush in
+            h.send(.connected)
+            h.scheduler.advance(by: 60, drain: flush)
+            let at = h.clock.now()
+            h.resolve(h.delivery(1, "목록에 없는 방", "김개발: 확인", at: at))
+            h.resolve(h.delivery(2, "목록에 없는 상대", "확인", at: at))
+            h.scheduler.advance(by: 6, drain: flush)
+            h.send(.connected)
+            let reasons = h.logger.messages.filter { $0.contains("event=roomUnidentified") }
+            #expect(reasons.filter { $0.contains("reason=noCandidate") }.count == 1)
+            #expect(reasons.filter { $0.contains("reason=noDirectRoom") }.count == 1)
+            #expect(reasons.count == 2 && h.fetcher.logRequests.elements.isEmpty)
         }
     }
 
@@ -3702,9 +3963,15 @@ struct RoomReadSynchronizerTests {
             if scenario == .clockChanged {
                 h.scheduler.advance(by: 6) { h.sync.flushForTesting() }
             }
-            if scenario == .expiredEvidence || scenario == .largeDirectory {
-                #expect(h.fetcher.logRequests.elements.isEmpty)
+            if scenario == .largeDirectory {
+                // The reloaded title narrows the search, but the log has not reached the observed sequence.
+                #expect(h.fetcher.logRequests.elements == ["1"])
                 #expect(h.identifiedDeliveries.elements.isEmpty)
+                return
+            }
+            if scenario == .expiredEvidence {
+                #expect(h.fetcher.logRequests.elements == ["1"])
+                #expect(h.identified.elements.compactMap(\.channelId) == ["1"])
                 return
             }
             #expect(h.fetcher.logRequests.elements == ["1", "2"])
@@ -3736,7 +4003,7 @@ struct RoomReadSynchronizerTests {
         case beforeWindowEnd, beforeWindowEndSmallDirectory, afterWindowEnd, afterWindowEndWithQueuedMatch
     }
 
-    @Test("Disconnect preserves only complete observation windows including queued activity",
+    @Test("Disconnect preserves only complete observation windows, and an incomplete one relies on the reloaded title",
           arguments: QueuedDisconnect.allCases)
     func disconnectUsesObservedWindowEnd(scenario: QueuedDisconnect) throws {
         try withTempDirectory { dir in
@@ -3798,12 +4065,12 @@ struct RoomReadSynchronizerTests {
             h.sync.flushForTesting()
 
             let expectedRequests: [String] = switch scenario {
-            case .beforeWindowEnd: []
-            case .afterWindowEnd: ["1"]
+            case .beforeWindowEnd, .afterWindowEnd: ["1"]
             case .beforeWindowEndSmallDirectory, .afterWindowEndWithQueuedMatch: ["1", "2"]
             }
             #expect(h.fetcher.logRequests.elements == expectedRequests)
-            #expect(h.identifiedDeliveries.elements == (scenario == .afterWindowEnd ? [delivery.id] : []))
+            let identified = scenario == .afterWindowEnd || scenario == .beforeWindowEnd
+            #expect(h.identified.elements.compactMap(\.channelId) == (identified ? ["1"] : []))
         }
     }
 

@@ -59,6 +59,22 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
         return milliseconds.isFinite ? milliseconds : nil
     }
 
+    /// Dooray names bots on the row but identifies people only by ID.
+    var unnamedSenderId: String? {
+        guard !isBotMessage, Self.nonempty(senderName) == nil,
+              DoorayDeepLinkResolver.isStrictAsciiDigits(senderId) else { return nil }
+        return senderId
+    }
+
+    func senderName(resolving names: [String: String]) -> String? {
+        Self.nonempty(senderName) ?? senderId.flatMap { names[$0] }
+    }
+
+    private static func nonempty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
     public var displayText: String {
         // Dooray also sends the filename as text for uploads without a caption.
         if let fileName, !fileName.isEmpty, text.isEmpty || text == fileName {

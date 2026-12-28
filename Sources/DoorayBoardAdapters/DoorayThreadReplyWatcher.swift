@@ -1479,10 +1479,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var idsToResolve: Set<String> = []
         var channels = parentChannels
         func collectNameIds(for entry: DoorayChannelLogEntry, resolvedSender: String? = nil) {
-            if resolvedSender == nil, Self.nonempty(entry.senderName) == nil, !entry.isBotMessage,
-               let id = entry.senderId, DoorayDeepLinkResolver.isStrictAsciiDigits(id) {
-                idsToResolve.insert(id)
-            }
+            if resolvedSender == nil, let id = entry.unnamedSenderId { idsToResolve.insert(id) }
             channels.insert(entry.channelId)
         }
         for candidate in filtered { collectNameIds(for: candidate.entry, resolvedSender: candidate.resolvedSender) }
@@ -1640,7 +1637,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     ) -> DoorayNotification? {
         guard let thread = feedThreads[entry.channelId] else { return nil }
         let identity = thread.identity
-        let sender = Self.nonempty(entry.senderName) ?? resolvedSender ?? entry.senderId.flatMap { nameMap[$0] }
+        let sender = entry.senderName(resolving: [:]) ?? resolvedSender ?? entry.senderName(resolving: nameMap)
         let body = entry.displayText
         var notification = NotificationClassifier.makeNotification(
             recId: 0,

@@ -525,7 +525,8 @@ extension DoorayNotification {
         }
         // Server text includes filenames and canonical sticker labels. A repeated OS delivery
         // must not replace those with its generic placeholder, even after reclassification.
-        let serverReply = other.recId == 0 && other.isThread
+        // A verified DM has no sender prefix, so one parsed from its OS text belongs to the message.
+        let serverReply = other.recId == 0 && (other.isThread || other.isVerifiedDirectMessage)
         if let sender = other.sender, result.sender == nil || serverReply { result.sender = sender }
         if !other.cleanBody.isEmpty
             && (cleanBody.isEmpty || (serverReply && (!hasUploadName || other.hasUploadName || other.isCaptionedPhoto))) {
