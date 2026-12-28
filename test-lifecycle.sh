@@ -2006,7 +2006,9 @@ SH
 
     failed=0
     for statement in 'import  AppKit' 'import /* platform */ AppKit' $'import\tCarbon' \
-        $'import /* multi\nline */ SQLite3' 'import class AppKit.NSView' 'import `SwiftUI`'; do
+        $'import /* multi\nline */ SQLite3' 'import class AppKit.NSView' 'import `SwiftUI`' \
+        'let d = Date.now' 'let t = CFAbsoluteTimeGetCurrent()' 'let n = NSDate()' \
+        'let f = Date(timeIntervalSinceNow: 5)'; do
         printf '%s\n' "$statement" > "$fixture"
         expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
     done
@@ -2719,8 +2721,15 @@ set -eu
 printf 'openssl %s\n' "$1" >> "$SIGNING_FIXTURE/operations"
 case "$1" in
     rand) echo fixture ;;
-    version) echo 'Fixture SSL' ;;
+    version) echo "${OPENSSL_MOCK_VERSION:-Fixture SSL}" ;;
     req|pkcs12)
+        if [[ $1 == pkcs12 ]]; then
+            for arg in "$@"; do
+                if [[ $arg == -legacy ]]; then
+                    printf 'pkcs12-legacy\n' >> "$SIGNING_FIXTURE/operations"
+                fi
+            done
+        fi
         while [[ $# -gt 1 ]]; do
             if [[ $1 == -out ]]; then
                 [[ $2 == "$SIGNING_FIXTURE/"* ]] || exit 99
@@ -2862,6 +2871,14 @@ SH
         fi
         rm -f "$work/trusted"
     done
+    : > "$SIGNING_FIXTURE/operations"
+    OPENSSL_MOCK_VERSION='OpenSSL 10.0.0 1 Jan 2030' VALID_IDENTITY=1 /bin/bash "$work/setup.sh" > "$work/openssl10.log" 2>&1
+    if ! grep -Fxq 'pkcs12-legacy' "$SIGNING_FIXTURE/operations"; then
+        printf 'Expected OpenSSL 10.x to pass -legacy to pkcs12 export.\n' >&2
+        cat "$SIGNING_FIXTURE/operations" >&2
+        failed=1
+    fi
+    rm -f "$work/"{imported,trusted,verified}
     [[ "$failed" == 0 ]]
 )
 
@@ -2882,6 +2899,17 @@ SH
     extract_step 'Verify tag and downloaded package' > "$work/verify.sh"
     extract_step 'Upload GitHub Release assets' > "$work/publish.sh"
     [[ -s "$work/verify.sh" && -s "$work/publish.sh" ]] || { echo 'Release publication shell steps missing' >&2; exit 1; }
+    release_test_job=$(awk '
+        /^  test:$/ { in_test=1; next }
+        in_test && /^  [a-zA-Z0-9_-]+:$/ { exit }
+        in_test { print }
+    ' "$ROOT/.github/workflows/release.yml")
+    for required_gate in './test-lifecycle.sh' './test-docs.sh' './test.sh'; do
+        if ! grep -Fq -- "$required_gate" <<< "$release_test_job"; then
+            printf 'release.yml test job is missing required gate: %s\n' "$required_gate" >&2
+            exit 1
+        fi
+    done
 
     cd "$work"
     export TAG_NAME=v1.2.3 EXPECTED_SHA=1111111111111111111111111111111111111111

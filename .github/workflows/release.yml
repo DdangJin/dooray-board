@@ -79,6 +79,8 @@ jobs:
         with:
           ref: ${{ needs.verify.outputs.sha }}
           persist-credentials: false
+      - run: ./test-lifecycle.sh
+      - run: ./test-docs.sh
       - run: ./test.sh
 
   build:

@@ -218,7 +218,7 @@ EOF
 
 PKCS12_EXTRA_ARGS=()
 OPENSSL_VER="$("$OPENSSL_BIN" version)"
-if [[ "$OPENSSL_VER" =~ ^OpenSSL\ [3-9]\. ]]; then
+if [[ "$OPENSSL_VER" =~ ^OpenSSL\ ([3-9]|[1-9][0-9]+)\. ]]; then
     PKCS12_EXTRA_ARGS=(-legacy)
 fi
 

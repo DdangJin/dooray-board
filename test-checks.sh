@@ -278,7 +278,7 @@ if [[ -n $hosts ]]; then
 fi
 check_swift Package.swift '\.package\(' absent 'External SwiftPM dependencies are forbidden in Package.swift'
 check_swift Sources/DoorayBoardCore \
-    'import AppKit|import Carbon|import SQLite3|import SwiftUI|UserDefaults\.standard|Date\(\)|RunLoop|Preferences\.shared' \
+    'import AppKit|import Carbon|import SQLite3|import SwiftUI|UserDefaults\.standard|Date\(\)|Date\.now|Date\(timeIntervalSinceNow:|CFAbsoluteTimeGetCurrent|NSDate\(|RunLoop|Preferences\.shared' \
     absent 'DoorayBoardCore purity invariant violated'
 check_swift Sources/DoorayBoardAdapters 'Preferences\.shared|import SwiftUI' \
     absent 'DoorayBoardAdapters architectural invariant violated'
