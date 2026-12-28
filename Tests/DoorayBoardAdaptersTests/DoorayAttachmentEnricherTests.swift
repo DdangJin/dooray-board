@@ -4,7 +4,8 @@ import Foundation
 import ImageIO
 import Testing
 
-@Suite("DoorayAttachmentEnricher Parity & Offline HTTP")
+// Gated responses block URLProtocol loading; don't stack independent gates on the same loader.
+@Suite("DoorayAttachmentEnricher Parity & Offline HTTP", .serialized)
 struct DoorayAttachmentEnricherTests {
     @Test("Only empty or filename-only upload text is replaced with a typed attachment label")
     func filenameOnlyDisplay() {
