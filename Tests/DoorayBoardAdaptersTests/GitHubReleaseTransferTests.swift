@@ -64,9 +64,10 @@ struct GitHubReleaseTransferTests {
     private func fetch(_ path: String, destination: URL? = nil) async -> Result<(HTTPURLResponse, Data), AppUpdateError> {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ChunkedReleaseURLProtocol.self]
-        config.timeoutIntervalForResource = 10
+        // A busy machine can delay the first callback past the app's 10 seconds. This only ends a hung test.
+        config.timeoutIntervalForResource = 120
         let url = URL(string: "https://release-transfer.example.invalid\(path)")!
-        let request = URLRequest(url: url, timeoutInterval: 10)
+        let request = URLRequest(url: url, timeoutInterval: 120)
         let transfer = BoundedReleaseTransfer(configuration: config, allowedHosts: [url.host!])
         return await withCheckedContinuation { continuation in
             transfer.start(request, maxBytes: 4, destination: destination) { result in

@@ -599,7 +599,7 @@ struct DoorayThreadReplyWatcherTests {
                 deepLinkResolver: StubDeepLinkResolver(apiHost: host),
                 session: urlSession,
                 clock: clock,
-                callbackQueue: nil
+                scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil
             )
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: enricher,

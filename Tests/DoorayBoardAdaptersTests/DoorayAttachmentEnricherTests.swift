@@ -1195,7 +1195,7 @@ struct DoorayAttachmentEnricherTests {
             }
             defer { StubURLProtocol.unregister(host: host) }
             let enricher = DoorayAttachmentEnricher(
-                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session, callbackQueue: nil
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session, scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil
             )
             func original(_ seq: Int64, _ text: String) -> [String: Any] {
                 ["id": "m\(seq)", "channelId": "201", "seq": seq, "text": text, "type": 0, "flags": 0,
@@ -2804,7 +2804,7 @@ struct DoorayAttachmentEnricherTests {
             let logger = ConsoleLogger(filePath: log.path)
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
-                session: session, logger: logger, callbackQueue: nil
+                session: session, scheduler: FakeScheduler(clock: FakeClock()), logger: logger, callbackQueue: nil
             )
             func fetch(_ ids: [String]) async -> DoorayThreadChannelsSnapshot? {
                 await withCheckedContinuation { continuation in
@@ -3870,7 +3870,7 @@ struct DoorayAttachmentEnricherTests {
             }
             let resolver = StubDeepLinkResolver(apiHost: host)
             let enricher = DoorayAttachmentEnricher(
-                cookieDBPath: db.path, deepLinkResolver: resolver, session: session, callbackQueue: nil
+                cookieDBPath: db.path, deepLinkResolver: resolver, session: session, scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil
             )
             try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
             let clock = FakeClock()
@@ -3937,7 +3937,7 @@ struct DoorayAttachmentEnricherTests {
                 StubURLProtocol.unregister(host: host)
             }
             let enricher = DoorayAttachmentEnricher(
-                cookieDBPath: db.path, deepLinkResolver: resolver, session: session, callbackQueue: nil
+                cookieDBPath: db.path, deepLinkResolver: resolver, session: session, scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil
             )
             if scenario != .unprofiled && scenario != .returnToUnprofiledTenant {
                 try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
@@ -4135,7 +4135,7 @@ struct DoorayAttachmentEnricherTests {
             }
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: db.path, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
-                callbackQueue: nil
+                scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil
             )
             if scenario != .rotationWithoutProfile {
                 try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
@@ -4220,7 +4220,7 @@ struct DoorayAttachmentEnricherTests {
             let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: db.path, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
-                clock: clock, callbackQueue: nil
+                clock: clock, scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil
             )
             try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
             let account = try #require(enricher.confirmedRoomAccountGeneration(forHost: host))
@@ -4427,7 +4427,7 @@ struct DoorayAttachmentEnricherTests {
                 for registeredHost in [host, otherHost] { StubURLProtocol.unregister(host: registeredHost) }
             }
             let enricher = DoorayAttachmentEnricher(
-                cookieDBPath: db.path, deepLinkResolver: resolver, session: session, callbackQueue: nil
+                cookieDBPath: db.path, deepLinkResolver: resolver, session: session, scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil
             )
             try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
             let generation = try #require(enricher.confirmedRoomAccountGeneration(forHost: host))
@@ -4506,7 +4506,7 @@ struct DoorayAttachmentEnricherTests {
                 StubURLProtocol.unregister(host: host)
             }
             let enricher = DoorayAttachmentEnricher(
-                cookieDBPath: db.path, deepLinkResolver: resolver, session: session, callbackQueue: nil
+                cookieDBPath: db.path, deepLinkResolver: resolver, session: session, scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil
             )
             func room(expectedGeneration: UInt64? = nil) async -> [DoorayRoomSummary]? {
                 await withCheckedContinuation { done in
@@ -5280,7 +5280,7 @@ struct DoorayAttachmentEnricherTests {
             defer { StubURLProtocol.unregister(host: host) }
 
             let enricher = DoorayAttachmentEnricher(
-                cookieDBPath: cookieDB, deepLinkResolver: resolver, session: session, callbackQueue: nil
+                cookieDBPath: cookieDB, deepLinkResolver: resolver, session: session, scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil
             )
             let initialGeneration = enricher.observedAccountGeneration
             #expect(enricher.confirmedRoomAccountGeneration(forHost: host) == nil)

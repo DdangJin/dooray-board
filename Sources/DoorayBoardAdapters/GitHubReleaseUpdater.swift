@@ -182,6 +182,8 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
     private let homeDirectory: String
     private let transfer: BoundedReleaseTransfer
     private let logger: (any LoggerPort)?
+    // An injected session may allow more time than this updater's own.
+    private let requestTimeout: TimeInterval
     private let cacheLock = NSLock()
     private var cachedResponse: (etag: String?, release: AppReleaseInfo?) = (nil, nil)
     private var isInstallingUpdate = false
@@ -213,6 +215,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             configuration.timeoutIntervalForResource = 180
             configuration.httpShouldSetCookies = false
         }
+        self.requestTimeout = configuration.timeoutIntervalForRequest
         self.transfer = BoundedReleaseTransfer(configuration: configuration, allowedHosts: allowedHosts)
         self.logger = logger
     }
@@ -232,7 +235,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             .appendingPathComponent("releases")
             .appendingPathComponent("latest")
         var request = URLRequest(url: endpoint)
-        request.timeoutInterval = 10
+        request.timeoutInterval = requestTimeout
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("DoorayBoard/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
@@ -679,6 +682,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         maxBytes: Int,
         destination: URL?
     ) -> Result<Data, AppUpdateError> {
+        let timeout = max(timeout, requestTimeout)
         final class TransferBox: @unchecked Sendable {
             // Assigned once by the delegate before the semaphore makes it available.
             var outcome: BoundedReleaseTransfer.Outcome!

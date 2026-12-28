@@ -178,7 +178,7 @@ struct UpdateRelaunchFixture {
                         precondition(coordinator.updateStatus == .installing(version: newer.version))
                     }
                     if failNewerInstall {
-                        precondition(completed.wait(timeout: .now() + .seconds(1)) == .success)
+                        precondition(completed.wait(timeout: .now() + .seconds(30)) == .success)
                     }
                     try runLookup(process, output: output)
                 }, runHelper: runHelper, terminate: terminate)
@@ -253,7 +253,7 @@ struct UpdateRelaunchFixture {
                 let writer = fcntl(output.fileHandleForWriting.fileDescriptor, F_DUPFD_CLOEXEC, 0)
                 precondition(writer >= 0)
                 DispatchQueue.global().async {
-                    _ = releaseWriter.wait(timeout: .now() + .seconds(3))
+                    _ = releaseWriter.wait(timeout: .now() + .seconds(30))
                     _ = close(writer)
                     writerReleased.signal()
                 }

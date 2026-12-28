@@ -26,7 +26,7 @@ struct MemberNameResolutionTests {
                 cookieDBPath: cookieDB,
                 deepLinkResolver: StubDeepLinkResolver(apiHost: host),
                 session: session,
-                callbackQueue: nil
+                scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil
             )
             let requests = LockedArray<[String]>()
             StubURLProtocol.register(host: host) { request in

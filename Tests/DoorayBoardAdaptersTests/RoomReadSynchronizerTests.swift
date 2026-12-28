@@ -4744,7 +4744,7 @@ struct RoomReadSynchronizerTests {
             let session = URLSession(configuration: config)
             defer { session.invalidateAndCancel() }
             let enricher = DoorayAttachmentEnricher(
-                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host), session: session, callbackQueue: nil
+                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host), session: session, scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil
             )
             for id in rowsByRoom.keys.sorted() {
                 let page: DoorayChannelLogsPage? = await withCheckedContinuation { done in
@@ -5095,7 +5095,7 @@ struct RoomReadSynchronizerTests {
             let session = URLSession(configuration: config)
             defer { session.invalidateAndCancel() }
             let enricher = DoorayAttachmentEnricher(
-                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host), session: session, callbackQueue: nil
+                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host), session: session, scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil
             )
             let rooms: [DoorayRoomSummary]? = await withCheckedContinuation { done in
                 enricher.fetchRooms(channelId: "101", expectedHost: host) { done.resume(returning: $0) }
@@ -5131,7 +5131,7 @@ struct RoomReadSynchronizerTests {
             let session = URLSession(configuration: config)
             defer { session.invalidateAndCancel() }
             let enricher = DoorayAttachmentEnricher(
-                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host), session: session, callbackQueue: nil
+                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host), session: session, scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil
             )
             func fetch(_ id: String?, host: String) async -> [DoorayRoomSummary]? {
                 await withCheckedContinuation { done in
