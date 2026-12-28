@@ -332,7 +332,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             }
             if msg.priority == .mention {
                 entry += " [멘션]"
-            } else if rawBody.contains("장애") || rawBody.contains("오류") || rawBody.localizedCaseInsensitiveContains("error") || rawBody.localizedCaseInsensitiveContains("sev1") {
+            } else if CardSummaryPolicy.promptBodyIndicatesIssue(rawBody) {
                 entry += " [장애/오류]"
             }
             lines.append(entry)

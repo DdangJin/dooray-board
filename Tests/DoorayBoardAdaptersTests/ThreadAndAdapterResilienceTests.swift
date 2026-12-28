@@ -564,14 +564,14 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
-    @Test("A root URL used as the untitled thread's topic is masked in both board summary prompts")
-    func r6BoardSummaryMasksThreadRootURL() throws {
+    @Test("Both board summary prompts keep URLs in topic, sender, body, and attachment text")
+    func r6BoardSummaryPreservesThreadURLs() throws {
         let h = WatcherHarness()
         defer { h.watcher.stop() }
         h.setFeed(0, read: 0)
         h.start()
 
-        let link = "https://example.invalid/report?key=sample"
+        let link = "https://example.invalid/a"
         h.fetcher.setThreadSnapshot(.init(threads: [
             .init(isFollowing: true, viewerId: nil, channelId: "9101", parentChannelId: "9100",
                   parentChannelTitle: "개발팀", parentChannelOpponentId: nil, parentChannelLogId: "800",
@@ -579,7 +579,7 @@ struct ThreadAndAdapterResilienceTests {
                   recentEntries: [
                       h.entry(1, body: "Inspect the report."),
                       h.entry(2, body: "Compare the weekly totals."),
-                      h.entry(3, sender: "김개발 \(link)", body: "Send revisions to the editor."),
+                      h.entry(3, sender: "Editor \(link)", body: "Send revisions to \(link)"),
                   ]),
         ]))
         h.poll()
@@ -594,22 +594,41 @@ struct ThreadAndAdapterResilienceTests {
         let card = try #require(summaries.first)
         #expect(card.title == "개발팀 | \(link)")
         let fingerprint = CardSummaryPolicy.fingerprint(for: card)
-        let alternateLink = "https://example.invalid/alternate"
+        let alternateLink = "https://example.invalid/error"
         var changedTitle = card
         changedTitle.title = "개발팀 | \(alternateLink)"
         var changedSender = card
-        let latest = try #require(changedSender.messages.firstIndex { $0.cleanBody == "Send revisions to the editor." })
-        changedSender.messages[latest].sender = "김개발 \(alternateLink)"
+        let latest = try #require(changedSender.messages.firstIndex { $0.cleanBody == "Send revisions to \(link)" })
+        changedSender.messages[latest].sender = "Editor \(alternateLink)"
+        var changedBody = card
+        changedBody.messages[latest].cleanBody = "Send revisions to \(alternateLink)"
+        func attachment(textLink: String) -> NotificationAttachment {
+            NotificationAttachment(title: "Draft \(link)", text: "Read \(textLink)",
+                                   titleLink: "https://example.invalid/metadata", colorHex: nil)
+        }
+        var withAttachment = card
+        withAttachment.messages = [card.messages[latest]]
+        withAttachment.messages[0].attachment = attachment(textLink: link)
+        var changedAttachment = withAttachment
+        changedAttachment.messages[0].attachment = attachment(textLink: alternateLink)
         for compact in [false, true] {
             let prompt = AppleIntelligenceSummarizer.buildPrompt(for: card, compact: compact)
             let lines = prompt.split(separator: "\n")
-            #expect(lines.first == "대화방: 개발팀 | [링크]")
-            #expect(lines.contains("- 김개발 [링크]: Send revisions to the editor."))
-            #expect(AppleIntelligenceSummarizer.buildPrompt(for: changedTitle, compact: compact) == prompt)
-            #expect(AppleIntelligenceSummarizer.buildPrompt(for: changedSender, compact: compact) == prompt)
+            #expect(lines.first == "대화방: 개발팀 | \(link)")
+            #expect(lines.contains("- Editor \(link): Send revisions to \(link)"))
+            #expect(AppleIntelligenceSummarizer.buildPrompt(for: changedTitle, compact: compact) != prompt)
+            #expect(AppleIntelligenceSummarizer.buildPrompt(for: changedSender, compact: compact) != prompt)
+            let changedBodyPrompt = AppleIntelligenceSummarizer.buildPrompt(for: changedBody, compact: compact)
+            #expect(changedBodyPrompt.split(separator: "\n").contains("- Editor \(link): Send revisions to \(alternateLink)"))
+            let attachmentPrompt = AppleIntelligenceSummarizer.buildPrompt(for: withAttachment, compact: compact)
+            #expect(attachmentPrompt.contains("[첨부: Draft \(link) / Read \(link)]"))
+            #expect(!attachmentPrompt.contains("https://example.invalid/metadata"))
+            #expect(AppleIntelligenceSummarizer.buildPrompt(for: changedAttachment, compact: compact) != attachmentPrompt)
         }
-        #expect(CardSummaryPolicy.fingerprint(for: changedTitle) == fingerprint)
-        #expect(CardSummaryPolicy.fingerprint(for: changedSender) == fingerprint)
+        #expect(CardSummaryPolicy.fingerprint(for: changedTitle) != fingerprint)
+        #expect(CardSummaryPolicy.fingerprint(for: changedSender) != fingerprint)
+        #expect(CardSummaryPolicy.fingerprint(for: changedBody) != fingerprint)
+        #expect(CardSummaryPolicy.fingerprint(for: changedAttachment) != CardSummaryPolicy.fingerprint(for: withAttachment))
     }
 
     @Test("Same-millisecond thread stickers are enriched by log identity in either response order")

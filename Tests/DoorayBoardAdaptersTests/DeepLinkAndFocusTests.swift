@@ -842,7 +842,7 @@ struct DeepLinkAndFocusTests {
         _ = adapter.isDoorayMessengerRunning()
     }
 
-    @Test("Structured diagnostics keep correlation IDs in the local sink only and reject unsafe fields")
+    @Test("Structured diagnostics preserve numeric room IDs and dotted codes but reject unsafe fields")
     func safeEventFields() {
         let event = LogEvent("thread-watcher", "filtered", level: .warning, fields: [
             "threadId": .id("1234567890123456789"), "seq": .number(21), "reason": "notFollowing",
@@ -853,8 +853,9 @@ struct DeepLinkAndFocusTests {
             "Authorization": "sensitive", "accessToken": "sensitive", "memberID": .number(4321),
             "operation": .code("private.example.invalid"), "other": .id("54321"),
         ])
-        #expect(event.message == "[thread-watcher] level=warning event=filtered reason=notFollowing seq=21 threadId=1234567890123456789")
-        #expect(event.publicMessage == "[thread-watcher] level=warning event=filtered reason=notFollowing seq=21")
+        #expect(event.message == "[thread-watcher] level=warning event=filtered operation=private.example.invalid reason=notFollowing seq=21 threadId=1234567890123456789")
+        let room = LogEvent("board", "accepted", fields: ["channelId": .id("42"), "threadId": .number(99)])
+        #expect(room.message == "[board] level=info event=accepted channelId=42")
     }
 
     @Test("Status counts this run's deliveries without a room by the reason recorded")

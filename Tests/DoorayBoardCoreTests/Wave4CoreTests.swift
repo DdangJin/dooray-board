@@ -406,19 +406,18 @@ struct Wave4CoreTests {
     }
 
     enum AttachmentSummaryReplacement: CaseIterable {
-        case shortURL, longURL, changedPrompt
+        case shortURL, longURL, changedPrompt, unchangedPrompt
     }
 
     @Test(arguments: AttachmentSummaryReplacement.allCases)
     func lateSummaryChecksAttachmentEligibility(replacement: AttachmentSummaryReplacement) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+        let url = "https://example.invalid/a"
+        let padding = String(repeating: " ", count: 120)
         let message = DoorayNotification(
             recId: 1, title: "Release", subtitle: nil, body: "Review release notes",
             sender: "Sender", priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "51",
-            attachment: NotificationAttachment(
-                title: nil, text: "https://example.invalid/" + String(repeating: "a", count: 120),
-                titleLink: nil, colorHex: nil
-            )
+            attachment: NotificationAttachment(title: nil, text: url + padding, titleLink: nil, colorHex: nil)
         )
         func requests(_ effects: [BoardEffect]) -> [String] {
             effects.compactMap { if case .requestCardSummary(_, let fingerprint) = $0 { fingerprint } else { nil } }
@@ -428,9 +427,10 @@ struct Wave4CoreTests {
         let card = try #require(h.engine.snapshot.cards.first)
         h.engine.markCardSummarizing(cardId: card.id, fingerprint: fingerprint)
         let text = switch replacement {
-        case .shortURL: "https://example.invalid/b"
-        case .longURL: "https://example.invalid/" + String(repeating: "b", count: 120)
-        case .changedPrompt: "Checklist: https://example.invalid/" + String(repeating: "b", count: 120)
+        case .shortURL: url
+        case .longURL: "https://example.invalid/b" + padding
+        case .changedPrompt: "Checklist: https://example.invalid/b" + padding
+        case .unchangedPrompt: "``` \(url) ```" + padding
         }
         let change = h.engine.applyAttachment(
             notificationId: message.id, channelId: message.channelId,
@@ -440,9 +440,12 @@ struct Wave4CoreTests {
         let updated = try #require(h.engine.snapshot.cards.first)
         try #require(updated.messages.first?.attachment?.text == text)
         #expect(CardSummaryPolicy.shouldSummarize(updated) == (replacement != .shortURL))
-        #expect(requests(change.effects).count == (replacement == .changedPrompt ? 1 : 0))
+        let changesPrompt = replacement == .longURL || replacement == .changedPrompt
+        let newFingerprint = CardSummaryPolicy.fingerprint(for: updated)
+        #expect((newFingerprint != fingerprint) == changesPrompt)
+        #expect(requests(change.effects) == (changesPrompt ? [newFingerprint] : []))
         let cancellations = change.effects.filter { $0 == .cancelCardSummary(cardId: card.id) }
-        #expect(cancellations.count == (replacement == .longURL ? 0 : 1))
+        #expect(cancellations.count == (replacement == .unchangedPrompt ? 0 : 1))
         if replacement == .shortURL {
             #expect(CardSummaryPolicy.fingerprint(for: updated) == fingerprint)
             #expect(!updated.isSummarizing)
@@ -451,19 +454,23 @@ struct Wave4CoreTests {
         }
         let originalText = try #require(message.attachment?.text)
         #expect((CardSummaryPolicy.sanitizeForPrompt(text) == CardSummaryPolicy.sanitizeForPrompt(originalText))
-                == (replacement != .changedPrompt))
+                == !changesPrompt)
 
         let late = h.engine.applyCardSummary(
             cardId: card.id, fingerprint: fingerprint, summary: "Review release notes before launch",
             actionTag: nil, isTransientFailure: false
         )
         #expect(h.engine.snapshot.cards.first?.summaryText ==
-                (replacement == .longURL ? "Review release notes before launch" : nil))
+                (replacement == .unchangedPrompt ? "Review release notes before launch" : nil))
         let renderedSummary = late.compactMap { effect -> String? in
             if case .renderBoard(let snapshot) = effect { return snapshot.cards.first?.summaryText }
             return nil
         }
-        #expect(renderedSummary == (replacement == .longURL ? ["Review release notes before launch"] : []))
+        #expect(renderedSummary == (replacement == .unchangedPrompt ? ["Review release notes before launch"] : []))
+        if changesPrompt {
+            h.engine.applyCardSummary(cardId: card.id, fingerprint: newFingerprint, summary: "Review the updated checklist")
+            #expect(h.engine.snapshot.cards.first?.summaryText == "Review the updated checklist")
+        }
         if replacement == .shortURL {
             let restored = h.engine.applyAttachment(
                 notificationId: message.id, channelId: message.channelId,

@@ -65,8 +65,8 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     private static let retrySeconds = 30
     private static let diagnosticsReadLimit: UInt64 = 512 * 1024
     private var retryAfter: DispatchTime?
-    private var pendingLaunch: (LogEvent, Date)?
-    private var readSyncReadiness: [ReadSyncReadiness: (LogEvent, Date)] = [:]
+    private var pendingLaunch: (String, Date)?
+    private var readSyncReadiness: [ReadSyncReadiness: (String, Date)] = [:]
     private var readinessRefreshOffset: UInt64 = 0
 
     public convenience init(filePath: String? = nil, maxBytes: UInt64 = 5 * 1024 * 1024, keepBytes: Int = 256 * 1024) {
@@ -101,17 +101,17 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
 
     func log(_ event: LogEvent, at timestamp: Date) {
         queue.async {
-            self.publish(event)
+            let message = self.publish(event)
             if let deadline = self.retryAfter, let path = self.filePath, self.retryClock() >= deadline {
                 self.openFile(path)
             }
             let isLaunch = event.category == "app" && event.name == "started"
             if isLaunch {
-                self.pendingLaunch = (event, timestamp)
+                self.pendingLaunch = (message, timestamp)
                 self.readSyncReadiness.removeAll()
             }
             let readiness = ReadSyncReadiness.source(for: event.category)
-            if let readiness { self.readSyncReadiness[readiness] = (event, timestamp) }
+            if let readiness { self.readSyncReadiness[readiness] = (message, timestamp) }
             guard let file = self.file else { return }
             do {
                 // Keep the launch boundary across failed writes, not an unbounded event backlog.
@@ -120,12 +120,12 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
                     self.pendingLaunch = nil
                     self.readinessRefreshOffset = self.size
                 }
-                if !isLaunch { try self.append(event, at: timestamp, to: file) }
+                if !isLaunch { try self.append(message, at: timestamp, to: file) }
                 if self.retryAfter != nil {
                     // Opening can succeed while the disk is still full. Confirm an actual write first.
                     let recovered = LogEvent("logging", "recovered")
                     try self.appendReadSyncReadiness(to: file, excluding: readiness)
-                    try self.append(recovered, at: Date(), to: file)
+                    try self.append(recovered.message, at: Date(), to: file)
                     self.retryAfter = nil
                     self.publish(recovered)
                 }
@@ -141,7 +141,8 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
 
     public func flush() { queue.sync {} }
 
-    private func publish(_ event: LogEvent) {
+    @discardableResult
+    private func publish(_ event: LogEvent) -> String {
         let logger: os.Logger
         if let existing = loggers[event.category] {
             logger = existing
@@ -155,7 +156,9 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         case .warning: .default
         case .error: .error
         }
-        logger.log(level: type, "\(event.publicMessage, privacy: .public)")
+        let message = event.message
+        logger.log(level: type, "\(message, privacy: .public)")
+        return message
     }
 
     private static func handle(_ path: String, writing: Bool) -> FileHandle? {
@@ -211,8 +214,8 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         }
     }
 
-    private func append(_ event: LogEvent, at timestamp: Date, to file: FileHandle) throws {
-        let data = Data("[\(formatter.string(from: timestamp))] \(event.message)\(launchSuffix)\n".utf8)
+    private func append(_ message: String, at timestamp: Date, to file: FileHandle) throws {
+        let data = Data("[\(formatter.string(from: timestamp))] \(message)\(launchSuffix)\n".utf8)
         try write(file, data)
         size += UInt64(data.count)
     }
@@ -228,8 +231,7 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         try file.write(contentsOf: tail[first...])
         size = UInt64(tail.endIndex - first)
         let event = LogEvent("logging", "rotated", fields: ["previousBytes": .number(previous), "keptBytes": .number(size)])
-        publish(event)
-        try append(event, at: Date(), to: file)
+        try append(publish(event), at: Date(), to: file)
         try appendReadSyncReadiness(to: file)
     }
 

@@ -157,11 +157,29 @@ public enum CardSummaryPolicy {
             let range = NSRange(working.startIndex..<working.endIndex, in: working)
             working = imgRegex.stringByReplacingMatches(in: working, options: [], range: range, withTemplate: " ")
         }
-        if working.contains("://"), let linkRegex = urlRegex {
-            let range = NSRange(working.startIndex..<working.endIndex, in: working)
-            working = linkRegex.stringByReplacingMatches(in: working, options: [], range: range, withTemplate: "[링크]")
-        }
         return ChannelTitleMatcher.normalize(working)
+    }
+
+    package static func isLinkOnlyPromptText(_ text: String) -> Bool {
+        if text == "[링크]" { return true }
+        guard text.contains("://"), let urlRegex else { return false }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return urlRegex.firstMatch(in: text, range: range)?.range == range
+    }
+
+    package static func promptBodyIndicatesIssue(_ text: String) -> Bool {
+        func containsIssue(_ text: String) -> Bool {
+            text.contains("장애") || text.contains("오류")
+                || text.localizedCaseInsensitiveContains("error") || text.localizedCaseInsensitiveContains("sev1")
+        }
+        // A URL path is not an issue report.
+        return containsIssue(text) && (!text.contains("://") || containsIssue(proseWithoutURLs(text)))
+    }
+
+    private static func proseWithoutURLs(_ text: String) -> String {
+        guard text.contains("://"), let urlRegex else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return urlRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
     }
 
     package static func promptSender(_ sender: String?, isBotCard: Bool) -> String {
@@ -198,8 +216,7 @@ public enum CardSummaryPolicy {
         for message in recent.reversed() {
             let body = sanitizeForPrompt(message.cleanBody)
             let mention = message.priority == .mention
-            let indicatesIssue = !mention && (body.contains("장애") || body.contains("오류")
-                || body.localizedCaseInsensitiveContains("error") || body.localizedCaseInsensitiveContains("sev1"))
+            let indicatesIssue = !mention && promptBodyIndicatesIssue(body)
             hasher.combine(message.id)
             hasher.combine(promptSender(message.sender, isBotCard: isBotCard))
             // The 120-character compact body is determined by the 220-character full body.

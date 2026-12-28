@@ -6868,7 +6868,7 @@ struct BoardEngineTests {
         #expect(!CardSummaryPolicy.isTrivialAcknowledgment("❤️ Release blocked"))
     }
 
-    @Test("Step 2: ack-noise filter, URL/image prompt sanitization, cancelCardSummary, and P1 daily digest metric")
+    @Test("Step 2: ack-noise filter, summary links, cancelCardSummary, and P1 daily digest metric")
     func step2SummaryTriageCancelAndDigest() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
 
@@ -6881,9 +6881,11 @@ struct BoardEngineTests {
         #expect(CardSummaryPolicy.isTrivialAcknowledgment("👍"))
         #expect(!CardSummaryPolicy.shouldSummarize(ackCard))
 
-        // 2. Prompt/summary sanitization strips markdown images and normalizes raw URLs
+        // 2. Markdown image markup is not prose; a URL in the summary is.
         let sanitized = CardSummaryPolicy.sanitizeSummary("배포 완료 ![img](https://example.dooray.com/a.png) 상세 https://example.dooray.com/task/99 확인")
-        #expect(sanitized == "배포 완료 상세 [링크] 확인")
+        #expect(sanitized == "배포 완료 상세 https://example.dooray.com/task/99 확인")
+        let address = "https://localhost"
+        #expect(CardSummaryPolicy.sanitizeActionTag(address) == String(address.prefix(14)))
 
         // 3. Dismissing or snoozing card with active/in-flight summary emits .cancelCardSummary(cardId:)
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))

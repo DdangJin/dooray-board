@@ -75,8 +75,13 @@ struct OperationMemoryMeter {
     func begin(_ operation: MemoryOperation, emit: @escaping @Sendable (LogEvent) -> Void) -> (@Sendable () -> Void)? { nil }
 }
 struct AppleIntelligenceSummarizer { let availability = SummarizerAvailability.unsupportedOS }
-struct DoorayDeepLinkResolver { let apiHost: String? = nil }
-struct DoorayAttachmentEnricher { func hasSessionCookie(forHost _: String?) -> Bool { false } }
+@MainActor struct DoorayDeepLinkResolver {
+    static var configuredHost: String?
+    var apiHost: String? { Self.configuredHost }
+}
+struct DoorayAttachmentEnricher {
+    func hasSessionCookie(forHost host: String?) -> Bool { host == "inbox.example.invalid" }
+}
 struct ServiceManagementLoginItemManager {
     let status = LoginItemStatus.notRegistered
     let legacyLaunchAgentPath: String? = nil
@@ -219,12 +224,16 @@ for (connected, resolution) in [([saved, temporary], saved.name), ([temporary], 
     Probe.lines.removeAll()
     printStatus(settingsStore: store, jsonOutput: false)
     expect(Probe.lines.contains("targetDisplay: Saved A -> \(resolution ?? "disconnected")"), "text resolves saved display only")
+    expect(Probe.lines.contains("wapiHost: missing") && Probe.lines.contains("sessionCookie: missing"),
+           "text distinguishes an unconfigured host")
     expect(Probe.lines.contains("displayScope: savedSettingsOnly (live --display override not reported)"),
            "text identifies display lookup scope")
     Probe.lines.removeAll()
     printStatus(settingsStore: store, jsonOutput: true)
     let payload = try JSONSerialization.jsonObject(with: Data(Probe.lines.joined().utf8)) as? [String: Any]
     expect(payload?["targetDisplay"] as? String == saved.name, "legacy JSON target key shows saved display")
+    expect(payload?["wapiHost"] as? String == "missing" && payload?["sessionCookie"] as? String == "missing",
+           "JSON distinguishes an unconfigured host")
     expect(resolution.map { payload?["resolvedDisplay"] as? String == $0 } ?? (payload?["resolvedDisplay"] is NSNull),
            "legacy JSON resolution key is null when saved display is disconnected")
     expect(payload?["displayScope"] as? String == "savedSettingsOnly", "JSON identifies display lookup scope")
@@ -280,29 +289,37 @@ for (otherApps, matchingPIDs, allPIDs) in [
 
 let unrelatedDisplay = DisplayDescriptor(displayId: 4, name: "Desk (otherhub:8443)", frame: bounds,
                                          visibleFrame: bounds, isPrimary: false)
-let displayCases: [(name: String, host: String?, connected: Bool)] = [
-    ("monitor.private.example", "monitor.private.example", false),
-    ("Desk (OPS.CORP:8443)", "OPS.CORP", true),
-    ("http://localhost/screen", "localhost", false),
-    ("Desk [2001:db8::2]", "2001:db8::2", true),
-    ("Desk (displayhub:8443)", "displayhub:8443", true),
-    ("lab-2:65535", "lab-2:65535", false),
-    ("Desk 12:34", nil, true),
-    ("Desk 16:9", nil, true),
-    ("Monitor: 4", nil, true),
+DoorayDeepLinkResolver.configuredHost = "inbox.example.invalid"
+let displayCases: [(name: String, connected: Bool, credential: Bool)] = [
+    ("monitor.private.example", false, false),
+    ("Desk (OPS.CORP:8443)", true, false),
+    ("http://localhost/screen", false, false),
+    ("Desk [2001:db8::2]", true, false),
+    ("Desk (displayhub:8443)", true, false),
+    ("lab-2:65535", false, false),
+    ("Desk 12:34", true, false),
+    ("Desk 16:9", true, false),
+    ("Monitor: 4", true, false),
+    ("A.1 — 192.0.2.5", true, false),
+    ("https://example.invalid/panel?view=left", true, false),
+    ("https://localhost:fixture-only@example.invalid/", true, true),
+    ("https://example.invalid/?access_token=fixture-only", false, true),
+    ("SESSION=fixture-only", true, true),
 ]
-for (name, host, connected) in displayCases {
+for (name, connected, credential) in displayCases {
     let display = DisplayDescriptor(displayId: 3, name: name, frame: bounds, visibleFrame: bounds, isPrimary: false)
     let store = UserDefaultsSettingsStore(saved: SettingsSnapshot(targetDisplayName: name))
     let disconnectedDisplays = [saved, unrelatedDisplay]
     ScreenBridge.connected = connected ? disconnectedDisplays + [display] : disconnectedDisplays
-    let label = host == nil ? name : "(name hidden)"
+    let label = credential ? "(credential hidden)" : name
 
     Probe.lines.removeAll()
     printStatus(settingsStore: store, jsonOutput: false)
-    if let host {
-        expect(!Probe.lines.contains { $0.contains(host) }, "text must not disclose \(host) in a display label")
-    }
+    expect(Probe.lines.contains("wapiHost: inbox.example.invalid") && Probe.lines.contains("sessionCookie: present"),
+           "text reports the selected host and cookie presence only")
+    expect(Probe.lines.contains { $0.hasPrefix("connectedDisplays: ") && $0.contains(unrelatedDisplay.name) },
+           "text preserves address-shaped names of non-target displays")
+    expect(!Probe.lines.contains { $0.contains("fixture-only") }, "text must not print credentials")
     expect(Probe.lines.contains("targetDisplay: \(label) -> \(connected ? label : "disconnected")"),
            "text reports the matching state and safe label for \(name)")
     if connected {
@@ -314,20 +331,22 @@ for (name, host, connected) in displayCases {
     printStatus(settingsStore: store, jsonOutput: true)
     let output = Probe.lines.joined()
     let payload = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any]
-    if let host {
-        expect(!output.contains(host), "JSON must not disclose \(host) in a display label")
-    }
+    expect(payload?["wapiHost"] as? String == "inbox.example.invalid" && payload?["sessionCookie"] as? String == "present",
+           "JSON reports the selected host and cookie presence only")
+    expect(!output.contains("fixture-only"), "JSON must not print credentials")
     expect(payload?["targetDisplay"] as? String == label, "JSON retains a safe target label for \(name)")
     expect(connected ? (payload?["resolvedDisplay"] as? String == label) : (payload?["resolvedDisplay"] is NSNull),
            "JSON retains the resolved label or disconnection for \(name)")
     let displays = payload?["connectedDisplays"] as? [[String: Any]]
     expect(displays?.first?["name"] as? String == saved.name, "JSON retains ordinary connected display names")
+    expect(displays?[1]["name"] as? String == unrelatedDisplay.name, "JSON retains non-target display names")
     if connected {
         expect(displays?.last?["name"] as? String == label && displays?.last?["width"] as? Int == 800,
                "JSON retains connected display metadata and a safe label for \(name)")
     }
     expect(store.load().targetDisplayName == name, "status does not change the configured name")
 }
+DoorayDeepLinkResolver.configuredHost = nil
 func roomless(_ id: Int64, body: String = "Synthetic content") -> DoorayNotification {
     DoorayNotification(recId: id, title: "Room \(id)", subtitle: nil, body: body,
                        priority: .group, deliveredDate: SystemClock().now(), isTest: false)

@@ -107,8 +107,8 @@ public enum CLIParser {
       --simulate-read-all          Simulate marking all channels read
       --probe-enrich <channelId>   Probe latest attachment block via Dooray WAPI
       --status [--json]            Print diagnostic summary and exit
-                                   Display names may appear. Host-like display names are hidden.
-                                   Does not print message contents, credentials, or internal domains.
+                                   Includes display names and the configured WAPI host.
+                                   Reports session cookie presence only, never its value.
       --dry-run                    Validate/print remote IPC actions without sending them
       -v, --version                Print version and exit
       -h, --help                   Show this help message and exit

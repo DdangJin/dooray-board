@@ -35,14 +35,12 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     let displays = ScreenBridge.descriptors()
     // A separate CLI invocation cannot see the running app's in-memory --display override.
     let displayScope = "savedSettingsOnly"
-    // Use real labels for matching, but do not echo host-like labels in diagnostics.
     func diagnosticDisplayName(_ name: String) -> String {
-        // Require a letter in a single-label host to leave times and aspect ratios visible.
-        if name.contains("://")
-            || name.contains(#/[\p{L}\p{N}_-]+(?:[.\u{3002}\u{FF0E}\u{FF61}][\p{L}\p{N}_-]+)+/#)
-            || name.contains(#/(?:^|[^\p{L}\p{N}_-])[\p{N}_-]*\p{L}[\p{L}\p{N}_-]*:[0-9]+(?:$|[^\p{L}\p{N}_-])/#)
-            || name.contains(#/(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f]{0,4}/#) {
-            return "(name hidden)"
+        // A custom label may contain pasted URL credentials or an authentication header.
+        if name.contains(#/://[^\s/?#@]+:[^\s/?#@]*@/#)
+            || name.contains(#/(?i)\b(?:session|cookie|authorization|password|secret|client_secret|api[_-]?key|(?:access[_-]?|refresh[_-]?)?token)\s*[:=]\s*\S/#)
+            || name.contains(#/(?i)\bbearer\s+\S/#) {
+            return "(credential hidden)"
         }
         return name
     }
@@ -145,7 +143,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "onDeviceSummary": settings.enableOnDeviceSummary,
             "summarizerAvailable": summarizerAvailability.isAvailable,
             "summarizerDetail": summarizerAvailability.userDescription,
-            "wapiHost": deepLinkHost == nil ? "missing" : "configured",
+            "wapiHost": deepLinkHost ?? "missing",
             "sessionCookie": hasSessionCookie ? "present" : "missing",
             "launchAtLogin": loginManager.status.rawValue,
             "legacyLaunchAgent": loginManager.legacyLaunchAgentPath != nil,
@@ -207,7 +205,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("playSoundOnHighPriority: \(settings.playSoundOnHighPriority)")
     print("onDeviceSummary: \(settings.enableOnDeviceSummary) (available=\(summarizerAvailability.isAvailable))")
     print("summarizerDetail: \(summarizerAvailability.userDescription)")
-    print("wapiHost: \(deepLinkHost == nil ? "missing" : "configured")")
+    print("wapiHost: \(deepLinkHost ?? "missing")")
     print("sessionCookie: \(hasSessionCookie ? "present" : "missing")")
     print("launchAtLogin: \(loginManager.status.rawValue) (legacyLaunchAgent=\(loginManager.legacyLaunchAgentPath != nil))")
     print("usernotedReadOnly: \(userNotedStatus)")

@@ -4668,6 +4668,59 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testBannerSummaryKeepsURLsWithProseAndRejectsObsoleteURLResult() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: true))
+        defer { h.overlay.stop() }
+        let ai = h.summarizer
+        ai.deferred = true
+        let link = "https://example.invalid/a"
+        let replacement = "https://example.invalid/b"
+        let detail = String(repeating: " Check the figures.", count: 6)
+
+        let title = "Drafts \(link)"
+        let date = h.clock.now()
+        var note = DoorayNotification(
+            recId: 1, title: title, subtitle: nil,
+            body: "Review the draft \(link).\(detail) ![image](https://example.invalid/image.png)",
+            sender: "Editor \(link)", deliveredDate: date, isTest: false, channelId: "42"
+        )
+        note.attachment = NotificationAttachment(
+            title: "Draft \(link)", text: "Read \(link)", titleLink: nil, colorHex: nil
+        )
+        let linkOnly = DoorayNotification(
+            recId: 2, title: title, subtitle: nil, body: "  HTTPS://example.invalid/only  ",
+            deliveredDate: date.addingTimeInterval(-1), isTest: false, channelId: "42"
+        )
+        h.overlay.apply([.showBanner(linkOnly)])
+        XCTAssertTrue(ai.calls.isEmpty)
+        h.overlay.apply([.showBanner(note)])
+
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        let input = try XCTUnwrap(ai.cards.last)
+        XCTAssertEqual(panel.coalescedMessageCount, 2)
+        XCTAssertEqual(input.messages.map(\.id), [note.id])
+        for compact in [false, true] {
+            let prompt = AppleIntelligenceSummarizer.buildPrompt(for: input, compact: compact)
+            XCTAssertTrue(prompt.contains("대화방: Drafts \(link)"))
+            XCTAssertTrue(prompt.contains("- Editor \(link): Review the draft \(link)."))
+            XCTAssertTrue(prompt.contains("[첨부: Draft \(link) / Read \(link)]"))
+            XCTAssertFalse(prompt.contains("image.png"))
+        }
+
+        let obsolete = try XCTUnwrap(ai.replies.last)
+        note.cleanBody = "Review the draft \(replacement).\(detail)"
+        h.overlay.apply([.updateBanner(note)])
+        XCTAssertEqual(ai.calls.count, 2)
+        XCTAssertEqual(ai.cancelled, [panel.summaryCardID])
+        let current = try XCTUnwrap(ai.replies.last)
+        obsolete(.success(CardSummaryResult(text: "Obsolete draft")))
+        await drainSummaryCallbacks()
+        XCTAssertNil(panel.summaryResult)
+        current(.success(CardSummaryResult(text: "Updated draft")))
+        await drainSummaryCallbacks()
+        XCTAssertEqual(panel.summaryResult?.text, "Updated draft")
+    }
+
     func testBoardSummaryPromptAndRequestSurvivePausedReplay() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .dedicatedBoard, isPaused: true, enableOnDeviceSummary: true

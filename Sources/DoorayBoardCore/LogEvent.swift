@@ -5,11 +5,11 @@ public enum LogLevel: String, Sendable {
 /// No free-form message field: titles, server responses and error descriptions are not diagnostic codes.
 public struct LogValue: Sendable, ExpressibleByStringLiteral {
     fileprivate let text: String?
-    fileprivate let localOnly: Bool
+    fileprivate let isID: Bool
 
-    private init(_ text: String?, localOnly: Bool = false) {
+    private init(_ text: String?, isID: Bool = false) {
         self.text = text
-        self.localOnly = localOnly
+        self.isID = isID
     }
 
     public init(stringLiteral value: StaticString) {
@@ -24,13 +24,12 @@ public struct LogValue: Sendable, ExpressibleByStringLiteral {
 
     public static func id(_ value: String?) -> Self {
         guard let value, value.utf8.count <= 20, DeepLinkValidator.isStrictAsciiDigits(value) else { return Self(nil) }
-        return Self(value, localOnly: true)
+        return Self(value, isID: true)
     }
 
     /// Only use for controlled enum labels or version numbers, never for user input.
     public static func code(_ value: String) -> Self {
         guard validToken(value) else { return Self(nil) }
-        if value.contains("."), !value.utf8.allSatisfy({ $0 == 46 || (48...57).contains($0) }) { return Self(nil) }
         return Self(value)
     }
 
@@ -63,15 +62,12 @@ public struct LogEvent: Sendable {
         "memberid", "userid", "senderid", "viewerid", "email",
     ]
 
-    public var message: String { render(includeIDs: true) }
-    public var publicMessage: String { render(includeIDs: false) }
-
-    private func render(includeIDs: Bool) -> String {
+    public var message: String {
         var line = "[\(category)] level=\(level.rawValue) event=\(name)"
         for key in fields.keys.sorted() {
             guard let field = fields[key], let value = field.text, LogValue.validToken(key),
-                  !Self.reserved.contains(key.lowercased()), includeIDs || !field.localOnly,
-                  field.localOnly == (key == "threadId" || key == "channelId") else { continue }
+                  !Self.reserved.contains(key.lowercased()),
+                  field.isID == (key == "threadId" || key == "channelId") else { continue }
             line += " \(key)=\(value)"
         }
         return line

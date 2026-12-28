@@ -52,7 +52,7 @@ extension BannerPanel {
     private static func summaryText(_ raw: String?, isCaption: Bool = false) -> String? {
         guard let raw else { return nil }
         let text = CardSummaryPolicy.sanitizeForPrompt(raw)
-        guard text != "[링크]", isCaption || MediaKind(body: text) == nil,
+        guard !CardSummaryPolicy.isLinkOnlyPromptText(text), isCaption || MediaKind(body: text) == nil,
               !CardSummaryPolicy.isTrivialAcknowledgment(text) else { return nil }
         return text
     }
