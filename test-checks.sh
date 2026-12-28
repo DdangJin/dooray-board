@@ -215,6 +215,9 @@ strip_swift_comments() {
                     print substr($masked, $start, $length), $newline;
                 }
             } else {
+                # A comment can separate import tokens, including across lines.
+                # Selective imports name the declaration kind before the module.
+                $masked =~ s/\bimport\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func|operator)\s+)?`?/import /g;
                 print $masked;
             }
         }'

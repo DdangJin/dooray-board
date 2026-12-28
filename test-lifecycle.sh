@@ -2005,6 +2005,14 @@ SH
     expect_static_rejection 'Forbidden SQLITE_OPEN_READWRITE'
 
     failed=0
+    for statement in 'import  AppKit' 'import /* platform */ AppKit' $'import\tCarbon' \
+        $'import /* multi\nline */ SQLite3' 'import class AppKit.NSView' 'import `SwiftUI`'; do
+        printf '%s\n' "$statement" > "$fixture"
+        expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
+    done
+    printf '%s\n' 'import Foundation // import AppKit' '/* import  SwiftUI */' > "$fixture"
+    run_scanner > "$work/import.log" 2>&1 || { cat "$work/import.log" >&2; failed=1; }
+
     cat > "$fixture" <<'SWIFT'
 // Ordinary interpolation example: \(Date())
 let value = 1 // Raw interpolation example: \#(Date())
@@ -2266,7 +2274,7 @@ SWIFT
     fi
     [[ $failed == 0 ]] || exit 1
     printf 'Shell lint: malformed signing fixture rejected before compilation.\n'
-    printf 'Static scanner: 136 compiler-free cases passed.\n'
+    printf 'Static scanner: 143 compiler-free cases passed.\n'
 )
 
 # Exercise the actual publish verification shell and both onboarding surfaces.
