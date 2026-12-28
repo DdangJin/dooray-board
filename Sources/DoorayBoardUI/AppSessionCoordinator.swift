@@ -23,7 +23,7 @@ public final class AppSessionCoordinator {
     public let overlayCoordinator: OverlayCoordinator
 
     public var onStatusIconNeedsUpdate: (() -> Void)?
-    package var onOpeningDestinationsNeedUpdate: (() -> Void)?
+    public var onOpeningDestinationsNeedUpdate: (() -> Void)?
     public var onRescheduleSnoozeTimer: (() -> Void)?
     public var onMaintenanceScheduleNeedsUpdate: (() -> Void)?
     public var onOpenSettingsMenu: ((NSView) -> Void)?

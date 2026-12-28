@@ -440,7 +440,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         refreshShortcutOpenings()
     }
 
-    package func refreshShortcutOpenings() {
+    public func refreshShortcutOpenings() {
         guard isShown, let state = currentState else { return }
         rebuildAndPosition(state: state)
     }
