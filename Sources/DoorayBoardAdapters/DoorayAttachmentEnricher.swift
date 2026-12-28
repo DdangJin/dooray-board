@@ -16,6 +16,8 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
     public let isBotMessage: Bool
     public let mentionedMemberIds: Set<String>
     var rawText: String?
+    /// What the row says happened to the message since it was sent.
+    var change: MessageChange.Kind?
     var hasUnverifiedMemberSender = false
     // The thread started from this row, and when it last received a reply.
     var threadChannelId: String?
@@ -28,6 +30,21 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
         if let name = file?["fileName"] as? String, !name.isEmpty { return name }
         if let title = file?["title"] as? String, !title.isEmpty { return title }
         return nil
+    }
+
+    private static let maxEditedTextLength = 10_000
+
+    /// An edited row's latest text as a notification would show it.
+    static func editedText(of row: [String: Any]) -> String? {
+        guard ServerLogContent.isEdited(row) else { return nil }
+        var row = row
+        if let latest = row[RecentOriginals.latestTextKey] { row["text"] = latest }
+        guard case .message(let content) = ServerLogContent.resolve(row), let raw = content["text"] as? String,
+              raw != fileName(in: content["file"] as? [String: Any]) else { return nil }
+        let text = MessageParser.cleanBodyPreservingPrefix(
+            MessageParser.prepareServerLogText(raw, normalizeMentions: DoorayTextNormalizer.normalizeMentions)
+        )
+        return text.isEmpty ? nil : String(text.prefix(maxEditedTextLength))
     }
 
     static func matchesChannel(in log: [String: Any], expected: String?) -> Bool {
@@ -2343,6 +2360,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             mentionedMemberIds: mentionedMemberIds
         )
         if !isEvent { entry.rawText = rawText }
+        entry.change = ServerLogContent.isDeleted(log) ? .deleted : DoorayChannelLogEntry.editedText(of: log).map { .edited($0) }
         if let thread = log["thread"] as? [String: Any], let id = thread["channelId"] as? String,
            DoorayDeepLinkResolver.isStrictAsciiDigits(id) {
             entry.threadChannelId = id

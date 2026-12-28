@@ -174,6 +174,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     // Beyond this, the title is too common for a few log requests to settle.
     private static let maxCandidates = 5
     private static let arrivalLogs = 20
+    private static let maxRoomsCheckedForChanges = 30
     // A delivery and the server's record of it are stamped by different clocks.
     private static let matchWindow: TimeInterval = 5
     // Long enough for a notification to be read from the system store after its message arrived.
@@ -288,6 +289,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private let queue = DispatchQueue(label: "io.github.ddangjin.dooray-board.room-read-sync", qos: .utility)
     private let handlerLock = NSLock()
     private var _onResolved: (@Sendable (DoorayNotification, UUID) -> Void)?
+    private var _onMessageChange: (@Sendable (MessageChange, String?, UInt64?) -> Void)?
+    private var _retainedMessages: (@Sendable (_ tenantHost: String?, _ accountGeneration: UInt64) -> [String: Set<Int64>])?
     private var _onThreadCandidates: (@Sendable (_ ids: [String], _ tenantHost: String) -> Void)?
 
     // Invalidate queued publications as soon as the socket changes, without having the
@@ -313,6 +316,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         connectionLock.withLock { latestConnection == connection }
     }
 
+    private var needsChangeCheck = false
     private var isLoadingDirectory = false
     private var hasDirectory = false
     private var hasCompleteTitles = false
@@ -388,6 +392,18 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     public var onResolved: (@Sendable (DoorayNotification, UUID) -> Void)? {
         get { handlerLock.withLock { _onResolved } }
         set { handlerLock.withLock { _onResolved = newValue } }
+    }
+
+    /// Receives edits and deletions that happened while the socket was disconnected.
+    public var onMessageChange: (@Sendable (MessageChange, String?, UInt64?) -> Void)? {
+        get { handlerLock.withLock { _onMessageChange } }
+        set { handlerLock.withLock { _onMessageChange = newValue } }
+    }
+
+    /// Supplies the sequences still on display, by room or thread. Only these are checked for missed changes.
+    public var retainedMessages: (@Sendable (_ tenantHost: String?, _ accountGeneration: UInt64) -> [String: Set<Int64>])? {
+        get { handlerLock.withLock { _retainedMessages } }
+        set { handlerLock.withLock { _retainedMessages = newValue } }
     }
 
     /// Receives threads that may hold a delivery titled after its parent room.
@@ -631,6 +647,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         logConnectionID = accountGeneration.map { _ in UUID() }
         self.accountGeneration = accountGeneration
         self.tenantHost = tenantHost
+        needsChangeCheck = accountGeneration != nil
         isLoadingDirectory = false
         hasDirectory = false
         hasCompleteTitles = false
@@ -867,7 +884,44 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 sync.logger?.log("read-sync", "directoryLoaded", fields: titleCounts)
                 for index in sync.unidentified.indices { sync.unidentified[index].isDue = true }
                 sync.lookUpNextRead()
+                sync.findMissedChanges()
             }
+        }
+    }
+
+    // The socket does not replay edits and deletions, so compare what is still on display with the logs once per connection.
+    private func findMissedChanges() {
+        guard needsChangeCheck, let accountGeneration else { return }
+        needsChangeCheck = false
+        guard onMessageChange != nil, let retained = retainedMessages?(tenantHost, accountGeneration), !retained.isEmpty else { return }
+        let recentFirst = retained.sorted { ($0.value.max() ?? 0, $0.key) > ($1.value.max() ?? 0, $1.key) }
+        findMissedChanges(in: recentFirst.prefix(Self.maxRoomsCheckedForChanges))
+    }
+
+    private func findMissedChanges(in rooms: ArraySlice<(key: String, value: Set<Int64>)>) {
+        guard let (room, sequences) = rooms.first, let roomScope = roomRequestScope else { return }
+        let connection = connection
+        fetcher.fetchRecentChannelLogs(channelId: room, limit: Int(Self.maxLogs), roomScope: roomScope) { [weak self] page in
+            self?.onQueue(for: connection) { sync in
+                let handler = sync.onMessageChange
+                for (seq, kind) in page.map({ Self.changes(to: sequences, in: $0) }) ?? [] {
+                    handler?(MessageChange(channelId: room, seq: seq, kind: kind), roomScope.host, roomScope.accountGeneration)
+                }
+                sync.findMissedChanges(in: rooms.dropFirst())
+            }
+        }
+    }
+
+    private static func changes(
+        to sequences: Set<Int64>, in page: DoorayChannelLogsPage
+    ) -> [(seq: Int64, kind: MessageChange.Kind)] {
+        let rows = Dictionary(page.entries.lazy.filter { $0.seq > 0 }.map { ($0.seq, $0) }, uniquingKeysWith: { $1 })
+        guard let oldest = rows.keys.min() else { return [] }
+        return sequences.sorted().compactMap { seq in
+            if let row = rows[seq] { return row.change.map { (seq, $0) } }
+            // These messages were in the log before. Only a page that reaches back to one can show that it is gone.
+            guard !page.hasUndecodableRows, seq > oldest || !page.hasPrev else { return nil }
+            return (seq, .deleted)
         }
     }
 

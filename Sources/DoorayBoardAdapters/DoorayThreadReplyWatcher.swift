@@ -34,6 +34,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var rootMessageText: String?
         var lastSeenSeq: Int64
         var targetSeq: Int64
+        // Deleted replies after the cursor. The server no longer lists them or counts one at the end.
+        private var deleted: Set<Int64> = []
         private(set) var isFollowing = false
         let replyState: ReplyState
         var lastReadSeq: Int64 { replyState.lastReadSeq }
@@ -61,6 +63,24 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 topic: DoorayThreadReplyWatcher.threadTopic(rawThreadTitle, rootMessageText: rootMessageText)
                     ?? (parent == nil ? "새 답글" : "글타래")
             )
+        }
+
+        /// The last sequence the server can still report.
+        var lastReadableSeq: Int64 {
+            var seq = targetSeq
+            while deleted.contains(seq) { seq -= 1 }
+            return seq
+        }
+
+        mutating func recordDeletion(of seq: Int64) {
+            deleted.insert(seq)
+            if deleted.count > DoorayThreadReplyWatcher.maxRecoveryLogs, let oldest = deleted.min() { deleted.remove(oldest) }
+        }
+
+        /// Closes the holes that deleted replies left, once a log page had its chance to supply them.
+        mutating func passDeletedReplies() {
+            for seq in deleted where seq > lastSeenSeq && seq <= targetSeq { processedAhead.insert(seq) }
+            advanceCursor()
         }
 
         func canFillGap(at now: Duration) -> Bool {
@@ -142,6 +162,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let maxPendingReads = 200
     private var expectedSequences: [String: Int64] = [:]
     private var heldReplies: [PendingReplyCandidate] = []
+    // Deletions reported before the first detail of their thread arrived.
+    private var earlyDeletions: [String: Set<Int64>] = [:]
     private var knownThreads: KnownThreads?
     private let settingsStore: any SettingsStorePort
     private let memberIdProvider: @Sendable () -> String?
@@ -376,6 +398,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         pendingReads.removeAll()
         expectedSequences.removeAll()
         heldReplies.removeAll()
+        earlyDeletions.removeAll()
         safetyTimerToken?.cancel()
         safetyTimerToken = nil
         unreadCheckToken?.cancel()
@@ -607,7 +630,15 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             publishSocketReadLocked(channelId: id, through: seq, thread: thread, refreshDetail: true)
         case .messageChanged(let change):
-            guard socketConnected, let handler = stateLock.withLock({ _onMessageChange }) else { return }
+            guard socketConnected else { return }
+            if change.kind == .deleted {
+                if feedThreads[change.channelId] != nil {
+                    feedThreads[change.channelId]?.recordDeletion(of: change.seq)
+                } else if pendingDetails.contains(change.channelId) || fetchingDetails.contains(change.channelId) {
+                    earlyDeletions[change.channelId, default: []].insert(change.seq)
+                }
+            }
+            guard let handler = stateLock.withLock({ _onMessageChange }) else { return }
             let host = tenantHost
             let account = accountGeneration
             dispatchCallback { handler(change, host, account) }
@@ -643,7 +674,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     "threadId": .id(channelId), "readSeq": .number(seq), "source": "socket",
                 ])
                 self.stateLock.withLock { current.replyState.lastReadSeq = seq }
-                current.needsReadConfirmation = seq >= current.targetSeq
+                current.needsReadConfirmation = seq >= current.lastReadableSeq
                 current.advanceCursor()
                 self.feedThreads[channelId] = current
                 return true
@@ -978,6 +1009,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             guard let thread = feedThreads[candidate.entry.channelId] else { return true }
             return candidate.entry.seq <= thread.lastReadSeq
         }
+        earlyDeletions = earlyDeletions.filter { pendingDetails.contains($0.key) || fetchingDetails.contains($0.key) }
         gapQueue.removeAll { feedThreads[$0] == nil }
         visitedQueue.removeAll { trackedThreads[$0] == nil }
     }
@@ -1183,6 +1215,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 targetSeq: detailSeq, replyState: ReplyState(lastReadSeq: summary.readSeq),
                 minimumSentAt: seed ? nil : cutoff, startupHistoryCutoff: cutoff, lastActivityAt: now
             )
+            for seq in earlyDeletions.removeValue(forKey: id) ?? [] { thread.recordDeletion(of: seq) }
             if seed { seeded += 1 }
             if !readSyncOnly, let historyCutoff = thread.startupHistoryCutoff {
                 historyCutoffs[id] = historyCutoff
@@ -1224,8 +1257,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             // Only a reported end that covers all known replies can retire OS deliveries without a sequence.
             // Zero is also the decoder's fallback when the top-level sequence is unavailable.
-            let fullyRead = summary.seq > 0 && summary.seq == thread.targetSeq && summary.readSeq >= thread.lastReadSeq
-                && summary.readSeq >= thread.targetSeq
+            let end = thread.lastReadableSeq
+            let fullyRead = summary.seq > 0 && summary.seq >= end && summary.readSeq >= thread.lastReadSeq
+                && summary.readSeq >= end
             let awaiting = thread.needsReadConfirmation || pendingRead != nil
             let title = Self.title(for: thread.identity)
             let reconcileFirstOSRead = previous == nil && fullyRead && recentOSNotifications.contains {
@@ -1233,7 +1267,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             let reconcileFirstPrefix = previous == nil && !seed && !fullyRead && readSeq > 0
             let applyOSCutoff = fullyRead && (advanced || awaiting || reconcileFirstOSRead)
-            thread.needsReadConfirmation = !fullyRead && thread.lastReadSeq >= thread.targetSeq
+            thread.needsReadConfirmation = !fullyRead && thread.lastReadSeq >= end
                 && (awaiting || advanced || reconcileFirstPrefix)
             if advanced || reconcileFirstPrefix || applyOSCutoff {
                 readEvents.append((id, thread.lastReadSeq, applyOSCutoff ? title : nil, false))
@@ -1421,6 +1455,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private func handleGapPageLocked(_ page: DoorayChannelLogsPage?, channelId: String, through upper: Int64) {
         guard !isLowPowerMode, !isDisplaySleeping, var thread = feedThreads[channelId] else { return }
         let replies = collectRepliesLocked(page?.entries ?? [], for: &thread, through: upper, fromFeed: true)
+        if page != nil { thread.passDeletedReplies() }
         recordGap(&thread, through: upper)
         feedThreads[channelId] = thread
         if thread.targetSeq > upper, thread.canFillGap(at: monotonicClock.elapsed()), !gapQueue.contains(channelId) {

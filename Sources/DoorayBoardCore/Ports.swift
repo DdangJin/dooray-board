@@ -221,6 +221,7 @@ public extension ReadSyncWatcherPort {
 public protocol RoomResolverPort: AnyObject {
     /// Receives the message as the server recorded it, and the ID of the delivery it identifies.
     var onResolved: (@Sendable (DoorayNotification, UUID) -> Void)? { get set }
+    var onMessageChange: (@Sendable (_ change: MessageChange, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
     func resolve(_ delivery: DoorayNotification)
 }
 

@@ -28,6 +28,14 @@ struct RecentOriginalsTests {
         #expect(texts(originals.restore(edited, channelId: "201", hasPrev: true)) == ["이전", "고친 글", "원문 7"])
     }
 
+    @Test("A deleted message that a thread hangs from stays as an empty row and gets its text back")
+    func restoresBlankedThreadRoot() {
+        let originals = RecentOriginals()
+        originals.record(row(4, "글타래 원글"), channelId: "201", seq: 4)
+        let blanked = originals.restore([row(4, "", flags: 3)], channelId: "201", hasPrev: false)
+        #expect(texts(blanked) == ["글타래 원글"])
+    }
+
     @Test func forgetsOldAndExcessMessages() {
         let now = LockedBox<TimeInterval>(0)
         let originals = RecentOriginals(uptime: { now.value })

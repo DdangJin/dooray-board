@@ -174,8 +174,6 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         case authorization, handshakeTimeout, pongTimeout, send, receive, peerClosed
     }
 
-    private static let maxEditedTextLength = 10_000
-
     private let logger: (any LoggerPort)?
     private let originals: RecentOriginals?
     private let authorize: @Sendable () async -> (request: URLRequest, memberId: String)?
@@ -453,7 +451,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             guard DoorayDeepLinkResolver.isStrictAsciiDigits(parent as? String) else { return nil }
             return .changed(channelId: channelId, seq: seq)
         case .channelLogUpdate:
-            guard let seq = DoorayChannelLogEntry.positiveSequence(in: row), let text = editedText(of: row) else { return nil }
+            guard let seq = DoorayChannelLogEntry.positiveSequence(in: row), let text = DoorayChannelLogEntry.editedText(of: row) else { return nil }
             return .messageChanged(MessageChange(channelId: channelId, seq: seq, kind: .edited(text)))
         case .channelLogDelete:
             guard let seq = DoorayChannelLogEntry.positiveSequence(in: row) else { return nil }
@@ -477,16 +475,5 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             return .read(channelId: channelId, through: through)
         }
         return .changed(channelId: channelId)
-    }
-
-    /// The new text as a notification would show it.
-    private static func editedText(of row: [String: Any]) -> String? {
-        guard ServerLogContent.isEdited(row), case .message(let content) = ServerLogContent.resolve(row),
-              let raw = content["text"] as? String,
-              raw != DoorayChannelLogEntry.fileName(in: content["file"] as? [String: Any]) else { return nil }
-        let text = MessageParser.cleanBodyPreservingPrefix(
-            MessageParser.prepareServerLogText(raw, normalizeMentions: DoorayTextNormalizer.normalizeMentions)
-        )
-        return text.isEmpty ? nil : String(text.prefix(maxEditedTextLength))
     }
 }

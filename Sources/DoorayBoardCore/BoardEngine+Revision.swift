@@ -38,6 +38,26 @@ extension BoardEngine {
         return markRevisedMessagesLocked(key)
     }
 
+    /// The verified messages of one account that are on display or waiting to be, by room or thread.
+    public func retainedMessageSequences(tenantHost: String?, accountGeneration: UInt64) -> [String: Set<Int64>] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        var sequences: [String: Set<Int64>] = [:]
+        func collect(_ messages: [DoorayNotification]) {
+            for message in messages where message.revision?.isDeleted != true {
+                guard let key = Self.messageKey(of: message), key.conversation.tenantHost == tenantHost,
+                      key.conversation.accountGeneration == accountGeneration else { continue }
+                sequences[key.conversation.channelId, default: []].insert(key.seq)
+            }
+        }
+        for card in _snapshot.cards { collect(card.retainedMessages) }
+        for snoozed in _snapshot.snoozedCards { collect(snoozed.card.retainedMessages) }
+        collect(bannerNotifications)
+        collect(pausedArrivals)
+        return sequences
+    }
+
     func applyKnownRevisionLocked(to message: inout DoorayNotification) {
         guard !messageRevisions.isEmpty, let key = Self.messageKey(of: message),
               let revision = messageRevisions[key] else { return }

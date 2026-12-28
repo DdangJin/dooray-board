@@ -42,6 +42,12 @@ package enum ServerLogContent {
     /// A link preview updates the row as well, but only the sender's own edit sets this flag.
     package static func isEdited(_ row: [String: Any]) -> Bool { integer(row["flags"]) == 2 }
 
+    /// A deleted message leaves an empty row behind only if a thread hangs from it.
+    package static func isDeleted(_ row: [String: Any]) -> Bool {
+        let flags = integer(row["flags"])
+        return flags == 1 || flags == 3
+    }
+
     package static func integer(_ value: Any?) -> Int? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
         return number as? Int

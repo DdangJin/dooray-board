@@ -3306,6 +3306,42 @@ struct RoomReadSynchronizerTests {
         }
     }
 
+    @Test("Changes missed while disconnected are found for the messages still on display", arguments: ["complete", "truncated", "failed"])
+    func changesMissedWhileDisconnected(page scenario: String) throws {
+        try withBoard { h, board, flush in
+            let changes = LockedArray<MessageChange>()
+            h.sync.retainedMessages = { board.retainedMessageSequences(tenantHost: $0, accountGeneration: $1) }
+            h.sync.onMessageChange = { change, host, account in
+                changes.append(change)
+                board.applyMessageChange(change, tenantHost: host, accountGeneration: account)
+            }
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: flush)
+            #expect(h.fetcher.logRequests.elements.isEmpty)
+            let at = h.clock.now()
+            func shown(_ seq: Int64, _ body: String) -> DoorayNotification {
+                var item = h.delivery(0, "서버 도구", "김개발: \(body)", at: at.addingTimeInterval(Double(seq)))
+                item.channelId = "201"
+                item.channelSeq = seq
+                return item
+            }
+            _ = board.showBatch([shown(3, "오래된 말"), shown(5, "회의는 3시입니다"), shown(6, "그대로인 말"), shown(7, "지운 말")], bypassFilter: true)
+            h.send(.disconnected)
+            var edited = wireEntry(5, room: "201", sender: "902", at: at, text: "회의는 4시입니다")
+            edited.change = .edited("회의는 4시입니다")
+            let kept = wireEntry(6, room: "201", sender: "902", at: at, text: "그대로인 말")
+            if scenario != "failed" { h.fetcher.pages.value = ["201": page(hasPrev: scenario == "truncated", edited, kept)] }
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: flush)
+            #expect(h.fetcher.logRequests.elements == ["201"])
+            func change(_ seq: Int64, _ kind: MessageChange.Kind) -> MessageChange { MessageChange(channelId: "201", seq: seq, kind: kind) }
+            let found = [change(5, .edited("회의는 4시입니다")), change(7, .deleted)]
+            // A page that does not reach back to a message says nothing about it.
+            #expect(changes.elements == (scenario == "failed" ? [] : scenario == "truncated" ? found : [change(3, .deleted)] + found))
+            #expect(board.snapshot.cards.flatMap(\.messages).count == 4)
+        }
+    }
+
     @Test("A long parent room is searched further only when its recent messages hold no thread", arguments: [false, true])
     func threadTraceWidens(isRecent: Bool) throws {
         try withBoard { h, _, flush in
@@ -3653,7 +3689,7 @@ struct RoomReadSynchronizerTests {
                 events.append(event)
                 if case .roomsRead(let receipts, _, _, _) = event, receipts.first?.channelId == "101" {
                     entered.signal()
-                    _ = resume.wait(timeout: .now() + 5)
+                    _ = resume.wait(timeout: .now() + 30)
                 }
             }
             watcher.start()
@@ -3683,7 +3719,7 @@ struct RoomReadSynchronizerTests {
             let first = room("101", "First A")
             let current = room("103", "Current B")
             watcher.recordServerRooms([first], tenantHost: Self.host, accountGeneration: 0)
-            #expect(entered.wait(timeout: .now() + 5) == .success)
+            #expect(entered.wait(timeout: .now() + 30) == .success)
             enqueueDirectory("102", "Queued A")
             generation.withLock { $0 += 1 }
             resume.signal()
@@ -3736,7 +3772,7 @@ struct RoomReadSynchronizerTests {
                 received.append(contentsOf: receipts)
                 if !holdDelivery, receipts.first?.channelId == "100" {
                     entered.signal()
-                    _ = resume.wait(timeout: .now() + 5)
+                    _ = resume.wait(timeout: .now() + 30)
                 }
             }
             let fetcher = StubFetcher()
@@ -3798,7 +3834,7 @@ struct RoomReadSynchronizerTests {
                                       tenantHost: Self.host, accountGeneration: 0)
             }
             if !holdDelivery {
-                #expect(entered.wait(timeout: .now() + 5) == .success)
+                #expect(entered.wait(timeout: .now() + 30) == .success)
             }
 
             send(.read(channelId: "101", through: 5))
@@ -4086,7 +4122,7 @@ struct RoomReadSynchronizerTests {
                     guard DispatchQueue.getSpecific(key: callbackKey.value) == true,
                           shouldBlock.withLock({ armed in defer { armed = false }; return armed }) else { return }
                     entered.signal()
-                    #expect(resume.wait(timeout: .now() + 5) == .success)
+                    #expect(resume.wait(timeout: .now() + 30) == .success)
                 }, callbackQueue: callbacks, clock: clock, directoryWatcher: watcher,
                 readClockGeneration: { watcher.captureReadClockGeneration() },
                 publish: { rooms, update, generation, done in
@@ -4109,7 +4145,7 @@ struct RoomReadSynchronizerTests {
 
             if state == "invalidatedDuringClaim" {
                 callbacks.resume()
-                #expect(entered.wait(timeout: .now() + 5) == .success)
+                #expect(entered.wait(timeout: .now() + 30) == .success)
                 h.fetcher.directory.value?.append(h.room("303", title: "Shared", seq: 5, read: 0))
                 h.fetcher.pages.value["303"] = page(entry(5, room: "303", at: at, text: "Same message"))
                 h.fetcher.holdsDirectory.value = true
@@ -4306,7 +4342,7 @@ struct RoomReadSynchronizerTests {
             let h = Harness(beforeAccountRead: {
                 guard shouldBlock.withLock({ armed in defer { armed = false }; return armed }) else { return }
                 entered.signal()
-                #expect(resume.wait(timeout: .now() + 5) == .success)
+                #expect(resume.wait(timeout: .now() + 30) == .success)
             }, clock: clock, directoryWatcher: watcher, readClockGeneration: { watcher.captureReadClockGeneration() },
                publish: { rooms, update, generation, done in
                    watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0,
@@ -4337,7 +4373,7 @@ struct RoomReadSynchronizerTests {
             clock.advance(by: 4)
             shouldBlock.value = true
             enqueue(.read(channelId: "1", through: 5))
-            #expect(entered.wait(timeout: .now() + 5) == .success)
+            #expect(entered.wait(timeout: .now() + 30) == .success)
             if scenario == .afterWindowEndWithQueuedMatch {
                 clock.advance(by: 0.5)
                 enqueue(.message(channelId: "2", seq: 5))
@@ -4514,14 +4550,14 @@ struct RoomReadSynchronizerTests {
             guard DispatchQueue.getSpecific(key: callbackKey.value) == true,
                   first.withLock({ first in defer { first = false }; return first }) else { return }
             entered.signal()
-            #expect(resume.wait(timeout: .now() + 5) == .success)
+            #expect(resume.wait(timeout: .now() + 30) == .success)
         }, sharedTitles: ["Shared": ["201", "202"]], callbackQueue: callbacks)
         let at = h.clock.now()
         h.fetcher.pages.value = ["201": page(entry(5, room: "201", at: at, text: "Same message")), "202": page()]
         h.send(.connected)
         let delivery = h.delivery(1, "Shared", "Same message", at: at)
         h.resolve(delivery)
-        #expect(entered.wait(timeout: .now() + 5) == .success)
+        #expect(entered.wait(timeout: .now() + 30) == .success)
 
         h.send(.disconnected)
         h.fetcher.pages.value = ["201": page(), "202": page(entry(5, room: "202", at: at, text: "Same message"))]

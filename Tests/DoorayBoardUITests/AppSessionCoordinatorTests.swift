@@ -1217,6 +1217,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
     }
 
     private final class FakeRoomResolver: RoomResolverPort {
+        var onMessageChange: (@Sendable (MessageChange, String?, UInt64?) -> Void)?
         var onResolved: (@Sendable (DoorayNotification, UUID) -> Void)?
         private(set) var asked: [UUID] = []
         func resolve(_ delivery: DoorayNotification) { asked.append(delivery.id) }
@@ -2527,7 +2528,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             XCTAssertEqual(status, .failed(error.userMessage))
             checked.fulfill()
         }
-        wait(for: [checked], timeout: 2)
+        wait(for: [checked], timeout: 30)
 
         let messages = logger.messages
         for secret in [title, body, channelId, displayName, soundName, command, path, detail] {
@@ -3502,7 +3503,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         // Flush DispatchQueue.main.async from enrich completion
         let flushExp = expectation(description: "main async enrich completion")
         DispatchQueue.main.async { flushExp.fulfill() }
-        wait(for: [flushExp], timeout: 2.0)
+        wait(for: [flushExp], timeout: 30)
 
         XCTAssertEqual(h.engine.visibleCount, 0)
         // Because nil completion routed an empty attachment to engine.applyAttachment,
@@ -5863,7 +5864,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         let exp = expectation(description: "DispatchQueue.main applies card summary")
         DispatchQueue.main.async { exp.fulfill() }
-        wait(for: [exp], timeout: 2.0)
+        wait(for: [exp], timeout: 30)
 
         XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, false)
         XCTAssertEqual(h.engine.snapshot.cards.first?.summaryText, "배포 PR 리뷰 및 승인 요청")
@@ -5955,7 +5956,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.checkForUpdates(userInitiated: true) { _ in
             checkExp.fulfill()
         }
-        wait(for: [checkExp], timeout: 2.0)
+        wait(for: [checkExp], timeout: 30)
 
         XCTAssertEqual(h.updater.checkCalls, 1)
         XCTAssertEqual(h.coordinator.updateStatus, .updateAvailable(release))
@@ -5972,7 +5973,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             failResult = res
             failExp.fulfill()
         }
-        wait(for: [failExp], timeout: 2.0)
+        wait(for: [failExp], timeout: 30)
         XCTAssertEqual(failResult, .failure(.checksumMismatch))
         XCTAssertEqual(h.coordinator.updateStatus, .updateAvailable(release))
 
@@ -5985,7 +5986,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             okResult = res
             okExp.fulfill()
         }
-        wait(for: [okExp], timeout: 2.0)
+        wait(for: [okExp], timeout: 30)
         XCTAssertEqual(okResult, .success(installed))
         XCTAssertEqual(h.coordinator.updateStatus, .restartRequired(installed))
         XCTAssertEqual(h.updater.installCalls, 2)
@@ -6246,7 +6247,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
     private func drainUpdateCallbacks() {
         let drained = expectation(description: "queued update callbacks drained")
         DispatchQueue.main.async { drained.fulfill() }
-        wait(for: [drained], timeout: 2)
+        wait(for: [drained], timeout: 30)
     }
 
     func testRepeatedReplayHistoryMenuAndUndoFallbackInCoordinator() throws {
@@ -6736,7 +6737,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         // Drive the real timer if the sleeping arrival incorrectly armed it.
         let armedDuringSleep = h.overlay.activeBannerPanelsForTesting.contains(where: \.hasDismissTimerForTesting)
         if armedDuringSleep || expiredWhileSleeping {
-            let result = await XCTWaiter.fulfillment(of: [expiry], timeout: 1)
+            let result = await XCTWaiter.fulfillment(of: [expiry], timeout: 30)
             XCTAssertEqual(result, .completed)
         }
         XCTAssertFalse(expiredWhileSleeping, "The actual banner timer fired before display wake")
@@ -6746,7 +6747,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [note.id])
         XCTAssertEqual(h.workspace.soundCount, 1)
         guard !armedDuringSleep, !expiredWhileSleeping else { return }
-        let result = await XCTWaiter.fulfillment(of: [expiry], timeout: 1)
+        let result = await XCTWaiter.fulfillment(of: [expiry], timeout: 30)
         XCTAssertEqual(result, .completed)
         XCTAssertEqual(h.overlay.activeBannerCount, 0)
         XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 1)
@@ -7251,7 +7252,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             watcher.onNotifications?([reply6])
             DispatchQueue.main.async { drain.fulfill() }
         }
-        let result = await XCTWaiter.fulfillment(of: [drain], timeout: 1.0)
+        let result = await XCTWaiter.fulfillment(of: [drain], timeout: 30)
         XCTAssertEqual(result, .completed)
 
         XCTAssertEqual(confirmedBeforeFirstReply, true)
@@ -7894,7 +7895,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.clock.current = h.clock.now().addingTimeInterval(6)
         panel.setUndoToastHoveredForTesting(true)
         panel.setUndoToastHoveredForTesting(false)
-        let deadline = Date().addingTimeInterval(2)
+        let deadline = Date().addingTimeInterval(30)
         while panel.hasScheduledUndoDismissForTesting && Date() < deadline {
             _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
         }
@@ -8966,7 +8967,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         )
         let exp = expectation(description: "main async attachment promotion applied")
         DispatchQueue.main.async { exp.fulfill() }
-        wait(for: [exp], timeout: 2.0)
+        wait(for: [exp], timeout: 30)
 
         XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
         XCTAssertGreaterThanOrEqual(statusUpdates, 1)

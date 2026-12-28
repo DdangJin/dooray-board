@@ -9,6 +9,8 @@ final class RecentOriginals: @unchecked Sendable {
     // Long enough to identify a delivery, including the retries after a failed request.
     static let retention: TimeInterval = 600
     static let limit = 400
+    /// Holds an edited row's latest text once `text` is restored.
+    static let latestTextKey = "doorayboard.latestText"
     private static let maxTextBytes = 32_768
 
     private struct Key: Hashable {
@@ -60,7 +62,7 @@ final class RecentOriginals: @unchecked Sendable {
                 guard let original = originals[key], original.isDeleted,
                       !hasPrev || oldest.map({ key.seq > $0 }) == true else { continue }
                 let index = rows.firstIndex { DoorayChannelLogEntry.positiveSequence(in: $0).map { $0 > key.seq } == true }
-                rows.insert(original.row, at: index ?? rows.endIndex)
+                rows.insert(original.row.merging(["flags": 1]) { $1 }, at: index ?? rows.endIndex)
             }
             return rows
         }
@@ -78,9 +80,10 @@ final class RecentOriginals: @unchecked Sendable {
     }
 
     private func restoringTextLocked(of row: [String: Any], channelId: String) -> [String: Any] {
-        guard ServerLogContent.isEdited(row), let seq = DoorayChannelLogEntry.positiveSequence(in: row),
+        guard ServerLogContent.isEdited(row) || ServerLogContent.isDeleted(row), let seq = DoorayChannelLogEntry.positiveSequence(in: row),
               let text = originals[Key(channelId: channelId, seq: seq)]?.row["text"] else { return row }
         var row = row
+        row[Self.latestTextKey] = row["text"]
         row["text"] = text
         return row
     }

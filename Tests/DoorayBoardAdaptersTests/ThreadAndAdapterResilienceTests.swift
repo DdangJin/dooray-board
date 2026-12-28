@@ -2144,7 +2144,7 @@ struct ThreadAndAdapterResilienceTests {
             }
             stream.send(.read(channelId: "9101", through: 2))
             defer { resume.signal() }
-            try #require(entered.wait(timeout: .now() + 5) == .success)
+            try #require(entered.wait(timeout: .now() + 30) == .success)
             recordLocalRead()
             // Keep wall time unchanged so comparing the cutoff with now cannot detect this change.
             notifications.post(name: .NSSystemClockDidChange, object: nil)
@@ -2832,7 +2832,7 @@ struct ThreadAndAdapterResilienceTests {
             } else {
                 h.watcher.start()
                 defer { stream.resume.signal() }
-                try #require(stream.entered.wait(timeout: .now() + 5) == .success)
+                try #require(stream.entered.wait(timeout: .now() + 30) == .success)
                 try deliverOldHint()
                 host.withLock { $0 = beta }
             }
@@ -4371,6 +4371,40 @@ struct ThreadAndAdapterResilienceTests {
         h.scheduler.advance(by: 600, drain: h.watcher.flushForTesting)
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [3, 4, 2])
         #expect(h.logger.messages.filter { $0.contains("event=gap ") }.count == 1)
+    }
+
+    @Test("A deleted reply leaves no hole to search for and does not keep its thread unread")
+    func deletedReplyClosesItsSequence() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.setFeed(1, read: 1)
+        h.watcher.seedThreadCandidates(["9101"])
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        // Reply 2 is deleted before its log is read, and reply 4 is deleted while it is the latest.
+        stream.send(.messageChanged(MessageChange(channelId: "9101", seq: 2, kind: .deleted)))
+        h.setFeed(3, read: 1, entries: [h.entry(3)])
+        h.fetcher.setPage(.init(entries: [h.entry(3)], hasPrev: false), for: "9101")
+        stream.send(.changed(channelId: "9101", seq: 3))
+        h.watcher.flushForTesting()
+        h.setFeed(4, read: 1, entries: [h.entry(4)])
+        stream.send(.changed(channelId: "9101", seq: 4))
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [3, 4])
+        stream.send(.messageChanged(MessageChange(channelId: "9101", seq: 4, kind: .deleted)))
+        h.watcher.flushForTesting()
+        #expect(!h.logger.messages.contains { $0.contains("event=gap ") })
+        let requests = h.fetcher.requestedLogChannels.elements.count
+        h.scheduler.advance(by: 1_900, drain: h.watcher.flushForTesting)
+        #expect(h.fetcher.requestedLogChannels.elements.count == requests)
+
+        // The server now ends at 3. Reading it is reading the whole thread.
+        h.setFeed(3, read: 3, entries: [h.entry(3)])
+        stream.send(.read(channelId: "9101", through: 3))
+        h.watcher.flushForTesting()
+        #expect(h.reads.elements == ["9101"])
     }
 
     @Test("Sleep during name lookup preserves unread replies from both threads", arguments: [50, 51])

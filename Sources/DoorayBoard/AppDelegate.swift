@@ -164,6 +164,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             accountMemberId: { attachmentEnricher.confirmedMemberId(forHost: $0) },
             logger: logger
         )
+        roomReadSynchronizer.retainedMessages = { [weak engine] in
+            engine?.retainedMessageSequences(tenantHost: $0, accountGeneration: $1) ?? [:]
+        }
         doorayLogWatcher.isConfirmedThread = { [weak threadReplyWatcher, weak engine] channelId, tenantHost, generation in
             // The watcher may already have dropped tracking. Neither lookup holds the log watcher's map lock.
             threadReplyWatcher?.isConfirmedThread(channelId: channelId, tenantHost: tenantHost) == true
