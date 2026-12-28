@@ -893,8 +893,9 @@ struct DoorayAttachmentEnricherTests {
             watcher.seedThreadCandidates([channelId])
             watcher.start()
             defer { watcher.stop() }
-            for _ in 0..<80 where watcher.recentNotifications.isEmpty {
-                try await Task.sleep(nanoseconds: 10_000_000)
+            let deadline = Date().addingTimeInterval(5.0)
+            while watcher.recentNotifications.isEmpty && Date() < deadline {
+                try await Task.sleep(nanoseconds: 5_000_000)
             }
             reply = watcher.recentNotifications.first { $0.channelSeq == 1 }
         }
@@ -1558,7 +1559,7 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
-    @Test("Step 4 audit: retry completion fires with nil even if enricher deallocates before retry timer")
+    @Test("Step 4 audit: retry completion fires with nil even if enricher deallocates before retry timer", .timeLimit(.minutes(1)))
     func retryCompletionFiresOnDeinit() async throws {
         try await withTempDirectoryAsync { dir in
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -1569,7 +1570,26 @@ struct DoorayAttachmentEnricherTests {
 
             let host = "mock-\(UUID().uuidString.lowercased()).dooray.com"
             let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
-            let scheduler = FakeScheduler(clock: clock)
+            let baseScheduler = FakeScheduler(clock: clock)
+            let (scheduledDelays, delaySink) = AsyncStream<TimeInterval>.makeStream()
+            defer { delaySink.finish() }
+            final class RetryDelayScheduler: @unchecked Sendable, SchedulerPort {
+                let base: FakeScheduler
+                let onScheduleOnce: @Sendable (TimeInterval) -> Void
+                init(base: FakeScheduler, onScheduleOnce: @escaping @Sendable (TimeInterval) -> Void) {
+                    self.base = base
+                    self.onScheduleOnce = onScheduleOnce
+                }
+                func scheduleOnce(after delay: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+                    let token = base.scheduleOnce(after: delay, action: action)
+                    onScheduleOnce(delay)
+                    return token
+                }
+                func scheduleRepeating(interval: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+                    base.scheduleRepeating(interval: interval, action: action)
+                }
+            }
+            let scheduler = RetryDelayScheduler(base: baseScheduler) { delaySink.yield($0) }
 
             let config = URLSessionConfiguration.ephemeral
             config.protocolClasses = [StubURLProtocol.self]
@@ -1623,14 +1643,14 @@ struct DoorayAttachmentEnricherTests {
                 enricher.enrich(notification: notif, channelId: "55501") { _, att in
                     result.record(att)
                 }
-                for _ in 0..<50 where !enricher.hasPendingRetryForTesting {
-                    try await Task.sleep(nanoseconds: 10_000_000)
+                for await delay in scheduledDelays where abs(delay - 1.0) < 0.001 {
+                    break
                 }
                 #expect(enricher.hasPendingRetryForTesting)
             }
 
             // Enricher is now deallocated; advancing scheduler must still invoke completion(nil)
-            scheduler.advance(by: 1.0)
+            baseScheduler.advance(by: 1.0)
             #expect(result.called)
             #expect(result.att == nil)
         }
@@ -1671,7 +1691,7 @@ struct DoorayAttachmentEnricherTests {
         #expect(extracted?.text == "[긴급] 이슈 제목\n이슈 본문")
     }
 
-    @Test("Step 1: DoorayAttachmentEnricher coalesces concurrent channel requests and negative-caches cookie misses")
+    @Test("Step 1: DoorayAttachmentEnricher coalesces concurrent channel requests and negative-caches cookie misses", .timeLimit(.minutes(1)))
     func perChannelCoalescingAndNegativeCookieCache() async throws {
         try await withTempDirectoryAsync { dir in
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -1730,12 +1750,20 @@ struct DoorayAttachmentEnricherTests {
             let n2 = DoorayNotification(recId: 2, title: "Dooray! News", subtitle: nil, body: "Msg 2", cleanBody: "Msg 2", priority: .bot, deliveredDate: clock.now().addingTimeInterval(0.1), isTest: false, channelId: "7701")
 
             let results = LockedArray<(UUID, String?)>()
-            enricher.enrich(notification: n1, channelId: "7701") { id, att in results.append((id, att?.title)) }
-            enricher.enrich(notification: n2, channelId: "7701") { id, att in results.append((id, att?.title)) }
-
-            for _ in 0..<80 where results.count < 2 {
-                try await Task.sleep(nanoseconds: 10_000_000)
+            let (coalesceDone, coalesceSink) = AsyncStream<Void>.makeStream()
+            enricher.enrich(notification: n1, channelId: "7701") { id, att in
+                results.append((id, att?.title))
+                coalesceSink.yield(())
             }
+            enricher.enrich(notification: n2, channelId: "7701") { id, att in
+                results.append((id, att?.title))
+                coalesceSink.yield(())
+            }
+
+            var coalesceIter = coalesceDone.makeAsyncIterator()
+            _ = await coalesceIter.next()
+            _ = await coalesceIter.next()
+            coalesceSink.finish()
             #expect(results.count == 2)
             #expect(httpCalls.value == 1)
 
@@ -1796,28 +1824,20 @@ struct DoorayAttachmentEnricherTests {
             let d1 = DoorayNotification(recId: 10, title: "AI 업무 공유", subtitle: nil, body: "첫 메시지", cleanBody: "첫 메시지", priority: .bot, deliveredDate: clock.now(), isTest: false, channelId: "7702")
             let d2 = DoorayNotification(recId: 11, title: "AI 업무 공유", subtitle: nil, body: "Daily-리포트", cleanBody: "Daily-리포트", priority: .bot, deliveredDate: clock.now().addingTimeInterval(0.2), isTest: false, channelId: "7702")
 
-            let delayedBox1 = LockedBox<NotificationAttachment?>(nil)
-            let done1 = LockedBox(false)
-            delayedEnricher.enrich(notification: d1, channelId: "7702") { _, att in
-                delayedBox1.withLock { $0 = att }
-                done1.withLock { $0 = true }
+            let delayedTitle1: String? = await withCheckedContinuation { cont in
+                delayedEnricher.enrich(notification: d1, channelId: "7702") { _, att in
+                    cont.resume(returning: att?.title)
+                }
             }
-            for _ in 0..<80 where !done1.value {
-                try await Task.sleep(nanoseconds: 10_000_000)
-            }
-            #expect(delayedBox1.value?.title == "첫 첨부")
+            #expect(delayedTitle1 == "첫 첨부")
 
             clock.advance(by: 0.2)
-            let delayedBox2 = LockedBox<NotificationAttachment?>(nil)
-            let done2 = LockedBox(false)
-            delayedEnricher.enrich(notification: d2, channelId: "7702") { _, att in
-                delayedBox2.withLock { $0 = att }
-                done2.withLock { $0 = true }
+            let delayedTitle2: String? = await withCheckedContinuation { cont in
+                delayedEnricher.enrich(notification: d2, channelId: "7702") { _, att in
+                    cont.resume(returning: att?.title)
+                }
             }
-            for _ in 0..<80 where !done2.value {
-                try await Task.sleep(nanoseconds: 10_000_000)
-            }
-            #expect(delayedBox2.value?.title == "데일리 요약")
+            #expect(delayedTitle2 == "데일리 요약")
             #expect(delayedCalls.value == 2)
 
             // Concurrent duplicate enrich calls for same notification ID must deliver to BOTH callers once,
@@ -2203,7 +2223,7 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
-    @Test("Milestone 8: case-insensitive matchAttachment and purgeGeneration drops stale cache write")
+    @Test("Milestone 8: case-insensitive matchAttachment and purgeGeneration drops stale cache write", .timeLimit(.minutes(1)))
     func caseInsensitiveMatchAndPurgeGeneration() async throws {
         try await withTempDirectoryAsync { dir in
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -2242,38 +2262,44 @@ struct DoorayAttachmentEnricherTests {
             // Stale fetch after purgeCachesOnMemoryPressure must NOT repopulate channelLogsCache
             let fetchCount = LockedBox(0)
             let sem = DispatchSemaphore(value: 0)
+            let (firstFetchEntered, firstFetchEnteredSink) = AsyncStream<Void>.makeStream()
             let payload = """
             {"result":{"content":{"hasPrev":false,"logs":[{"id":"1","channelId":"8801","seq":1,"type":0,"sentAt":\(Int64(baseTime.timeIntervalSince1970 * 1000)),"text":"테스트 본문","attachments":[{"title":"구버전 첨부","text":"본문"}]}]}}}
             """
             StubURLProtocol.register(host: host) { request in
                 let count = fetchCount.withLock { $0 += 1; return $0 }
                 if count == 1 {
-                    sem.wait()
+                    firstFetchEnteredSink.yield(())
+                    _ = sem.wait(timeout: .now() + 5)
                 }
                 let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
                 return (resp, Data(payload.utf8))
             }
-            defer { StubURLProtocol.unregister(host: host) }
-
-            let req1Done = LockedBox(false)
-            enricher.fetchRecentChannelLogs(channelId: "8801", limit: 5, bypassLogCache: false) { _ in
-                req1Done.withLock { $0 = true }
+            defer {
+                firstFetchEnteredSink.finish()
+                sem.signal()
+                StubURLProtocol.unregister(host: host)
             }
-            try await Task.sleep(nanoseconds: 25_000_000)
+
+            let (req1Stream, req1Sink) = AsyncStream<Void>.makeStream()
+            enricher.fetchRecentChannelLogs(channelId: "8801", limit: 5, bypassLogCache: false) { _ in
+                req1Sink.yield(())
+                req1Sink.finish()
+            }
+            var enteredIter = firstFetchEntered.makeAsyncIterator()
+            _ = await enteredIter.next()
             enricher.purgeCachesOnMemoryPressure(critical: false)
             sem.signal()
-            for _ in 0..<60 where !req1Done.value {
-                try await Task.sleep(nanoseconds: 10_000_000)
-            }
-            try await Task.sleep(nanoseconds: 20_000_000)
+            var req1Iter = req1Stream.makeAsyncIterator()
+            _ = await req1Iter.next()
 
-            let req2Done = LockedBox(false)
+            let (req2Stream, req2Sink) = AsyncStream<Void>.makeStream()
             enricher.fetchRecentChannelLogs(channelId: "8801", limit: 5, bypassLogCache: false) { _ in
-                req2Done.withLock { $0 = true }
+                req2Sink.yield(())
+                req2Sink.finish()
             }
-            for _ in 0..<60 where !req2Done.value {
-                try await Task.sleep(nanoseconds: 10_000_000)
-            }
+            var req2Iter = req2Stream.makeAsyncIterator()
+            _ = await req2Iter.next()
             #expect(fetchCount.value == 2)
         }
     }
@@ -2409,7 +2435,7 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
-    @Test("Thread details parse references and files; member resolution batches and caches")
+    @Test("Thread details parse references and files; member resolution batches and caches", .timeLimit(.minutes(1)))
     func threadChannelsAndMemberResolutionWAPI() async throws {
         try await withTempDirectoryAsync { dir in
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -2572,18 +2598,22 @@ struct DoorayAttachmentEnricherTests {
 
             let snap1 = LockedBox<DoorayThreadChannelsSnapshot?>(nil)
             let snap2 = LockedBox<DoorayThreadChannelsSnapshot?>(nil)
+            let (snapStream, snapSink) = AsyncStream<Void>.makeStream()
             enricher.fetchThreadChannels(channelIds: ["7001001", "7001001", "7001002", "7001003"]) { snap in
                 snap1.withLock { $0 = snap }
+                snapSink.yield(())
             }
             enricher.fetchThreadChannels(channelIds: ["7001002", "7001001"]) { snap in
                 snap2.withLock { $0 = snap }
+                snapSink.yield(())
             }
             _ = enricher.attemptedCountForTesting // Drain both registrations before replying.
             for _ in 0..<2 { releaseDetails.signal() }
 
-            for _ in 0..<80 where snap1.value == nil || snap2.value == nil {
-                try await Task.sleep(nanoseconds: 10_000_000)
-            }
+            var snapIter = snapStream.makeAsyncIterator()
+            _ = await snapIter.next()
+            _ = await snapIter.next()
+            snapSink.finish()
             let snapshot = try #require(snap1.value)
             #expect(snapshot.failedChannelIds == ["7001003"])
             #expect(snap2.value?.threads == snapshot.threads)
@@ -2674,38 +2704,32 @@ struct DoorayAttachmentEnricherTests {
             #expect(enricher.probeLatestAttachment(channelId: "7001002")?.attachment.title == "Expected")
 
             // Batch resolveMemberNames (invalid non-digit IDs filtered out, valid IDs cached on reuse)
-            let names1 = LockedBox<[String: String]?>(nil)
-            enricher.resolveMemberNames(memberIds: ["9003", "bad-id", "9001", "9004", "9002"]) { map in
-                names1.withLock { $0 = map }
+            let names1: [String: String] = await withCheckedContinuation { cont in
+                enricher.resolveMemberNames(memberIds: ["9003", "bad-id", "9001", "9004", "9002"]) { map in
+                    cont.resume(returning: map)
+                }
             }
-            for _ in 0..<80 where names1.value == nil {
-                try await Task.sleep(nanoseconds: 10_000_000)
-            }
-            #expect(names1.value == ["9001": "김개발", "9002": "박리드", "9003": "이디자인"])
+            #expect(names1 == ["9001": "김개발", "9002": "박리드", "9003": "이디자인"])
             let memberRequestsBeforeCache = requestsSeen.elements.filter { $0.hasPrefix("/v2/wapi/members") }.count
             #expect(memberRequestsBeforeCache == 1)
             #expect(requestsSeen.elements.contains("/v2/wapi/members?ids=9001,9002,9003,9004"))
 
-            let names2 = LockedBox<[String: String]?>(nil)
-            enricher.resolveMemberNames(memberIds: ["9002", "9003"]) { map in
-                names2.withLock { $0 = map }
+            let names2: [String: String] = await withCheckedContinuation { cont in
+                enricher.resolveMemberNames(memberIds: ["9002", "9003"]) { map in
+                    cont.resume(returning: map)
+                }
             }
-            for _ in 0..<40 where names2.value == nil {
-                try await Task.sleep(nanoseconds: 10_000_000)
-            }
-            #expect(names2.value == ["9002": "박리드", "9003": "이디자인"])
+            #expect(names2 == ["9002": "박리드", "9003": "이디자인"])
             #expect(requestsSeen.elements.filter { $0.hasPrefix("/v2/wapi/members") }.count == 1)
 
             // Purge critical clears memberNameCache
             enricher.purgeCachesOnMemoryPressure(critical: true)
-            let names3 = LockedBox<[String: String]?>(nil)
-            enricher.resolveMemberNames(memberIds: ["9001"]) { map in
-                names3.withLock { $0 = map }
+            let names3: [String: String] = await withCheckedContinuation { cont in
+                enricher.resolveMemberNames(memberIds: ["9001"]) { map in
+                    cont.resume(returning: map)
+                }
             }
-            for _ in 0..<80 where names3.value == nil {
-                try await Task.sleep(nanoseconds: 10_000_000)
-            }
-            #expect(names3.value == ["9001": "김개발"])
+            #expect(names3 == ["9001": "김개발"])
             #expect(requestsSeen.elements.filter { $0.hasPrefix("/v2/wapi/members") }.count == 2)
         }
     }
@@ -5271,7 +5295,7 @@ struct DoorayAttachmentEnricherTests {
         #expect(reply.cleanBody == "if ready:\ndeploy()")
     }
 
-    @Test("System records stay out of watcher output, recent history, and board summaries")
+    @Test("System records stay out of watcher output, recent history, and board summaries", .timeLimit(.minutes(1)))
     func systemRecordsDoNotBecomeReplies() async throws {
         try await withTempDirectoryAsync { dir in
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -5341,15 +5365,28 @@ struct DoorayAttachmentEnricherTests {
                 scheduler: scheduler, callbackQueue: nil, initialLowPowerMode: false
             )
             let emitted = LockedArray<DoorayNotification>()
+            let (emittedStream, emittedSink) = AsyncStream<Void>.makeStream()
             let reads = LockedArray<String>()
-            watcher.onNotifications = { $0.forEach { emitted.append($0) } }
-            watcher.onThreadRead = { id, _, _, _, _, _ in reads.append(id) }
+            let (readsStream, readsSink) = AsyncStream<Void>.makeStream()
+            defer {
+                emittedSink.finish()
+                readsSink.finish()
+            }
+            watcher.onNotifications = { items in
+                items.forEach { emitted.append($0) }
+                if !items.isEmpty { emittedSink.yield(()) }
+            }
+            watcher.onThreadRead = { id, _, _, _, _, _ in
+                reads.append(id)
+                readsSink.yield(())
+            }
             watcher.seedThreadCandidates([channelId])
             watcher.start()
             defer { watcher.stop() }
 
-            for _ in 0..<80 where watcher.recentNotifications.isEmpty {
-                try await Task.sleep(nanoseconds: 10_000_000)
+            let baselineDeadline = Date().addingTimeInterval(5.0)
+            while watcher.recentNotifications.isEmpty && Date() < baselineDeadline {
+                try await Task.sleep(nanoseconds: 5_000_000)
             }
             #expect(watcher.recentNotifications.map(\.cleanBody) == [previous])
             #expect(emitted.elements.isEmpty)
@@ -5358,8 +5395,9 @@ struct DoorayAttachmentEnricherTests {
             watcher.recordThreadsOverviewUnreadDecreased()
             watcher.flushForTesting()
             scheduler.advance(by: 2, drain: watcher.flushForTesting)
-            for _ in 0..<80 where emitted.elements.isEmpty {
-                try await Task.sleep(nanoseconds: 10_000_000)
+            var emittedIter = emittedStream.makeAsyncIterator()
+            if emitted.elements.isEmpty {
+                _ = await emittedIter.next()
             }
             #expect(emitted.elements.map(\.cleanBody) == [reply])
             #expect(emitted.elements.first?.body == #"{"type":0,"text":"\#(reply)"}"#)
@@ -5380,8 +5418,9 @@ struct DoorayAttachmentEnricherTests {
             watcher.recordThreadsOverviewUnreadDecreased()
             watcher.flushForTesting()
             scheduler.advance(by: 2, drain: watcher.flushForTesting)
-            for _ in 0..<80 where reads.elements.isEmpty {
-                try await Task.sleep(nanoseconds: 10_000_000)
+            var readsIter = readsStream.makeAsyncIterator()
+            if reads.elements.isEmpty {
+                _ = await readsIter.next()
             }
             #expect(reads.elements == [channelId])
             #expect(emitted.elements.map(\.cleanBody) == [reply])

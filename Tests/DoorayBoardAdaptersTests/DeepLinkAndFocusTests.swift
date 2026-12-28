@@ -1691,7 +1691,11 @@ struct DeepLinkAndFocusTests {
                 callbackQueue: nil
             )
             let stateChanges = LockedArray<Bool>()
-            watcher.onFocusStateChanged = { stateChanges.append($0) }
+            let becameActive = DispatchSemaphore(value: 0)
+            watcher.onFocusStateChanged = { active in
+                stateChanges.append(active)
+                if active { becameActive.signal() }
+            }
             watcher.start()
             defer { watcher.stop() }
             watcher.syncForTesting()
@@ -1701,10 +1705,9 @@ struct DeepLinkAndFocusTests {
             {"data":[{"storeAssertionRecords":[{"assertionDetails":{"assertionDetailsUserVisibleEndDate":\(clock.now().addingTimeInterval(600).timeIntervalSinceReferenceDate)}}]}]}
             """
             try Data(activeJSON.utf8).write(to: URL(fileURLWithPath: assertionsPath))
-            let deadline = Date().addingTimeInterval(1.0)
-            // The watcher publishes its state before invoking the observer.
-            while (!watcher.isFocusActive || !stateChanges.elements.contains(true)) && Date() < deadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            let deadline = Date().addingTimeInterval(5.0)
+            while becameActive.wait(timeout: .now()) != .success && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
             }
             #expect(watcher.isFocusActive)
             #expect(stateChanges.elements.contains(true))

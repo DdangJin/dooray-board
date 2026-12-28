@@ -184,9 +184,16 @@ final class FontScaleLayoutUITests: XCTestCase {
 
         func bitmaps(_ texts: [String]) throws -> [CGImage] {
             view.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
-            return try texts.map { text in
-                let field = try XCTUnwrap(textFields(in: view).first { $0.stringValue.contains(text) }, text)
+            view.displayIfNeeded()
+            CATransaction.flush()
+            let fields = try texts.map { text in
+                try XCTUnwrap(textFields(in: view).first { $0.stringValue.contains(text) }, text)
+            }
+            let deadline = Date().addingTimeInterval(2.0)
+            while fields.contains(where: { ownBitmap(of: $0) == nil }) && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            }
+            return try zip(texts, fields).map { text, field in
                 let image = try XCTUnwrap(ownBitmap(of: field), "Core Animation draws \(text)")
                 XCTAssertEqual(CGFloat(image.width), (field.bounds.width * host.backingScaleFactor).rounded(.up), text)
                 XCTAssertGreaterThanOrEqual(CGFloat(image.height), (field.bounds.height * host.backingScaleFactor).rounded(.up), text)
@@ -229,7 +236,9 @@ final class FontScaleLayoutUITests: XCTestCase {
             host.addSubview(field)
             window.contentView = host
             window.orderFrontRegardless()
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            CATransaction.flush()
             let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
             host.cacheDisplay(in: host.bounds, to: bitmap)
             return (0..<bitmap.pixelsHigh).flatMap { y in
@@ -284,7 +293,12 @@ final class FontScaleLayoutUITests: XCTestCase {
 
         func image() throws -> CGImage {
             content.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            content.displayIfNeeded()
+            CATransaction.flush()
+            let deadline = Date().addingTimeInterval(2.0)
+            while ownBitmap(of: clock) == nil && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            }
             return try XCTUnwrap(ownBitmap(of: clock))
         }
 

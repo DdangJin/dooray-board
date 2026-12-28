@@ -520,7 +520,7 @@ struct DoorayThreadReplyWatcherTests {
         #expect(emitted.elements.isEmpty)
     }
 
-    @Test("End-to-end DoorayAttachmentEnricher ChannelLogsFetching via StubURLProtocol feeds DoorayThreadReplyWatcher")
+    @Test("End-to-end DoorayAttachmentEnricher ChannelLogsFetching via StubURLProtocol feeds DoorayThreadReplyWatcher", .timeLimit(.minutes(1)))
     func endToEndWithEnricherAndStubURLProtocol() async throws {
         try await withTempDirectoryAsync { dir in
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -615,16 +615,19 @@ struct DoorayThreadReplyWatcherTests {
                 initialLowPowerMode: false
             )
             let emitted = LockedArray<DoorayNotification>()
+            let (emittedStream, emittedSink) = AsyncStream<Void>.makeStream()
+            defer { emittedSink.finish() }
             watcher.onNotifications = { items in
                 for item in items { emitted.append(item) }
+                if !items.isEmpty { emittedSink.yield(()) }
             }
             watcher.seedThreadCandidates([threadId])
             watcher.start()
             defer { watcher.stop() }
 
-            for _ in 0..<40 {
-                if !watcher.trackedThreadIdsForTesting.isEmpty { break }
-                try await Task.sleep(nanoseconds: 25_000_000)
+            let trackDeadline = Date().addingTimeInterval(5.0)
+            while watcher.trackedThreadIdsForTesting.isEmpty && Date() < trackDeadline {
+                try await Task.sleep(nanoseconds: 5_000_000)
             }
             try #require(watcher.trackedThreadIdsForTesting == [threadId])
 
@@ -633,9 +636,9 @@ struct DoorayThreadReplyWatcherTests {
             watcher.flushForTesting()
             scheduler.advance(by: 0.05)
 
-            for _ in 0..<40 {
-                if emitted.elements.count >= 2 { break }
-                try await Task.sleep(nanoseconds: 25_000_000)
+            var emittedIter = emittedStream.makeAsyncIterator()
+            while emitted.elements.count < 2 {
+                guard await emittedIter.next() != nil else { break }
             }
 
             #expect(emitted.elements.map(\.cleanBody) == ["수정 반영되었습니다", #"{"type":"joinMember","example":true}"#])
