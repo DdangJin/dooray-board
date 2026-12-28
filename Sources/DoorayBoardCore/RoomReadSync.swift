@@ -24,6 +24,10 @@ package struct RoomReadEvidence<Value> {
 
     package init() {}
 
+    package func isListed(_ channelId: String) -> Bool {
+        directory[channelId] != nil
+    }
+
     package subscript(channelId: String) -> Value? {
         if let listed = directory[channelId] { return listed }
         return details[channelId]

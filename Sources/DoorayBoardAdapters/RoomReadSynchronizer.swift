@@ -155,7 +155,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private static let maxLogs: Int64 = 100
     private static let directoryCutoffBatchSize = 16
     private static let directoryCutoffBatchDelay: TimeInterval = 1
-    private static let maxPendingReads = 256
+    private static let maxUnlistedReads = 256
     private static let retryDelay: TimeInterval = 60
     static let directoryRetryUsesWallClock = false
     // Protects a new message when the server clock runs slightly ahead of this Mac's.
@@ -669,10 +669,15 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         var failure = ReadFailure(requested: requested, exhaustedOn: exhaustedOn, revision: readFailureRevision)
         failure.retainProgress(failedReads[id]?.requested)
         failure.retainProgress(directoryReadPositions[id])
-        if failedReads.updateValue(failure, forKey: id) == nil, failedReads.count > Self.maxPendingReads,
-           let oldest = failedReads.min(by: { $0.value.revision < $1.value.revision }) {
-            failedReads.removeValue(forKey: oldest.key)
+        guard failedReads.updateValue(failure, forKey: id) == nil,
+              failedReads.count > Self.maxUnlistedReads, !directoryReadPositions.isListed(id) else { return }
+        var count = 0
+        var oldest = (id: id, revision: failure.revision)
+        for (key, pending) in failedReads where !directoryReadPositions.isListed(key) {
+            count += 1
+            if pending.revision < oldest.revision { oldest = (key, pending.revision) }
         }
+        if count > Self.maxUnlistedReads { failedReads.removeValue(forKey: oldest.id) }
     }
 
     private func advanceReadPosition(_ id: String, through: Int64) {
@@ -774,7 +779,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 return served
             }
             // An omitted row is neither membership evidence nor a resolution of a pending read.
-            for (id, failure) in omittedFailures.sorted(by: { $0.value.revision < $1.value.revision })
+            let omitted = omittedFailures.sorted { $0.value.revision < $1.value.revision }
+            let evicted = omitted.dropLast(Self.maxUnlistedReads)
+            for (id, failure) in omitted.suffix(Self.maxUnlistedReads)
             where failure.exhaustedOn != sync.connection && !liveReads.contains(id) {
                 directoryReads.append(.detail(id: id, requested: failure.requested, includesTitle: false))
             }
@@ -791,6 +798,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                     sync.hasCompleteTitles = false
                     sync.scheduleDirectoryReload(for: .recovery)
                     return
+                }
+                for (id, failure) in evicted where sync.failedReads[id]?.revision == failure.revision {
+                    sync.failedReads.removeValue(forKey: id)
                 }
                 sync.directoryReadPositions.replaceDirectory(with: served.map(\.receipt))
                 for (id, through) in positions { sync.advanceReadPosition(id, through: through) }

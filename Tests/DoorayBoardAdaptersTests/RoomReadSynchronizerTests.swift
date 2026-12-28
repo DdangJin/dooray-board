@@ -1417,6 +1417,42 @@ struct RoomReadSynchronizerTests {
         #expect(h.fetcher.logRequests.elements == (delivery == .accepted ? [] : ["101"]))
     }
 
+    @Test("Listed rooms keep unapplied cutoffs independently of the unlisted recovery budget")
+    func listedReadRecoverySurvivesLargeDirectory() {
+        let acceptCutoffs = LockedBox(false)
+        let h = Harness(publish: { _, _, _, done in
+            done(acceptCutoffs.value ? .accepted : .sequencesOnly)
+        })
+        let ids = (101...357).map(String.init)
+        h.fetcher.directory.value = ids.map { h.room($0, seq: 5, read: 5) }
+        h.send(.connected)
+        h.send(.disconnected)
+
+        acceptCutoffs.value = true
+        let unread = h.clock.now().addingTimeInterval(10)
+        h.fetcher.directory.withLock { $0?[0] = h.room("101", seq: 6, read: 5) }
+        h.fetcher.pages.value["101"] = page(hasPrev: true,
+            entry(5, room: "101", at: h.clock.now()), entry(6, room: "101", at: unread))
+        h.applied.removeAll()
+        h.send(.connected)
+        #expect(h.fetcher.logRequests.elements == ["101"])
+        #expect(h.applied.elements.filter { $0.receipt.channelId == "101" }.last?.receipt.unsequencedThrough
+                == unread.addingTimeInterval(-1))
+    }
+
+    @Test("When rooms leave the directory only the newest 256 pending reads are retried")
+    func omittedReadRecoveryStaysBounded() {
+        let h = Harness(publish: { _, _, _, done in done(.sequencesOnly) })
+        let ids = (101...357).map(String.init)
+        h.fetcher.directory.value = ids.map { h.room($0, seq: 5, read: 5) }
+        h.send(.connected)
+        h.send(.disconnected)
+        h.fetcher.directory.value = []
+        h.send(.connected)
+        for _ in 0..<17 { h.scheduler.advance(by: 1, drain: h.sync.flushForTesting) }
+        #expect(h.fetcher.requests.elements == ["all", "all"] + ids.dropFirst())
+    }
+
     @Test("Reconnection batches log requests without dropping rooms after the first batch", arguments: [false, true])
     func reconnectBoundsCutoffRequests(interruptBatch: Bool) {
         let h = Harness()
