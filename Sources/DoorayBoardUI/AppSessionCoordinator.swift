@@ -136,7 +136,7 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onHideBannerStack = { [weak self] in self?.setBannerStackHidden(true) }
         overlayCoordinator.onBannerDismissed = { [weak self] notif in
             guard let self else { return }
-            self.applyEffects(self.engine.dismissBanner(notificationId: notif.id))
+            self.applyAdmissionEffects(self.engine.dismissBanner(notificationId: notif.id))
         }
         overlayCoordinator.onBannerActivated = { [weak self] notif, optionPressed in
             guard let self else { return }
@@ -148,7 +148,7 @@ public final class AppSessionCoordinator {
         }
         overlayCoordinator.onCardDismiss = { [weak self] id in
             guard let self else { return }
-            self.applyEffects(self.engine.dismissCard(cardId: id))
+            self.applyAdmissionEffects(self.engine.dismissCard(cardId: id))
         }
         overlayCoordinator.resolveRoomMuteTarget = { [weak self] item in
             self?.engine.roomMuteTarget(for: item)
@@ -167,12 +167,12 @@ public final class AppSessionCoordinator {
         }
         overlayCoordinator.onCardTogglePin = { [weak self] id in
             guard let self else { return }
-            self.applyEffects(self.engine.togglePin(cardId: id))
+            self.applyAdmissionEffects(self.engine.togglePin(cardId: id))
             self.onStatusIconNeedsUpdate?()
         }
         overlayCoordinator.onCardSnooze = { [weak self] id, schedule in
             guard let self else { return }
-            self.applyEffects(self.engine.snoozeCard(cardId: id, schedule: schedule))
+            self.applyAdmissionEffects(self.engine.snoozeCard(cardId: id, schedule: schedule))
         }
         overlayCoordinator.onWakeSnoozedCard = { [weak self] id in
             guard let self else { return }
@@ -184,7 +184,7 @@ public final class AppSessionCoordinator {
         }
         overlayCoordinator.onDismissBotCards = { [weak self] in
             guard let self else { return }
-            self.applyEffects(self.engine.dismissBotCards())
+            self.applyAdmissionEffects(self.engine.dismissBotCards())
         }
         overlayCoordinator.onHideBoard = { [weak self] in
             self?.toggleHideBoard()
@@ -242,7 +242,7 @@ public final class AppSessionCoordinator {
         }
         overlayCoordinator.onRecallBoardNotification = { [weak self] id in
             guard let self else { return }
-            self.applyEffects(self.engine.replayBoardHeaderNotification(id: id))
+            self.applyAdmissionEffects(self.engine.replayBoardHeaderNotification(id: id))
         }
         overlayCoordinator.onRestoreDismissedCard = { [weak self] id in
             self?.restoreDismissed(cardId: id)
@@ -328,13 +328,25 @@ public final class AppSessionCoordinator {
         }
     }
 
+    // Focus can be published before its callback reaches MainActor. Reconcile
+    // outside the engine lock, then let the whole mutation finish before resuming.
+    func withObservedFocus(_ update: () -> Void) {
+        let focusChanged = reconcileObservedFocusState()
+        update()
+        if focusChanged { handlePauseStateTransition(refreshStatus: true) }
+    }
+
+    private func applyAdmissionEffects(_ update: @autoclosure () -> [BoardEffect], refreshStatus: Bool = false) {
+        withObservedFocus { applyEffects(update(), refreshStatus: refreshStatus) }
+    }
+
     private func applyNotificationEffects(_ update: () -> [BoardEffect]) {
-        // Deliveries can reach the main queue before the watcher's callback.
-        if reconcileObservedFocusState() { handlePauseStateTransition(refreshStatus: false) }
-        let effects = update()
-        refreshBoardRecallIfNeeded(after: effects)
-        // Recent history and paused arrivals can change without an active-count effect.
-        applyEffects(effects, refreshStatus: true)
+        withObservedFocus {
+            let effects = update()
+            refreshBoardRecallIfNeeded(after: effects)
+            // Recent history and paused arrivals can change without an active-count effect.
+            applyEffects(effects, refreshStatus: true)
+        }
     }
 
     private func refreshBoardRecallIfNeeded(after effects: [BoardEffect]) {
@@ -364,7 +376,7 @@ public final class AppSessionCoordinator {
     }
 
     private func completeBannerActivation(notificationId: UUID) {
-        applyEffects(engine.bannerActivationDidSucceed(notificationId: notificationId))
+        applyAdmissionEffects(engine.bannerActivationDidSucceed(notificationId: notificationId))
     }
 
     public func applyEffects(_ effects: [BoardEffect]) {
@@ -390,15 +402,14 @@ public final class AppSessionCoordinator {
                     DispatchQueue.main.async { [weak self] in
                         MainActor.assumeIsolated {
                             guard let self, self.attachmentRequestGeneration == generation else { return }
-                            let focusChanged = self.reconcileObservedFocusState()
-                            let resolvedAtt = att ?? NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil)
-                            let (_, applyAttEffects) = self.engine.applyAttachment(
-                                notificationId: notifId, channelId: channelId, attachment: resolvedAtt
-                            )
-                            if !applyAttEffects.isEmpty { self.refreshBoardRecallIfNeeded(after: applyAttEffects) }
-                            self.applyEffects(applyAttEffects)
-                            // Filter or promote the enriched receipt before resuming deferred presentation.
-                            if focusChanged { self.handlePauseStateTransition(refreshStatus: true) }
+                            self.withObservedFocus {
+                                let resolvedAtt = att ?? NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil)
+                                let (_, applyAttEffects) = self.engine.applyAttachment(
+                                    notificationId: notifId, channelId: channelId, attachment: resolvedAtt
+                                )
+                                if !applyAttEffects.isEmpty { self.refreshBoardRecallIfNeeded(after: applyAttEffects) }
+                                self.applyEffects(applyAttEffects)
+                            }
                         }
                     }
                 }
@@ -522,21 +533,22 @@ public final class AppSessionCoordinator {
                 channelId: channelId, at: observedAt, tenantHost: tenantHost, accountGeneration: accountGeneration,
                 originatingClockGeneration: clockGeneration
             )
-            applyEffects(engine.markObservedChannelRead(
+            applyAdmissionEffects(engine.markObservedChannelRead(
                 channelId: channelId, knownTitles: knownTitles, observedAt: observedAt,
                 tenantHost: tenantHost, accountGeneration: accountGeneration
             ))
         case .roomsRead(let receipts, let tenantHost, let accountGeneration, let replacesDirectory):
-            applyEffects(engine.markRoomsRead(receipts, tenantHost: tenantHost, accountGeneration: accountGeneration,
-                                              replacesDirectory: replacesDirectory))
+            applyAdmissionEffects(engine.markRoomsRead(
+                receipts, tenantHost: tenantHost, accountGeneration: accountGeneration, replacesDirectory: replacesDirectory
+            ))
         case .allRead:
             threadReplyWatcher?.recordAllRead(before: clock.now(), tenantHost: nil, accountGeneration: nil, originatingClockGeneration: nil)
-            applyEffects(engine.markAllRead(includeTest: false))
+            applyAdmissionEffects(engine.markAllRead(includeTest: false))
         case .allReadBefore(let before, let tenantHost, let accountGeneration, let clockGeneration):
             if let clockGeneration, clockGeneration != doorayLogWatcher.captureReadClockGeneration() { return }
             threadReplyWatcher?.recordAllRead(before: before, tenantHost: tenantHost, accountGeneration: accountGeneration,
                                               originatingClockGeneration: clockGeneration)
-            applyEffects(engine.markObservedAllRead(before: before, tenantHost: tenantHost, accountGeneration: accountGeneration))
+            applyAdmissionEffects(engine.markObservedAllRead(before: before, tenantHost: tenantHost, accountGeneration: accountGeneration))
         case .channelTransition(let transition):
             threadReplyWatcher?.recordChannelTransition(transition, activeChannelId: doorayLogWatcher.activeChannelId)
             refreshOpeningDestinations()
@@ -771,12 +783,10 @@ public final class AppSessionCoordinator {
     private func pruneExpiredNotifications() {
         // The displayed expiry can change at midnight even if the mute stays active.
         let hadTemporaryMutes = settingsStore.load().nextTemporaryMuteExpiry != nil
-        applyEffects(engine.pruneExpiredNotifications(), refreshStatus: hadTemporaryMutes)
+        applyAdmissionEffects(engine.pruneExpiredNotifications(), refreshStatus: hadTemporaryMutes)
     }
 
     public func handleAutoExpireTick() {
-        // Pruning can free a slot and restore a due snooze itself.
-        let focusChanged = reconcileObservedFocusState()
         pruneExpiredNotifications()
         let settings = settingsStore.load()
         if settings.syncWithMacOSFocus {
@@ -784,11 +794,11 @@ public final class AppSessionCoordinator {
         }
         let now = clock.now()
         let cal = calendar.calendar
-        if focusChanged || settings.hasExpiredPauseTimer(at: now)
+        if settings.hasExpiredPauseTimer(at: now)
             || settings.isEffectivelyPaused(at: now, calendar: cal) != lastEffectivePauseState {
-            handlePauseStateTransition(refreshStatus: true)
+            handlePauseStateTransition()
         } else {
-            applyEffects(engine.wakeDueSnoozedCards())
+            applyAdmissionEffects(engine.wakeDueSnoozedCards())
         }
     }
 
@@ -864,7 +874,7 @@ public final class AppSessionCoordinator {
             isTest: true,
             rule: settings.mentionRule
         )
-        applyEffects(engine.show(item, bypassFilter: true))
+        applyAdmissionEffects(engine.show(item, bypassFilter: true))
     }
 
     private var watcherFallbackCandidates: [DoorayNotification] {
@@ -880,32 +890,30 @@ public final class AppSessionCoordinator {
     }
 
     public func replayLatest() {
-        let effects = engine.replayLatest(fallbackCandidates: watcherFallbackCandidates)
-        if !effects.isEmpty {
-            applyEffects(effects)
-            onStatusIconNeedsUpdate?()
+        withObservedFocus {
+            let effects = engine.replayLatest(fallbackCandidates: watcherFallbackCandidates)
+            if !effects.isEmpty { applyEffects(effects, refreshStatus: true) }
         }
     }
 
     public func replayNotification(id: UUID) {
-        let effects = engine.replayNotification(id: id, fallbackCandidates: watcherFallbackCandidates)
-        if !effects.isEmpty {
+        withObservedFocus {
+            let effects = engine.replayNotification(id: id, fallbackCandidates: watcherFallbackCandidates)
+            guard !effects.isEmpty else { return }
             if let bannerID = effects.lazy.compactMap({ effect -> UUID? in
                 guard case .showBanner(let item) = effect, item.containsReceipt(id: id) else { return nil }
                 return item.id
             }).first {
                 overlayCoordinator.prioritizeSpaceHiddenBanner(id: bannerID)
             }
-            applyEffects(effects)
-            onStatusIconNeedsUpdate?()
+            applyEffects(effects, refreshStatus: true)
         }
     }
 
     public func replayAllDisappeared(maxCount: Int? = nil) {
-        let effects = engine.replayAllDisappeared(maxCount: maxCount, fallbackCandidates: watcherFallbackCandidates)
-        if !effects.isEmpty {
-            applyEffects(effects)
-            onStatusIconNeedsUpdate?()
+        withObservedFocus {
+            let effects = engine.replayAllDisappeared(maxCount: maxCount, fallbackCandidates: watcherFallbackCandidates)
+            if !effects.isEmpty { applyEffects(effects, refreshStatus: true) }
         }
     }
 
@@ -936,11 +944,7 @@ public final class AppSessionCoordinator {
     }
 
     public func dismissVisible(includePinned: Bool = false) {
-        if includePinned {
-            applyEffects(engine.clearBoard(includePinned: true))
-        } else {
-            applyEffects(engine.dismissVisible())
-        }
+        applyAdmissionEffects(includePinned ? engine.clearBoard(includePinned: true) : engine.dismissVisible())
     }
 
     public func setBannerStackHidden(_ hidden: Bool) {
@@ -981,7 +985,7 @@ public final class AppSessionCoordinator {
     }
 
     func addVIPRoom(title: String) {
-        finishAddingVIPRoom(engine.addVIPChannel(title: title))
+        withObservedFocus { finishAddingVIPRoom(engine.addVIPChannel(title: title)) }
     }
 
     func finishAddingVIPRoom(_ effects: [BoardEffect]) {
@@ -992,13 +996,13 @@ public final class AppSessionCoordinator {
     }
 
     func removeVIPRule(title: String) {
-        applyEffects(engine.removeVIPRule(title: title))
+        applyAdmissionEffects(engine.removeVIPRule(title: title))
         overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
     }
 
     public func toggleVIPRoom(title: String) {
-        applyEffects(engine.toggleVIPChannel(title: title))
+        applyAdmissionEffects(engine.toggleVIPChannel(title: title))
         overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
         logger?.log("app", "vipRoomToggled")
@@ -1175,17 +1179,19 @@ public final class AppSessionCoordinator {
     }
 
     public func showPausedArrivals() {
-        let count = engine.snapshot.pausedArrivalCount
-        let effects = engine.openPausedArrivals()
-        if !effects.isEmpty {
-            applyEffects(effects)
-        } else {
-            unhideBoardIfNeeded()
-            applyEffects([.renderBoard(engine.snapshot)])
-        }
-        onStatusIconNeedsUpdate?()
-        if count > 0 {
-            logger?.log("app", "pausedArrivalsOpened", fields: ["count": .number(count)])
+        withObservedFocus {
+            let count = engine.snapshot.pausedArrivalCount
+            let effects = engine.openPausedArrivals()
+            if !effects.isEmpty {
+                applyEffects(effects)
+            } else {
+                unhideBoardIfNeeded()
+                applyEffects([.renderBoard(engine.snapshot)])
+            }
+            onStatusIconNeedsUpdate?()
+            if count > 0 {
+                logger?.log("app", "pausedArrivalsOpened", fields: ["count": .number(count)])
+            }
         }
     }
 
@@ -1365,13 +1371,13 @@ public final class AppSessionCoordinator {
 
     public func selectFilterMode(_ mode: FilterMode) {
         settingsStore.update { $0.filterMode = mode }
-        applyEffects(engine.applyFilterChanges())
+        applyAdmissionEffects(engine.applyFilterChanges())
         logger?.log("app", "filterModeChanged", fields: ["mode": .code(mode.rawValue)])
     }
 
     public func resetFilterToAll() {
         settingsStore.update { $0.filterMode = .priorityAll }
-        applyEffects(engine.applyFilterChanges())
+        applyAdmissionEffects(engine.applyFilterChanges())
         logger?.log("app", "filterModeChanged", fields: ["mode": "priorityAll", "source": "boardPill"])
     }
 
@@ -1389,21 +1395,21 @@ public final class AppSessionCoordinator {
 
     public func toggleChannelMention() {
         let updated = settingsStore.update { $0.includeChannelMention.toggle() }
-        applyEffects(engine.reclassifyAll())
+        applyAdmissionEffects(engine.reclassifyAll())
         overlayCoordinator.refreshAppearance()
         logger?.log("app", "channelMentionChanged", fields: ["enabled": .bool(updated.includeChannelMention)])
     }
 
     public func updateMentionKeywords(_ keywords: [String]) {
         settingsStore.update { $0.mentionKeywords = keywords }
-        applyEffects(engine.reclassifyAll())
+        applyAdmissionEffects(engine.reclassifyAll())
         overlayCoordinator.refreshAppearance()
         logger?.log("app", "mentionKeywordsUpdated", fields: ["count": .number(keywords.count)])
     }
 
     public func updateMutedKeywords(_ keywords: [String]) {
         settingsStore.update { $0.mutedKeywords = keywords }
-        applyEffects(engine.applyFilterChanges())
+        applyAdmissionEffects(engine.applyFilterChanges())
         onStatusIconNeedsUpdate?()
         logger?.log("app", "mutedKeywordsUpdated", fields: ["count": .number(keywords.count)])
     }
@@ -1425,7 +1431,7 @@ public final class AppSessionCoordinator {
     }
 
     private func applyRoomMute(_ target: RoomMuteTarget, duration: TimeInterval? = nil) {
-        finishApplyingRoomMute(engine.muteRoom(target, duration: duration))
+        withObservedFocus { finishApplyingRoomMute(engine.muteRoom(target, duration: duration)) }
     }
 
     func finishApplyingRoomMute(_ effects: [BoardEffect]) {
@@ -1470,13 +1476,13 @@ public final class AppSessionCoordinator {
     }
 
     public func selectDisplayMode(_ mode: DisplayMode) {
-        applyEffects(engine.setDisplayMode(mode))
+        applyAdmissionEffects(engine.setDisplayMode(mode))
         onStatusIconNeedsUpdate?()
         logger?.log("app", "displayModeChanged", fields: ["mode": .code(mode.rawValue)])
     }
 
     public func switchDisplayMode() {
-        applyEffects(engine.switchDisplayMode())
+        applyAdmissionEffects(engine.switchDisplayMode())
         onStatusIconNeedsUpdate?()
         logger?.log("app", "displayModeChanged", fields: ["mode": .code(settingsStore.load().displayMode.rawValue)])
     }
@@ -1754,12 +1760,12 @@ public final class AppSessionCoordinator {
             rule: settings.mentionRule
         )
         logger?.log("cli", "testNotificationReceived", fields: ["priority": .code(testItem.priority.logLabel)])
-        applyEffects(engine.show(testItem, bypassFilter: true))
+        applyAdmissionEffects(engine.show(testItem, bypassFilter: true))
     }
 
     public func handleClearCommand() {
         logger?.log("cli", "clearReceived")
-        applyEffects(engine.dismissActiveNotifications())
+        applyAdmissionEffects(engine.dismissActiveNotifications())
     }
 
     public func handleSimulateRead(all: Bool, channelId: String?) {
@@ -1767,7 +1773,7 @@ public final class AppSessionCoordinator {
             logger?.log("cli", "simulateReadReceived", fields: ["scope": "all"])
             doorayLogWatcher.recordSimulatedRead(channelId: nil)
             threadReplyWatcher?.recordAllRead(before: clock.now(), tenantHost: nil, accountGeneration: nil, originatingClockGeneration: nil)
-            applyEffects(engine.markAllRead(includeTest: true))
+            applyAdmissionEffects(engine.markAllRead(includeTest: true))
         } else if let channelId, !channelId.isEmpty {
             logger?.log("cli", "simulateReadReceived", fields: ["scope": "channel"])
             let observation: SimulatedChannelRead? = doorayLogWatcher.recordSimulatedRead(channelId: channelId).flatMap { observation in
@@ -1779,7 +1785,7 @@ public final class AppSessionCoordinator {
                     accountGeneration: observation.accountGeneration, originatingClockGeneration: observation.clockGeneration
                 )
             }
-            applyEffects(engine.markSimulatedChannelRead(channelId: channelId, observation: observation))
+            applyAdmissionEffects(engine.markSimulatedChannelRead(channelId: channelId, observation: observation))
         }
     }
 

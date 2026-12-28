@@ -3187,6 +3187,108 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testCapacityRecoveryWaitsForObservedFocusBeforeCallback() throws {
+        enum Trigger: CaseIterable {
+            case remoteClear, visibleClear, bannerDismissal, bannerActivation, keywordFilter, roomRead
+        }
+
+        for trigger in Trigger.allCases {
+            for (sync, override) in [(true, false), (false, false), (true, true)] {
+                let context = "\(trigger), sync=\(sync), override=\(override)"
+                let scheduler = CapturedSnoozeScheduler()
+                let h = makeHarness(initialSettings: SettingsSnapshot(
+                    displayMode: .banner, toastDuration: 0, syncWithMacOSFocus: sync
+                ), scheduler: scheduler)
+                defer { h.overlay.stop() }
+                h.coordinator.initializeFocusState()
+                let due = NotificationClassifier.makeNotification(
+                    recId: 1, title: "Grafana Alerts", subtitle: nil, body: "Grafana: [FIRING:1] Alert",
+                    deliveredDate: h.clock.now(), isTest: false, channelId: "101", rule: MentionRule()
+                )
+                XCTAssertEqual(due.priority, .bot, context)
+                h.coordinator.handleWatcherEvent(.notifications([due]))
+                h.overlay.onCardSnooze?(due.id, .after(60))
+                let pending = h.engine.snapshot.snoozedCards
+                XCTAssertEqual(pending.count, 1, context)
+
+                let blockers = (2...5).map { bannerNote(Int64($0), "Capacity blocker \($0)", room: "\($0)") }
+                h.coordinator.handleWatcherEvent(.notifications(blockers))
+                h.clock.current = h.clock.now().addingTimeInterval(61)
+                try XCTUnwrap(scheduler.wakes.last).fire()
+                XCTAssertEqual(h.engine.snapshot.snoozedCards, pending, context)
+                XCTAssertEqual(h.overlay.presentedBannerDeliveries.count, 4, context)
+
+                let until = h.clock.now().addingTimeInterval(300)
+                h.settings.update {
+                    $0.quietHoursOverrideUntil = until
+                    if override { $0.focusSyncOverrideUntil = until }
+                }
+                h.focusWatcher.publishFocusState(true, notify: false)
+                XCTAssertFalse(h.settings.load().isMacOSFocusActive, context)
+                let removed = blockers[0]
+                switch trigger {
+                case .remoteClear: h.coordinator.handleClearCommand()
+                case .visibleClear: h.coordinator.dismissVisible()
+                case .bannerDismissal:
+                    let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == removed.id })
+                    try XCTUnwrap(panel.onDismissRequested)(panel)
+                case .bannerActivation:
+                    try XCTUnwrap(h.overlay.onBannerActivationSucceeded)(removed.id)
+                case .keywordFilter: h.coordinator.updateMutedKeywords([removed.body])
+                case .roomRead:
+                    h.coordinator.handleReadSyncEvent(.channelRead(
+                        channelId: "2", knownTitles: [removed.title], observedAt: h.clock.now()
+                    ))
+                }
+
+                let blocked = sync && !override
+                let presented = h.overlay.presentedBannerDeliveries.map(\.id)
+                XCTAssertFalse(presented.contains(removed.id), context)
+                XCTAssertEqual(presented.filter { $0 == due.id }.count, blocked ? 0 : 1, context)
+                XCTAssertEqual(h.engine.snapshot.snoozedCards, blocked ? pending : [], context)
+                XCTAssertEqual(h.settings.load().quietHoursOverrideUntil, until, context)
+                XCTAssertEqual(h.settings.load().focusSyncOverrideUntil, override ? until : nil, context)
+                h.focusWatcher.deliverFocusCallback()
+                XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), presented, context)
+                h.focusWatcher.publishFocusState(false)
+                XCTAssertTrue(h.engine.snapshot.snoozedCards.isEmpty, context)
+                XCTAssertEqual(h.overlay.presentedBannerDeliveries.filter { $0.id == due.id }.count, 1, context)
+            }
+        }
+    }
+
+    func testExpirySettingWaitsForObservedFocusButExplicitWakeStillWorks() throws {
+        let scheduler = CapturedSnoozeScheduler()
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, syncWithMacOSFocus: true, autoExpireOption: .off
+        ), scheduler: scheduler)
+        defer { h.overlay.stop() }
+        h.coordinator.initializeFocusState()
+        let due = NotificationClassifier.makeNotification(
+            recId: 1, title: "Grafana Alerts", subtitle: nil, body: "Grafana: [FIRING:1] Alert",
+            deliveredDate: h.clock.now(), isTest: false, channelId: "101", rule: MentionRule()
+        )
+        h.coordinator.handleWatcherEvent(.notifications([due]))
+        let dueCard = try XCTUnwrap(h.engine.snapshot.cards.first)
+        try XCTUnwrap(h.overlay.onCardSnooze)(dueCard.id, .after(60))
+        let blockers = (2...31).map { bannerNote(Int64($0), "Capacity blocker \($0)", room: "\($0)") }
+        h.coordinator.handleWatcherEvent(.notifications(blockers))
+        XCTAssertEqual(h.engine.snapshot.cards.count, 30)
+        h.clock.current = h.clock.now().addingTimeInterval(AutoExpireOption.minutes30.seconds + 60)
+        try XCTUnwrap(scheduler.wakes.last).fire()
+        let pending = h.engine.snapshot.snoozedCards
+        XCTAssertEqual(pending.count, 1)
+        h.focusWatcher.publishFocusState(true, notify: false)
+
+        h.coordinator.selectAutoExpire(.minutes30)
+
+        XCTAssertEqual(h.engine.snapshot.snoozedCards, pending)
+        XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+        h.coordinator.wakeSnoozed(cardId: try XCTUnwrap(pending.first?.id))
+        XCTAssertTrue(h.engine.snapshot.snoozedCards.isEmpty)
+        XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [due.id])
+    }
+
     func testUnlockKeepsDueSnoozeQueuedWhenFocusActivationIsPending() {
         for (focusActive, syncEnabled) in [(true, true), (false, true), (true, false)] {
             let scenario = "unlock focus=\(focusActive), sync=\(syncEnabled)"

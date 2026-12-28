@@ -311,11 +311,14 @@ extension AppSessionCoordinator {
         }
         callbacks.onSetRecentTitleRule = { [weak self] source, vip in
             performAction {
-                guard let self, let effects = self.engine.applyRecentTitleRule(source, vip: vip) else { return }
-                if vip {
-                    self.finishAddingVIPRoom(effects)
-                } else {
-                    self.finishApplyingRoomMute(effects)
+                guard let self else { return }
+                self.withObservedFocus {
+                    guard let effects = self.engine.applyRecentTitleRule(source, vip: vip) else { return }
+                    if vip {
+                        self.finishAddingVIPRoom(effects)
+                    } else {
+                        self.finishApplyingRoomMute(effects)
+                    }
                 }
             }
         }
