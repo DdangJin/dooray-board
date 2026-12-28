@@ -17,6 +17,9 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
     public let mentionedMemberIds: Set<String>
     var rawText: String?
     var hasUnverifiedMemberSender = false
+    // The thread started from this row, and when it last received a reply.
+    var threadChannelId: String?
+    var threadUpdatedAt: Date?
     public let attachment: NotificationAttachment?
     public let fileName: String?
     public let isImageFile: Bool
@@ -453,7 +456,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private let tenantLock = NSLock()
     private var observedTenant = Tenant()
     private var observedSession: (signature: CookieFileSignature, value: String?)?
-    private var authenticatedMember: (owner: Tenant, discriminator: String)?
+    private var authenticatedMember: (owner: Tenant, discriminator: String, id: String)?
     // Before the first profile, only the credential session can own server reads.
     // Legacy-only log processing does not claim that ownership.
     private enum ProvisionalScope { case legacy, legacyAfterBoundary, trackingThreads }
@@ -996,20 +999,39 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
     }
 
-    // The log watcher consumes observed ownership without inspecting credentials
-    // or requesting a profile. File metadata can invalidate that snapshot before
-    // a normal session observer runs, including while the connection is paused.
+    /// The member that owns the observed session, for building links. Memory only.
+    public func confirmedMemberId(forHost host: String?) -> String? {
+        tenantLock.withLock {
+            guard let member = authenticatedMember, member.owner == observedTenant, member.owner.host == host else { return nil }
+            return member.id
+        }
+    }
+
+    // Messenger rewrites the cookie file every few minutes without changing the session.
+    // Compare the value only when the file changed, and leave adopting a different one
+    // to the normal session observer. Called under tenantLock.
+    private func isObservedSessionCurrentLocked() -> Bool {
+        guard let observedSession, let value = observedSession.value, let host = observedTenant.host else { return false }
+        let signature = CookieFileSignature.capture(dbPath: cookieDBPath)
+        if observedSession.signature == signature { return true }
+        guard readSessionCookie(host: host, sig: signature)?.value == value else { return false }
+        self.observedSession = (signature, value)
+        return true
+    }
+
+    // The log watcher consumes observed ownership without requesting a profile. A changed
+    // session can invalidate that snapshot before a normal session observer runs,
+    // including while the connection is paused.
     public func observedLogAccount(forHost host: String?) -> DoorayLogWatcher.AccountScope {
         tenantLock.withLock {
             if let host, let member = authenticatedMember, member.owner.host == host, member.owner == observedTenant,
-               let observedSession, observedSession.signature == CookieFileSignature.capture(dbPath: cookieDBPath) {
+               isObservedSessionCurrentLocked() {
                 return .init(generation: accountGeneration, discriminator: member.discriminator,
                              session: .confirmed(member.owner.generation))
             }
             if let host {
                 let provisionalFilesChanged = authenticatedMember == nil && provisionalScope == .trackingThreads
-                    && observedTenant.host == host && observedSession?.value != nil
-                    && observedSession?.signature != CookieFileSignature.capture(dbPath: cookieDBPath)
+                    && observedTenant.host == host && observedSession?.value != nil && !isObservedSessionCurrentLocked()
                 if profiledLogHosts.contains(host) || provisionalFilesChanged {
                     return .init(generation: accountGeneration, session: .awaitingProfile)
                 }
@@ -1055,7 +1077,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             } else if provisionalScope == .legacyAfterBoundary {
                 accountGeneration &+= 1
             }
-            authenticatedMember = (owner, discriminator)
+            authenticatedMember = (owner, discriminator, id)
             profiledLogHosts.insert(host)
             return true
         }
@@ -2318,6 +2340,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             mentionedMemberIds: mentionedMemberIds
         )
         if !isEvent { entry.rawText = rawText }
+        if let thread = log["thread"] as? [String: Any], let id = thread["channelId"] as? String,
+           DoorayDeepLinkResolver.isStrictAsciiDigits(id) {
+            entry.threadChannelId = id
+            entry.threadUpdatedAt = DoorayChannelLogEntry.wireTimestampMilliseconds(thread["lastUpdatedAt"])
+                .map { Date(timeIntervalSince1970: $0 / 1000.0) }
+        }
         if senderId != nil {
             let embeddedId = (senderMember?["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let explicitName = cleanAttachmentText(log["senderName"] as? String).map(ChannelTitleMatcher.normalize)

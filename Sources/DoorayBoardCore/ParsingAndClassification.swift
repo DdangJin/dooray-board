@@ -1003,6 +1003,18 @@ public enum ChannelTitleMatcher {
         return (parentRoom: parent, threadTopic: topic.isEmpty ? "글타래" : topic)
     }
 
+    /// Every reading of the parent in an unverified thread title, longest first: a room name can contain the separator.
+    package static func possibleParentTitles(fromThreadTitle title: String) -> [String] {
+        var parents: [String] = []
+        var end = title.endIndex
+        while let separator = title.range(of: " | ", options: .backwards, range: title.startIndex..<end) {
+            let parent = title[..<separator.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !parent.isEmpty { parents.append(parent) }
+            end = separator.lowerBound
+        }
+        return parents
+    }
+
     public static func parentRoomTitle(fromThreadTitle title: String) -> String? {
         splitThreadTitle(title)?.parentRoom
     }

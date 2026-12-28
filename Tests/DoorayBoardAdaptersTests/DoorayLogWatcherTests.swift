@@ -755,7 +755,7 @@ struct DoorayLogWatcherTests {
             watcher.readIncrementalForTesting()
             let freshURL = try #require(URL(string: "dooray-messenger-pubo://beta.dooray.com/messenger/channel/301?memberId=42"))
             #expect(watcher.lookupChannelId(forTitle: liveTitle) == "301")
-            #expect(activates(fresh, as: .activateMessenger, in: engine))
+            #expect(activates(fresh, as: .openDeepLink(freshURL), in: engine))
             #expect(activates(deliver(5, title: liveTitle, channelId: "301", to: engine), as: .openDeepLink(freshURL), in: engine))
 
             let restarted = makeWatcher()
@@ -764,7 +764,7 @@ struct DoorayLogWatcherTests {
             #expect(restarted.lookupChannelId(forTitle: liveTitle) == "301")
             #expect(restarted.lookupChannelId(forTitle: archivedTitle) == nil)
             let restartedEngine = makeEngine(restarted)
-            #expect(activates(deliver(4, title: liveTitle, to: restartedEngine), as: .activateMessenger, in: restartedEngine))
+            #expect(activates(deliver(4, title: liveTitle, to: restartedEngine), as: .openDeepLink(freshURL), in: restartedEngine))
             #expect(activates(deliver(6, title: liveTitle, channelId: "301", to: restartedEngine),
                               as: .openDeepLink(freshURL), in: restartedEngine))
         }
@@ -872,7 +872,7 @@ struct DoorayLogWatcherTests {
                 .channelMappingDiscovered(title: title, channelId: "301", tenantHost: host, accountGeneration: generation.value)
             ])
             #expect(watcher.lookupChannelId(forTitle: title) == "301")
-            #expect(activated(arriving, as: .activateMessenger))
+            #expect(activated(arriving, as: .openDeepLink(newURL)))
             #expect(activated(existing, as: .activateMessenger))
             #expect(engine.snapshot.recentNotifications.first { $0.id == existing.id }?.channelId == "201")
             #expect(engine.visibleCount == 2)

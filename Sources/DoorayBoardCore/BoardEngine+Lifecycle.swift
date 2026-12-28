@@ -118,6 +118,7 @@ extension BoardEngine {
         let accountGeneration: UInt64?
         let mayNavigate: Bool
         let cardTitle: String
+        let anchor: DoorayNotification?
         let thread: ThreadIdentity?
         let channelSeq: Int64?
         var bannerNotificationId: UUID?
@@ -128,12 +129,13 @@ extension BoardEngine {
             thread = _snapshot.cards[cardIdx].thread
             channelSeq = _snapshot.cards[cardIdx].retainedMessages.first?.channelSeq
             cardTitle = _snapshot.cards[cardIdx].title
-            let anchor = _snapshot.cards[cardIdx].conversationAnchor
+            anchor = _snapshot.cards[cardIdx].conversationAnchor
             originHost = anchor?.tenantHost
             accountGeneration = anchor?.roomReadAccountGeneration
             mayNavigate = anchor.map(canUseCurrentTitleMapping(for:)) ?? false
-            if mayNavigate, let id = _snapshot.cards[cardIdx].channelId, let anchor {
-                channelId = validatedActivationChannelId(id, for: anchor)
+            if mayNavigate, let anchor {
+                channelId = _snapshot.cards[cardIdx].channelId.flatMap { validatedActivationChannelId($0, for: anchor) }
+                    ?? unverifiedRoomLocked(for: anchor, settings: settings)
             }
             if mayNavigate, !requiresVerifiedRoomIdentity, _snapshot.cards[cardIdx].channelId == nil,
                !_snapshot.cards[cardIdx].containsOnlyTest,
@@ -162,6 +164,7 @@ extension BoardEngine {
             thread = banner.thread
             channelSeq = banner.channelSeq
             cardTitle = banner.title
+            anchor = banner
             originHost = banner.tenantHost
             accountGeneration = banner.roomReadAccountGeneration
             mayNavigate = canUseCurrentTitleMapping(for: banner)
@@ -171,6 +174,7 @@ extension BoardEngine {
                 } else if !requiresVerifiedRoomIdentity, !banner.isTest {
                     channelId = lookupChannelIdForTitleLocked(cardTitle, settings: settings)
                 }
+                if channelId == nil { channelId = unverifiedRoomLocked(for: banner, settings: settings) }
             }
             bannerNotificationId = cardId
         } else {
@@ -179,7 +183,7 @@ extension BoardEngine {
 
         var navChannelId = channelId
         if mayNavigate, navChannelId == nil, requiresVerifiedRoomIdentity {
-            navChannelId = thread?.parentChannelId
+            navChannelId = thread?.parentChannelId ?? anchor.flatMap { unverifiedParentRoomLocked(for: $0, settings: settings) }
         } else if mayNavigate, navChannelId == nil, let parentTitle = thread?.parentRoom {
             navChannelId = lookupChannelIdForTitleLocked(parentTitle, settings: settings)
             if navChannelId == nil {
@@ -208,12 +212,30 @@ extension BoardEngine {
         )
     }
 
+    /// The only listed room the title names. It identifies where to go, not which message was
+    /// delivered, so it never becomes the notification's own room.
+    private func unverifiedRoomLocked(for item: DoorayNotification, settings: SettingsSnapshot) -> String? {
+        // Without a known tenant, the title may belong to another organization's directory.
+        guard requiresVerifiedRoomIdentity, !item.isTest, item.tenantHost != nil, item.thread == nil,
+              item.channelId == nil || item.channelIdInferredFromTitle else { return nil }
+        return lookupChannelIdForTitleLocked(item.title, settings: settings)
+    }
+
+    private func unverifiedParentRoomLocked(for item: DoorayNotification, settings: SettingsSnapshot) -> String? {
+        guard !item.isTest, item.tenantHost != nil, item.thread == nil else { return nil }
+        return ChannelTitleMatcher.possibleParentTitles(fromThreadTitle: item.title).lazy
+            .compactMap { self.lookupChannelIdForTitleLocked($0, settings: settings) }.first
+    }
+
     private func validatedActivationChannelId(_ id: String, for item: DoorayNotification) -> String? {
         requiresVerifiedRoomIdentity && item.channelIdInferredFromTitle ? nil : id
     }
 
     private func activationMemberIDLocked(settings: SettingsSnapshot) -> String? {
-        DoorayMemberID.resolve(configured: settings.doorayMemberId) { title in
+        // The title is only a fallback: losing the directory must not disable links to verified rooms.
+        let accountMember = deepLinkResolver?.apiHost.flatMap { accountMemberId?($0.lowercased()) }
+        let configured = settings.doorayMemberId.flatMap { $0.isEmpty ? nil : $0 }
+        return DoorayMemberID.resolve(configured: configured ?? accountMember) { title in
             lookupChannelIdForTitleLocked(title, settings: settings)
         }
     }
@@ -326,9 +348,11 @@ extension BoardEngine {
                !mapped.isEmpty {
                 directChannelId = mapped
             }
+            if mayNavigate, directChannelId == nil { directChannelId = unverifiedRoomLocked(for: recent, settings: settings) }
             var navChannelId = directChannelId
             if mayNavigate, navChannelId == nil, requiresVerifiedRoomIdentity {
                 navChannelId = recent.thread?.parentChannelId
+                    ?? unverifiedParentRoomLocked(for: recent, settings: settings)
             } else if mayNavigate, navChannelId == nil, let parentTitle = recent.thread?.parentRoom {
                 navChannelId = lookupChannelIdForTitleLocked(parentTitle, settings: settings)
                 if navChannelId == nil {

@@ -106,7 +106,8 @@ struct BoardEngineTests {
             RoomReadReceipt(channelId: "101", through: 10, unsequencedThrough: start.addingTimeInterval(9)),
         ], tenantHost: nil, accountGeneration: 0)
         #expect(!visible().contains("기록 6"))
-        #expect(visible().contains("기록 7"))
+        // Its title names only this room, and the whole room was read after it arrived.
+        #expect(!visible().contains("기록 7"))
     }
 
     @Test("Paused catch-up uses the correlated room sequence before the OS delivery time",
@@ -143,12 +144,13 @@ struct BoardEngineTests {
         h.engine.markRoomsRead([
             RoomReadReceipt(channelId: "101", through: fullRead ? 11 : 10, unsequencedThrough: cutoff),
         ], tenantHost: nil, accountGeneration: 0)
-        try #require(h.engine.snapshot.pausedArrivalCount == (fullRead ? 2 : 3))
+        // The unidentified delivery goes with the room its title names.
+        try #require(h.engine.snapshot.pausedArrivalCount == (fullRead ? 1 : 2))
 
         h.store.update { $0.isPaused = false }
         h.engine.openPausedArrivals()
         let visible = mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)
-        #expect(Set(visible.map(\.id)) == (fullRead ? [afterCutoff.id, unresolved.id] : [afterCutoff.id, unresolved.id, newer.id]))
+        #expect(Set(visible.map(\.id)) == (fullRead ? [afterCutoff.id] : [afterCutoff.id, newer.id]))
         #expect(h.engine.snapshot.pausedArrivalCount == 0)
     }
 
@@ -510,7 +512,7 @@ struct BoardEngineTests {
         previous.channelIdInferredFromTitle = kind == .inferred
         h.engine.show(previous)
         let previousTarget = try target(previous.id)
-        #expect(h.engine.cardRoomOpening(cardId: previousTarget).click == (kind == .explicit))
+        #expect(h.engine.cardRoomOpening(cardId: previousTarget).click == (kind != .unresolved))
 
         watcher.accountGeneration = 1
         watcher.titleToChannelId.removeAll()
@@ -527,7 +529,7 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.recentNotifications.first { $0.id == current.id }?.channelId == nil)
         #expect(h.engine.backfillChannelId(title: title, channelId: currentRoom, tenantHost: host, accountGeneration: 1).effects.isEmpty)
         let currentUnverified = try target(current.id)
-        #expect(!h.engine.cardRoomOpening(cardId: currentUnverified).click)
+        #expect(h.engine.cardRoomOpening(cardId: currentUnverified).click)
         var evidence = message(0, generation: 1, channelId: currentRoom)
         evidence.channelSeq = 5
         _ = h.engine.correlateReply(evidence, with: current.id)
@@ -570,7 +572,7 @@ struct BoardEngineTests {
         #expect(h.engine.activateNotification(notificationId: old.id, fallbackCandidates: options)
                 == [.executeActivation(.activateMessenger)])
         #expect(h.engine.activateNotification(notificationId: current.id, fallbackCandidates: options)
-                == [.executeActivation(.activateMessenger)])
+                == [.executeActivation(.openDeepLink(url))])
         #expect(h.engine.activateNotification(notificationId: local.id, fallbackCandidates: options)
                 == [.executeActivation(.activateMessenger)])
         #expect(h.engine.activateNotification(notificationId: verified.id, fallbackCandidates: options)

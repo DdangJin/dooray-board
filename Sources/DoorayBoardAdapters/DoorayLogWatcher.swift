@@ -638,8 +638,10 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let resolvedChId = (channelId?.isEmpty == false) ? channelId
             : ownsTitleMappingCache ? nil : title.flatMap { titleMappingLocked(for: $0)?.channelId }
         let channelRead = localReadMatches ? resolvedChId.flatMap { localReadsByChannel[$0] } : nil
+        // Local hints need a known room. A server cutoff covers everything in the room up to
+        // that time, so an unambiguous title is enough to apply it.
         let serverCutoff = scope == .roomDelivery && tenantHost == appliedHost && accountGeneration == appliedAccount.generation
-            ? resolvedChId.flatMap { serverReadCutoffsByChannel[$0] } : nil
+            ? (resolvedChId ?? title.flatMap { titleMappingLocked(for: $0)?.channelId }).flatMap { serverReadCutoffsByChannel[$0] } : nil
         mapLock.unlock()
 
         if let serverCutoff, deliveredDate <= serverCutoff { return true }

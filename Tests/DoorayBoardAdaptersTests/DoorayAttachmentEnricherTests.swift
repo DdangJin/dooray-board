@@ -3813,6 +3813,56 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    @Test("Rewriting the cookie file with the same session keeps the room directory; another session suspends it",
+          arguments: [true, false])
+    func cookieRewriteKeepsDirectory(sameSession: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "cookie-rewrite-\(UUID().uuidString.lowercased()).example.invalid"
+            let db = dir.appendingPathComponent("Cookies")
+            let replacement = dir.appendingPathComponent("Replacement")
+            writeProfileSessionFixture(db, host: host, fixture: "first")
+            writeProfileSessionFixture(replacement, host: host, fixture: sameSession ? "first" : "second")
+            StubURLProtocol.register(host: host) { try Self.profileFixture($0, member: "910") }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+            let resolver = StubDeepLinkResolver(apiHost: host)
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: db.path, deepLinkResolver: resolver, session: session, callbackQueue: nil
+            )
+            try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
+            let clock = FakeClock()
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil,
+                apiHostProvider: { resolver.apiHost }, accountScopeProvider: { enricher.observedLogAccount(forHost: $0) }
+            )
+            watcher.seedForTesting()
+            let generation = enricher.observedAccountGeneration
+            watcher.recordServerRooms([ServerRoom(
+                title: "서버 도구", updatedAt: clock.now(),
+                receipt: RoomReadReceipt(channelId: "201", through: 1, unsequencedThrough: nil)
+            )], tenantHost: host, accountGeneration: generation, update: .complete)
+            watcher.syncForTesting()
+            try #require(watcher.lookupChannelId(forTitle: "서버 도구") == "201")
+
+            try FileManager.default.removeItem(at: db)
+            try FileManager.default.moveItem(at: replacement, to: db)
+            // Messenger rewrites this file every few minutes; nothing else observes the session in between.
+            for _ in 0..<2 {
+                #expect(watcher.lookupChannelId(forTitle: "서버 도구") == (sameSession ? "201" : nil))
+                #expect(watcher.isCurrentRoutingAccount(tenantHost: host, accountGeneration: generation) == sameSession)
+                watcher.readIncrementalForTesting()
+            }
+            #expect(enricher.confirmedMemberId(forHost: host) == "910")
+            #expect(enricher.confirmedMemberId(forHost: "other.example.invalid") == nil)
+        }
+    }
+
     enum LegacyLogSessionScenario: CaseIterable {
         case unprofiled, unchanged, sameMember, otherMember, sameMemberBeforeParsing
         case passiveSameMember, passiveOtherMember
@@ -4877,7 +4927,7 @@ struct DoorayAttachmentEnricherTests {
             #expect(!canOpenBeforeProfile)
             try #require(await enricher.authorizeThreadSocket()?.memberId == newMember)
             watcher.readIncrementalForTesting()
-            #expect(!engine.cardRoomOpening(cardId: cardId).click)
+            #expect(engine.cardRoomOpening(cardId: cardId).click == !changesMember)
             #expect(watcher.lookupChannelId(forTitle: "Ops") == (changesMember ? nil : "101"))
             if watcher.candidateChannelIds(forTitle: "Ops", tenantHost: host).contains("101") {
                 var verified = DoorayNotification(

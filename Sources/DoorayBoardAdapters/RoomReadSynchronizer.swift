@@ -281,6 +281,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private let queue = DispatchQueue(label: "io.github.ddangjin.dooray-board.room-read-sync", qos: .utility)
     private let handlerLock = NSLock()
     private var _onResolved: (@Sendable (DoorayNotification, UUID) -> Void)?
+    private var _onThreadCandidates: (@Sendable (_ ids: [String], _ tenantHost: String) -> Void)?
 
     // Invalidate queued publications as soon as the socket changes, without having the
     // log or delivery queue wait for this queue (which can itself consult the log watcher).
@@ -329,7 +330,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var smallDirectory: Set<String>?
     private var directOpponents: [String: DirectOpponent]?
     private var observingMessagesSince: Date?
-    private var directoryRequestedAt: Date?
     private var identificationClockGeneration: UInt64?
     private var verifiesAccountOwnedTitles: Bool { directoryWatcher?.ownsTitleMappingCache == true }
 
@@ -381,6 +381,12 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     public var onResolved: (@Sendable (DoorayNotification, UUID) -> Void)? {
         get { handlerLock.withLock { _onResolved } }
         set { handlerLock.withLock { _onResolved = newValue } }
+    }
+
+    /// Receives threads that may hold a delivery titled after its parent room.
+    public var onThreadCandidates: (@Sendable (_ ids: [String], _ tenantHost: String) -> Void)? {
+        get { handlerLock.withLock { _onThreadCandidates } }
+        set { handlerLock.withLock { _onThreadCandidates = newValue } }
     }
 
     public func resolve(_ delivery: DoorayNotification) {
@@ -559,7 +565,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         if sample.generation != identificationClockGeneration {
             if let boundary = sample.generationBeganAt {
                 observingMessagesSince = accountGeneration == nil ? nil : boundary
-                directoryRequestedAt = nil
                 resetIdentification()
                 // Pending deliveries refer to the old dates, even when a
                 // correction makes the old and new wall-time ranges overlap.
@@ -605,7 +610,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         observingMessagesSince = accountGeneration == nil ? nil : sameClock ? receivedAt : sample?.generationBeganAt
         smallDirectory = nil
         directOpponents = nil
-        directoryRequestedAt = nil
         self.connection = connection
         logConnectionID = accountGeneration.map { _ in UUID() }
         self.accountGeneration = accountGeneration
@@ -829,7 +833,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 }
                 sync.setDirectoryReady(true)
                 sync.hasCompleteTitles = update == .complete
-                sync.directoryRequestedAt = publication == .accepted ? requestedAt : nil
                 sync.scheduleMembershipRecheck()
                 if sync.hasCompleteTitles {
                     sync.titledRooms = Set(served.lazy.filter(\.hasTitle).map(\.receipt.channelId))
@@ -1047,6 +1050,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         retainDeliveries(tenantHost: tenantHost, accountGeneration: accountGeneration)
         unidentified.removeAll { $0.queuedResolution == nil && $0.attempts >= Self.maxIdentifyAttempts }
         var due: [UUID: Set<String>] = [:]
+        var threadLookups: [(id: UUID, parents: [String])] = []
         var wakeAt: Date?
         var isRetry = false
         let now = sample?.date ?? clock.now()
@@ -1061,16 +1065,31 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             }
             unidentified[index].retryAt = nil
             let opponents = directOpponents(forTitle: unidentified[index].delivery.title)
-            if opponents.isEmpty, requiresDirectOpponent(for: unidentified[index].delivery) {
-                postponeIdentification(at: index, reason: "noDirectRoom")
-                continue
-            }
             unidentified[index].directOpponents = opponents
             if !opponents.isEmpty, unidentified[index].delivery.sender != nil, unidentified[index].directDelivery == nil {
                 unidentified[index].directDelivery = Self.withoutSender(unidentified[index].delivery)
             }
             let item = unidentified[index]
-            let (rooms, closesAt) = candidateRooms(for: item, titled: titleCandidates(for: item))
+            let titled = titleCandidates(for: item)
+            if opponents.isEmpty, titled.isEmpty {
+                let parents = threadParents(of: item.delivery)
+                if !parents.isEmpty {
+                    let closesAt = item.delivery.deliveredDate.addingTimeInterval(Self.matchWindow)
+                    if now <= closesAt {
+                        wakeAt = min(wakeAt ?? closesAt, closesAt)
+                    } else {
+                        unidentified[index].isDue = false
+                        unidentified[index].attempts += 1
+                        threadLookups.append((item.delivery.id, parents))
+                    }
+                    continue
+                }
+                if requiresDirectOpponent(for: item.delivery) {
+                    postponeIdentification(at: index, reason: "noDirectRoom")
+                    continue
+                }
+            }
+            let (rooms, closesAt) = candidateRooms(for: item, titled: titled)
             // Activity can still arrive until the matching window closes.
             if rooms.count <= Self.maxCandidates, let closesAt, now <= closesAt {
                 wakeAt = min(wakeAt ?? closesAt, closesAt)
@@ -1088,6 +1107,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             due[item.delivery.id] = rooms
         }
         scheduleIdentification(at: wakeAt, now: now)
+        for lookup in threadLookups { traceThread(of: lookup.id, through: lookup.parents) }
         guard !due.isEmpty else { return }
         let round = due
         let generation = identificationClockGeneration
@@ -1099,6 +1119,43 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         ) { sync, pages in
             sync.resolveSenders(in: pages, clockGeneration: generation) { sync, names in
                 sync.finishIdentifying(round, pages: pages, names: names, clockGeneration: generation)
+            }
+        }
+    }
+
+    private func threadParents(of delivery: DoorayNotification) -> [String] {
+        guard verifiesAccountOwnedTitles else { return [] }
+        for title in ChannelTitleMatcher.possibleParentTitles(fromThreadTitle: delivery.title) {
+            let rooms = (directoryWatcher?.candidateChannelIds(forTitle: title, tenantHost: tenantHost) ?? [])
+                .union(directOpponents(forTitle: title).keys)
+            if !rooms.isEmpty { return rooms.count <= Self.maxCandidates ? rooms.sorted() : [] }
+        }
+        return []
+    }
+
+    // Messenger no longer records the threads it notified about, and the socket reports only
+    // those that change while connected. The parent room's log still links each root message to its thread.
+    // Those links only select candidates: the thread watcher verifies the reply and its read position.
+    private func traceThread(of id: UUID, through parents: [String]) {
+        let generation = identificationClockGeneration
+        fetchLogs(of: parents, limit: Int(Self.maxLogs), into: [:], clockGeneration: generation) { sync, pages in
+            guard let index = sync.unidentified.firstIndex(where: { $0.delivery.id == id }) else { return }
+            let item = sync.unidentified[index]
+            let earliest = item.delivery.deliveredDate.addingTimeInterval(-Self.matchWindow)
+            let threads = Set(pages.values.lazy.flatMap(\.entries).compactMap { entry in
+                entry.threadUpdatedAt.map { $0 >= earliest } == true ? entry.threadChannelId : nil
+            })
+            if !threads.isEmpty, let host = sync.tenantHost {
+                sync.unidentified.remove(at: index)
+                sync.logger?.log("read-sync", "threadsTraced", fields: ["count": .number(threads.count)])
+                sync.onThreadCandidates?(threads.sorted(), host)
+                return
+            }
+            let failed = pages.count < parents.count
+            sync.postponeIdentification(at: index, reason: failed ? "fetchFailed" : "noThread", candidates: parents.count)
+            if failed, item.attempts == 1 {
+                sync.unidentified[index].retryAt = sync.clock.now().addingTimeInterval(Self.identifyRetryDelay)
+                sync.identifyNext()
             }
         }
     }
@@ -1174,12 +1231,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             ?? candidates(item.delivery.title, tenantHost)
     }
 
-    /// Without socket evidence for the whole window, a title listed after it closed still names the room.
-    /// An older directory cannot: the room might have been renamed before the message arrived.
+    /// Without socket evidence for the whole window, the title together with a matching body, sender and time names the room.
     private func reliesOnTitle(_ item: Unidentified) -> Bool {
-        guard verifiesAccountOwnedTitles, smallDirectory == nil || item.hasIncompleteMessageHistory,
-              let directoryRequestedAt,
-              directoryRequestedAt > item.delivery.deliveredDate.addingTimeInterval(Self.matchWindow) else { return false }
+        guard verifiesAccountOwnedTitles, smallDirectory == nil || item.hasIncompleteMessageHistory else { return false }
         return item.hasIncompleteMessageHistory || item.messageRooms.isEmpty || item.messageRooms.count > Self.maxCandidates
             || !(item.hasCompleteMessageWindow || observesStart(ofWindowAt: item.delivery.deliveredDate))
     }
@@ -1286,12 +1340,14 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 continue
             }
             var matches: [DoorayNotification] = []
+            var matchIsBot = false
             var ambiguousUpload = false
             var unprovenOpponent = false
             for room in rooms {
                 guard let page = pages[room] else { continue }
                 let opponent = item.directOpponents[room]
                 var newest: DoorayNotification?
+                var newestIsBot = false
                 for entry in page.entries {
                     let isOpponent = opponent?.isSender(of: entry) == true
                     let delivery = isOpponent ? item.directDelivery ?? item.delivery : item.delivery
@@ -1313,17 +1369,22 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                         guard entry.seq > (previous.channelSeq ?? 0) else { continue }
                     }
                     newest = message
+                    newestIsBot = entry.isBotMessage
                 }
                 if ambiguousUpload { break }
-                if let newest { matches.append(newest) }
+                if let newest {
+                    matches.append(newest)
+                    matchIsBot = newestIsBot
+                }
             }
             // A failed, incomplete, or truncated log could hide a second match.
             let earliestMatch = item.delivery.deliveredDate.addingTimeInterval(-Self.matchWindow)
             let match = matches.first
             let hasSender = match?.sender.map { ChannelTitleMatcher.normalize($0).isEmpty } == false
             let titleNamesRoom = match?.channelId.map { titled == [$0] } == true
+            // Only a DM or a service room such as Dooray! News notifies without naming the sender.
             let hasVerifiedSender = match?.hasVerifiedDirectOpponent == true || !verifiesAccountOwnedTitles
-                || (item.delivery.sender != nil && (hasSender || titleNamesRoom))
+                || (item.delivery.sender != nil ? hasSender || titleNamesRoom : matchIsBot && titleNamesRoom)
             let reason: String? = ambiguousUpload ? "ambiguousUpload"
                 : rooms.contains(where: { pages[$0] == nil }) ? "fetchFailed"
                 : matches.count > 1 ? "sharedBody"

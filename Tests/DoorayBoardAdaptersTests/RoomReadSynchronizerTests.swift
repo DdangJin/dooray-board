@@ -18,6 +18,7 @@ struct RoomReadSynchronizerTests {
         let details = LockedBox<[String: DoorayRoomSummary]>([:])
         let pages = LockedBox<[String: DoorayChannelLogsPage]>([:])
         let names = LockedBox<[String: String]>([:])
+        let threads = LockedBox<[DoorayThreadChannelSummary]>([])
         let requests = LockedArray<String>()
         let logRequests = LockedArray<String>()
         let logLimits = LockedArray<Int>()
@@ -69,6 +70,12 @@ struct RoomReadSynchronizerTests {
             } else {
                 completion(page)
             }
+        }
+
+        func fetchThreadChannels(
+            channelIds: [String], expectedHost: String?, completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void
+        ) {
+            completion(DoorayThreadChannelsSnapshot(threads: threads.value.filter { channelIds.contains($0.channelId) }))
         }
 
         func resolveMemberNames(
@@ -2373,7 +2380,9 @@ struct RoomReadSynchronizerTests {
                                       accountGeneration: accountGeneration)
             }
             #expect(isRead(0))
-            #expect(!isRead(0, channelId: nil))
+            // The title names one listed room, so that room's cutoff applies before the room is identified.
+            #expect(isRead(0, channelId: nil))
+            #expect(!isRead(0.1, channelId: nil))
             #expect(!isRead(0.1))
             #expect(!isRead(0, accountGeneration: nil))
 
@@ -2436,8 +2445,8 @@ struct RoomReadSynchronizerTests {
             if !restart {
                 #expect(watcher.isAlreadyRead(channelId: "102", title: "Departed", deliveredDate: readAt,
                                               tenantHost: Self.host, accountGeneration: 0))
-                #expect(!watcher.isAlreadyRead(channelId: nil, title: "Departed", deliveredDate: readAt,
-                                               tenantHost: Self.host, accountGeneration: 0))
+                #expect(watcher.isAlreadyRead(channelId: nil, title: "Departed", deliveredDate: readAt,
+                                              tenantHost: Self.host, accountGeneration: 0))
             }
 
             publish([room("101", "New"), unchanged, room("206", "Reused")], complete: true)
@@ -2784,7 +2793,7 @@ struct RoomReadSynchronizerTests {
         }
     }
 
-    @Test("A senderless DM opens its room and follows its read cursor only with verified opponent proof",
+    @Test("A senderless DM is assigned its room only with verified opponent proof; otherwise its title still opens it",
           arguments: DirectSenderEvidence.allCases)
     func senderlessDirectRoom(evidence: DirectSenderEvidence) async throws {
         final class LinkResolver: DeepLinkResolverPort, @unchecked Sendable {
@@ -2869,7 +2878,10 @@ struct RoomReadSynchronizerTests {
             try #require(delivery.sender == nil)
             _ = board.showBatch([delivery], bypassFilter: false)
             let original = try #require(board.snapshot.cards.first)
-            #expect(board.activateCard(cardId: original.id).contains(.executeActivation(.activateMessenger)))
+            let url = try #require(URL(string: "dooray-messenger-pubo://\(Self.host)/messenger/channel/101"))
+            #expect(board.activateCard(cardId: original.id).contains(
+                .executeActivation(evidence == .duplicateTitle ? .activateMessenger : .openDeepLink(url))
+            ))
             h.resolve(delivery)
             flush()
             #expect(h.fetcher.logRequests.elements.isEmpty)
@@ -2890,13 +2902,11 @@ struct RoomReadSynchronizerTests {
                 #expect(resolved.elements.map(\.channelSeq) == [6])
                 #expect(current.channelId == "101")
                 #expect(current.messages.first?.sender == title)
-                let url = try #require(URL(string: "dooray-messenger-pubo://\(Self.host)/messenger/channel/101"))
-                #expect(board.activateCard(cardId: current.id).contains(.executeActivation(.openDeepLink(url))))
             } else {
                 #expect(resolved.elements.isEmpty)
                 #expect(current.channelId == nil)
-                #expect(board.activateCard(cardId: current.id).contains(.executeActivation(.activateMessenger)))
             }
+            #expect(board.activateCard(cardId: current.id).contains(.executeActivation(.openDeepLink(url))))
 
             settings.update { $0.mentionKeywords = ["부탁드립니다"] }
             board.reclassifyAll()
@@ -2918,8 +2928,12 @@ struct RoomReadSynchronizerTests {
             flush()
             let receipt = try #require(h.applied.elements.last?.receipt)
             #expect(receipt.channelId == "101" && receipt.through == 6)
-            board.markRoomsRead([receipt], tenantHost: Self.host, accountGeneration: 0)
+            // A sequence covers only an identified delivery; reading the whole room covers both.
+            let sequenceOnly = RoomReadReceipt(channelId: "101", through: 6, unsequencedThrough: nil)
+            board.markRoomsRead([sequenceOnly], tenantHost: Self.host, accountGeneration: 0)
             #expect(board.snapshot.cards.isEmpty == evidence.isVerified)
+            board.markRoomsRead([receipt], tenantHost: Self.host, accountGeneration: 0)
+            #expect(board.snapshot.cards.isEmpty)
         }
     }
 
@@ -2930,7 +2944,9 @@ struct RoomReadSynchronizerTests {
     }
 
     /// The account-owned directory, synchronizer and board wired as in the app.
-    private func withBoard(_ body: (Harness, BoardEngine, @escaping () -> Void) throws -> Void) throws {
+    private func withBoard(
+        mode: DisplayMode = .dedicatedBoard, _ body: (Harness, BoardEngine, @escaping () -> Void) throws -> Void
+    ) throws {
         try withTempDirectory { dir in
             let clock = FakeClock()
             let scheduler = FakeScheduler(clock: clock)
@@ -2942,7 +2958,7 @@ struct RoomReadSynchronizerTests {
             watcher.seedForTesting()
             let board = BoardEngine(
                 clock: clock, calendar: SystemCalendar(), settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(
-                    displayMode: .dedicatedBoard, useDeepLinkOnCardClick: true
+                    displayMode: mode, useDeepLinkOnCardClick: true
                 )), scheduler: scheduler, deepLinkResolver: RoomLinks(), readSyncWatcher: watcher
             )
             let h = Harness(
@@ -2962,6 +2978,7 @@ struct RoomReadSynchronizerTests {
             // More rooms than can be checked without evidence that narrows them.
             h.fetcher.directory.value = [
                 h.room("101", opponent: "901", seq: 9, read: 4), h.room("201", title: "서버 도구", seq: 9, read: 4),
+                h.room("700", title: "Dooray! News", seq: 9, read: 4),
             ] + (301...306).map { h.room("\($0)", title: "방 \($0)", seq: 1, read: 0) }
             h.fetcher.names.value = ["901": "홍길동", "902": "김개발"]
             try body(h, board, h.sync.flushForTesting)
@@ -3059,15 +3076,15 @@ struct RoomReadSynchronizerTests {
         }
     }
 
-    @Test("A delivery received while disconnected is identified under a title reloaded afterwards",
-          arguments: ["reloaded", "sameTitleTwice", "otherBody", "loadedBefore"])
-    func socketGapUsesFreshDirectoryTitle(scenario: String) throws {
+    @Test("A delivery without socket evidence is identified by its title and message",
+          arguments: ["reloaded", "sameTitleTwice", "otherBody", "startup"])
+    func socketGapUsesTitleAndMessage(scenario: String) throws {
         try withBoard { h, board, flush in
             if scenario == "sameTitleTwice" {
                 let twin = h.room("202", title: "서버 도구", seq: 9, read: 4)
                 h.fetcher.directory.withLock { $0?.append(twin) }
             }
-            if scenario != "loadedBefore" {
+            if scenario != "startup" {
                 h.send(.connected)
                 h.scheduler.advance(by: 60, drain: flush)
                 h.send(.disconnected)
@@ -3079,13 +3096,13 @@ struct RoomReadSynchronizerTests {
             h.fetcher.pages.value = ["201": page(row), "202": page(twinRow)]
             let delivery = h.delivery(1, "서버 도구", "김개발: 확인 가능하실까요?", at: at)
             _ = board.showBatch([delivery], bypassFilter: true)
-            // A directory loaded inside the matching window cannot show that the room kept its title.
-            if scenario == "loadedBefore" { h.send(.connected) }
+            if scenario == "startup" { h.send(.connected) }
             h.resolve(delivery)
-            h.scheduler.advance(by: scenario == "loadedBefore" ? 6 : 600, drain: flush)
-            if scenario != "loadedBefore" { h.send(.connected) }
-            #expect(h.identified.elements.compactMap(\.channelId) == (scenario == "reloaded" ? ["201"] : []))
-            #expect(board.snapshot.cards.first?.channelId == (scenario == "reloaded" ? "201" : nil))
+            h.scheduler.advance(by: scenario == "startup" ? 6 : 600, drain: flush)
+            if scenario != "startup" { h.send(.connected) }
+            let identified = scenario == "reloaded" || scenario == "startup"
+            #expect(h.identified.elements.compactMap(\.channelId) == (identified ? ["201"] : []))
+            #expect(board.snapshot.cards.first?.channelId == (identified ? "201" : nil))
         }
     }
 
@@ -3108,6 +3125,210 @@ struct RoomReadSynchronizerTests {
             h.send(.connected)
             #expect(h.fetcher.logRequests.elements == ["201", "301"])
             #expect(h.identifiedDeliveries.elements.isEmpty)
+        }
+    }
+
+    @Test("A service message without a sender prefix is identified in the room its title names",
+          arguments: ["bot", "person", "otherTitle"])
+    func serviceMessageWithoutSender(scenario: String) throws {
+        try withBoard { h, board, flush in
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: flush)
+            let at = h.clock.now()
+            let text = "새 댓글이 등록되었습니다"
+            let row = DoorayChannelLogEntry(
+                id: "5", channelId: "700", seq: 5, type: scenario == "person" ? 0 : 2, senderId: "700",
+                senderName: "Dooray! 업무", sentAt: at, text: text, isBotMessage: scenario != "person", attachment: nil
+            )
+            h.fetcher.pages.value = ["700": page(row)]
+            h.send(.message(channelId: "700", seq: 5))
+            let delivery = h.delivery(1, scenario == "otherTitle" ? "모르는 제목" : "Dooray! News", text, at: at)
+            try #require(delivery.sender == nil)
+            _ = board.showBatch([delivery], bypassFilter: true)
+            h.resolve(delivery)
+            h.scheduler.advance(by: 6, drain: flush)
+            #expect(h.identified.elements.compactMap(\.channelId) == (scenario == "bot" ? ["700"] : []))
+            guard scenario == "bot" else { return }
+
+            let card = try #require(board.snapshot.cards.first)
+            #expect(card.highestPriority == .bot)
+            #expect(board.activateCard(cardId: card.id).contains(.executeActivation(.openDeepLink(RoomLinks.url("700")))))
+            board.markRoomsRead([RoomReadReceipt(channelId: "700", through: 5, unsequencedThrough: nil)],
+                                tenantHost: Self.host, accountGeneration: 0)
+            #expect(board.snapshot.cards.isEmpty)
+        }
+    }
+
+    enum TitleFallback: CaseIterable { case unique, shared, unlisted, threadUnderRoom, threadUnderUnlisted }
+
+    @Test("An unidentified delivery still opens the only room its title names and follows that room's full read",
+          arguments: TitleFallback.allCases, [DisplayMode.dedicatedBoard, .banner])
+    func unidentifiedDeliveryFallsBackToTitle(title kind: TitleFallback, mode: DisplayMode) throws {
+        try withBoard(mode: mode) { h, board, flush in
+            if kind == .shared {
+                let twin = h.room("202", title: "서버 도구", seq: 9, read: 4)
+                h.fetcher.directory.withLock { $0?.append(twin) }
+            }
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: flush)
+            let title = switch kind {
+            case .unique, .shared: "서버 도구"
+            case .unlisted: "모르는 제목"
+            case .threadUnderRoom: "서버 도구 | 점검 일정"
+            case .threadUnderUnlisted: "모르는 제목 | 점검 일정"
+            }
+            let at = h.clock.now()
+            // The message was deleted, so no log can identify it.
+            h.fetcher.pages.value = ["201": page(), "202": page()]
+            let delivery = h.delivery(1, title, "김개발: 지운 메시지", at: at)
+            _ = board.showBatch([delivery], bypassFilter: true)
+            h.resolve(delivery)
+            h.scheduler.advance(by: 60, drain: flush)
+            #expect(h.identified.elements.isEmpty)
+
+            let opens = kind == .unique || kind == .threadUnderRoom
+            let actions = board.activateNotification(notificationId: delivery.id)
+            #expect(actions.contains { effect in
+                switch effect {
+                case .executeActivation(.openDeepLink(let url)), .executeBannerActivation(.openDeepLink(let url), _):
+                    url == RoomLinks.url("201")
+                default: false
+                }
+            } == opens)
+
+            func read(_ id: String, before cutoff: Date?) {
+                board.markRoomsRead([RoomReadReceipt(channelId: id, through: 9, unsequencedThrough: cutoff)],
+                                    tenantHost: Self.host, accountGeneration: 0)
+            }
+            // Neither a sequence nor an earlier cutoff covers a delivery without a sequence.
+            read("201", before: nil)
+            read("201", before: at.addingTimeInterval(-1))
+            read("301", before: at.addingTimeInterval(60))
+            #expect(board.visibleCount == 1)
+            read("201", before: at.addingTimeInterval(60))
+            #expect(board.visibleCount == (kind == .unique ? 0 : 1))
+        }
+    }
+
+    @Test("A delivery that arrives after its uniquely titled room was read is not shown", arguments: [false, true])
+    func lateDeliveryOfReadRoom(isShared: Bool) throws {
+        try withBoard { h, board, flush in
+            let twin = h.room("202", title: "서버 도구", seq: 9, read: 4)
+            if isShared { h.fetcher.directory.withLock { $0?.append(twin) } }
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: flush)
+            let at = h.clock.now()
+            h.clock.advance(by: 2)
+            h.fetcher.details.value["201"] = h.room("201", title: "서버 도구", seq: 10, read: 10)
+            h.send(.read(channelId: "201", through: 10))
+            h.clock.advance(by: 3)
+            _ = board.showBatch([h.delivery(1, "서버 도구", "김개발: 이미 읽은 말", at: at)], bypassFilter: false)
+            #expect(board.snapshot.cards.isEmpty == !isShared)
+            _ = board.showBatch([h.delivery(2, "서버 도구", "김개발: 새 말", at: h.clock.now())], bypassFilter: false)
+            #expect(board.snapshot.cards.flatMap(\.messages).contains { $0.recId == 2 })
+        }
+    }
+
+    @Test("A thread delivery received while disconnected is traced through its parent room",
+          arguments: ["recent", "older", "failed", "directParent"])
+    func threadDeliveryIsTracedThroughParent(scenario: String) throws {
+        try withBoard { h, _, flush in
+            let candidates = LockedArray<String>()
+            h.sync.onThreadCandidates = { ids, host in
+                #expect(host == Self.host)
+                candidates.append(contentsOf: ids)
+            }
+            h.send(.connected)
+            h.scheduler.advance(by: 60, drain: flush)
+            h.send(.disconnected)
+            let at = h.clock.now()
+            let parent = scenario == "directParent" ? "101" : "201"
+            var root = wireEntry(5, room: parent, sender: "902", at: at.addingTimeInterval(-3_600), text: "점검 일정")
+            root.threadChannelId = "880"
+            root.threadUpdatedAt = scenario == "older" ? at.addingTimeInterval(-60) : at.addingTimeInterval(1)
+            var other = wireEntry(6, room: parent, sender: "902", at: at.addingTimeInterval(-3_000), text: "다른 글")
+            other.threadChannelId = "881"
+            other.threadUpdatedAt = at.addingTimeInterval(-600)
+            if scenario != "failed" { h.fetcher.pages.value = [parent: page(root, other)] }
+            h.resolve(h.delivery(1, "\(scenario == "directParent" ? "홍길동" : "서버 도구") | 점검 일정", "김개발: 답글입니다", at: at))
+            h.scheduler.advance(by: 60, drain: flush)
+            #expect(h.fetcher.logRequests.elements.isEmpty)
+
+            h.send(.connected)
+            #expect(h.fetcher.logRequests.elements == [parent])
+            if scenario == "failed" {
+                h.fetcher.pages.value = [parent: page(root, other)]
+                h.scheduler.advance(by: 6, drain: flush)
+            }
+            #expect(candidates.elements == (scenario == "older" ? [] : ["880"]))
+            let requests = h.fetcher.logRequests.elements.count
+            h.scheduler.advance(by: 60, drain: flush)
+            #expect(h.fetcher.logRequests.elements.count == requests)
+        }
+    }
+
+    @Test("A thread started while disconnected gets its own card, link and read position after reconnecting")
+    func threadStartedDuringSocketGap() throws {
+        final class Stream: ThreadEventStreaming, @unchecked Sendable {
+            let receiver = LockedBox<(@Sendable (ThreadSocketEvent) -> Void)?>(nil)
+            func start(_ receive: @escaping @Sendable (ThreadSocketEvent) -> Void) { receiver.value = receive }
+            func stop() { receiver.value = nil }
+        }
+        try withBoard { h, board, flush in
+            let stream = Stream()
+            let threads = DoorayThreadReplyWatcher(
+                logsFetcher: h.fetcher, settingsStore: InMemorySettingsStore(initial: SettingsSnapshot()),
+                memberIdProvider: { nil }, activeChannelIdProvider: { nil }, clock: h.clock, monotonicClock: h.clock,
+                scheduler: h.scheduler, callbackQueue: nil, initialLowPowerMode: false,
+                eventStream: stream, apiHostProvider: { Self.host }, accountGenerationProvider: { 0 }
+            )
+            defer { threads.stop() }
+            threads.onRoomSyncSignal = { signal, host, _ in h.sync.handle(signal, tenantHost: host, connectedAccountGeneration: 0) }
+            threads.onNotifications = { _ = board.showBatch($0, bypassFilter: false) }
+            threads.onThreadReadThrough = { id, seq, host, generation in
+                board.markThreadRead(channelId: id, through: seq, tenantHost: host, accountGeneration: generation)
+            }
+            h.sync.onThreadCandidates = { threads.seedThreadCandidates($0, tenantHost: $1) }
+            func settle() {
+                for _ in 0..<3 { threads.flushForTesting(); flush() }
+            }
+            func send(_ event: ThreadSocketEvent) {
+                stream.receiver.value?(event)
+                settle()
+            }
+            threads.start()
+            settle()
+            send(.connected(memberId: "7"))
+            h.scheduler.advance(by: 60, drain: settle)
+            send(.disconnected)
+
+            let at = h.clock.now()
+            let delivery = h.delivery(1, "서버 도구 | 점검 일정", "김개발: 답글입니다", at: at)
+            _ = board.showBatch([delivery], bypassFilter: false)
+            h.resolve(delivery)
+            h.scheduler.advance(by: 30, drain: settle)
+            var root = wireEntry(5, room: "201", sender: "902", at: at.addingTimeInterval(-60), text: "점검 일정")
+            root.threadChannelId = "880"
+            root.threadUpdatedAt = at
+            h.fetcher.pages.value = ["201": page(root)]
+            h.fetcher.threads.value = [DoorayThreadChannelSummary(
+                isFollowing: true, viewerId: "7", channelId: "880", parentChannelId: "201", parentChannelTitle: "서버 도구",
+                parentChannelOpponentId: nil, parentChannelLogId: "5", rootMessageText: "점검 일정", title: nil,
+                seq: 1, readSeq: 0, unreadCount: 1, updatedAt: at,
+                recentEntries: [wireEntry(1, room: "880", sender: "902", at: at, text: "답글입니다")]
+            )]
+            let before = try #require(board.snapshot.cards.first)
+            #expect(before.thread == nil)
+            #expect(board.activateCard(cardId: before.id).contains(.executeActivation(.openDeepLink(RoomLinks.url("201")))))
+
+            send(.connected(memberId: "7"))
+            #expect(board.snapshot.cards.count == 1)
+            let card = try #require(board.snapshot.cards.first)
+            #expect(card.thread?.channelId == "880")
+            #expect(card.messages.map(\.recId) == [1] && card.messages.first?.channelSeq == 1)
+            #expect(board.activateCard(cardId: card.id).contains(.executeActivation(.openDeepLink(RoomLinks.url("880")))))
+            send(.read(channelId: "880", through: 1))
+            #expect(board.snapshot.cards.isEmpty)
         }
     }
 
@@ -3183,7 +3404,7 @@ struct RoomReadSynchronizerTests {
         case sameBodyInTwoRooms, unknownSenderInOtherRoom, matchingTextInIdleRoom
     }
 
-    @Test("A title-only delivery opens only a uniquely verified room", arguments: RenameEvidence.allCases)
+    @Test("A title-only delivery is assigned only a uniquely verified room", arguments: RenameEvidence.allCases)
     func knownRoomRenameWithoutReconnect(evidence: RenameEvidence) throws {
         final class LinkResolver: DeepLinkResolverPort, @unchecked Sendable {
             var apiHost: String? { RoomReadSynchronizerTests.host }
@@ -3313,9 +3534,12 @@ struct RoomReadSynchronizerTests {
             let unresolved = try #require(board.snapshot.cards.first { $0.messages.contains { $0.id == delivery.id } })
             #expect(unresolved.id != originalCard.id)
             #expect(unresolved.channelId == nil)
-            #expect(board.activateCard(cardId: unresolved.id).contains(.executeActivation(.activateMessenger)))
+            // Until the room is known, a click follows the title if it names a single room.
+            let isShared = evidence == .desktopNotification || evidence == .readDetail
+            let titleAction: ActivationAction = isShared ? .activateMessenger : .openDeepLink(opsLink)
+            #expect(board.activateCard(cardId: unresolved.id).contains(.executeActivation(titleAction)))
             _ = board.markRoomsRead(
-                [RoomReadReceipt(channelId: "202", through: 10, unsequencedThrough: at)],
+                [RoomReadReceipt(channelId: "202", through: 10, unsequencedThrough: nil)],
                 tenantHost: Self.host, accountGeneration: 0
             )
             #expect(board.snapshot.cards.contains { $0.id == unresolved.id })
@@ -3339,7 +3563,7 @@ struct RoomReadSynchronizerTests {
             if duplicate || idleMatch {
                 #expect(enrichmentRooms.elements.isEmpty)
                 #expect(resolved.channelId == nil)
-                #expect(board.activateCard(cardId: resolved.id).contains(.executeActivation(.activateMessenger)))
+                #expect(board.activateCard(cardId: resolved.id).contains(.executeActivation(titleAction)))
             } else {
                 #expect(enrichmentRooms.elements == ["101"])
                 #expect(resolved.channelId == "101")
@@ -4183,7 +4407,8 @@ struct RoomReadSynchronizerTests {
             }
             let earlyDate = boundary.addingTimeInterval(1)
             if !small {
-                let incomplete = h.delivery(2, "Room 1", "홍길동: 너무 이른 알림", at: earlyDate)
+                // No listed title can make up for the missing activity.
+                let incomplete = h.delivery(2, "Unlisted room", "홍길동: 너무 이른 알림", at: earlyDate)
                 send(.message(channelId: "1", seq: 1))
                 h.resolve(incomplete)
             }

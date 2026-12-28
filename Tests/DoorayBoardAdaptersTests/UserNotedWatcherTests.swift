@@ -1308,7 +1308,9 @@ struct UserNotedWatcherTests {
             func verify(_ row: DoorayNotification, sequence: Int64) -> [BoardEffect] {
                 let initial = engine.showBatch([row], bypassFilter: false)
                 #expect(!initial.contains { if case .requestAttachmentEnrichment = $0 { return true }; return false })
-                #expect(engine.activateNotification(notificationId: row.id).contains(.executeActivation(.activateMessenger)))
+                #expect(engine.activateNotification(notificationId: row.id).contains(
+                    .executeActivation(row.hasUnverifiedTenantOrigin ? .activateMessenger : .openDeepLink(url))
+                ))
                 var result = DoorayNotification(
                     recId: 0, title: title, subtitle: nil, body: body, deliveredDate: row.deliveredDate,
                     isTest: false, channelId: "42", channelSeq: sequence

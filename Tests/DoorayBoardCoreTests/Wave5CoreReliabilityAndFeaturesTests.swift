@@ -72,7 +72,8 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         initialSettings: SettingsSnapshot = SettingsSnapshot(),
         startNow: Date = Date(timeIntervalSince1970: 1_800_000_000),
         readSync: (any ReadSyncWatcherPort)? = nil,
-        deepLinkResolver: (any DeepLinkResolverPort)? = nil
+        deepLinkResolver: (any DeepLinkResolverPort)? = nil,
+        accountMemberId: (@Sendable (String) -> String?)? = nil
     ) -> (
         engine: BoardEngine,
         clock: FakeClock,
@@ -92,6 +93,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
             deepLinkResolver: deepLinkResolver,
             workspace: LocalStubWorkspace(),
             readSyncWatcher: readSync,
+            accountMemberId: accountMemberId,
             logger: StubLogger()
         )
         return (engine, clock, cal, settings, scheduler)
@@ -467,6 +469,13 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         let englishActions = try roomNavigationActions(cachedTitles: ["Dooray! News": "999999"])
         let configuredActions = try roomNavigationActions(cachedTitles: ["Dooray! 뉴스": "999999"], configuredMemberID: "111111")
         let unknownActions = try roomNavigationActions(cachedTitles: ["Other title": "999999"])
+        // The confirmed account names the member even when no title does, and outranks a title.
+        for titles in [[:], ["Dooray! News": "222222"]] {
+            let actions = try roomNavigationActions(cachedTitles: titles, accountMemberID: "999999")
+            #expect(actions.allSatisfy { $0 == .openDeepLink(english) })
+        }
+        let configuredOverAccount = try roomNavigationActions(cachedTitles: [:], configuredMemberID: "111111", accountMemberID: "999999")
+        #expect(configuredOverAccount.allSatisfy { $0 == .openDeepLink(configured) })
         #expect(englishActions.allSatisfy { $0 == .openDeepLink(english) })
         #expect(configuredActions.allSatisfy { $0 == .openDeepLink(configured) })
         #expect(unknownActions.allSatisfy { $0 == .activateMessenger })
@@ -474,14 +483,16 @@ struct Wave5CoreReliabilityAndFeaturesTests {
 
     private func roomNavigationActions(
         cachedTitles: [String: String],
-        configuredMemberID: String? = nil
+        configuredMemberID: String? = nil,
+        accountMemberID: String? = nil
     ) throws -> [ActivationAction] {
         let h = makeTestEngine(
             initialSettings: SettingsSnapshot(
                 cachedTitleToChannelId: cachedTitles,
                 doorayMemberId: configuredMemberID
             ),
-            deepLinkResolver: FakeDeepLinkResolver(apiHost: "example.dooray.com", requiresMemberId: true)
+            deepLinkResolver: FakeDeepLinkResolver(apiHost: "example.dooray.com", requiresMemberId: true),
+            accountMemberId: { $0 == "example.dooray.com" ? accountMemberID : nil }
         )
         let notification = DoorayNotification(
             recId: 501, title: "Sample Room", subtitle: nil, body: "Sample message",

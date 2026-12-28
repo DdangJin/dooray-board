@@ -230,9 +230,9 @@ extension BoardEngine {
         let settings = settingsStore.load()
         var roomsByTitle: [String: String?] = [:]
         // An inferred ID can be stale. Only the current, unambiguous title mapping identifies those rooms.
+        // Such a delivery has no sequence, so only a cutoff for the whole room can retire it.
         func room(of item: NotificationReadMetadata) -> String? {
             if let id = item.channelId, !item.channelIdInferredFromTitle { return id }
-            guard !requiresVerifiedRoomIdentity else { return nil }
             if let known = roomsByTitle[item.title] { return known }
             let id = lookupChannelIdForTitleLocked(item.title, settings: settings)
             roomsByTitle[item.title] = .some(id)

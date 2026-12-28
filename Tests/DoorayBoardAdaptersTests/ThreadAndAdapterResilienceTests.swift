@@ -3638,11 +3638,13 @@ struct ThreadAndAdapterResilienceTests {
             try FileManager.default.moveItem(at: replacement, to: cookies)
             stage.withLock { $0 = 1 }
             let card = try #require(board.snapshot.cards.first)
-            #expect(enricher.observedLogAccount(forHost: host).session == .awaitingProfile)
-            #expect(!board.cardRoomOpening(cardId: card.id).click)
-            #expect(enricher.observedLogAccount(forHost: host).session == .awaitingProfile
+            // A rewritten file with the same session is not a replacement.
+            let isReplaced = scenario != .sameSession
+            #expect((enricher.observedLogAccount(forHost: host).session == .awaitingProfile) == isReplaced)
+            #expect(board.cardRoomOpening(cardId: card.id).click == !isReplaced)
+            #expect((enricher.observedLogAccount(forHost: host).session == .awaitingProfile) == isReplaced
                     && enricher.observedAccountGeneration == originalGeneration,
-                    "Render-time route queries must not observe the replacement credentials")
+                    "Render-time route queries must not adopt the replacement credentials")
 
             let switchedAccount = scenario == .replacementBeforeFirstProfile || sequential
             var retainedIDs = switchedAccount ? Set([reply.id]) : []

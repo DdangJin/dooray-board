@@ -79,6 +79,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     let workspace: (any WorkspacePort)?
     let readSyncWatcher: (any ReadSyncWatcherPort)?
     let activationAccountGeneration: (@Sendable (String) -> UInt64?)?
+    // Called with BoardEngine.lock held, so it must only read cached state.
+    let accountMemberId: (@Sendable (String) -> String?)?
     let logger: (any LoggerPort)?
 
     var dailyCountDayKey: String = ""
@@ -399,6 +401,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         workspace: (any WorkspacePort)? = nil,
         readSyncWatcher: (any ReadSyncWatcherPort)? = nil,
         activationAccountGeneration: (@Sendable (String) -> UInt64?)? = nil,
+        accountMemberId: (@Sendable (String) -> String?)? = nil,
         logger: (any LoggerPort)? = nil,
         elapsedTime: (@Sendable () -> Duration)? = nil
     ) {
@@ -412,6 +415,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         self.workspace = workspace
         self.readSyncWatcher = readSyncWatcher
         self.activationAccountGeneration = activationAccountGeneration
+        self.accountMemberId = accountMemberId
         self.logger = logger
         let settings = settingsStore.load()
         self._snapshot = BoardSnapshot(

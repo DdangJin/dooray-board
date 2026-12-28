@@ -149,6 +149,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             roomReadSynchronizer.handle(signal, tenantHost: tenantHost, connectedAccountGeneration: generation)
         }
+        roomReadSynchronizer.onThreadCandidates = { [weak threadReplyWatcher] ids, tenantHost in
+            threadReplyWatcher?.seedThreadCandidates(ids, tenantHost: tenantHost)
+        }
         let engine = BoardEngine(
             clock: clock,
             calendar: calendar,
@@ -158,6 +161,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             workspace: workspace,
             readSyncWatcher: doorayLogWatcher,
             activationAccountGeneration: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: $0) },
+            accountMemberId: { attachmentEnricher.confirmedMemberId(forHost: $0) },
             logger: logger
         )
         doorayLogWatcher.isConfirmedThread = { [weak threadReplyWatcher, weak engine] channelId, tenantHost, generation in
