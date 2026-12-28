@@ -46,6 +46,20 @@ final class UpdateBundleSwap {
     private let target: URL
     private let originalFD: Int32
 
+    static func canInstall(in directory: String) -> Bool {
+        guard access(directory, W_OK | X_OK) == 0 else { return false }
+        // Check that the directory can be opened for publication without taking
+        // the lock here; another installer may temporarily hold it.
+        let descriptor = openParentDirectory(directory)
+        guard descriptor >= 0 else { return false }
+        close(descriptor)
+        return true
+    }
+
+    private static func openParentDirectory(_ path: String) -> Int32 {
+        open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    }
+
     init(at target: URL) throws {
         self.target = target
         // Pin the original inode across download and staging, so deleting it
@@ -149,7 +163,7 @@ final class UpdateBundleSwap {
         validateExisting: (URL) throws -> Void
     ) throws -> String {
         // build.sh holds this same directory lock through verification and rollback.
-        let directory = open(target.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        let directory = Self.openParentDirectory(target.deletingLastPathComponent().path)
         guard directory >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }

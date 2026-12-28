@@ -114,6 +114,7 @@ struct UpdateRelaunchFixture {
                      "the update prompt must identify the current app in the user's Applications folder")
         let permissionPrompt = prompt(refusal: .unwritableInstallDirectory)
         precondition(!permissionPrompt.allowsInPlaceInstall && permissionPrompt.informativeText.contains("쓰기 권한"))
+        precondition(permissionPrompt.informativeText.contains("읽기"))
         let locationPrompt = prompt(refusal: .notEligibleBundlePath)
         precondition(!locationPrompt.allowsInPlaceInstall && locationPrompt.informativeText.contains("~/Applications"))
         precondition(!locationPrompt.informativeText.contains("쓰기 권한"))

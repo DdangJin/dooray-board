@@ -142,7 +142,7 @@ public enum AppUpdateError: Error, Equatable, Sendable {
         case .notEligibleBundlePath:
             return "앱 내 업데이트를 하려면 디스크 이미지나 다른 위치가 아닌 /Applications 또는 ~/Applications에 설치한 앱을 실행하세요."
         case .unwritableInstallDirectory:
-            return "앱이 설치된 폴더에 쓰기 권한이 없어 앱 내 업데이트를 할 수 없습니다."
+            return "앱이 설치된 폴더에 필요한 접근 권한이 부족해 앱 내 업데이트를 할 수 없습니다. 폴더에 접근할 수 있는지, 읽기 및 쓰기 권한이 있는지 확인하세요."
         case .installFailed(let detail):
             return "앱 교체에 실패했습니다: \(detail)"
         }

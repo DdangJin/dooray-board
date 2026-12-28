@@ -12,7 +12,7 @@ struct UpdateBundleSwapTests {
             let fm = FileManager.default
             let parent = home.appendingPathComponent("Applications", isDirectory: true)
             let target = parent.appendingPathComponent("DoorayBoard.app", isDirectory: true)
-            try fm.createDirectory(at: parent, withIntermediateDirectories: false)
+            try fm.createDirectory(at: parent, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             let updater = GitHubReleaseUpdater(bundlePath: target.path, homeDirectory: home.path)
             try #require(updater.inPlaceInstallRefusal == nil)
 
@@ -43,6 +43,64 @@ struct UpdateBundleSwapTests {
             }
             #expect(error == .unwritableInstallDirectory)
             #expect(error.userMessage.contains("쓰기 권한"))
+        }
+    }
+
+    @Test func unreadableApplicationsDirectoryDoesNotOfferOrDownloadInPlaceUpdate() async throws {
+        try #require(geteuid() != 0)
+        try await withTempDirectoryAsync { home in
+            let fm = FileManager.default
+            let parent = home.appendingPathComponent("Applications", isDirectory: true)
+            let target = parent.appendingPathComponent("DoorayBoard.app", isDirectory: true)
+            try writeBundle("old", at: target)
+            try fm.setAttributes([.posixPermissions: 0o300], ofItemAtPath: parent.path)
+            defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path) }
+            try #require(access(parent.path, W_OK | X_OK) == 0)
+            try #require(access(parent.path, R_OK) == -1 && errno == EACCES)
+
+            var staged: URL?
+            do {
+                _ = try UpdateBundleSwap(at: target).install(validateExisting: { _ in
+                    Issue.record("Expected failure before validating the installed bundle")
+                }) { candidate in
+                    try writeBundle("new", at: candidate)
+                    staged = candidate
+                }
+                Issue.record("Expected opening the installation directory for locking to fail")
+            } catch {
+                let error = error as NSError
+                #expect(error.domain == NSPOSIXErrorDomain && error.code == Int(EACCES))
+            }
+            let workspace = try #require(staged).deletingLastPathComponent()
+            #expect(!fm.fileExists(atPath: workspace.path))
+            #expect(try readBundle(at: target) == script("old"))
+
+            let host = "\(UUID().uuidString.lowercased()).example.invalid"
+            let page = URL(string: "https://\(host)/release")!
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            StubURLProtocol.register(host: host) { _ in
+                Issue.record("No release assets should be downloaded from an unreadable installation directory")
+                throw URLError(.cancelled)
+            }
+            defer { StubURLProtocol.unregister(host: host) }
+            let updater = GitHubReleaseUpdater(allowedHosts: [host], bundlePath: target.path,
+                                               homeDirectory: home.path, session: URLSession(configuration: config))
+            #expect(updater.inPlaceInstallRefusal == .unwritableInstallDirectory)
+
+            let release = AppReleaseInfo(tagName: "v1.99.0", version: "1.99.0", releasePageURL: page,
+                                         dmgDownloadURL: page.appendingPathComponent("DoorayBoard.dmg"),
+                                         dmgFilename: "DoorayBoard.dmg",
+                                         sha256SumsURL: page.appendingPathComponent("SHA256SUMS.txt"))
+            let result = await withCheckedContinuation { continuation in
+                updater.installUpdate(release: release) { continuation.resume(returning: $0) }
+            }
+            guard case .failure(let error) = result else {
+                Issue.record("Expected install to be refused")
+                return
+            }
+            #expect(error == .unwritableInstallDirectory)
+            #expect(error.userMessage.contains("읽기"))
         }
     }
 

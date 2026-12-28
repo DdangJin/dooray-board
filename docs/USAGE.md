@@ -73,7 +73,7 @@ cd dooray-board
 태그 이동이나 동시 게시가 감지되면 배포를 멈추고 [게시 결과 확인 절차](DEVELOPMENT.md#publication-races)에 따라 태그와 최신 버전을 확인하세요.
 앱 내 업데이트는 `/Applications` 또는 `~/Applications`에 설치한 앱에서 지원합니다.
 디스크 이미지나 다른 위치에서 실행하면 설치 위치를 안내합니다.
-설치 폴더에 쓰기 권한이 없으면 권한 부족을 안내합니다.
+설치 폴더에 접근할 수 없거나 읽기·쓰기 권한이 부족하면 앱 내 설치 대신 권한 부족을 안내합니다.
 이때 릴리스 페이지에서 DMG를 받아 직접 설치하세요.
 앱 내 업데이트는 파일명에 다른 버전이 적힌 DMG를 건너뜁니다.
 공용 체크섬 파일과 CPU별 체크섬 파일이 함께 있으면, 선택된 CPU별 DMG를 해당 CPU의 체크섬으로 확인합니다. 예를 들어 `DoorayBoard-1.16.0-arm64.dmg`, `DoorayBoard-v1.16.0-arm64.dmg`, 버전이 없는 `DoorayBoard-arm64.dmg` 모두 `SHA256SUMS-arm64.txt`를 사용합니다.

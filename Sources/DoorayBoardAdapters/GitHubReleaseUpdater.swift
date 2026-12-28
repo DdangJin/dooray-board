@@ -218,9 +218,8 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
     }
 
     public var inPlaceInstallRefusal: AppUpdateError? {
-        AppUpdatePolicy.inPlaceInstallRefusal(bundlePath: bundlePath, homeDirectory: homeDirectory) { directory in
-            access(directory, W_OK | X_OK) == 0
-        }
+        AppUpdatePolicy.inPlaceInstallRefusal(bundlePath: bundlePath, homeDirectory: homeDirectory,
+                                             canWriteToDirectory: UpdateBundleSwap.canInstall)
     }
 
     public func checkLatestRelease(
