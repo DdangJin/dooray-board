@@ -193,6 +193,7 @@ the check. Report changed paths, exclusions and verification when handing off.
 Install the local hook in each clone with `./check-docs.sh --install`. It refuses
 to overwrite a different hook or replace custom hook configuration; ask the hook
 administrator to chain `./check-docs.sh --commit-msg "$1"` in that case.
+CI and release verification use read-only repository access. All checkouts disable credential persistence; subsequent Git checks use the local history. Only the Release publication job requests `contents: write`.
 CI checks each non-merge commit in the push or PR range, not the combined diff.
 For a new `main` ref, CI checks the push event's commit list against the checked-out tip.
 It rejects an incomplete list or one at the webhook limit instead of scanning inherited history.
