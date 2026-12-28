@@ -6675,6 +6675,97 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(ticks, 1, "A cancelled timer must not run maintenance")
     }
 
+    func testMidnightStandbyCountRefreshesOnMaintenanceOrDelivery() throws {
+        enum FirstEvent: CaseIterable { case maintenance, filtered, paused, hidden }
+        let calendar = FixedCalendar().calendar
+        let midnight = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 1, day: 2)))
+
+        func visibleSummary(in view: NSView) -> NSTextField? {
+            if let label = view as? NSTextField, !label.isHidden,
+               label.stringValue.hasPrefix("오늘 확인한 알림") {
+                return label
+            }
+            return view.subviews.lazy.compactMap { visibleSummary(in: $0) }.first
+        }
+
+        for firstEvent in FirstEvent.allCases {
+            let context = "\(firstEvent)"
+            let logger = RecordingLogger()
+            let h = makeHarness(now: midnight.addingTimeInterval(-60), initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard, hiddenChannelTitles: ["Room 99"], autoExpireOption: .off
+            ), logger: logger)
+            defer { h.overlay.stop() }
+
+            func deliver(_ id: Int64, room: String) {
+                let note = DoorayNotification(
+                    recId: id, title: "Room \(room)", subtitle: nil, body: "Synthetic message \(id)",
+                    deliveredDate: h.clock.now(), isTest: false, channelId: room
+                )
+                h.coordinator.handleWatcherEvent(.notifications([note]))
+            }
+            func boardRenders() -> Int {
+                logger.measurements.filter { $0 == "boardRender" || $0 == "boardOpen" }.count
+            }
+
+            deliver(1, room: "42")
+            let cardId = try XCTUnwrap(h.engine.snapshot.cards.first?.id)
+            h.coordinator.applyEffects(h.engine.dismissCard(cardId: cardId))
+            if firstEvent == .paused { h.coordinator.togglePause() }
+
+            let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+            let standby = try XCTUnwrap(panel.standbyViewForTesting)
+            let label = try XCTUnwrap(visibleSummary(in: standby))
+            XCTAssertTrue(label.stringValue.hasPrefix("오늘 확인한 알림 1건"), context)
+
+            let beforeSameDay = boardRenders()
+            deliver(2, room: "99")
+            XCTAssertEqual(boardRenders(), beforeSameDay, context)
+            XCTAssertFalse(label.isHidden, context)
+
+            if firstEvent == .hidden {
+                h.coordinator.setBoardHidden(true)
+                XCTAssertNil(h.overlay.boardPanelForTesting)
+            }
+            let rebuilds = panel.standbyViewRebuildCountForTesting
+            let beforeRollover = boardRenders()
+            h.clock.current = midnight.addingTimeInterval(1)
+            switch firstEvent {
+            case .maintenance: h.coordinator.handleAutoExpireTick()
+            case .filtered, .hidden: deliver(3, room: "99")
+            case .paused:
+                deliver(3, room: "43")
+                XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
+            }
+
+            XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 0, context)
+            XCTAssertNil(h.engine.snapshot.lastHandledAt, context)
+            XCTAssertTrue(h.engine.snapshot.cards.isEmpty, context)
+            if firstEvent != .hidden {
+                XCTAssertTrue(label.isHidden, "Standby still shows yesterday's count: \(context)")
+                XCTAssertTrue(panel.standbyViewForTesting === standby, context)
+                XCTAssertEqual(panel.standbyViewRebuildCountForTesting, rebuilds, context)
+            }
+
+            let expectedRenders = beforeRollover + (firstEvent == .hidden ? 0 : 1)
+            XCTAssertEqual(boardRenders(), expectedRenders, context)
+            deliver(4, room: "99")
+            h.coordinator.handleAutoExpireTick()
+            XCTAssertEqual(boardRenders(), expectedRenders, "Repeated receipt and maintenance: \(context)")
+            if firstEvent == .hidden {
+                XCTAssertNil(h.overlay.boardPanelForTesting)
+                h.coordinator.setBoardHidden(false)
+                let reopened = try XCTUnwrap(h.overlay.boardPanelForTesting?.standbyViewForTesting)
+                XCTAssertNil(visibleSummary(in: reopened))
+            } else {
+                XCTAssertTrue(label.isHidden, context)
+                XCTAssertEqual(panel.standbyViewRebuildCountForTesting, rebuilds, context)
+                h.clock.current = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: h.clock.now()))
+                deliver(5, room: "99")
+                XCTAssertEqual(boardRenders(), expectedRenders, "Already empty summary: \(context)")
+            }
+        }
+    }
+
     func testMidnightMaintenanceRefreshesActiveTemporaryMuteInOpenRoomsTab() throws {
         let calendar = FixedCalendar().calendar
         let midnight = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 1, day: 2)))

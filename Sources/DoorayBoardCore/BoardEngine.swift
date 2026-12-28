@@ -449,15 +449,25 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         let mentionRule = settings.mentionRule
         let now = clock.now()
         var recoveryNeeded = false
-        _ = rolloverDailyCountIfNeededLocked(now: now)
+        let hadDailySummary = _snapshot.dailyHandledCount > 0
+        let rolledOver = rolloverDailyCountIfNeededLocked(now: now)
         _snapshot.displayMode = settings.displayMode
         _snapshot.isBoardHidden = settings.isBoardHidden
         let admission = boardAdmissionBeforeBatch ?? (origin == .correlation ? nil : boardRecoveryAdmissionLocked())
-        func finishBoardRecovery(to effects: inout [BoardEffect]) {
+        func finishBoardBatch(to effects: inout [BoardEffect]) {
             // Correlated receipts can be admitted by an inner batch. Let the outer transaction
             // finish processing all new deliveries before retrying background recovery.
             if let admission, recoveryNeeded || boardRecoveryOpportunityLocked(since: admission) {
                 retryBoardRecoveriesLocked(to: &effects)
+            }
+            // A batch that displays nothing can still clear yesterday's standby summary.
+            if rolledOver && hadDailySummary && _snapshot.cards.isEmpty
+                && settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !_snapshot.isBoardHidden
+                && !effects.contains(where: {
+                    if case .renderBoard = $0 { return true }
+                    return false
+                }) {
+                effects.append(.renderBoard(_snapshot))
             }
         }
 
@@ -544,7 +554,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     }
                 }
             }
-            finishBoardRecovery(to: &pausedEffects)
+            finishBoardBatch(to: &pausedEffects)
             return pausedEffects
         }
 
@@ -680,7 +690,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     }
                 }
             }
-            finishBoardRecovery(to: &effects)
+            finishBoardBatch(to: &effects)
             return effects
         }
 
@@ -729,7 +739,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             logger?.log("board", "renderRequested", level: .debug, fields: ["cardCount": .number(_snapshot.cards.count), "acceptedCount": .number(acceptedCount)])
             effects.append(.renderBoard(_snapshot))
         }
-        finishBoardRecovery(to: &effects)
+        finishBoardBatch(to: &effects)
         return effects
     }
 
