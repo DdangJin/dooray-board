@@ -510,4 +510,53 @@ final class MessageCopyMenuTests: XCTestCase {
             XCTAssertEqual(try copyUsingVoiceOver(from: card, capturing: pasteboard), message)
         }
     }
+
+    func testOpenBannerAndCardContextMenusWithdrawWhenPrivacyTurnsOn() {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let first = notification(link: link)
+        let second = notification(link: nil, recId: 76)
+
+        // 1. BannerPanel withdraws open trackingContextMenu when privacyModeEnabled becomes true.
+        let panel = BannerPanel(notification: first, settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { panel.close() }
+        panel.coalesce(second)
+        let bannerMenu = panel.contextMenuForTesting()
+        XCTAssertFalse(bannerMenu.items.isEmpty)
+        panel.setTrackingContextMenuForTesting(bannerMenu)
+        panel.updateSettings(SettingsSnapshot(displayMode: .banner, toastDuration: 0, privacyModeEnabled: true))
+        XCTAssertTrue(bannerMenu.items.isEmpty)
+
+        // 2. BoardCardView withdraws open trackingContextMenu on privacy mask and blocks contextToggleExpand.
+        let card = ChannelCard(channelId: "77", title: "Review Room", messages: [second, first])
+        let cardView = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 420, height: 300),
+            card: card,
+            isHighlighted: false,
+            scale: .medium,
+            onActivate: { _ in },
+            onDismiss: {},
+            onMute: { _ in },
+            onTogglePin: {},
+            onOpenAttachmentLink: { _ in }
+        )
+        let cardMenu = cardView.contextMenuForTesting()
+        XCTAssertFalse(cardMenu.items.isEmpty)
+        cardView.setTrackingContextMenuForTesting(cardMenu)
+        cardView.configure(
+            frame: cardView.frame,
+            card: card,
+            isHighlighted: false,
+            scale: .medium,
+            isDense: false,
+            isExpanded: false,
+            fontMultiplier: 1.0,
+            useDeepLinkOnCardClick: true,
+            privacyModeEnabled: true,
+            mentionMatcher: DefaultMentionRangeMatcher(),
+            mentionRule: MentionRule()
+        )
+        XCTAssertTrue(cardMenu.items.isEmpty)
+        cardView.performContextToggleExpandForTesting()
+        XCTAssertFalse(cardView.isExpandedForTesting)
+    }
 }

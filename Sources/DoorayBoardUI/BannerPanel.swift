@@ -349,6 +349,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
     }
     public func contextMenuForTesting() -> NSMenu { buildContextMenu() }
+    package func setTrackingContextMenuForTesting(_ menu: NSMenu?) {
+        trackingContextMenu = menu
+    }
 
     public var isCopyFeedbackPendingForTesting: Bool { copyFeedbackWorkItem.isPending }
     public var hasDismissTimerForTesting: Bool { dismissTimer.isRunning }
@@ -663,6 +666,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     private func render(applyFrame: Bool) {
+        if settings.masksNotificationContent {
+            trackingContextMenu?.withdrawNotificationContent()
+            trackingContextMenu = nil
+        }
         if isExpanded && !canExpand {
             clearExpansion()
             syncPauseState()

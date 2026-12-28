@@ -8905,4 +8905,68 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.settings.load().boardPlacement, .window)
         XCTAssertNil(h.overlay.boardPanelForTesting)
     }
+
+    func testUnmuteAllRoomsAndEmptyTemporaryUndoRescheduleMaintenanceTimer() {
+        let h = makeHarness(
+            initialSettings: SettingsSnapshot(
+                displayMode: .banner,
+                mutedUntilByTitle: ["임시뮤트방": Date(timeIntervalSince1970: 1_796_176_800)]
+            )
+        )
+        defer { h.overlay.stop() }
+        h.coordinator.wire()
+
+        var maintenanceUpdates = 0
+        h.coordinator.onMaintenanceScheduleNeedsUpdate = { maintenanceUpdates += 1 }
+
+        h.coordinator.unmuteAllRooms()
+        XCTAssertTrue(h.settings.load().mutedUntilByTitle.isEmpty)
+        XCTAssertEqual(maintenanceUpdates, 1)
+
+        // Empty undo buffer with temporarily: true still reschedules maintenance wake.
+        h.overlay.onChannelUnmuteTemporary?(.title("없는방"))
+        XCTAssertEqual(maintenanceUpdates, 2)
+    }
+
+    func testPausedAttachmentPromotionNotifiesStatusIconNeedsUpdate() throws {
+        let h = makeHarness(
+            initialSettings: SettingsSnapshot(
+                displayMode: .banner,
+                filterMode: .dmAndMentionOnly,
+                mentionKeywords: ["@김개발"],
+                isPaused: false
+            )
+        )
+        defer { h.overlay.stop() }
+        h.enricher.deferEnrichment = true
+        h.coordinator.wire()
+
+        let botNote = NotificationClassifier.makeNotification(
+            recId: 88,
+            title: "배포방",
+            subtitle: nil,
+            body: "Jenkins: [배포] 알림",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "101",
+            rule: MentionRule(keywords: ["@김개발"])
+        )
+        h.coordinator.handleWatcherEvent(.notifications([botNote]))
+        XCTAssertEqual(h.enricher.enrichCalls.count, 1)
+
+        h.settings.update { $0.isPaused = true }
+        var statusUpdates = 0
+        h.coordinator.onStatusIconNeedsUpdate = { statusUpdates += 1 }
+
+        try h.enricher.complete(
+            botNote.id,
+            with: NotificationAttachment(title: "확인", text: "@김개발 확인 요청", titleLink: nil, colorHex: nil)
+        )
+        let exp = expectation(description: "main async attachment promotion applied")
+        DispatchQueue.main.async { exp.fulfill() }
+        wait(for: [exp], timeout: 2.0)
+
+        XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
+        XCTAssertGreaterThanOrEqual(statusUpdates, 1)
+    }
 }

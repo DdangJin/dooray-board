@@ -219,6 +219,8 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     public var boardAlwaysOnTopCheckboxForTesting: NSButton { boardAlwaysOnTopCheckbox }
     public var boardWindowResetButtonForTesting: NSButton { boardWindowResetButton }
     public var fontScaleResetButtonForTesting: NSButton { fontScaleResetButton }
+    public var mentionKeywordsSaveButtonForTesting: NSButton { mentionKeywordsSaveButton }
+    public var mutedKeywordsSaveButtonForTesting: NSButton { mutedKeywordsSaveButton }
     public var toolbarTabImagesForTesting: [String: NSImage] {
         guard let toolbar = window?.toolbar else { return [:] }
         var result: [String: NSImage] = [:]
@@ -911,6 +913,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         mentionKeywordsField.setAccessibilityTitleUIElement(kwLabel)
 
         mentionKeywordsSaveButton.bezelStyle = .rounded
+        mentionKeywordsSaveButton.setAccessibilityLabel("멘션 키워드 저장")
         mentionKeywordsSaveButton.target = self
         mentionKeywordsSaveButton.action = #selector(saveMentionKeywordsAction)
 
@@ -945,6 +948,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         mutedKeywordsField.setAccessibilityLabel("제외 키워드")
 
         mutedKeywordsSaveButton.bezelStyle = .rounded
+        mutedKeywordsSaveButton.setAccessibilityLabel("제외 키워드 저장")
         mutedKeywordsSaveButton.target = self
         mutedKeywordsSaveButton.action = #selector(saveMutedKeywordsAction)
 

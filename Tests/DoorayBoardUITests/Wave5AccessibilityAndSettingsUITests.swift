@@ -496,4 +496,42 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         XCTAssertTrue(bannerSummary.contains("글타래"))
         XCTAssertTrue(bannerSummary.contains("박리드: 굿"))
     }
+
+    func testSettingsKeywordSaveButtonsHaveDistinctVoiceOverLabels() {
+        let display = DisplayDescriptor(
+            displayId: 1,
+            name: "Offscreen Display",
+            frame: DisplayRect(x: 0, y: 0, width: 1280, height: 800),
+            visibleFrame: DisplayRect(x: 0, y: 0, width: 1280, height: 775),
+            isPrimary: true
+        )
+        let state = QuickControlState(
+            settings: SettingsSnapshot(),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            displays: [display],
+            resolvedDisplay: display,
+            targetDisplayName: display.name,
+            highPriorityItems: [],
+            recentItems: [],
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: [],
+            visibleCount: 0,
+            hasPinnedCards: false,
+            hasUnpinnedCards: false,
+            isSummarizerAvailable: true,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.15.0",
+            now: Date(timeIntervalSince1970: 1_800_000_000),
+            calendar: Calendar(identifier: .gregorian)
+        )
+        let controller = SettingsWindowController(state: state, callbacks: SettingsWindowCallbacks())
+        defer { controller.close() }
+
+        XCTAssertEqual(controller.mentionKeywordsSaveButtonForTesting.title, "저장")
+        XCTAssertEqual(controller.mutedKeywordsSaveButtonForTesting.title, "저장")
+        XCTAssertEqual(controller.mentionKeywordsSaveButtonForTesting.accessibilityLabel(), "멘션 키워드 저장")
+        XCTAssertEqual(controller.mutedKeywordsSaveButtonForTesting.accessibilityLabel(), "제외 키워드 저장")
+    }
 }

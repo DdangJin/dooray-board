@@ -249,6 +249,12 @@ public final class BoardCardView: AccessibleCardContainerView {
         syncAnimations(motionInput: motionInputProvider())
     }
     public func toggleExpandForTesting() { toggleExpanded() }
+    package func setTrackingContextMenuForTesting(_ menu: NSMenu?) {
+        trackingContextMenu = menu
+    }
+    package func performContextToggleExpandForTesting() {
+        contextToggleExpand()
+    }
     public func simulateSwipeForTesting(deltaX: CGFloat, deltaY: CGFloat) {
         let action = SwipeTriagePolicy.evaluate(
             accumulatedDeltaX: Double(deltaX),
@@ -398,6 +404,10 @@ public final class BoardCardView: AccessibleCardContainerView {
         onToggleVIP: (() -> Void)? = nil,
         onToggleExpand: (() -> Void)? = nil
     ) {
+        if privacyModeEnabled {
+            trackingContextMenu?.withdrawNotificationContent()
+            trackingContextMenu = nil
+        }
         let wasNarrow = (self.frame.width < 360)
         if self.frame != frame {
             self.frame = frame
@@ -671,6 +681,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     private func showSnoozeMenu() {
         let menu = buildSnoozeMenu()
+        trackingContextMenu = menu
         let desiredY = snoozeButton.bounds.height + 6 + menu.size.height
         if let win = window, let screen = win.screen {
             let buttonFrameInWindow = snoozeButton.convert(snoozeButton.bounds, to: nil)
@@ -678,12 +689,14 @@ public final class BoardCardView: AccessibleCardContainerView {
             let spaceAbove = screen.visibleFrame.maxY - buttonFrameOnScreen.maxY
             if spaceAbove < menu.size.height + 12 {
                 menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: snoozeButton)
+                trackingContextMenu = nil
                 snoozeButton.syncHoverFromCursor()
                 syncHoverFromCursor()
                 return
             }
         }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: desiredY), in: snoozeButton)
+        trackingContextMenu = nil
         snoozeButton.syncHoverFromCursor()
         syncHoverFromCursor()
     }
@@ -2414,6 +2427,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     @objc private func contextToggleExpand() {
+        guard expandButton != nil, !privacyModeEnabled else { return }
         toggleExpanded()
     }
 

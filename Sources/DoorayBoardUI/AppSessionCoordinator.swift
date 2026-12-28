@@ -1454,6 +1454,7 @@ public final class AppSessionCoordinator {
         applyEffects(engine.unmuteAllChannels())
         overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
+        rescheduleMaintenanceIfAwake()
     }
 
     public func unmuteRoom(title: String) {
@@ -1476,6 +1477,7 @@ public final class AppSessionCoordinator {
     private func undoRoomMute(_ target: RoomMuteTarget, temporarily: Bool) {
         applyEffects(engine.undoRoomMute(target, temporarily: temporarily), refreshStatus: true)
         overlayCoordinator.relayoutIfNeeded()
+        if temporarily { rescheduleMaintenanceIfAwake() }
         logger?.log("app", "roomMuteUndone", fields: ["temporary": .bool(temporarily)])
     }
 
