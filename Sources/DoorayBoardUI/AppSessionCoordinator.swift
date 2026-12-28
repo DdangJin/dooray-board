@@ -522,9 +522,8 @@ public final class AppSessionCoordinator {
                 channelId: channelId, at: observedAt, tenantHost: tenantHost, accountGeneration: accountGeneration,
                 originatingClockGeneration: clockGeneration
             )
-            applyEffects(engine.markChannelRead(
-                channelId: channelId, knownTitles: knownTitles,
-                before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
+            applyEffects(engine.markObservedChannelRead(
+                channelId: channelId, knownTitles: knownTitles, observedAt: observedAt,
                 tenantHost: tenantHost, accountGeneration: accountGeneration
             ))
         case .roomsRead(let receipts, let tenantHost, let accountGeneration, let replacesDirectory):
@@ -537,9 +536,7 @@ public final class AppSessionCoordinator {
             if let clockGeneration, clockGeneration != doorayLogWatcher.captureReadClockGeneration() { return }
             threadReplyWatcher?.recordAllRead(before: before, tenantHost: tenantHost, accountGeneration: accountGeneration,
                                               originatingClockGeneration: clockGeneration)
-            applyEffects(engine.markAllRead(
-                includeTest: false, before: before, tenantHost: tenantHost, accountGeneration: accountGeneration
-            ))
+            applyEffects(engine.markObservedAllRead(before: before, tenantHost: tenantHost, accountGeneration: accountGeneration))
         case .channelTransition(let transition):
             threadReplyWatcher?.recordChannelTransition(transition, activeChannelId: doorayLogWatcher.activeChannelId)
             refreshOpeningDestinations()

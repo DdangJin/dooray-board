@@ -224,8 +224,18 @@ public enum RoomMuteTarget: Hashable, Sendable {
 
 // Keep replay bookkeeping with retained receipts, but out of notification and effect equality.
 @propertyWrapper
-struct ReplayReadRevision: Equatable, Sendable {
-    var wrappedValue: UInt64? = nil
+struct ReplayReadStamp: Equatable, Sendable {
+    struct Value: Sendable {
+        let sequenceRevision: UInt64
+        let clockGeneration: UInt64?
+        let date: Date
+
+        func isOlder(than other: Self) -> Bool {
+            (sequenceRevision, clockGeneration ?? 0, date) < (other.sequenceRevision, other.clockGeneration ?? 0, other.date)
+        }
+    }
+
+    var wrappedValue: Value? = nil
 
     static func == (_: Self, _: Self) -> Bool { true }
 }
@@ -299,7 +309,7 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     // In-process delivery owner shared by room reads and thread reconciliation.
     package var roomReadAccountGeneration: UInt64?
     // Presentation only: historical reads must not discard an explicitly replayed receipt.
-    @ReplayReadRevision var replayReadRevision: UInt64?
+    @ReplayReadStamp var replayReadStamp: ReplayReadStamp.Value?
     // An OS row without a verified origin cannot borrow room identity from the current Messenger tenant.
     package var hasUnverifiedTenantOrigin = false
     // Stable adapter-provided scope for durable preferences; never displayed.
@@ -428,7 +438,7 @@ extension DoorayNotification {
         osDatabaseEpoch = receipt.epoch
         deliveredDate = receipt.date
         roomReadAccountGeneration = receipt.roomReadAccountGeneration
-        replayReadRevision = receipt.replayReadRevision
+        replayReadStamp = receipt.replayReadStamp
     }
 
     func containsOwnedReceipt(id: UUID, matching message: Self) -> Bool {
@@ -522,8 +532,8 @@ extension DoorayNotification {
 
     func mergingDelivery(_ other: Self, rule: MentionRule) -> Self {
         var result = self
-        if let revision = other.replayReadRevision, replayReadRevision.map({ $0 < revision }) ?? true {
-            result.replayReadRevision = revision
+        if let stamp = other.replayReadStamp, replayReadStamp?.isOlder(than: stamp) ?? true {
+            result.replayReadStamp = stamp
         }
         if recId == 0 && other.recId > 0 {
             result.recId = other.recId
@@ -860,7 +870,7 @@ struct NotificationReceipt: Equatable, Sendable {
     let count: Int
     let tenantHost: String?
     let roomReadAccountGeneration: UInt64?
-    @ReplayReadRevision private(set) var replayReadRevision: UInt64?
+    @ReplayReadStamp private(set) var replayReadStamp: ReplayReadStamp.Value?
     fileprivate let recId: Int64
     fileprivate let epoch: UUID?
 
@@ -870,9 +880,14 @@ struct NotificationReceipt: Equatable, Sendable {
         count = message.repeatCount
         tenantHost = message.tenantHost
         roomReadAccountGeneration = message.roomReadAccountGeneration
-        replayReadRevision = message.replayReadRevision
+        replayReadStamp = message.replayReadStamp
         recId = message.recId
         epoch = message.osDatabaseEpoch
+    }
+
+    func wasReplayed(after observation: Date, clockGeneration: UInt64?) -> Bool {
+        guard let replayReadStamp, replayReadStamp.clockGeneration == clockGeneration else { return false }
+        return replayReadStamp.date > observation
     }
 
     func represents(_ message: DoorayNotification) -> Bool {

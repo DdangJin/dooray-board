@@ -46,10 +46,28 @@ extension BoardEngine {
         channelId: String, knownTitles: Set<String>, before cutoffDate: Date? = nil, tenantHost: String? = nil,
         accountGeneration: UInt64? = nil
     ) -> [BoardEffect] {
+        markChannelRead(channelId: channelId, knownTitles: knownTitles, before: cutoffDate, observedAt: nil,
+                        tenantHost: tenantHost, accountGeneration: accountGeneration)
+    }
+
+    @discardableResult
+    package func markObservedChannelRead(
+        channelId: String, knownTitles: Set<String>, observedAt: Date, tenantHost: String?, accountGeneration: UInt64?
+    ) -> [BoardEffect] {
+        markChannelRead(channelId: channelId, knownTitles: knownTitles,
+                        before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
+                        observedAt: observedAt, tenantHost: tenantHost, accountGeneration: accountGeneration)
+    }
+
+    private func markChannelRead(
+        channelId: String, knownTitles: Set<String>, before cutoffDate: Date?, observedAt: Date?,
+        tenantHost: String?, accountGeneration: UInt64?
+    ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
         let settings = settingsStore.load()
+        let clockGeneration = observedAt == nil ? nil : readSyncWatcher?.captureReadClockGeneration()
         let readThrough = cutoffDate == nil ? nil
             : roomReadCursorLocked(channelId: channelId, tenantHost: tenantHost, accountGeneration: accountGeneration)?.through
         return markReadLocked(reason: "channelRead") { item in
@@ -58,6 +76,10 @@ extension BoardEngine {
                 // A room hint may already be queued when this delivery gets verified as a thread.
                 guard !item.isVerifiedThreadDelivery, item.receipt.roomReadAccountGeneration == accountGeneration,
                       item.receipt.date <= cutoffDate else { return false }
+                // The delivery grace window is not evidence that a later replay was read.
+                if let observedAt, item.receipt.wasReplayed(after: observedAt, clockGeneration: clockGeneration) {
+                    return false
+                }
             }
             // An automatic log cutoff does not advance the server's confirmed position.
             if let readThrough, let seq = item.channelSeq, seq > readThrough,
@@ -151,7 +173,7 @@ extension BoardEngine {
         return markReadLocked(reason: "threadRead") { item in
             guard !item.isTest, item.receipt.tenantHost == tenantHost,
                   item.receipt.roomReadAccountGeneration == accountGeneration else { return false }
-            if let revision = item.receipt.replayReadRevision {
+            if let revision = item.receipt.replayReadStamp?.sequenceRevision {
                 guard let cursor, cursor.through == seq, cursor.revision > revision else { return false }
             }
             let itemChannel = item.channelId
@@ -209,7 +231,7 @@ extension BoardEngine {
             guard !item.isTest, item.receipt.tenantHost == tenantHost,
                   item.receipt.roomReadAccountGeneration == accountGeneration,
                   let id = room(of: item), let receipt = receiptsByRoom[id] else { return false }
-            if let revision = item.receipt.replayReadRevision {
+            if let revision = item.receipt.replayReadStamp?.sequenceRevision {
                 guard let cursor = roomReadThrough[id], cursor.through == receipt.through,
                       cursor.revision > revision else { return false }
             }
@@ -223,7 +245,7 @@ extension BoardEngine {
     func retireResolvedReadsLocked(_ reads: [UUID: UInt64], reason: LogValue) -> [BoardEffect] {
         markReadLocked(reason: reason, retryRecoveries: false) { item in
             guard let revision = reads[item.receipt.id] else { return false }
-            return item.receipt.replayReadRevision.map { $0 < revision } ?? true
+            return item.receipt.replayReadStamp.map { $0.sequenceRevision < revision } ?? true
         }
     }
 
@@ -236,14 +258,29 @@ extension BoardEngine {
     public func markAllRead(
         includeTest: Bool = false, before cutoffDate: Date?, tenantHost: String? = nil, accountGeneration: UInt64? = nil
     ) -> [BoardEffect] {
+        markAllRead(includeTest: includeTest, before: cutoffDate, tenantHost: tenantHost,
+                    accountGeneration: accountGeneration, protectsLaterReplay: false)
+    }
+
+    @discardableResult
+    package func markObservedAllRead(before observation: Date, tenantHost: String?, accountGeneration: UInt64?) -> [BoardEffect] {
+        markAllRead(includeTest: false, before: observation, tenantHost: tenantHost,
+                    accountGeneration: accountGeneration, protectsLaterReplay: true)
+    }
+
+    private func markAllRead(
+        includeTest: Bool, before cutoffDate: Date?, tenantHost: String?, accountGeneration: UInt64?, protectsLaterReplay: Bool
+    ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
+        let clockGeneration = protectsLaterReplay ? readSyncWatcher?.captureReadClockGeneration() : nil
         return markReadLocked(reason: "allRead") { item in
             guard includeTest || !item.isTest else { return false }
             if let tenantHost, item.receipt.tenantHost != tenantHost { return false }
             guard let cutoffDate else { return true }
             return item.receipt.roomReadAccountGeneration == accountGeneration && item.receipt.date <= cutoffDate
+                && (!protectsLaterReplay || !item.receipt.wasReplayed(after: cutoffDate, clockGeneration: clockGeneration))
         }
     }
 

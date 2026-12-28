@@ -1451,9 +1451,8 @@ struct ThreadAndAdapterResilienceTests {
                     readChannels.append(id)
                     replies.recordChannelRead(channelId: id, at: at, tenantHost: host, accountGeneration: accountGeneration,
                                               originatingClockGeneration: clockGeneration)
-                    board.markChannelRead(channelId: id, knownTitles: titles,
-                                          before: at.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
-                                          tenantHost: host, accountGeneration: accountGeneration)
+                    board.markObservedChannelRead(channelId: id, knownTitles: titles, observedAt: at,
+                                                  tenantHost: host, accountGeneration: accountGeneration)
                 default: break
                 }
             }

@@ -3750,7 +3750,7 @@ struct DoorayAttachmentEnricherTests {
             watcher.onEvent = { event in
                 if case .allReadBefore(let date, let host, let generation, _) = event {
                     receipts.append(generation)
-                    engine.markAllRead(includeTest: false, before: date, tenantHost: host, accountGeneration: generation)
+                    engine.markObservedAllRead(before: date, tenantHost: host, accountGeneration: generation)
                 }
             }
             watcher.setLowPowerMode(true)

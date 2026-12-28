@@ -361,7 +361,7 @@ extension BoardEngine {
         }
         func isResolvedRead(_ message: DoorayNotification) -> Bool {
             guard let revision = resolvedReads[message.id] else { return false }
-            return message.replayReadRevision.map { $0 < revision } ?? true
+            return message.replayReadStamp.map { $0.sequenceRevision < revision } ?? true
         }
         func mergeMessage(_ original: DoorayNotification) -> DoorayNotification {
             let rule = settings.mentionRule
@@ -804,7 +804,10 @@ extension BoardEngine {
 
     func prepareForReplayLocked(_ raw: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
         var replayed = resolveChannelIdIfMissingLocked(raw, settings: settings)
-        replayed.replayReadRevision = sequenceReadRevision
+        replayed.replayReadStamp = .init(
+            sequenceRevision: sequenceReadRevision, clockGeneration: readSyncWatcher?.captureReadClockGeneration(),
+            date: clock.now()
+        )
         if replayed.attachment == nil {
             replayed.attachment = attachmentCache[replayed.id]
         }

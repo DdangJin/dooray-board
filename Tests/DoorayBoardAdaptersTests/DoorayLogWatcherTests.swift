@@ -161,9 +161,8 @@ struct DoorayLogWatcherTests {
             let logReads = LockedArray<String>()
             watcher.onEvent = { event in
                 guard case .channelRead(let id, let titles, let observedAt, let tenantHost, let generation, _) = event else { return }
-                engine.markChannelRead(channelId: id, knownTitles: titles,
-                                       before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
-                                       tenantHost: tenantHost, accountGeneration: generation)
+                engine.markObservedChannelRead(channelId: id, knownTitles: titles, observedAt: observedAt,
+                                               tenantHost: tenantHost, accountGeneration: generation)
                 logReads.append(id)
             }
             watcher.seedForTesting()
@@ -245,6 +244,98 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test("A delayed legacy read retires older replays but preserves a newer explicit replay", arguments: [false, true], [false, true])
+    func delayedLegacyReadPreservesNewerReplay(allRead: Bool, rollsBackBeforeLaterRead: Bool) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let host = "fixture.example.invalid"
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let callbacks = DispatchQueue(label: "Delayed legacy read receipts")
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler, callbackQueue: callbacks,
+                apiHostProvider: { host }, accountScopeProvider: { _ in .init(generation: 1) }
+            )
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(),
+                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+                scheduler: scheduler, readSyncWatcher: watcher
+            )
+            watcher.seedForTesting()
+            // Start in the room without emitting an opening read.
+            try append("[info] ViewUrlStore.data :: Set\n[info] TenantDataStore.data :: Set\n\"\" -> \"201\"\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            callbacks.sync {}
+            try #require(watcher.activeChannelId == "201")
+            let receipts = LockedArray<Date>()
+            watcher.onEvent = { event in
+                switch event {
+                case .allReadBefore(let before, let tenantHost, let accountGeneration, _):
+                    engine.markObservedAllRead(before: before, tenantHost: tenantHost, accountGeneration: accountGeneration)
+                    receipts.append(before)
+                case .channelRead(let id, let titles, let observedAt, let tenantHost, let accountGeneration, _):
+                    engine.markObservedChannelRead(channelId: id, knownTitles: titles, observedAt: observedAt,
+                                                   tenantHost: tenantHost, accountGeneration: accountGeneration)
+                    receipts.append(observedAt)
+                default: break
+                }
+            }
+
+            func delivery(_ recId: Int64, generation: UInt64 = 1, offset: TimeInterval = 0) -> DoorayNotification {
+                var item = DoorayNotification(recId: recId, title: "Fixture Room", subtitle: nil, body: "Message \(recId)",
+                                              deliveredDate: clock.now().addingTimeInterval(offset), isTest: false, channelId: "201")
+                item.tenantHost = host
+                item.roomReadAccountGeneration = generation
+                return item
+            }
+            func visible() -> Set<UUID> { Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) }
+            let oldReplay = delivery(1)
+            let newReplay = delivery(2)
+            engine.showBatch([oldReplay, newReplay])
+            engine.dismissCard(cardId: try #require(engine.snapshot.cards.first).id)
+            engine.replayNotification(id: oldReplay.id)
+            let ordinary = delivery(3)
+            let previousAccount = delivery(4, generation: 0)
+            engine.showBatch([ordinary, previousAccount])
+            try #require(visible() == [oldReplay.id, ordinary.id, previousAccount.id])
+
+            scheduler.advance(by: 6, drain: watcher.syncForTesting)
+            let observedAt = clock.now()
+            func queueReadAndReplay() throws {
+                callbacks.suspend()
+                defer { callbacks.resume() }
+                try append("[info] CountStore.data :: Set\n3 -> \(allRead ? 0 : 2)\n", to: log.path)
+                watcher.readIncrementalForTesting()
+                scheduler.advance(by: 0.5, drain: watcher.syncForTesting)
+                engine.replayNotification(id: newReplay.id)
+                try #require(visible() == [oldReplay.id, newReplay.id, ordinary.id, previousAccount.id])
+                try #require(receipts.elements.isEmpty)
+                scheduler.advance(to: observedAt.addingTimeInterval(1.2), drain: watcher.syncForTesting)
+            }
+            try queueReadAndReplay()
+            callbacks.sync {}
+            #expect(receipts.elements == [observedAt])
+            #expect(visible() == [newReplay.id, previousAccount.id])
+
+            if rollsBackBeforeLaterRead {
+                // The next read is newer even when its wall-clock date precedes the replay.
+                clock.set(observedAt.addingTimeInterval(0.25))
+            } else {
+                scheduler.advance(by: 2, drain: watcher.syncForTesting)
+            }
+            let laterRead = clock.now()
+            let newer = delivery(5, offset: 2)
+            engine.show(newer)
+            try append("[info] CountStore.data :: Set\n3 -> \(allRead ? 0 : 2)\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            if allRead { scheduler.advance(by: 1.2, drain: watcher.syncForTesting) }
+            callbacks.sync {}
+            #expect(receipts.elements == [observedAt, laterRead])
+            #expect(visible() == [newer.id, previousAccount.id])
+        }
+    }
+
     @Test(arguments: [false, true])
     func preRollbackAllReadDoesNotRetireFreshArrival(confirmed: Bool) throws {
         try withTempDirectory { dir in
@@ -264,7 +355,7 @@ struct DoorayLogWatcherTests {
             )
             watcher.onEvent = { event in
                 if case .allReadBefore(let before, let tenantHost, let accountGeneration, _) = event {
-                    engine.markAllRead(includeTest: false, before: before, tenantHost: tenantHost, accountGeneration: accountGeneration)
+                    engine.markObservedAllRead(before: before, tenantHost: tenantHost, accountGeneration: accountGeneration)
                 }
             }
             watcher.seedForTesting()
@@ -315,9 +406,8 @@ struct DoorayLogWatcherTests {
                     engine.markRoomsRead(receipts, tenantHost: tenantHost, accountGeneration: generation,
                                          replacesDirectory: replacesDirectory)
                 case .channelRead(let id, let titles, let observedAt, let tenantHost, let generation, _):
-                    engine.markChannelRead(channelId: id, knownTitles: titles,
-                                           before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
-                                           tenantHost: tenantHost, accountGeneration: generation)
+                    engine.markObservedChannelRead(channelId: id, knownTitles: titles, observedAt: observedAt,
+                                                   tenantHost: tenantHost, accountGeneration: generation)
                 default:
                     break
                 }
@@ -867,7 +957,7 @@ struct DoorayLogWatcherTests {
             watcher.onEvent = { event in
                 if case .allReadBefore(let before, let tenantHost, let accountGeneration, _) = event {
                     receipts.append(before)
-                    engine.markAllRead(includeTest: false, before: before, tenantHost: tenantHost, accountGeneration: accountGeneration)
+                    engine.markObservedAllRead(before: before, tenantHost: tenantHost, accountGeneration: accountGeneration)
                 }
             }
             watcher.seedForTesting()
@@ -982,11 +1072,10 @@ struct DoorayLogWatcherTests {
             watcher.onEvent = { event in
                 switch event {
                 case .channelRead(let id, let titles, let observedAt, let tenantHost, let accountGeneration, _):
-                    engine.markChannelRead(channelId: id, knownTitles: titles,
-                                           before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
-                                           tenantHost: tenantHost, accountGeneration: accountGeneration)
+                    engine.markObservedChannelRead(channelId: id, knownTitles: titles, observedAt: observedAt,
+                                                   tenantHost: tenantHost, accountGeneration: accountGeneration)
                 case .allReadBefore(let before, let tenantHost, let accountGeneration, _):
-                    engine.markAllRead(includeTest: false, before: before, tenantHost: tenantHost, accountGeneration: accountGeneration)
+                    engine.markObservedAllRead(before: before, tenantHost: tenantHost, accountGeneration: accountGeneration)
                 default: break
                 }
             }
