@@ -492,12 +492,16 @@ extension DoorayNotification {
     }
 
     var retainedTextBytes: Int {
-        body.utf8.count + cleanBody.utf8.count + title.utf8.count
-            + (sender?.utf8.count ?? 0) + (subtitle?.utf8.count ?? 0)
-            + (thread?.parentRoom.utf8.count ?? 0) + (thread?.topic.utf8.count ?? 0)
-            + (attachment?.title?.utf8.count ?? 0) + (attachment?.text?.utf8.count ?? 0)
-            + (attachment?.extraSearchableText?.utf8.count ?? 0)
-            + (attachment?.titleLink?.utf8.count ?? 0)
+        var bytes = body.utf8.count + cleanBody.utf8.count + title.utf8.count
+        bytes += sender?.utf8.count ?? 0
+        bytes += subtitle?.utf8.count ?? 0
+        bytes += thread?.parentRoom.utf8.count ?? 0
+        bytes += thread?.topic.utf8.count ?? 0
+        bytes += attachment?.title?.utf8.count ?? 0
+        bytes += attachment?.text?.utf8.count ?? 0
+        bytes += attachment?.extraSearchableText?.utf8.count ?? 0
+        bytes += attachment?.titleLink?.utf8.count ?? 0
+        return bytes
     }
 
     func precedesOnCard(_ other: Self) -> Bool {
