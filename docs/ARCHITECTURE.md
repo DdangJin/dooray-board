@@ -7,7 +7,7 @@ DoorayBoard는 외부 패키지 의존성(`.package(` 금지) 없이 `Foundation
 | 타깃 | 파일 | 역할 |
 |---|---|---|
 | **`DoorayBoardCore`** *(순수 Foundation)* | [`DomainModels.swift`](../Sources/DoorayBoardCore/DomainModels.swift), [`SettingsSchema.swift`](../Sources/DoorayBoardCore/SettingsSchema.swift), [`Ports.swift`](../Sources/DoorayBoardCore/Ports.swift), [`RoomReadSync.swift`](../Sources/DoorayBoardCore/RoomReadSync.swift), [`ParsingAndClassification.swift`](../Sources/DoorayBoardCore/ParsingAndClassification.swift), [`TriageAndSummary.swift`](../Sources/DoorayBoardCore/TriageAndSummary.swift), [`LoginItemPolicy.swift`](../Sources/DoorayBoardCore/LoginItemPolicy.swift), [`AppUpdatePolicy.swift`](../Sources/DoorayBoardCore/AppUpdatePolicy.swift), [`BoardEngineContract.swift`](../Sources/DoorayBoardCore/BoardEngineContract.swift), [`BoardEngine.swift`](../Sources/DoorayBoardCore/BoardEngine.swift) ([`+Snooze`](../Sources/DoorayBoardCore/BoardEngine+Snooze.swift), [`+Enrichment`](../Sources/DoorayBoardCore/BoardEngine+Enrichment.swift), [`+ReadSyncAndFilter`](../Sources/DoorayBoardCore/BoardEngine+ReadSyncAndFilter.swift), [`+Lifecycle`](../Sources/DoorayBoardCore/BoardEngine+Lifecycle.swift), [`+Helpers`](../Sources/DoorayBoardCore/BoardEngine+Helpers.swift)) | 도메인 모델(`ChannelCard`, `SnoozedCard`, `PriorityTier`), 설정 스키마(`SettingsSnapshot`), 스와이프/요약/로그인/업데이트 정책, 포트 프로토콜, 멘션/발신자/웹훅 파서·분류기, `BoardEngine` 상태 머신(`AppKit`·`RunLoop`·전역 상태 비의존) |
-| **`DoorayBoardAdapters`** *(OS/I/O 어댑터)* | [`SystemClock.swift`](../Sources/DoorayBoardAdapters/SystemClock.swift), [`StatSnapshot.swift`](../Sources/DoorayBoardAdapters/StatSnapshot.swift), [`ReadOnlySQLiteProbe.swift`](../Sources/DoorayBoardAdapters/ReadOnlySQLiteProbe.swift), [`UserDefaultsSettingsStore.swift`](../Sources/DoorayBoardAdapters/UserDefaultsSettingsStore.swift), [`UserNotedWatcher.swift`](../Sources/DoorayBoardAdapters/UserNotedWatcher.swift), [`DoorayLogWatcher.swift`](../Sources/DoorayBoardAdapters/DoorayLogWatcher.swift), [`RoomReadSynchronizer.swift`](../Sources/DoorayBoardAdapters/RoomReadSynchronizer.swift), [`DoorayDeepLinkResolver.swift`](../Sources/DoorayBoardAdapters/DoorayDeepLinkResolver.swift), [`FocusModeWatcher.swift`](../Sources/DoorayBoardAdapters/FocusModeWatcher.swift), [`GlobalHotKeyManager.swift`](../Sources/DoorayBoardAdapters/GlobalHotKeyManager.swift), [`DoorayAttachmentEnricher.swift`](../Sources/DoorayBoardAdapters/DoorayAttachmentEnricher.swift), [`DoorayThreadReplyWatcher.swift`](../Sources/DoorayBoardAdapters/DoorayThreadReplyWatcher.swift), [`AppleIntelligenceSummarizer.swift`](../Sources/DoorayBoardAdapters/AppleIntelligenceSummarizer.swift), [`ServiceManagementLoginItemManager.swift`](../Sources/DoorayBoardAdapters/ServiceManagementLoginItemManager.swift), [`GitHubReleaseUpdater.swift`](../Sources/DoorayBoardAdapters/GitHubReleaseUpdater.swift), [`MacWorkspaceAdapter.swift`](../Sources/DoorayBoardAdapters/MacWorkspaceAdapter.swift) | `usernoted` 읽기 전용 SQLite 워처, Dooray 로그 읽음/전환 동기화 워처, 알림 끈 방 글타래 감시(`DoorayThreadReplyWatcher`), `config.json` 딥링크 리졸버, 집중 모드 워처, Carbon 단축키, `:memory:` 쿠키 + WAPI 첨부·로그 조회기(`ChannelLogsFetching`), 온디바이스 AI 요약기(`FoundationModels`), `SMAppService.mainApp` 로그인 항목 관리자, `GitHubReleaseUpdater`, `os.Logger` + `SESSION=` 마스킹 로거, `UserDefaults` 저장소, macOS 작업 공간 어댑터 |
+| **`DoorayBoardAdapters`** *(OS/I/O 어댑터)* | [`SystemClock.swift`](../Sources/DoorayBoardAdapters/SystemClock.swift), [`StatSnapshot.swift`](../Sources/DoorayBoardAdapters/StatSnapshot.swift), [`SystemLoad.swift`](../Sources/DoorayBoardAdapters/SystemLoad.swift), [`ReadOnlySQLiteProbe.swift`](../Sources/DoorayBoardAdapters/ReadOnlySQLiteProbe.swift), [`UserDefaultsSettingsStore.swift`](../Sources/DoorayBoardAdapters/UserDefaultsSettingsStore.swift), [`UserNotedWatcher.swift`](../Sources/DoorayBoardAdapters/UserNotedWatcher.swift), [`DoorayLogWatcher.swift`](../Sources/DoorayBoardAdapters/DoorayLogWatcher.swift), [`RoomReadSynchronizer.swift`](../Sources/DoorayBoardAdapters/RoomReadSynchronizer.swift), [`DoorayDeepLinkResolver.swift`](../Sources/DoorayBoardAdapters/DoorayDeepLinkResolver.swift), [`FocusModeWatcher.swift`](../Sources/DoorayBoardAdapters/FocusModeWatcher.swift), [`GlobalHotKeyManager.swift`](../Sources/DoorayBoardAdapters/GlobalHotKeyManager.swift), [`DoorayAttachmentEnricher.swift`](../Sources/DoorayBoardAdapters/DoorayAttachmentEnricher.swift), [`DoorayThreadReplyWatcher.swift`](../Sources/DoorayBoardAdapters/DoorayThreadReplyWatcher.swift), [`AppleIntelligenceSummarizer.swift`](../Sources/DoorayBoardAdapters/AppleIntelligenceSummarizer.swift), [`ServiceManagementLoginItemManager.swift`](../Sources/DoorayBoardAdapters/ServiceManagementLoginItemManager.swift), [`GitHubReleaseUpdater.swift`](../Sources/DoorayBoardAdapters/GitHubReleaseUpdater.swift), [`MacWorkspaceAdapter.swift`](../Sources/DoorayBoardAdapters/MacWorkspaceAdapter.swift) | `usernoted` 읽기 전용 SQLite 워처, Dooray 로그 읽음/전환 동기화 워처, 알림 끈 방 글타래 감시(`DoorayThreadReplyWatcher`), `config.json` 딥링크 리졸버, 집중 모드 워처, Carbon 단축키, `:memory:` 쿠키 + WAPI 첨부·로그 조회기(`ChannelLogsFetching`), 온디바이스 AI 요약기(`FoundationModels`), `SMAppService.mainApp` 로그인 항목 관리자, `GitHubReleaseUpdater`, `os.Logger` + `SESSION=` 마스킹 로거, `UserDefaults` 저장소, macOS 작업 공간 어댑터 |
 | **`DoorayBoardUI`** *(AppKit HUD & 프레젠터)* | [`DesignTokens.swift`](../Sources/DoorayBoardUI/DesignTokens.swift), [`AppKitBridge.swift`](../Sources/DoorayBoardUI/AppKitBridge.swift), [`BoardPresenterContract.swift`](../Sources/DoorayBoardUI/BoardPresenterContract.swift), [`Presenters.swift`](../Sources/DoorayBoardUI/Presenters.swift), [`StatusIconPresenter.swift`](../Sources/DoorayBoardUI/StatusIconPresenter.swift), [`InteractiveControls.swift`](../Sources/DoorayBoardUI/InteractiveControls.swift), [`BannerCardView.swift`](../Sources/DoorayBoardUI/BannerCardView.swift), [`BannerPanel.swift`](../Sources/DoorayBoardUI/BannerPanel.swift), [`BoardCardView.swift`](../Sources/DoorayBoardUI/BoardCardView.swift), [`BoardHeaderView.swift`](../Sources/DoorayBoardUI/BoardHeaderView.swift), [`BoardStandbyView.swift`](../Sources/DoorayBoardUI/BoardStandbyView.swift), [`BotTickerBarView.swift`](../Sources/DoorayBoardUI/BotTickerBarView.swift), [`DedicatedBoardPanel.swift`](../Sources/DoorayBoardUI/DedicatedBoardPanel.swift), [`QuickControlPanel.swift`](../Sources/DoorayBoardUI/QuickControlPanel.swift), [`SettingsWindowController.swift`](../Sources/DoorayBoardUI/SettingsWindowController.swift), [`OverlayCoordinator.swift`](../Sources/DoorayBoardUI/OverlayCoordinator.swift), [`AppSessionCoordinator.swift`](../Sources/DoorayBoardUI/AppSessionCoordinator.swift), [`+ControlSurfaces`](../Sources/DoorayBoardUI/AppSessionCoordinator+ControlSurfaces.swift) | 프레젠터 상태 매핑, 포커스 비탈취 `NonActivatingOverlayPanel`, 배너·전용 보드·빠른 제어·설정 창 뷰/패널, `OverlayCoordinator` 이펙트 실행기, `AppSessionCoordinator` 세션 배선 및 단일 컨트롤 팩토리 (`DoorayBoardAdapters`·`SQLite3` 비의존) |
 | **`DoorayBoard`** *(실행 타깃)* | [`CLIOptions.swift`](../Sources/DoorayBoard/CLIOptions.swift), [`SingleInstanceLock.swift`](../Sources/DoorayBoard/SingleInstanceLock.swift), [`AppDelegate.swift`](../Sources/DoorayBoard/AppDelegate.swift) ([`+Menu`](../Sources/DoorayBoard/AppDelegate+Menu.swift), [`+Actions`](../Sources/DoorayBoard/AppDelegate+Actions.swift)), [`DoorayBoardMain.swift`](../Sources/DoorayBoard/DoorayBoardMain.swift) | CLI 인자 파서(`CLIParser`), POSIX 단일 인스턴스 락(`SingleInstanceLock`), `SIGTERM`/`SIGINT` 처리, 메뉴 막대/시스템 옵저버/앱 조립 루트(`AppDelegate`) |
 | **`DoorayBoardScreenshots`** *(보조 실행 타깃)* | [`DoorayBoardScreenshotsMain.swift`](../Sources/DoorayBoardScreenshots/DoorayBoardScreenshotsMain.swift) | 합성 데이터로 보드 4종과 배너 2종(작업 화면·펼친 묶음)을 렌더링하고 `AppIcon.iconset`을 생성하는 도구 |
@@ -194,15 +194,23 @@ flowchart LR
 
 | 입력 | 표시할 본문을 정하는 시점 |
 |---|---|
-| 서버 상세·누락 복구 | 채널 이벤트를 먼저 구분합니다. 로그 종류가 `0` 또는 `10`인 일반 답글에서 본문을 꺼냅니다. 코드 블록 밖의 링크에서만 멘션 ID를 찾은 뒤 표시 이름으로 바꿉니다. 파일·봇·스티커는 별도로 처리합니다. |
-| macOS 알림 | 수신 시 첫 줄의 발신자 뒤에 있는 전송 형식을 한 번 해석합니다. 글타래가 확인된 뒤에만 표시 본문에 적용하며, 확인 전에는 서버 답글과 대조할 때만 해석 결과를 사용합니다. |
+| 서버 상세·누락 복구 | 로그의 `type`으로 읽는 방법을 정합니다(아래 표). 본문을 꺼낸 뒤, 표시 이름으로 바꾸기 전에 코드 블록 밖에서만 멘션 ID를 찾습니다. |
+| macOS 알림 | 메신저가 이미 읽을 수 있는 문구로 만들어 보내므로 첫 줄에서 발신자만 분리합니다. JSON이 있으면 사용자가 직접 쓴 글이므로 그대로 표시합니다. |
 
-Core의 `MessageEnvelope`가 채널 이벤트와 일반 답글을 구분합니다. `{"type":0,"text":"검토: 완료"}`처럼 두 키만 있고 숫자 0과 공백이 아닌 문자열이 들어 있는 객체만 한 겹 풉니다.
-서버 로그 종류가 생략되면 일반 답글로 처리하지만, 낯선 값이 있으면 본문을 풀지 않습니다. 잘린 JSON·추가 키·코드 블록도 전송 형식으로 해석하지 않습니다.
+서버 로그는 Core의 `ServerLogContent`가 해석합니다. 사람과 봇도 JSON을 본문으로 보내므로 `text`의 모양으로 판단하지 않습니다.
+
+| 로그 `type` | `text` | 처리 |
+|---|---|---|
+| `0` 글, `2` 봇, `4` 파일, `6` 명령 | 본문 | JSON이어도 그대로 표시 |
+| `1` 시스템 기록 | 이벤트 JSON | 표시하지 않음 |
+| `5` 스티커 | 스티커 정보 | `[스티커]` |
+| `9` 전달 | `{"channelTitle","log"}` | 안의 `log`를 같은 규칙으로 해석. 다른 대화방에서 온 멘션은 직접 멘션으로 보지 않음 |
+| `10` 답장 | `{"type","text"}` | 안쪽 `type`으로 해석. 파일은 바깥 로그의 `file`을 사용 |
+| 그 밖의 값, 풀 수 없는 `9`·`10` | JSON | `지원하지 않는 형식의 메시지`로 표시하고 `messageAnomaly` 기록 |
 
 표시와 요약에는 `cleanBody`를 사용합니다. 서버 답글만 있으면 `body`에 서버 전송 문자열을 유지합니다.
 macOS 알림과 합치면 수신 순서와 관계없이 macOS 원문을 보존해 재분류할 때 발신자가 본문에 다시 붙지 않도록 합니다.
-표시 본문이 비어도 원문으로 대체하지 않습니다. 직접 작성한 JSON과 전송 형식이 같으면 구분할 수 없으므로 코드 블록으로 감싸세요.
+표시 본문이 비어도 원문으로 대체하지 않습니다.
 
 `deliverySelection`은 순번·로그 ID가 충돌하는 메시지를 합치지 않습니다. 식별 정보가 부족할 때만 대화방·발신자·본문과 5초 이내 수신 시각을 대조합니다.
 사진·파일 안내 문구는 양쪽에서 한 건으로 특정할 수 있어야 합니다. 병합 후보와 진단 사유는 같은 순회에서 구합니다.
@@ -249,6 +257,7 @@ P1 알림음 간격과 서로 다른 대화방의 동일 본문을 봇으로 판
   - 같은 길이의 본문이나 첨부가 바뀌어도 새 요약을 요청합니다. 새 결과가 올 때까지 기존 요약은 유지하되, 이전 요청에서 늦게 도착한 결과는 반영하지 않습니다. 배너는 같은 대화의 같은 메시지를 요약할 때만 이전 결과를 유지하며, 요약에 쓰인 내용이 빠지거나 가려지면 바로 지웁니다.
   - 보드는 일시정지 중 도착한 메시지를 다시 표시할 자리를 따로 확보해도, 요약에는 보관된 메시지 중 수신 시각이 가장 최근이고 요약할 내용이 있는 최대 6건을 사용합니다. 배너는 사진 자체를 제외하되 사진에 붙인 설명은 `[사진]`으로 시작해도 요약에 포함할 수 있습니다.
   - 보드의 멘션 재분류로 요약 입력이 달라져도, 같은 메시지가 남아 있으면 새 결과가 올 때까지 기존 요약과 행동 태그를 유지합니다. 필터 적용으로 메시지가 빠지면 기존 요약과 태그도 지웁니다. 비공개 모드에서는 요약과 태그를 표시하지 않습니다.
+  - 시간 초과로 실패한 보드 요약은 `BoardEngine`이 60초 뒤 한 번만 다시 요청합니다. 다른 실패나 두 번째 시간 초과는 내용이 바뀔 때까지 다시 시도하지 않습니다.
 - **필터·제외·VIP·프라이버시·캐치업 & CLI 원격 제어**: 3단 필터(`.priorityAll`/`.humanOnly`/`.dmAndMentionOnly`), 전 경로 `mutedKeywords` 필터(VIP 예외), 부모방 상속 VIP/숨김/일시숨김, 전 표면 프라이버시 마스킹, `QuietHoursOption.custom`(주말 `00:00` 경계 전환 포함), 일시정지 `pausedArrivals` 버퍼(최대 50건)와 캐치업 요약, `--pause`/`--resume`/`--hide`/`--show`/`--privacy`/`--subtitle`/`--dry-run` 및 확장 `--status --json` 진단을 지원합니다.
 - **집중 모드 · 단축키 · 보류/되돌리기**: `FocusModeWatcher`는 `Assertions.json`을 읽기 전용 `kqueue` 감시(`setSyncEnabled` 동기화)하고, `GlobalHotKeyManager`는 Carbon `RegisterEventHotKey`로 `⌃⌥⌘B/P/C/Z/O`를 등록합니다. 카드 보류(`snoozedCards`)·되돌리기 이력(최대 15건)은 표시 방식(`dedicatedBoard` ↔ `banner`) 전환 시에도 보존됩니다.
 
@@ -324,9 +333,16 @@ LaunchAgent 조회가 끝나면 재시작 요청 이후 다른 설치가 시작�
 
 [작업별 메모리 로그](USAGE.md#작업별-메모리-로그)는 작업 종류, PID, 구간 번호와 수치만 기록합니다.
 최대 32개 작업이 하나의 표본 수집 타이머를 공유합니다. 60초가 지난 구간은 계측만 종료하고 마지막 구간이 끝나면 타이머를 해제합니다.
-전용 보드의 표시 방식이 전체 화면과 창 모드 사이에서 바뀌면 동기 갱신 직후 약 10초간 같은 타이머로 앱의 그래픽 메모리도 읽습니다.
+화면이 켜진 동안 작업 사이에는 별도로 5초마다 프로세스 메모리를 확인합니다. 화면 절전 시 이 측정을 중단하고 복귀 시 기준값을 다시 설정합니다.
+Instruments에는 같은 구간을 고유한 signpost ID로 구분해 작업 종류와 구간 번호만 전달합니다.
+요약 대기열에는 표시 범위와 관계없이 보관한 메시지에서 선택한 최대 6건만 넣습니다. 미리보기 이미지 바이트는 제외하고 원본 카드의 우선순위와 축약 요청의 첨부 포함 조건은 유지합니다.
+요약 대상과 캐시 키는 같은 텍스트 기준으로 정하므로 이미지가 나중에 도착해도 대상 메시지는 바뀌지 않습니다.
+입력 준비와 Apple Intelligence의 세션 생성·사전 준비·응답 요청을 구분합니다.
+보드를 열거나 닫을 때와 전체 화면·창 모드 전환 직후 약 10초간 같은 타이머로 앱의 그래픽 메모리도 읽습니다.
+보드 위치·크기·화면 배율이 바뀌면 이전 측정을 중단하고 재배치 직후부터 다시 측정합니다. 같은 배치의 반복 알림은 측정 시간을 연장하지 않습니다.
 전환 후 30초 시점의 비교값은 별도로 한 번만 측정합니다.
 전환 방향과 픽셀 크기를 기록하며 화면 내용은 캡처하지 않습니다.
+닫을 때 카드와 화면 데이터 참조를 제거하고, 패널과 카드 뷰는 약한 참조로만 추적해 남은 개수를 기록합니다.
 이미지나 프롬프트, 대화방 식별자는 메모리 로그에 넣지 않습니다.
 
 > [!IMPORTANT]

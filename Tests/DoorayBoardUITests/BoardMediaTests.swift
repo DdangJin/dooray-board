@@ -17,6 +17,61 @@ final class BoardMediaTests: XCTestCase {
         try XCTUnwrap(Data(base64Encoded: "R0lGODlhDAAMAPAAAP8A/wAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQADAAAACwAAAAADAAMAAACCoSPqcvtD6OclBUAIfkEAAwAAAAsAAAAAAwADACAAIAAAAAAAgqEj6nL7Q+jnJQVADs="))
     }
 
+    func testLongMessagesWrapInsideCardAfterUpdate() throws {
+        let size = NSSize(width: 540, height: 360)
+        var card = makeCard(body: "Short")
+        let view = makeView(card, size: size, dense: false)
+        let panel = NSPanel(contentRect: NSRect(origin: NSPoint(x: -9000, y: -9000), size: size),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        defer { panel.orderOut(nil) }
+        panel.contentView = view
+        panel.orderFrontRegardless()
+        card.messages[0].cleanBody = String(repeating: "다음 달 출시 일정을 확인해 주세요. ", count: 5)
+        update(view, card: card, dense: false)
+        panel.layoutIfNeeded()
+        let label = try XCTUnwrap(subviews(NSTextField.self, in: view).first { $0.stringValue.contains("출시") })
+        XCTAssertLessThanOrEqual(label.frame.width, size.width)
+        XCTAssertGreaterThan(label.frame.height, 24)
+    }
+
+    func testMessageEditsAndArrivalsReuseVisibleTextFields() throws {
+        var card = makeCard(body: "Latest message")
+        card.messages.append(makeCard(body: "Older message").messages[0])
+        let view = makeView(card, size: NSSize(width: 540, height: 360), dense: false)
+        func field(_ text: String) throws -> NSTextField {
+            try XCTUnwrap(subviews(NSTextField.self, in: view).first { $0.stringValue.contains(text) })
+        }
+        let latest = try field("Latest message")
+        let older = try field("Older message")
+        let builds = view.contentRebuildCountForTesting
+        card.messages[0].cleanBody = "Edited message"
+        update(view, card: card, dense: false)
+        XCTAssertTrue(try field("Edited message") === latest)
+        XCTAssertTrue(try field("Older message") === older)
+        XCTAssertEqual(view.contentRebuildCountForTesting, builds)
+        XCTAssertFalse(hasVisibleText("Latest message", in: view))
+
+        card.messages.insert(makeCard(body: "Incoming message").messages[0], at: 0)
+        update(view, card: card, dense: false)
+        XCTAssertTrue(try field("Edited message") === latest)
+        XCTAssertFalse(hasVisibleText("Older message", in: view))
+        XCTAssertTrue(hasVisibleText("Incoming message", in: view))
+        XCTAssertTrue(hasVisibleText("3건", in: view))
+
+        let afterExpansionControl = view.contentRebuildCountForTesting
+        card.messages.insert(makeCard(body: "Next message").messages[0], at: 0)
+        update(view, card: card, dense: false)
+        XCTAssertEqual(view.contentRebuildCountForTesting, afterExpansionControl)
+        XCTAssertEqual(view.expandButtonForTesting?.title, "이전 메시지 2건 펼치기")
+        XCTAssertTrue(hasVisibleText("4건", in: view))
+        XCTAssertTrue(hasVisibleText("Next message", in: view))
+        XCTAssertFalse(hasVisibleText("Edited message", in: view))
+        update(view, card: card, dense: false, privacy: true)
+        XCTAssertFalse(hasVisibleText("Next message", in: view))
+        XCTAssertFalse(hasVisibleText("Edited message", in: view))
+        XCTAssertFalse(latest.isDescendant(of: view))
+    }
+
     func testAnimatedOriginalSurvivesPauseResumeAndRespectsReducedMotion() throws {
         let gif = try animatedGIF()
         for reduceMotion in [false, true] {

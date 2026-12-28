@@ -334,6 +334,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var unidentified: [Unidentified] = []
     private var isIdentifying = false
     private var deferredIdentification: ((RoomReadSynchronizer) -> Void)?
+    // One wake for the earliest matching window that still needs to close.
     private var identifyWake: (at: Date, token: any SchedulerToken)?
     private var recentMessageWindows: [(room: String, window: ClosedRange<Date>, seq: Int64?)] = []
     private var incompleteMessageHistoryThrough: Date?
@@ -483,8 +484,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         // prevents publication, but evidence queued before the boundary still belongs
         // to the closing connection and must be counted before reset certifies it.
         guard let accountGeneration, accountGenerationProvider(tenantHost) == accountGeneration,
-              verifiesAccountOwnedTitles || (isLatestConnection(connection) && (pendingPublications > 0 || !titledRooms.contains(id)))
-        else { return }
+              verifiesAccountOwnedTitles || pendingPublications > 0 || !titledRooms.contains(id) else { return }
         let window = receivedAt.addingTimeInterval(-Self.matchWindow)...receivedAt.addingTimeInterval(Self.matchWindow)
         retainMessageWindow(window, for: id, seq: seq, receivedAt: receivedAt)
         var evidenceChanged = false
@@ -580,13 +580,13 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         let retainingMessageHistory = sameClock && verifiesAccountOwnedTitles && directoryGeneration != nil
             && (accountGeneration == nil || (tenantHost == directoryHost && accountGeneration == directoryGeneration))
         if retainingMessageHistory { pruneMessageWindows(at: receivedAt) }
-        if sameClock, verifiesAccountOwnedTitles, let observingMessagesSince, let previousAccount = self.accountGeneration {
+        if sameClock, let previousAccount = self.accountGeneration {
             for index in unidentified.indices
             where unidentified[index].delivery.tenantHost == self.tenantHost && unidentified[index].accountGeneration == previousAccount {
-                let date = unidentified[index].delivery.deliveredDate
-                if receivedAt > date.addingTimeInterval(Self.matchWindow),
-                   observingMessagesSince <= date.addingTimeInterval(-Self.matchWindow),
-                   !unidentified[index].hasIncompleteMessageHistory {
+                let item = unidentified[index]
+                let date = item.delivery.deliveredDate
+                if receivedAt > date.addingTimeInterval(Self.matchWindow), observesStart(ofWindowAt: date),
+                   !item.hasIncompleteMessageHistory {
                     unidentified[index].hasCompleteMessageWindow = true
                 }
             }
@@ -1105,29 +1105,31 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             ?? candidates(item.delivery.title, tenantHost)
     }
 
+    private func observesStart(ofWindowAt date: Date) -> Bool {
+        guard let observingMessagesSince else { return false }
+        let start = date.addingTimeInterval(-Self.matchWindow)
+        return verifiesAccountOwnedTitles ? observingMessagesSince <= start : observingMessagesSince < start
+    }
+
     private func candidateRooms(for item: Unidentified, titled titleCandidates: Set<String>) -> (Set<String>, Date?) {
         var titled = titleCandidates
         if let opponent = item.directOpponent { titled.insert(opponent.room) }
-        if verifiesAccountOwnedTitles {
-            guard !item.hasIncompleteMessageHistory else { return ([], nil) }
-            let date = item.delivery.deliveredDate
-            let closesAt = date.addingTimeInterval(Self.matchWindow)
-            // For a small directory we can inspect every room, including at startup when
-            // there is not yet a full socket window. Otherwise activity narrows the search.
-            if let smallDirectory {
-                return (smallDirectory.union(titled).union(item.messageRooms), closesAt)
-            }
-            guard !item.messageRooms.isEmpty, item.hasCompleteMessageWindow
-                    || observingMessagesSince.map({ $0 <= date.addingTimeInterval(-Self.matchWindow) }) == true else {
-                return ([], nil)
-            }
-            return (titled.union(item.messageRooms), closesAt)
-        }
-        if !titled.isEmpty { return (titled, nil) }
+        if !verifiesAccountOwnedTitles, !titled.isEmpty { return (titled, nil) }
         guard !item.hasIncompleteMessageHistory else { return ([], nil) }
+        let date = item.delivery.deliveredDate
+        let closesAt = date.addingTimeInterval(Self.matchWindow)
+        // For a small verified directory we can inspect every room, including at startup
+        // when there is not yet a full socket window. Otherwise activity narrows the search.
+        if verifiesAccountOwnedTitles, let smallDirectory {
+            return (smallDirectory.union(titled).union(item.messageRooms), closesAt)
+        }
+        guard !item.messageRooms.isEmpty, item.hasCompleteMessageWindow || observesStart(ofWindowAt: date) else {
+            return ([], nil)
+        }
+        if verifiesAccountOwnedTitles { return (titled.union(item.messageRooms), closesAt) }
         // Once full, the retained set cannot prove completeness even if a room now has a title.
         let rooms = item.messageRooms.count > Self.maxCandidates ? item.messageRooms : item.messageRooms.subtracting(titledRooms)
-        return (rooms, item.delivery.deliveredDate.addingTimeInterval(Self.matchWindow))
+        return (rooms, closesAt)
     }
 
     private func scheduleIdentification(at: Date?, now: Date) {

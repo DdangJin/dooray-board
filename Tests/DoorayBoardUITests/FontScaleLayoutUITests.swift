@@ -1,6 +1,6 @@
 import AppKit
 import DoorayBoardCore
-import DoorayBoardUI
+@testable import DoorayBoardUI
 import XCTest
 
 @MainActor
@@ -40,6 +40,58 @@ final class FontScaleLayoutUITests: XCTestCase {
             ]
         )
         return [thread, dm, bot]
+    }
+
+    func testNarrowCardWithoutVisibleBadgesKeepsItsTitleAtTheTop() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        var card = ChannelCard(
+            channelId: "304",
+            title: "운영 알림 공유방",
+            messages: [
+                DoorayNotification(recId: 6, title: "운영 알림 공유방", subtitle: nil, body: "김개발: 확인 부탁드립니다", sender: "김개발", cleanBody: "확인 부탁드립니다", priority: .group, deliveredDate: now, isTest: false, channelId: "304"),
+            ]
+        )
+        func makeView(width: CGFloat) -> BoardCardView {
+            BoardCardView(
+                frame: NSRect(x: 0, y: 0, width: width, height: 420), card: card, isHighlighted: false, scale: .large, fontMultiplier: 1.6,
+                motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }, nowProvider: { now },
+                onActivate: { _ in }, onDismiss: {}, onMute: { _ in }, onTogglePin: {}, onOpenAttachmentLink: { _ in }
+            )
+        }
+        let wide = makeView(width: 900)
+        XCTAssertFalse(wide.isTopRowStackedForTesting)
+        let titleHeight = try XCTUnwrap(wide.mainStackRowFramesForTesting.first).height
+
+        let view = makeView(width: 458)
+        XCTAssertTrue(view.isTopRowStackedForTesting, "The card must be narrow enough to put badges on their own line")
+        // Views outside a window never report ambiguous layout.
+        let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView?.addSubview(view)
+        let states: [(name: String, pinned: Bool, vip: Bool)] = [
+            ("initial", false, false), ("pinned", true, false), ("unpinned", false, false),
+            ("VIP", false, true), ("pinned VIP", true, true), ("cleared", false, false),
+        ]
+        for state in states {
+            card.isPinned = state.pinned
+            card.isVIP = state.vip
+            view.configure(
+                frame: view.frame, card: card, isHighlighted: false, scale: .large, isDense: false, isExpanded: false, fontMultiplier: 1.6,
+                useDeepLinkOnCardClick: true, mentionMatcher: DefaultMentionRangeMatcher(), mentionRule: MentionRule()
+            )
+            let topRow = try XCTUnwrap(view.mainStackRowFramesForTesting.first)
+            let mainStack = try XCTUnwrap(view.foregroundContainerForTesting?.subviews.compactMap { $0 as? NSStackView }.first { $0.orientation == .vertical })
+            XCTAssertFalse(mainStack.hasAmbiguousLayout, state.name)
+            if state.pinned || state.vip {
+                XCTAssertGreaterThan(topRow.height, titleHeight + 10, "\(state.name): the badge line sits above the title")
+                XCTAssertLessThan(topRow.height, titleHeight * 2, state.name)
+            } else {
+                XCTAssertEqual(topRow.height, titleHeight, accuracy: 0.5, "\(state.name): no empty badge line above the title")
+            }
+            XCTAssertEqual(view.layoutIssuesForTesting, [], state.name)
+        }
+        XCTAssertEqual(view.contentRebuildCountForTesting, 0, "Badges toggle in place")
     }
 
     func testBoardCardsHeaderAndTickerLayOutWithoutClippingAcrossFontScaleRange() throws {
@@ -92,6 +144,210 @@ final class FontScaleLayoutUITests: XCTestCase {
             XCTAssertEqual(standby?.clockFontSizeForTesting, round(56 * CGFloat(percent) / 100))
             XCTAssertEqual(standby?.layoutIssuesForTesting, [], "standby at \(percent)%")
         }
+    }
+
+    private func ownBitmap(of view: NSView) -> CGImage? {
+        let contents = view.layer?.contents.map { $0 as CFTypeRef }
+        return contents.flatMap { CFGetTypeID($0) == CGImage.typeID ? ($0 as! CGImage) : nil }
+    }
+
+    private func textFields(in root: NSView) -> [NSTextField] {
+        root.subviews.flatMap { ($0 as? NSTextField).map { [$0] } ?? textFields(in: $0) }
+    }
+
+    func testLongCardTextSuppliesItsOwnBitmapAndRedrawsOnlyWhenChanged() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        let id = UUID()
+        func card(_ body: String, summary: String) -> ChannelCard {
+            let attachment = NotificationAttachment(title: "빌드 결과 문서", text: "첫 줄 설명\n둘째 줄 설명", titleLink: "https://example.dooray.com/1", colorHex: nil)
+            let message = DoorayNotification(
+                id: id, recId: 1, title: "디자인팀", subtitle: nil, body: body, sender: "이디자인", cleanBody: body,
+                priority: .dm, deliveredDate: now, isTest: false, channelId: "302", attachment: attachment
+            )
+            return ChannelCard(channelId: "302", title: "디자인팀", messages: [message], summaryText: summary)
+        }
+        let long = String(repeating: "내일 오전 배포 일정 확인 부탁드립니다 ", count: 8)
+        let host = NSPanel(
+            contentRect: NSRect(x: -5000, y: -5000, width: 460, height: 900),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
+        )
+        host.isReleasedWhenClosed = false
+        defer { host.close() }
+        let view = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 460, height: 900), card: card(long, summary: "배포 일정 확인 요청"),
+            isHighlighted: false, scale: .large, fontMultiplier: 1.6,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }, nowProvider: { now },
+            onActivate: { _ in }, onDismiss: {}, onMute: { _ in }, onTogglePin: {}, onOpenAttachmentLink: { _ in }
+        )
+        host.contentView = view
+        host.orderFrontRegardless()
+
+        func bitmaps(_ texts: [String]) throws -> [CGImage] {
+            view.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            return try texts.map { text in
+                let field = try XCTUnwrap(textFields(in: view).first { $0.stringValue.contains(text) }, text)
+                let image = try XCTUnwrap(ownBitmap(of: field), "Core Animation draws \(text)")
+                XCTAssertEqual(CGFloat(image.width), (field.bounds.width * host.backingScaleFactor).rounded(.up), text)
+                XCTAssertGreaterThanOrEqual(CGFloat(image.height), (field.bounds.height * host.backingScaleFactor).rounded(.up), text)
+                return image
+            }
+        }
+
+        let texts = ["디자인팀", "내일 오전", "배포 일정 확인 요청", "빌드 결과", "첫 줄"]
+        let first = try bitmaps(texts)
+        XCTAssertTrue(try zip(bitmaps(texts), first).allSatisfy { $0 === $1 }, "unchanged text must not redraw")
+
+        view.configure(
+            frame: view.frame, card: card("변경 " + long, summary: "회의 일정 변경"), isHighlighted: false, scale: .large,
+            isDense: false, isExpanded: false, fontMultiplier: 1.6, useDeepLinkOnCardClick: true,
+            mentionMatcher: DefaultMentionRangeMatcher(), mentionRule: MentionRule()
+        )
+        XCTAssertFalse(try bitmaps(["변경 내일 오전"])[0] === first[1])
+        _ = try bitmaps(["회의 일정 변경"])
+    }
+
+    func testSqueezedCardTextStillShowsItsFirstLine() throws {
+        let text = NSAttributedString(
+            string: String(repeating: "내일 오전 배포 일정 확인 부탁드립니다 ", count: 4),
+            attributes: [.font: NSFont.systemFont(ofSize: 24), .foregroundColor: NSColor.white]
+        )
+        let window = NSPanel(
+            contentRect: NSRect(x: -5000, y: -5000, width: 300, height: 120),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        func ink(_ field: NSTextField, height: CGFloat) throws -> [CGFloat] {
+            field.attributedStringValue = text
+            field.isSelectable = false
+            field.lineBreakMode = .byTruncatingTail
+            field.maximumNumberOfLines = 2
+            field.frame = NSRect(x: 0, y: 80 - height, width: 300, height: height)
+            let host = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 120))
+            host.addSubview(field)
+            window.contentView = host
+            window.orderFrontRegardless()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            return (0..<bitmap.pixelsHigh).flatMap { y in
+                (0..<bitmap.pixelsWide).map { bitmap.colorAt(x: $0, y: y)?.alphaComponent ?? 0 }
+            }
+        }
+
+        for height: CGFloat in [6, 16, 28, 56] {
+            let expected = try ink(NSTextField(wrappingLabelWithString: ""), height: height)
+            let actual = try ink(BitmapTextField(wrappingLabelWithString: ""), height: height)
+            let difference = zip(actual, expected).reduce(0) { $0 + abs($1.0 - $1.1) }
+            XCTAssertGreaterThan(expected.reduce(0, +), 1_000)
+            XCTAssertLessThan(difference / expected.reduce(0, +), 0.15, "height \(height)")
+        }
+    }
+
+    func testAttachmentTitleStaysInsideItsBox() throws {
+        let attachment = NotificationAttachment(title: "빌드 결과 문서", text: "설명", titleLink: "https://example.dooray.com/1", colorHex: nil)
+        let message = DoorayNotification(
+            recId: 1, title: "디자인팀", subtitle: nil, body: "확인", sender: "이디자인", cleanBody: "확인", priority: .dm,
+            deliveredDate: Date(timeIntervalSince1970: 1_796_173_260), isTest: false, channelId: "302", attachment: attachment
+        )
+        let view = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 460, height: 400),
+            card: ChannelCard(channelId: "302", title: "디자인팀", messages: [message]),
+            isHighlighted: false, scale: .medium, fontMultiplier: 1.6,
+            onActivate: { _ in }, onDismiss: {}, onMute: { _ in }, onTogglePin: {}, onOpenAttachmentLink: { _ in }
+        )
+        view.layoutSubtreeIfNeeded()
+        let title = try XCTUnwrap(textFields(in: view).first { $0.stringValue.hasPrefix("빌드 결과") })
+        let drawn = title.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        // A single-line field takes its baseline from its own font, not from the string's.
+        XCTAssertTrue(title.usesSingleLineMode)
+        XCTAssertEqual(title.font?.pointSize, drawn?.pointSize)
+    }
+
+    /// Redrawing large text through a layer's backing store makes Core Animation hold tens of megabytes for a second.
+    func testStandbyClockSuppliesItsOwnBitmap() throws {
+        var now = Date(timeIntervalSince1970: 1_796_173_260)
+        let settings = SettingsSnapshot(fontScalePercent: FontScale.maxPercent)
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 960, height: 540),
+            settings: settings,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            nowProvider: { now }
+        )
+        defer { board.close() }
+        board.update(snapshot: BoardSnapshot(cards: []), settings: settings)
+        board.orderFrontRegardless()
+        let content = try XCTUnwrap(board.contentView)
+        let clock = try XCTUnwrap(board.standbyViewForTesting?.clockViewForTesting)
+
+        func image() throws -> CGImage {
+            content.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            return try XCTUnwrap(ownBitmap(of: clock))
+        }
+
+        let first = try image()
+        let scale = board.backingScaleFactor
+        XCTAssertEqual(CGFloat(first.width), (clock.bounds.width * scale).rounded(.up))
+        XCTAssertEqual(CGFloat(first.height), (clock.bounds.height * scale).rounded(.up))
+        let firstTime = try XCTUnwrap(clock.accessibilityValue() as? String)
+
+        board.update(snapshot: BoardSnapshot(cards: []), settings: settings)
+        XCTAssertTrue(try image() === first, "an unchanged minute must not redraw")
+
+        now += 60
+        board.update(snapshot: BoardSnapshot(cards: []), settings: settings)
+        XCTAssertFalse(try image() === first)
+        XCTAssertNotEqual(clock.accessibilityValue() as? String, firstTime)
+    }
+
+    func testStandbyClockLooksLikeSystemLabel() throws {
+        let standby = BoardStandbyView(
+            watcherStatus: .watching(appId: 1, lastRecId: 1),
+            snoozedCards: [],
+            settings: SettingsSnapshot(fontScalePercent: FontScale.maxPercent),
+            dailySummary: nil,
+            isDimStandby: false,
+            pixelShiftOffset: DisplayPoint(x: 0, y: 0),
+            motionInput: AccessibilityMotionInput(),
+            now: Date(timeIntervalSince1970: 1_796_173_260)
+        )
+        let clock = standby.clockViewForTesting
+        let label = NSTextField(labelWithString: try XCTUnwrap(clock.accessibilityValue() as? String))
+        label.font = .monospacedDigitSystemFont(ofSize: standby.clockFontSizeForTesting, weight: .light)
+        label.textColor = .white
+        label.sizeToFit()
+        let size = label.frame.size
+        XCTAssertEqual(clock.intrinsicContentSize, label.intrinsicContentSize)
+
+        func ink(_ view: NSView) throws -> [CGFloat] {
+            let window = NSPanel(
+                contentRect: NSRect(origin: NSPoint(x: -5000, y: -5000), size: size),
+                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            let host = NSView(frame: NSRect(origin: .zero, size: size))
+            window.contentView = host
+            view.removeFromSuperview()
+            view.translatesAutoresizingMaskIntoConstraints = true
+            view.frame = host.bounds
+            host.addSubview(view)
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            return (0..<bitmap.pixelsHigh).flatMap { y in
+                (0..<bitmap.pixelsWide).map { bitmap.colorAt(x: $0, y: y)?.alphaComponent ?? 0 }
+            }
+        }
+
+        let expected = try ink(label)
+        let actual = try ink(clock)
+        XCTAssertEqual(actual.count, expected.count)
+        let difference = zip(actual, expected).reduce(0) { $0 + abs($1.0 - $1.1) }
+        XCTAssertGreaterThan(expected.reduce(0, +), 1_000)
+        XCTAssertLessThan(difference / expected.reduce(0, +), 0.05)
     }
 
     private func bodyFontSize(_ field: NSTextField) -> CGFloat {

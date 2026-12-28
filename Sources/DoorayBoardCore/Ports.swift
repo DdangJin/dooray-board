@@ -43,7 +43,10 @@ public protocol SettingsStorePort: Sendable {
 }
 
 public enum MemoryOperation: String, Sendable {
-    case aiPrewarm, aiInference, imageDownload, imageDecode
+    case aiPrewarm, aiPrompt, aiSessionCreate, aiInference, aiCompactPrompt, aiCompactInference
+    case imageDownload, imageDecode
+    case notificationDB, threadDetailRequest, channelLogsRequest, memberRequest, socketAuthorization, wapiParse
+    case boardOpenFollowUp, boardCloseFollowUp, boardRelayoutFollowUp
     case boardOpen, boardRender, boardClose, bannerShow, bannerUpdate, bannerClose
     case boardFullScreenSettle, boardWindowSettle
 }

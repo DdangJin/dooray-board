@@ -3751,7 +3751,7 @@ struct BoardEngineTests {
     func weakerBoardSurvivorRetriesRecovery(change: BoardRankCorrection, muteUndo: Bool) throws {
         let title = "Resident | Topic"
         let h = makeHarness(settings: SettingsSnapshot(
-            displayMode: .dedicatedBoard, mentionKeywords: ["@김개발", "type"],
+            displayMode: .dedicatedBoard, mentionKeywords: ["@김개발"],
             autoExpireOption: change == .autoExpiry ? .minutes30 : .off,
             vipChannelTitles: change == .vipRule ? [title] : [],
             mutedKeywords: change == .attachmentExclusion ? ["private marker"] : []
@@ -3781,16 +3781,22 @@ struct BoardEngineTests {
         switch change {
         case .mentionRule: laterBody = "Sender: @김개발 Read this"
         case .keywordFilter: laterBody = "Sender: private marker"
-        case .threadConfirmation: laterBody = #"Sender: {"type":0,"text":"Ordinary reply"}"#
+        case .threadConfirmation: laterBody = "Sender: Ordinary reply"
         case .learnedBroadcast, .batchReplacement: laterBody = "커스텀알람"
         default: laterBody = "Sender: Later message"
         }
         let losesPriorityOrVIP = [.vipRule, .mentionRule, .threadConfirmation, .attachmentMentionRetraction,
                                  .learnedBroadcast, .batchReplacement].contains(change)
         let isBroadcast = change == .learnedBroadcast || change == .batchReplacement
-        let later = makeNotif(recId: 3, title: isBroadcast ? "Resident" : title, body: laterBody,
+        var later = makeNotif(recId: 3, title: isBroadcast ? "Resident" : title, body: laterBody,
                               deliveredDate: losesPriorityOrVIP ? now.addingTimeInterval(-15) : now,
-                              channelId: "2", rule: MentionRule(keywords: ["@김개발", "type"]))
+                              channelId: "2")
+        if change == .threadConfirmation {
+            // Thread identity supersedes the earlier direct-opponent evidence, not the delivered body.
+            later.hasVerifiedDirectOpponent = true
+            later.priority = NotificationClassifier.priority(for: later, rule: h.store.load().mentionRule)
+            try #require(later.priority == .dm)
+        }
         if isBroadcast { try #require(later.priority == .dm) }
         if change == .autoExpiry { try #require(later.priority == .group) }
         engine.showBatch([old, later])
@@ -4947,31 +4953,25 @@ struct BoardEngineTests {
     }
 
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [true, false])
-    func threadBodyRevertsWhenTitleMappingBecomesAmbiguous(mode: DisplayMode, explicitID: Bool) throws {
+    func ambiguousTitleMappingRevokesOnlyInferredThread(mode: DisplayMode, explicitID: Bool) throws {
         let watcher = StubReadSyncWatcher()
-        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, mentionKeywords: ["type"]),
-                            readSyncWatcher: watcher)
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode), readSyncWatcher: watcher)
         let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
         let title = "Example | Topic"
-        let envelope = #"{"type":0,"text":"Example reply"}"#
-        let raw = "Sender: " + envelope
+        let raw = "Sender: Example reply"
         let item = makeNotif(recId: 1, title: title, body: raw, deliveredDate: h.clock.now(),
-                             channelId: explicitID ? thread.channelId : nil, rule: MentionRule(keywords: ["type"]))
+                             channelId: explicitID ? thread.channelId : nil)
         func visible(_ id: UUID) -> DoorayNotification? {
             let messages = mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)
             return messages.first { $0.id == id }
         }
 
         h.engine.show(item)
-        let unconfirmed = try #require(visible(item.id))
-        try #require(unconfirmed.thread == nil && unconfirmed.cleanBody == envelope)
-        try #require(unconfirmed.priority == .mention)
+        try #require(visible(item.id)?.thread == nil)
         watcher.titleToChannelId[title] = thread.channelId
         h.engine.backfillChannelId(title: title, channelId: thread.channelId)
         h.engine.confirmThreads([thread])
-        let confirmed = try #require(visible(item.id))
-        try #require(confirmed.thread == thread && confirmed.cleanBody == "Example reply")
-        try #require(confirmed.priority == .group)
+        try #require(visible(item.id)?.thread == thread)
 
         watcher.titleToChannelId.removeValue(forKey: title)
         watcher.ambiguousTitles.insert(title)
@@ -4982,37 +4982,48 @@ struct BoardEngineTests {
         for copy in [display, recent] {
             #expect(copy.channelId == (explicitID ? thread.channelId : nil))
             #expect(copy.thread == (explicitID ? thread : nil))
-            #expect(copy.body == raw)
+            #expect(copy.body == raw && copy.cleanBody == "Example reply")
             #expect(copy.sender == "Sender")
-            #expect(copy.priority == (explicitID ? confirmed.priority : unconfirmed.priority))
         }
-        let expected = explicitID ? "Example reply" : unconfirmed.cleanBody
-        #expect(display.cleanBody == expected)
-        #expect(recent.cleanBody == expected)
 
         let ambiguous = makeNotif(recId: 2, title: title, body: raw,
                                   deliveredDate: h.clock.now().addingTimeInterval(10))
         h.engine.show(ambiguous)
         let neverConfirmed = try #require(visible(ambiguous.id))
-        #expect(neverConfirmed.thread == nil && neverConfirmed.cleanBody == envelope)
+        #expect(neverConfirmed.thread == nil && neverConfirmed.cleanBody == "Example reply")
     }
 
-    @Test(arguments: [true, false])
-    func unrecognizedThreadEnvelopeKeepsTextAndLogsOnlyCounts(late: Bool) {
-        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
-        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
-        let payload = #"{"type":77,"text":"private-example"}"#
-        if !late { h.engine.confirmThreads([thread]) }
-        for i in 1...5 {
-            h.engine.show(makeNotif(recId: Int64(i), title: "Example | Topic", body: "Sender: " + payload,
-                                    deliveredDate: h.clock.now(), channelId: "123"))
+    @Test func losingAnInferredRoomCancelsOnlyTheChangedSummary() throws {
+        var settings = SettingsSnapshot(displayMode: .dedicatedBoard)
+        settings.enableOnDeviceSummary = true
+        let watcher = StubReadSyncWatcher()
+        let h = makeHarness(settings: settings, readSyncWatcher: watcher)
+        let title = "Example room"
+        watcher.titleToChannelId[title] = "123"
+        let body = String(repeating: "Confirm the release checklist before deployment. ", count: 3)
+        let item = makeNotif(recId: 1, title: title, body: "Sender: " + body, deliveredDate: h.clock.now())
+        h.engine.show(item)
+        func requests(_ effects: [BoardEffect]) -> [String] {
+            effects.compactMap { if case .requestCardSummary(_, let fingerprint) = $0 { fingerprint } else { nil } }
         }
-        if late { h.engine.confirmThreads([thread]) }
-        #expect(h.engine.snapshot.recentNotifications.map(\.cleanBody) == Array(repeating: payload, count: 5))
-        let events = h.logger.messages.filter { $0.contains("event=messageAnomaly") }
-        #expect(events == [1, 2, 4].map {
-            "[message] level=warning event=messageAnomaly count=\($0) reason=unsupportedEnvelope source=os"
-        })
+        let attached = h.engine.applyAttachment(
+            notificationId: item.id, channelId: "123",
+            attachment: NotificationAttachment(title: "Report", text: "Release details", titleLink: nil, colorHex: nil)
+        )
+        try #require(attached.applied)
+        let card = try #require(h.engine.snapshot.cards.first)
+        let original = CardSummaryPolicy.fingerprint(for: card)
+
+        watcher.titleToChannelId.removeValue(forKey: title)
+        watcher.ambiguousTitles.insert(title)
+        let effects = h.engine.backfillChannelId(title: title, channelId: "456").effects
+        #expect(h.engine.snapshot.cards.first?.messages.first?.attachment == nil)
+        #expect(effects.filter { $0 == .cancelCardSummary(cardId: card.id) }.count == 1)
+        let replacement = try #require(requests(effects).first)
+        #expect(replacement != original)
+        h.engine.applyCardSummary(cardId: card.id, fingerprint: original, summary: "Expired response",
+                                  actionTag: nil, isTransientFailure: false)
+        #expect(h.engine.snapshot.cards.first?.summaryText == nil)
     }
 
     @Test(arguments: [true, false])
@@ -5036,6 +5047,44 @@ struct BoardEngineTests {
         #expect(merged.body == raw)
         #expect(merged.sender == "Sender")
         #expect(merged.cleanBody == "확인했습니다.")
+    }
+
+    @Test("A macOS notification shows JSON that a person typed even without a server row", arguments: [true, false])
+    func typedJSONStaysLiteralWithoutServerRow(late: Bool) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let typed = #"{"type":0,"text":"예시 요청"}"#
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        if !late { h.engine.confirmThreads([thread]) }
+        h.engine.show(makeNotif(recId: 47, title: "Example | Topic", body: "Sender: " + typed,
+                                deliveredDate: h.clock.now(), channelId: "123"))
+        if late { h.engine.confirmThreads([thread]) }
+        #expect(h.engine.snapshot.recentNotifications.map(\.thread) == [thread])
+        #expect(h.engine.snapshot.recentNotifications.map(\.cleanBody) == [typed])
+        #expect(!h.logger.messages.contains { $0.contains("event=messageAnomaly") })
+    }
+
+    @Test("JSON that a person typed stays literal and merges in either order", arguments: [true, false], [true, false])
+    func typedJSONMergesWithServerRow(osFirst: Bool, late: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let typed = #"{"type":0,"text":"예시 요청"}"#
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let os = makeNotif(recId: 47, title: "Example | Topic", body: "Sender: " + typed,
+                           deliveredDate: h.clock.now(), channelId: "123")
+        let server = DoorayNotification(
+            recId: 0, title: os.title, subtitle: nil, body: typed, sender: "Sender", deliveredDate: os.deliveredDate,
+            isTest: false, channelId: "123", thread: thread, channelLogId: "900", channelSeq: 3
+        )
+        if !late { h.engine.confirmThreads([thread]) }
+        h.engine.show(osFirst ? os : server)
+        h.engine.show(osFirst ? server : os)
+        if late { h.engine.confirmThreads([thread]) }
+        h.engine.reclassifyAll()
+        let recent = h.engine.snapshot.recentNotifications
+        #expect(recent.map(\.cleanBody) == [typed])
+        let merged = try #require(recent.first)
+        #expect(merged.id == (osFirst ? os.id : server.id))
+        #expect(merged.body == os.body)
+        #expect(merged.recId == os.recId && merged.channelSeq == 3 && merged.channelLogId == "900")
     }
 
     @Test func dismissedServerReplyDoesNotReappearOnOSDelivery() throws {
@@ -5065,16 +5114,16 @@ struct BoardEngineTests {
         #expect(e.bannerNotifications.isEmpty)
     }
 
-    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], ["plain", "wrapped", "photo", "file", "sticker"])
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], ["plain", "literal JSON", "photo", "file", "sticker"])
     func deliveryTransitions(mode: DisplayMode, kind: String) throws {
         let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
         let osText: String
         let expected: String
         switch kind {
-        case "plain": osText = "확인"; expected = osText
-        case "wrapped": osText = #"{"type":0,"text":"검토: 완료"}"#; expected = "검토: 완료"
-        case "photo": osText = #"{"type":0,"text":"사진을 보냈습니다."}"#; expected = "[사진] example.png"
-        case "file": osText = #"{"type":0,"text":"파일을 보냈습니다."}"#; expected = "[파일] example.csv"
+        case "plain": osText = "검토: 완료"; expected = osText
+        case "literal JSON": osText = #"{"type":0,"text":"검토: 완료"}"#; expected = osText
+        case "photo": osText = "사진을 보냈습니다."; expected = "[사진] example.png"
+        case "file": osText = "파일을 보냈습니다."; expected = "[파일] example.csv"
         default: osText = "스티커를 보냈습니다."; expected = "[스티커]"
         }
         for osFirst in [true, false] {
@@ -5154,7 +5203,7 @@ struct BoardEngineTests {
         let engine = h.engine
         let now = h.clock.now()
         let thread = ThreadIdentity(channelId: "123", parentChannelId: "456", parentRoom: "Example", topic: "Topic")
-        let os = makeNotif(recId: 47, title: "Example | Topic", body: #"Sender: {"type":0,"text":"사진을 보냈습니다."}"#,
+        let os = makeNotif(recId: 47, title: "Example | Topic", body: "Sender: 사진을 보냈습니다.",
                            deliveredDate: now, channelId: thread.channelId)
         let photo = DoorayNotification(
             recId: 0, title: os.title, subtitle: nil, body: "[사진] example.png", sender: "Sender",
@@ -5311,9 +5360,9 @@ struct BoardEngineTests {
         #expect(merged.thread?.parentChannelId == "456")
     }
 
-    @Test func wrappedUploadSelectionRequiresUniqueMatchWithAndWithoutDiagnostics() {
+    @Test func uploadSelectionRequiresUniqueMatchWithAndWithoutDiagnostics() {
         let h = makeHarness()
-        let os = makeNotif(recId: 1, title: "Example", body: #"Sender: {"type":0,"text":"사진을 보냈습니다."}"#,
+        let os = makeNotif(recId: 1, title: "Example", body: "Sender: 사진을 보냈습니다.",
                            deliveredDate: h.clock.now(), channelId: "123")
         let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
         let replies = [1, 2].map { index in
@@ -5333,62 +5382,20 @@ struct BoardEngineTests {
         }
     }
 
-    @Test func wrappedThreadTextIsStrictAndSingleLayer() {
-        let raw = #"{"type":0,"text":"검토: 완료"}"#
-        #expect(MessageParser.threadEnvelope(fromOSBody: "예시: " + raw).text == "검토: 완료")
-        #expect(MessageParser.threadEnvelope(fromOSBody: "예시: {\n\"type\":0,\"text\":\"답변\"}").text == "답변")
-        #expect(MessageParser.threadEnvelope(fromOSBody: #"{"type":0,"text":"{\"type\":0,\"text\":\"검토: 완료\"}"}"#).text == raw)
-        for invalid in [String(raw.dropLast()), "```\n\(raw)\n```", #"{"type":0,"text":" "}"#,
-                        #"{"type":0,"text":"a","id":1}"#, #"{"type":false,"text":"a"}"#,
-                        #"{"type":"0","text":"a"}"#, #"{"type":1,"text":"a"}"#] {
-            #expect(MessageParser.threadEnvelope(fromOSBody: invalid).text == nil)
-        }
-    }
-
     @Test(arguments: [
-        (#"{"type":0,"text":"```swift\n```"}"#, ""),
-        (#"{"type":0,"text":"```swift\n \n```"}"#, ""),
-        (#"{"type":0,"text":"```swift\nlet x = 1\n```"}"#, "let x = 1"),
-        (#"{"type":0,"text":"```SELECT *```"}"#, "```SELECT *```"),
+        ("```swift\n```", ""),
+        ("```swift\n \n```", ""),
+        ("```swift\nlet x = 1\n```", "let x = 1"),
+        ("```SELECT *```", "```SELECT *```"),
     ])
-    func confirmedFencesSeparateDisplayBodyFromTransport(envelope: String, display: String) throws {
+    func fencesAreRemovedFromTheDisplayBody(text: String, display: String) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
-        let identity = ThreadIdentity(channelId: "123", parentRoom: "개발", topic: "공유")
-        let raw = "예시: " + envelope
-        let notification = makeNotif(recId: 47, title: "개발 | 공유", body: raw,
-                                     deliveredDate: h.clock.now(), channelId: identity.channelId)
-        h.engine.show(notification)
-        let unconfirmed = try #require(h.engine.snapshot.cards.first?.messages.first)
-        #expect(unconfirmed.cleanBody == envelope)
-
-        h.engine.confirmThreads([identity])
-        let confirmed = try #require(h.engine.snapshot.cards.first?.messages.first)
-        #expect(confirmed.body == raw)
-        #expect(confirmed.cleanBody == display)
-    }
-
-    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [true, false])
-    func wrappedDelivery(mode: DisplayMode, osFirst: Bool) {
-        let thread = ThreadIdentity(channelId: "123", parentRoom: "개발", topic: "공유")
-        for late in [false, true] {
-            let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
-            let os = makeNotif(recId: 47, title: "개발 | 공유", body: #"예시: {"type":0,"text":"검토: 완료"}"#,
-                               deliveredDate: h.clock.now(), channelId: "123")
-            let server = DoorayNotification(recId: 0, title: os.title, subtitle: nil, body: "검토: 완료",
-                                            sender: "예시", cleanBody: "검토: 완료", deliveredDate: os.deliveredDate,
-                                            isTest: false, channelId: "123", thread: thread, channelSeq: 3)
-            h.engine.show(osFirst ? os : server)
-            if late && osFirst {
-                #expect(h.engine.snapshot.recentNotifications.first?.cleanBody.contains("type") == true)
-                h.engine.confirmThreads([thread])
-                #expect(h.engine.snapshot.recentNotifications.first?.cleanBody == server.cleanBody)
-            }
-            h.engine.show(osFirst ? server : os)
-            let recent = h.engine.snapshot.recentNotifications
-            #expect(recent.map(\.cleanBody) == ["검토: 완료"])
-            #expect(recent.first?.id == (osFirst ? os.id : server.id))
-            #expect(recent.first?.channelSeq == 3)
-        }
+        let raw = "예시: " + text
+        h.engine.show(makeNotif(recId: 47, title: "개발 | 공유", body: raw,
+                                deliveredDate: h.clock.now(), channelId: "123"))
+        let shown = try #require(h.engine.snapshot.cards.first?.messages.first)
+        #expect(shown.body == raw)
+        #expect(shown.cleanBody == display)
     }
 
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [true, false])
@@ -7170,6 +7177,69 @@ struct BoardEngineTests {
         #expect(hAll.engine.snapshot.cards.count == 5)
         hAll.engine.purgeCachesOnMemoryPressure(critical: true)
         #expect(hAll.engine.snapshot.recentNotifications.count == 5)
+    }
+
+    private final class ScheduledEffects: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [BoardEffect] = []
+        func append(_ effects: [BoardEffect]) { lock.withLock { stored += effects } }
+        var elements: [BoardEffect] { lock.withLock { stored } }
+    }
+
+    private func summaryRequests(_ effects: [BoardEffect]) -> [(cardId: UUID, fingerprint: String)] {
+        effects.compactMap { if case .requestCardSummary(let card, let fingerprint) = $0 { (card.id, fingerprint) } else { nil } }
+    }
+
+    @Test("A summary that timed out is requested once more after a minute, then given up until the card changes")
+    func timedOutSummaryIsRetriedOnce() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+        let scheduled = ScheduledEffects()
+        h.engine.onScheduledEffects = { scheduled.append($0) }
+        func arrive(_ recId: Int64, _ title: String) -> [BoardEffect] {
+            h.engine.show(makeNotif(recId: recId, title: title, body: String(repeating: "긴 업무 보고 내용입니다. ", count: 12),
+                                    deliveredDate: h.clock.now(), channelId: title))
+        }
+        func fail(_ request: (cardId: UUID, fingerprint: String), timedOut: Bool) {
+            h.engine.applyCardSummary(cardId: request.cardId, fingerprint: request.fingerprint, summary: nil,
+                                      isTransientFailure: false, timedOut: timedOut)
+        }
+
+        let first = try #require(summaryRequests(arrive(1, "방A")).first)
+        fail(first, timedOut: true)
+        h.scheduler.advance(by: 30)
+        // A second card times out later, so it is due later too.
+        let second = try #require(summaryRequests(arrive(2, "방B")).first)
+        #expect(second.cardId != first.cardId)
+        fail(second, timedOut: true)
+        // Unrelated arrivals must not bring the retry forward.
+        #expect(summaryRequests(h.engine.show(makeNotif(recId: 3, title: "방C", body: "짧은 인사", deliveredDate: h.clock.now(), channelId: "방C"))).isEmpty)
+        #expect(scheduled.elements.isEmpty)
+
+        h.scheduler.advance(by: 30)
+        #expect(summaryRequests(scheduled.elements).map(\.fingerprint) == [first.fingerprint])
+        h.scheduler.advance(by: 30)
+        #expect(summaryRequests(scheduled.elements).map(\.fingerprint) == [first.fingerprint, second.fingerprint])
+
+        fail(first, timedOut: true)
+        fail(second, timedOut: false)
+        h.scheduler.advance(by: 600)
+        #expect(summaryRequests(scheduled.elements).count == 2)
+        #expect(summaryRequests(arrive(4, "방A")).count == 1, "new content starts over")
+    }
+
+    @Test("A retry that falls due while the board is hidden waits for it to be shown")
+    func timedOutSummaryRetryWaitsForVisibleBoard() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+        let scheduled = ScheduledEffects()
+        h.engine.onScheduledEffects = { scheduled.append($0) }
+        let request = try #require(summaryRequests(h.engine.show(makeNotif(
+            recId: 1, title: "방A", body: String(repeating: "긴 업무 보고 내용입니다. ", count: 12), deliveredDate: h.clock.now(), channelId: "방A"
+        ))).first)
+        h.engine.applyCardSummary(cardId: request.cardId, fingerprint: request.fingerprint, summary: nil, isTransientFailure: false, timedOut: true)
+        h.engine.setBoardHidden(true)
+        h.scheduler.advance(by: 120)
+        #expect(scheduled.elements.isEmpty)
+        #expect(summaryRequests(h.engine.setBoardHidden(false)).map(\.fingerprint) == [request.fingerprint])
     }
 
     @Test("Step 1: attachment.title invalidates summary fingerprint, unhide triggers summary, failure backs off, and activateCard merge renders")

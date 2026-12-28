@@ -147,6 +147,10 @@ struct RoomReadSynchronizerTests {
             sync.flushForTesting()
         }
 
+        func advance(by interval: TimeInterval) {
+            scheduler.advance(by: interval, drain: sync.flushForTesting)
+        }
+
         func send(_ signal: RoomSyncSignal) {
             sync.handle(signal, tenantHost: RoomReadSynchronizerTests.host, connectedAccountGeneration: accountGeneration.value)
             sync.flushForTesting()
@@ -357,26 +361,31 @@ struct RoomReadSynchronizerTests {
         h.send(.message(channelId: "302"))
         let first = h.delivery(1, "김개발, 이영희", "회의 시작합니다", at: at.addingTimeInterval(1))
         h.resolve(first)
-        h.scheduler.advance(by: 7) { h.sync.flushForTesting() }
+        // Another room could still report the same words, including at the boundary.
+        h.advance(by: 6)
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+        h.advance(by: 1)
         #expect(h.identified.elements.map(\.channelId) == ["301"])
         #expect(h.identified.elements.map(\.channelSeq) == [7])
         #expect(h.identifiedDeliveries.elements == [first.id])
         #expect(Set(h.fetcher.logRequests.elements) == ["301", "302"])
 
         // The notification can be seen before the socket reports its room.
-        let secondAt = h.clock.now().addingTimeInterval(1)
-        h.fetcher.pages.withLock { $0["304"] = page(entry(2, room: "304", at: secondAt, text: "점심 드실 분")) }
-        h.resolve(h.delivery(2, "박민수, 최지우", "점심 드실 분", at: secondAt))
+        h.advance(by: 20)
+        let later = h.clock.now()
+        h.fetcher.pages.withLock { $0["304"] = page(entry(2, room: "304", at: later, text: "점심 드실 분")) }
+        h.resolve(h.delivery(2, "박민수, 최지우", "점심 드실 분", at: later))
         #expect(h.identified.elements.count == 1)
-        h.clock.advance(by: 1)
+        h.advance(by: 1)
         h.send(.message(channelId: "304"))
-        h.scheduler.advance(by: 6) { h.sync.flushForTesting() }
+        h.advance(by: 5)
         #expect(h.identified.elements.map(\.channelId) == ["301", "304"])
 
         // Without a message near the delivery there is no room to ask.
-        h.clock.advance(by: 60)
+        h.advance(by: 60)
         let requests = h.fetcher.logRequests.elements.count
         h.resolve(h.delivery(3, "박민수, 최지우", "점심 드실 분", at: h.clock.now()))
+        h.advance(by: 6)
         #expect(h.fetcher.logRequests.elements.count == requests)
         #expect(h.identified.elements.count == 2)
     }
@@ -385,6 +394,7 @@ struct RoomReadSynchronizerTests {
     func unknownTitleWaitsForEveryCandidate(secondPage: String) {
         let h = Harness()
         h.send(.connected)
+        h.advance(by: 6)
         let at = h.clock.now()
         h.fetcher.pages.withLock {
             $0["301"] = page(entry(7, room: "301", at: at, text: "회의 시작합니다"))
@@ -439,6 +449,7 @@ struct RoomReadSynchronizerTests {
             for event in ThreadSocket.decode(Data(json.utf8), memberId: "7").events { send(event) }
         }
         send(.connected(memberId: "7"))
+        h.advance(by: 6)
         let at = h.clock.now()
         h.fetcher.pages.value = [
             "301": page(entry(7, room: "301", at: at)),
@@ -489,6 +500,7 @@ struct RoomReadSynchronizerTests {
     func delayedNotificationUsesOnlyInWindowSequences(laterOffset: TimeInterval, caughtUpToFirst: Bool) {
         let h = Harness()
         h.send(.connected)
+        h.advance(by: 6)
         let at = h.clock.now()
         let matchedSeq: Int64 = caughtUpToFirst ? 7 : 6
         h.fetcher.pages.value = ["301": page(entry(matchedSeq, room: "301", at: at))]
@@ -510,6 +522,7 @@ struct RoomReadSynchronizerTests {
     func unknownTitleSequencedSocketBurst() {
         let h = Harness()
         h.send(.connected)
+        h.advance(by: 6)
         let at = h.clock.now()
         h.fetcher.pages.value = [
             "301": page(entry(1, room: "301", at: at)),
@@ -544,6 +557,7 @@ struct RoomReadSynchronizerTests {
         let h = Harness()
         h.fetcher.directory.withLock { $0 = ["301", "302"].map { h.room($0, seq: 0, read: 0) } }
         h.send(.connected)
+        h.advance(by: 6)
         let at = h.clock.now()
         h.fetcher.pages.withLock {
             $0["301"] = page(entry(7, room: "301", at: at))
@@ -571,6 +585,7 @@ struct RoomReadSynchronizerTests {
         let laterRooms = (303...557).map(String.init)
         h.fetcher.directory.withLock { $0 = (["301", "302"] + laterRooms).map { h.room($0, seq: 0, read: 0) } }
         h.send(.connected)
+        h.advance(by: 6)
         let at = h.clock.now()
         h.send(.message(channelId: "301"))
         h.clock.advance(by: 4)
@@ -699,6 +714,7 @@ struct RoomReadSynchronizerTests {
     func unknownTitleCandidateOverflowDoesNotFetchLogs() {
         let h = Harness()
         h.send(.connected)
+        h.advance(by: 6)
         let at = h.clock.now()
         h.fetcher.pages.withLock { $0["301"] = page(entry(1, room: "301", at: at)) }
         h.send(.message(channelId: "301"))
@@ -708,6 +724,95 @@ struct RoomReadSynchronizerTests {
 
         #expect(h.fetcher.logRequests.elements.isEmpty)
         #expect(h.identified.elements.isEmpty)
+    }
+
+    @Test("An unknown title stays unidentified when messages near the delivery may have been missed")
+    func incompleteMessageHistoryPreventsIdentification() {
+        // The room that sent the delivery reported its message before the connection was replaced.
+        let reconnected = Harness()
+        reconnected.send(.connected)
+        reconnected.advance(by: 60)
+        let at = reconnected.clock.now()
+        let pages = ["301": page(entry(7, room: "301", at: at, text: "네")), "302": page(entry(3, room: "302", at: at, text: "네"))]
+        reconnected.fetcher.pages.withLock { $0 = pages }
+        reconnected.send(.message(channelId: "301"))
+        reconnected.resolve(reconnected.delivery(1, "김개발, 이영희", "네", at: at))
+        reconnected.advance(by: 1)
+        reconnected.send(.connected)
+        reconnected.send(.message(channelId: "302"))
+        reconnected.advance(by: 6)
+        #expect(reconnected.fetcher.logRequests.elements.isEmpty)
+        #expect(reconnected.identified.elements.isEmpty)
+
+        // The delivery was seen after the first room's message had already been discarded.
+        let late = Harness()
+        late.send(.connected)
+        late.advance(by: 60)
+        late.fetcher.pages.withLock { $0 = pages }
+        late.send(.message(channelId: "301"))
+        late.advance(by: 3)
+        late.send(.message(channelId: "302"))
+        late.advance(by: 29)
+        late.send(.message(channelId: "303"))
+        late.resolve(late.delivery(2, "김개발, 이영희", "네", at: at))
+        late.advance(by: 6)
+        #expect(late.fetcher.logRequests.elements.isEmpty)
+        #expect(late.identified.elements.isEmpty)
+    }
+
+    @Test("Waiting deliveries share one timer and deliveries closing together share one log request per room")
+    func waitingDeliveriesShareOneTimer() {
+        let h = Harness()
+        h.send(.connected)
+        h.advance(by: 60)
+        let at = h.clock.now()
+        h.fetcher.pages.withLock {
+            $0 = [
+                "301": page(entry(7, room: "301", at: at, text: "첫 번째"),
+                            entry(8, room: "301", at: at, text: "같은 시각")),
+                "302": page(entry(3, room: "302", at: at.addingTimeInterval(3), text: "두 번째")),
+            ]
+        }
+        h.send(.message(channelId: "301"))
+        h.resolve(h.delivery(1, "김개발, 이영희", "첫 번째", at: at))
+        h.resolve(h.delivery(2, "김개발, 이영희", "같은 시각", at: at))
+        h.advance(by: 3)
+        h.send(.message(channelId: "302"))
+        h.resolve(h.delivery(3, "박민수, 최지우", "두 번째", at: at.addingTimeInterval(3)))
+        #expect(h.scheduler.pendingCount == 1)
+        h.advance(by: 2.01)
+        #expect(h.identified.elements.compactMap(\.channelSeq) == [7, 8])
+        #expect(h.fetcher.logRequests.elements == ["301", "302"])
+        h.advance(by: 3)
+        #expect(h.identified.elements.map(\.channelId) == ["301", "301", "302"])
+        #expect(h.fetcher.logRequests.elements == ["301", "302", "301", "302"])
+        #expect(h.scheduler.pendingCount == 0)
+
+        let burst = h.clock.now()
+        h.send(.message(channelId: "302"))
+        for index in 0..<200 { h.resolve(h.delivery(Int64(100 + index), "김개발, 이영희", "기록 \(index)", at: burst)) }
+        #expect(h.scheduler.pendingCount == 1)
+    }
+
+    @Test("Rooms seen near an unknown title are kept until the room list arrives")
+    func nearbyRoomsSurviveDelayedDirectory() {
+        let h = Harness()
+        h.fetcher.directory.withLock { $0 = nil }
+        h.send(.connected)
+        h.advance(by: 20)
+        let at = h.clock.now()
+        h.fetcher.pages.withLock {
+            $0 = ["300": page(entry(9, room: "300", at: at, text: "네")), "301": page(entry(7, room: "301", at: at, text: "네"))]
+        }
+        h.send(.message(channelId: "300"))
+        h.send(.message(channelId: "301"))
+        h.resolve(h.delivery(1, "김개발, 이영희", "네", at: at))
+        h.advance(by: 6)
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+
+        h.fetcher.directory.withLock { $0 = [h.room("300", title: "배포 알림", seq: 9, read: 9)] }
+        h.advance(by: 40)
+        #expect(h.identified.elements.map(\.channelId) == ["301"])
     }
 
     @Test("An unidentified delivery waits for the room list and is retried when a candidate room is read")

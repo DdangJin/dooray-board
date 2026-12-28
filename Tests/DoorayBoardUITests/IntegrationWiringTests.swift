@@ -557,15 +557,15 @@ final class IntegrationWiringTests: XCTestCase {
                       "Showing C must restore hidden unread A; displayed rooms: \(panels.compactMap { $0.notification.channelId })")
     }
 
-    func testWrappedThreadDeliveryMergesWhenOSArrivesFirst() throws {
-        try assertWrappedThreadDelivery(osFirst: true)
+    func testThreadDeliveryMergesWhenOSArrivesFirst() throws {
+        try assertThreadDeliveryMerges(osFirst: true)
     }
 
-    func testWrappedThreadDeliveryMergesWhenServerArrivesFirst() throws {
-        try assertWrappedThreadDelivery(osFirst: false)
+    func testThreadDeliveryMergesWhenServerArrivesFirst() throws {
+        try assertThreadDeliveryMerges(osFirst: false)
     }
 
-    private func assertWrappedThreadDelivery(osFirst: Bool) throws {
+    private func assertThreadDeliveryMerges(osFirst: Bool) throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         let clock = FixedClock(now)
         let calendar = FixedCalendar()
@@ -592,7 +592,7 @@ final class IntegrationWiringTests: XCTestCase {
         let sender = "예시"
         let rule = settings.load().mentionRule
         let os = NotificationClassifier.makeNotification(
-            recId: 42, title: title, subtitle: nil, body: #"예시: {"type":0,"text":"검토 완료"}"#,
+            recId: 42, title: title, subtitle: nil, body: "예시: 검토 완료",
             deliveredDate: now.addingTimeInterval(0.3), isTest: false, channelId: thread.channelId, rule: rule
         )
         func reply(seq: Int64, logId: String? = nil, date: Date) -> DoorayNotification {

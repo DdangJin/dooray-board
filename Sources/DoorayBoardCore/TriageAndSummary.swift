@@ -84,6 +84,7 @@ public enum CardSummaryOutcome: Equatable, Sendable {
     case success(CardSummaryResult)
     case transientSkip
     case failed
+    case timedOut
 }
 
 public enum CardSummaryPolicy {
@@ -192,6 +193,10 @@ public enum CardSummaryPolicy {
 
     package static let compactPromptMessageLimit = 3
 
+    package static func includesCompactAttachments(_ card: ChannelCard) -> Bool {
+        card.renderedCount == 1
+    }
+
     /// Select substantive messages from the bounded retention, independent of replay placement.
     package static func promptMessages(for card: ChannelCard) -> [DoorayNotification] {
         var recent = card.retainedMessages
@@ -202,6 +207,16 @@ public enum CardSummaryPolicy {
         }
         let substantive = Array(recent.lazy.filter(isSubstantive).prefix(6))
         return substantive.isEmpty ? Array(recent.prefix(6)) : substantive
+    }
+
+    // Select before dropping history: acknowledgments can fill every visible row.
+    package static func inferenceCard(_ card: ChannelCard) -> ChannelCard {
+        var messages = promptMessages(for: card)
+        for i in messages.indices where messages[i].attachment?.previewData != nil {
+            messages[i].discardPreview()
+        }
+        return ChannelCard(id: card.id, channelId: card.channelId, title: card.title, messages: messages,
+                           isPinned: card.isPinned, isVIP: card.isVIP)
     }
 
     public static func fingerprint(for card: ChannelCard) -> String {
@@ -231,8 +246,7 @@ public enum CardSummaryPolicy {
                     .filter { !$0.isEmpty }
                     .joined(separator: " / ")
                 hasher.combine(text.isEmpty ? nil : promptExcerpt(text, limit: 180))
-                // Compact mode only includes the attachment on a single-message card.
-                hasher.combine(!text.isEmpty && card.messages.count == 1)
+                hasher.combine(!text.isEmpty && includesCompactAttachments(card))
             } else {
                 hasher.combine(nil as String?)
                 hasher.combine(false)
@@ -242,10 +256,9 @@ public enum CardSummaryPolicy {
     }
 
     private static func isSubstantive(_ message: DoorayNotification) -> Bool {
-        if message.hasMediaPlaceholder {
-            return message.attachment?.title?.isEmpty == false || message.attachment?.text?.isEmpty == false
-        }
-        return message.attachment?.hasContent == true || !isTrivialAcknowledgment(message.cleanBody)
+        // Preview bytes never reach the prompt, so their arrival cannot change its message window.
+        if message.attachment?.title?.isEmpty == false || message.attachment?.text?.isEmpty == false { return true }
+        return !message.hasMediaPlaceholder && !isTrivialAcknowledgment(message.cleanBody)
     }
 
     private static func promptExcerpt(_ text: String, limit: Int) -> String {

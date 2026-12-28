@@ -32,7 +32,9 @@ final class MediaPreview: @unchecked Sendable {
             switch kind {
             case .sticker:
                 guard delta <= (closestSticker?.delta ?? .infinity),
-                      log["type"] as? Int == 5, let text = log["text"] as? String,
+                      case .message(let content) = ServerLogContent.resolve(log),
+                      ServerLogContent.integer(content["type"]) == ServerLogContent.sticker,
+                      let text = content["text"] as? String,
                       let sticker = try? JSONDecoder().decode(Sticker.self, from: Data(text.utf8)),
                       sticker.stickerPackId >= 0, DeepLinkValidator.isStrictAsciiDigits(sticker.stickerId) else { continue }
                 let path = "/messenger/v1/api/stickers/\(sticker.stickerPackId)/\(sticker.stickerId)?size=large"

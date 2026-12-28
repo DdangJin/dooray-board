@@ -248,7 +248,7 @@ struct Wave4AdaptersTests {
 
         let hungOutcomes = outcomes.elements.filter { $0.0 == hungCard.id }.map(\.1)
         let okOutcomes = outcomes.elements.filter { $0.0 == okCard.id }.map(\.1)
-        #expect(hungOutcomes == [.failed])
+        #expect(hungOutcomes == [.timedOut])
         #expect(okOutcomes.count == 2)
         for out in okOutcomes {
             if case .success(let res) = out {
@@ -421,6 +421,39 @@ struct Wave4AdaptersTests {
             #expect(outcomes.value == [.success(result)])
         }
         withExtendedLifetime(summarizer) {}
+    }
+
+    @Test("Inference preserves URLs in both prompt windows after replay moves an old row into view")
+    func queuedReplaySummaryPrompts() async {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let link = "https://example.invalid/release"
+        let messages = [1, 8, 7, 6, 5, 4, 3, 2].map { id in
+            DoorayNotification(
+                recId: Int64(id), title: "Release", subtitle: nil, body: "Review release stage \(id) \(link)",
+                sender: "Editor", deliveredDate: date.addingTimeInterval(Double(id)), isTest: false,
+                attachment: id == 8 ? NotificationAttachment(title: "Checklist \(link)", text: nil, titleLink: nil,
+                                                              colorHex: nil, previewData: Data([1])) : nil
+            )
+        }
+        var card = ChannelCard(channelId: "1", title: "Release", messages: messages)
+        card.messageDisplayLimit = 1
+        let result = CardSummaryResult(text: "Review the checklist")
+        let summarizer = AppleIntelligenceSummarizer(availabilityOverride: .available, structuredInferencer: { request, _ in
+            let attachment = " [첨부: Checklist \(link)]"
+            func lines(for ids: ClosedRange<Int>) -> [String] {
+                ids.map { "- Editor: Review release stage \($0) \(link)" + ($0 == 8 ? attachment : "") }
+            }
+            #expect(request.prompt.split(separator: "\n").filter { $0.hasPrefix("- ") }.map(String.init) == lines(for: 3...8))
+            #expect(request.compactPrompt.split(separator: "\n").filter { $0.hasPrefix("- ") }.map(String.init) == lines(for: 6...8))
+            #expect(request.card.messages.first?.attachment?.previewData == nil)
+            return result
+        })
+        let outcome = await withCheckedContinuation { continuation in
+            summarizer.summarizeWithOutcome(card: card, fingerprint: CardSummaryPolicy.fingerprint(for: card)) { _, _, outcome in
+                continuation.resume(returning: outcome)
+            }
+        }
+        #expect(outcome == .success(result))
     }
 
     @Test("Queued summaries skip inference if power or thermal throttling begins")

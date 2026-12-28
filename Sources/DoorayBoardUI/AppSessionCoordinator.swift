@@ -471,13 +471,14 @@ public final class AppSessionCoordinator {
                                     actionTag: nil,
                                     isTransientFailure: true
                                 )
-                            case .failed:
+                            case .failed, .timedOut:
                                 summaryEffects = self.engine.applyCardSummary(
                                     cardId: cardId,
                                     fingerprint: fp,
                                     summary: nil,
                                     actionTag: nil,
-                                    isTransientFailure: false
+                                    isTransientFailure: false,
+                                    timedOut: outcome == .timedOut
                                 )
                             }
                             self.applyEffects(summaryEffects)

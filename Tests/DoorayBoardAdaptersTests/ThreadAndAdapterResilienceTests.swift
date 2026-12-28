@@ -1008,7 +1008,7 @@ struct ThreadAndAdapterResilienceTests {
                     text = body
                 }
                 logs.append([
-                    "id": "\(100 + offset)", "seq": offset + 2, "text": text, "sentAt": sent,
+                    "id": "\(100 + offset)", "seq": offset + 2, "text": text, "sentAt": sent, "type": offset == 1 ? 10 : 0,
                     "senderId": offset == bodies.count - 1 ? "42" : "12", "senderName": "Sender",
                 ])
             }
@@ -5168,8 +5168,8 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
-    @Test("Plain and wrapped short OS replies deduplicate against recovered replies; media and titles stay intact",
-          arguments: ["넵", #"김개발: {"type":0,"text":"넵"}"#])
+    @Test("Short OS replies with or without a sender deduplicate against recovered replies; media and titles stay intact",
+          arguments: ["넵", "김개발: 넵"])
     func osDedupShortAndMediaAndSafeTitle(osBody: String) {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
         let scheduler = FakeScheduler(clock: clock)

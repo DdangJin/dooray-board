@@ -15,7 +15,12 @@ trap 'rm -rf -- "$work"' EXIT
     awk '/^@MainActor$/ { actor = $0; next }
         /^private func printStatus\(/ { print actor; emit = 1 }
         emit && /^@main$/ { exit }
-        emit { sub(/ConsoleLogger.LaunchContext.capture/, "fixtureLaunch"); print }' Sources/DoorayBoard/DoorayBoardMain.swift
+        emit {
+            sub(/ConsoleLogger.LaunchContext.capture/, "fixtureLaunch")
+            sub(/SystemClock\(\)/, "FixtureClock()")
+            sub(/SystemCalendar\(\)/, "FixtureCalendar()")
+            print
+        }' Sources/DoorayBoard/DoorayBoardMain.swift
     printf '%s\n' 'enum DoorayLogWatcher {'
     sed -n '/^    static func openRegularLog(/,/^    }$/p' Sources/DoorayBoardAdapters/DoorayLogWatcher.swift
     printf '%s\n' '}'
@@ -40,8 +45,8 @@ final class UserDefaultsSettingsStore: SettingsStorePort, @unchecked Sendable {
         }
     }
 }
-struct SystemClock: ClockPort { func now() -> Date { Date(timeIntervalSince1970: 1_700_000_000) } }
-struct SystemCalendar: CalendarPort { let calendar = Calendar(identifier: .gregorian) }
+struct FixtureClock: ClockPort { func now() -> Date { Date(timeIntervalSince1970: 1_700_000_000) } }
+struct FixtureCalendar: CalendarPort { let calendar = Calendar(identifier: .gregorian) }
 struct IdleScheduler: SchedulerPort, SchedulerToken {
     func scheduleOnce(after _: TimeInterval, action _: @escaping @Sendable () -> Void) -> any SchedulerToken { self }
     func scheduleRepeating(interval _: TimeInterval, action _: @escaping @Sendable () -> Void) -> any SchedulerToken { self }
@@ -70,9 +75,6 @@ struct ProcessInfo {
 @MainActor enum ScreenBridge {
     static var connected: [DisplayDescriptor] = []
     static func descriptors() -> [DisplayDescriptor] { connected }
-}
-struct OperationMemoryMeter {
-    func begin(_ operation: MemoryOperation, emit: @escaping @Sendable (LogEvent) -> Void) -> (@Sendable () -> Void)? { nil }
 }
 struct AppleIntelligenceSummarizer { let availability = SummarizerAvailability.unsupportedOS }
 @MainActor struct DoorayDeepLinkResolver {
@@ -349,7 +351,7 @@ for (name, connected, credential) in displayCases {
 DoorayDeepLinkResolver.configuredHost = nil
 func roomless(_ id: Int64, body: String = "Synthetic content") -> DoorayNotification {
     DoorayNotification(recId: id, title: "Room \(id)", subtitle: nil, body: body,
-                       priority: .group, deliveredDate: SystemClock().now(), isTest: false)
+                       priority: .group, deliveredDate: FixtureClock().now(), isTest: false)
 }
 
 func presented(_ item: DoorayNotification, in effects: [BoardEffect]) -> Bool {
@@ -370,7 +372,7 @@ func presented(_ item: DoorayNotification, in effects: [BoardEffect]) -> Bool {
     let logger = ConsoleLogger(filePath: log.path, launchContext: fixtureLaunch(pid: 55))
     let store = UserDefaultsSettingsStore(saved: SettingsSnapshot(displayMode: mode, mutedKeywords: ["muted-probe"]))
     func makeEngine() -> BoardEngine {
-        BoardEngine(clock: SystemClock(), calendar: SystemCalendar(), settingsStore: store,
+        BoardEngine(clock: FixtureClock(), calendar: FixtureCalendar(), settingsStore: store,
                     scheduler: IdleScheduler(), logger: logger)
     }
     let prior = roomless(91)
@@ -518,5 +520,6 @@ swiftc -j 2 -swift-version 6 -warnings-as-errors -whole-module-optimization -pac
     Sources/DoorayBoardCore/*.swift -o "$work/libDoorayBoardCore.a"
 swiftc -j 2 -swift-version 6 -warnings-as-errors -package-name DoorayBoard -I "$work" \
     "$work/main.swift" Sources/DoorayBoard/CLIOptions.swift Sources/DoorayBoardAdapters/ConsoleLogger.swift \
+    Sources/DoorayBoardAdapters/SystemClock.swift Sources/DoorayBoardAdapters/OperationMemoryMeter.swift \
     Sources/DoorayBoardAdapters/ReadOnlySQLiteProbe.swift "$work/libDoorayBoardCore.a" -lsqlite3 -o "$work/cli-probe"
 "$work/cli-probe" "$work/profiles"

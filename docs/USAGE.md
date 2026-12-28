@@ -220,7 +220,8 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
   그 순번까지 이미 읽은 답글을 뒤늦게 받으면 새로 알리거나 다시 보기 목록에 넣지 않습니다.
   연결이 끊기면 아직 반영하지 않은 이전 연결의 읽음 알림은 적용하지 않습니다.
   해당 글타래를 조회해 확인한 읽음은 연결이 끊겨도 반영합니다.
-- **답글 본문**: 일반 답글의 `{"type":0,"text":"감사합니다."}`는 `감사합니다.`로 한 번만 풉니다. 직접 입력한 같은 형식과 구분할 수 없으므로 JSON 자체를 공유하려면 코드 블록으로 감싸세요.
+- **답장·전달 메시지**: 답장과 전달한 메시지는 안에 든 글, `[사진] 파일명`, `[파일] 파일명`, `[스티커]`로 표시합니다. 직접 입력한 JSON은 그대로 보입니다.
+  - 앱이 아직 모르는 종류는 `지원하지 않는 형식의 메시지`로 표시합니다. 내용은 Dooray 메신저에서 확인하세요.
 - **표시 본문이 비어 있을 때**: 펼친 배너와 VoiceOver도 전송 원문을 대신 보여 주거나 읽지 않습니다. 첨부 제목과 설명은 유지합니다.
 - **같은 답글을 두 경로로 받았을 때**: 먼저 받은 알림의 시각을 유지하고 서버에서 확인한 발신자와 파일명 또는 사진 설명을 표시합니다. 멘션 설정을 바꾸거나 보류를 해제해도 파일명과 그 안의 공백을 유지합니다.
 - **읽은 답글**: 최근 기록에 남은 답글은 같은 알림이 다시 도착해도 자동으로 열리지 않습니다. 최근 기록에서 직접 다시 볼 수 있습니다.
@@ -484,11 +485,14 @@ macOS 집중 모드 연동으로 알림이 일시정지 중이면 보류 시간�
 방을 찾으면 `[read-sync] event=roomIdentified`가 남습니다. 대조했지만 찾지 못하면 `roomUnidentified`와 그 이유가 남습니다. 예를 들어 같은 내용이 여러 방에 있거나(`sharedBody`), 보낸 사람이 없는 알림에 일치하는 기록이 한 방에 여러 건 있거나(`ambiguousDirectMessage`), 보낸 사람을 확인하지 못했거나(`unverifiedSender`), 서버 조회가 실패한 경우(`fetchFailed`)입니다.
 `laggingLogs`는 후보 방의 메시지 기록이 알림 전후 5초 안에 수신한 순번까지 아직 도달하지 않아 대화방을 정하지 않았다는 뜻입니다.
 
+**AI 요약 실패:** `[ai] event=summaryFailed`의 `reason=timeout`은 15초 안에 요약이 끝나지 않았다는 뜻입니다. 약 1분 뒤 한 번 다시 시도하면 `summaryRetried`가 남습니다.
+함께 남는 `load1m`(1분 부하 평균)이 `cores`보다 훨씬 크거나 `memoryPressure`가 `normal`이 아니면 Mac이 바빴던 상태입니다. `swapUsedMiB`는 디스크로 밀려난 메모리 양입니다.
+
 **`event=messageAnomaly` 확인:** 이 경고에는 본문, 발신자, 대화방 이름이나 ID를 기록하지 않습니다.
 
 | `source` | `reason` | 해석 |
 |---|---|---|
-| `server` 또는 `os` | `malformedEnvelope`, `unsupportedEnvelope`, `unsupportedLogType` | 답글 형식이 깨졌거나 지원 범위를 벗어나 전송 형식을 풀지 않음. 서버 로그 종류가 숫자이면 `logType`도 참고 |
+| `server` | `malformedEnvelope`, `unsupportedEnvelope`, `unsupportedLogType` | 형식이 깨졌거나 앱이 모르는 종류임. 본문 대신 `지원하지 않는 형식의 메시지`를 표시하므로 `logType`의 숫자를 확인 |
 | `correlation` | `bodyMismatch`, `senderMismatch`, `timeMismatch`, `identityMismatch`, `ambiguous` | 비슷한 macOS 알림과 서버 답글을 합치지 않은 이유. 각각 본문·발신자·시각·식별 정보 차이 또는 후보가 여러 개인 경우 |
 
 `count`는 수신 경로와 사유별로 관찰한 횟수입니다. 1, 2, 4, 8회처럼 두 배가 될 때만 기록합니다.
@@ -526,9 +530,17 @@ grep -F '[memory]' ~/Library/Logs/dooray-board.log | tail -20
 
 | `operation` | 측정 구간 |
 | --- | --- |
-| `aiPrewarm`, `aiInference` | 요약 세션 준비 호출, 실제 추론 작업 |
+| `notificationDB` | macOS 알림 DB를 읽기 전용으로 열고 조회·처리한 뒤 닫을 때까지 |
+| `threadDetailRequest`, `channelLogsRequest` | 글타래 상세 또는 채널 로그 HTTP 요청 1회 |
+| `memberRequest`, `socketAuthorization` | 멤버 조회 또는 WebSocket 인증 HTTP 요청 1회 |
+| `wapiParse` | WAPI JSON을 읽는 구간. 캐시에서 다시 읽는 경우도 포함 |
+| `aiPrompt`, `aiCompactPrompt` | 앱에서 요약 입력 준비, 길이 초과 시 짧은 입력 준비 |
+| `aiSessionCreate`, `aiPrewarm` | Apple Intelligence 세션 생성, 사전 준비 호출 |
+| `aiInference`, `aiCompactInference` | 첫 응답 요청 또는 길이 초과 후 재요청 |
 | `imageDownload`, `imageDecode` | 사진·스티커 요청부터 응답까지, 전용 큐에서 검증·축소 처리 |
 | `boardOpen`, `boardRender`, `boardClose` | 보드 생성, 갱신, 닫기 |
+| `boardOpenFollowUp`, `boardCloseFollowUp` | 보드를 열거나 닫은 직후 약 10초와 30초 시점의 비교값 |
+| `boardRelayoutFollowUp` | 보드 위치·크기·화면 배율 변경 후 10초간의 그래픽 메모리와 30초 시점의 비교값 |
 | `boardFullScreenSettle`, `boardWindowSettle` | 전용 보드의 전체 화면 진입 또는 창 모드 복귀 직후 약 10초 |
 | `bannerShow`, `bannerUpdate`, `bannerClose` | 배너 표시·묶기, 내용 갱신, 닫기 |
 
@@ -538,16 +550,36 @@ grep -F '[memory]' ~/Library/Logs/dooray-board.log | tail -20
 - `overlap=true`: 다른 계측 작업과 겹쳤습니다. `event=unavailable`은 시작 또는 종료 측정에 실패해 증감량을 계산하지 않은 경우입니다.
 - `event=expired`: 60초가 지나 계측을 종료한 부분 기록입니다. `event=skipped`는 동시 계측 32건을 넘어 새 계측을 생략한 경우입니다. 작업 자체는 중단하지 않습니다.
 
+**작업 사이의 변화**: 화면이 켜져 있고 계측 중인 작업이 없을 때 약 5초마다, 다음 작업을 시작하기 직전에도 확인합니다.
+Physical Footprint가 이전 표본보다 4 MiB 이상 변하거나 프로세스 최고값이 갱신되면 `event=unscoped`로 기록합니다.
+작업명은 붙이지 않습니다. 최고값만 바뀌고 `deltaKiB=0`이면 두 표본 사이에 올랐다가 내려갔을 수 있습니다.
+
+DB·HTTP·파싱의 일반 기록은 종류별로 1분에 한 번만 남기고 다음 기록의 `suppressed`에 생략 건수를 표시합니다.
+1초 이상 걸리거나 시작 대비 표본 증가 또는 종료 시 증감이 1 MiB 이상이거나 프로세스 최고값을 갱신한 구간은 별도로 기록합니다.
+
+**요약 비용 비교**: `[ai] event=inferenceStarted`의 `first`는 요약기에서 처음 시작한 요청인지, `prewarmed`는 준비된 세션을 가져왔는지 나타냅니다.
+모델이 이미 메모리에 있었는지는 이 값만으로 구분할 수 없습니다.
+사진 미리보기만 늦게 도착한 경우에는 요약할 메시지가 바뀌지 않습니다.
+
+**보드 해제 확인**: 열고 닫은 상태를 각각 35초 이상 유지하세요.
+닫은 뒤 약 10초와 30초에 `releaseCheck`가 기록됩니다. `panelAlive=false`, `liveCards=0`이면 닫은 패널과 그때 표시한 카드 뷰가 해제된 것입니다.
+`reopened=true`이면 새 보드가 열린 상태입니다. 다시 닫으면 가장 최근에 닫은 보드만 추적합니다.
+
+```bash
+grep -E 'event=(inferenceStarted|releaseCheck)|operation=(ai|board(Open|Close))' ~/Library/Logs/dooray-board.log | tail -40
+```
+
 **화면 전환 비교**: 같은 보드에서 전체 화면과 창 모드를 각각 35초 이상 유지하세요.
 `boardRender`는 동기 갱신, `placementGeometry`는 전환 후 크기(`widthPx`, `heightPx`), `*Settle`은 갱신 직후의 별도 구간입니다.
 
 ```bash
-grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Library/Logs/dooray-board.log | tail -20
+grep -E 'event=placementGeometry|operation=board((FullScreen|Window)Settle|RelayoutFollowUp)' ~/Library/Logs/dooray-board.log | tail -20
 ```
 
 - `graphicsBeforeKiB`, `graphicsAfterKiB`, `graphicsMaxKiB`: macOS가 앱의 그래픽으로 분류한 메모리의 시작·종료·표본 최대값입니다. 조회에 실패한 값은 생략합니다.
 - `sampleMaxAtUs`: 구간 시작부터 Physical Footprint 최대 표본까지 걸린 시간입니다. 그 표본의 그래픽 값은 `graphicsAtMaxKiB`입니다.
 - `event=interrupted`: 10초 안에 다시 전환하거나 보드를 닫는 등 측정 조건이 바뀐 구간입니다. 완료된 구간과 구분하세요.
+- 화면 재연결로 보드가 다시 배치되면 새 구간을 시작합니다. 위치·크기·배율이 그대로면 같은 구간에서 계속 측정합니다.
 - `event=recovery`: 전환 후 약 30초의 `footprintKiB`, `rssKiB`, `graphicsKiB`입니다. 같은 `interval`과 대조하세요. 그 전에 다시 전환하거나 닫으면 취소됩니다. 기록 자체가 메모리 회복을 뜻하지는 않습니다.
 - 그래픽 수치는 화면 버퍼 개수나 시스템 전체 GPU 사용량이 아닙니다. 0이더라도 다른 프로세스의 그래픽 사용량까지 0이라는 뜻은 아닙니다.
 

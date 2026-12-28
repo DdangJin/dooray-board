@@ -32,10 +32,13 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         public let compactPrompt: String
         public let isBotAlert: Bool
         public let priority: PriorityTier
+        fileprivate let includeCompactAttachments: Bool
     }
 
     private struct PendingEntry {
         let card: ChannelCard
+        let priority: PriorityTier
+        let includeCompactAttachments: Bool
         let fingerprint: String
         let enqueuedAt: TimeInterval
         let readyAt: TimeInterval
@@ -143,6 +146,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
     private var recentCardSummaryAt: [UUID: TimeInterval] = [:]
     private var standbySessionObj: AnyObject?
     private var isPrewarming = false
+    private var hasStartedInference = false
     private var purgeGeneration: UInt64 = 0
 
     public init(logger: (any LoggerPort)? = nil) {
@@ -269,10 +273,12 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             let automatic = expectedGeneration != nil
             Task(priority: .background) { [weak self] in
                 guard self?.shouldStartReservedPrewarm(generation: genAtStart, automatic: automatic) == true else { return }
-                let finish = self?.logger?.beginMemoryMeasurement(.aiPrewarm)
-                defer { finish?() }
+                let created = self?.logger?.beginMemoryMeasurement(.aiSessionCreate)
                 let session = LanguageModelSession(instructions: Self.humanInstructions)
+                created?()
+                let finish = self?.logger?.beginMemoryMeasurement(.aiPrewarm)
                 session.prewarm(promptPrefix: Prompt("대화방:"))
+                finish?()
                 guard let self else { return }
                 self.lock.withLock {
                     self.isPrewarming = false
@@ -305,13 +311,19 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
     }
 
     public static func buildPrompt(for card: ChannelCard, compact: Bool) -> String {
+        buildPrompt(title: card.title, messages: CardSummaryPolicy.promptMessages(for: card),
+                    compact: compact, isBotCard: card.highestPriority == .bot,
+                    includeCompactAttachments: CardSummaryPolicy.includesCompactAttachments(card))
+    }
+
+    private static func buildPrompt(
+        title: String, messages: [DoorayNotification], compact: Bool, isBotCard: Bool, includeCompactAttachments: Bool
+    ) -> String {
         let maxBodyChars = compact ? 120 : 220
         let maxAttChars = compact ? 80 : 180
-        let messages = CardSummaryPolicy.promptMessages(for: card)
         let window = compact ? messages.prefix(CardSummaryPolicy.compactPromptMessageLimit) : messages[...]
 
-        let isBotCard = (card.highestPriority == .bot)
-        var lines: [String] = ["대화방: \(CardSummaryPolicy.sanitizeForPrompt(card.title))", "메시지:"]
+        var lines: [String] = ["대화방: \(CardSummaryPolicy.sanitizeForPrompt(title))", "메시지:"]
         for msg in window.reversed() {
             let sender = CardSummaryPolicy.promptSender(msg.sender, isBotCard: isBotCard)
             let rawBody = CardSummaryPolicy.sanitizeForPrompt(msg.cleanBody)
@@ -320,7 +332,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             if msg.repeatCount > 1 {
                 entry += " (×\(msg.repeatCount)회 반복)"
             }
-            if !compact || card.messages.count == 1, let att = msg.attachment, att.hasContent {
+            if !compact || includeCompactAttachments, let att = msg.attachment, att.hasContent {
                 let attParts = [att.title, att.text]
                     .compactMap { $0.map(CardSummaryPolicy.sanitizeForPrompt) }
                     .filter { !$0.isEmpty }
@@ -354,7 +366,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             switch outcome {
             case .success(let res):
                 completion(cardId, fp, res.text)
-            case .transientSkip, .failed:
+            case .transientSkip, .failed, .timedOut:
                 completion(cardId, fp, nil)
             }
         }
@@ -413,7 +425,9 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
 
         pendingQueue.append(
             PendingEntry(
-                card: card,
+                card: CardSummaryPolicy.inferenceCard(card),
+                priority: card.highestPriority,
+                includeCompactAttachments: CardSummaryPolicy.includesCompactAttachments(card),
                 fingerprint: fingerprint,
                 enqueuedAt: now,
                 readyAt: readyAt,
@@ -421,8 +435,8 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             )
         )
         pendingQueue.sort { lhs, rhs in
-            if lhs.card.highestPriority != rhs.card.highestPriority {
-                return lhs.card.highestPriority < rhs.card.highestPriority
+            if lhs.priority != rhs.priority {
+                return lhs.priority < rhs.priority
             }
             return lhs.enqueuedAt < rhs.enqueuedAt
         }
@@ -527,34 +541,50 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         let structured = structuredInferencer
         let card = next.card
         let fingerprint = next.fingerprint
-        let isBotAlert = (card.highestPriority == .bot)
+        let priority = next.priority
+        let includeCompactAttachments = next.includeCompactAttachments
+        let isBotAlert = priority == .bot
+        let first = !hasStartedInference
+        hasStartedInference = true
         let takenStandby = (!isBotAlert && custom == nil && structured == nil) ? takeStandbySessionLocked() : nil
 
         let task = Task(priority: .utility) { [weak self] in
+            self?.logger?.log("ai", "inferenceStarted", level: .debug, fields: [
+                "first": .bool(first), "prewarmed": .bool(takenStandby != nil), "bot": .bool(isBotAlert),
+            ])
+            let prepared = self?.logger?.beginMemoryMeasurement(.aiPrompt)
             let request = InferenceRequest(
                 cardId: card.id,
                 fingerprint: fingerprint,
                 card: card,
-                prompt: Self.buildPrompt(for: card, compact: false),
-                compactPrompt: (custom != nil || structured != nil) ? Self.buildPrompt(for: card, compact: true) : "",
+                prompt: Self.buildPrompt(title: card.title, messages: card.messages, compact: false,
+                                         isBotCard: isBotAlert, includeCompactAttachments: includeCompactAttachments),
+                compactPrompt: (custom != nil || structured != nil)
+                    ? Self.buildPrompt(title: card.title, messages: card.messages, compact: true,
+                                       isBotCard: isBotAlert, includeCompactAttachments: includeCompactAttachments) : "",
                 isBotAlert: isBotAlert,
-                priority: card.highestPriority
+                priority: priority,
+                includeCompactAttachments: includeCompactAttachments
             )
+            prepared?()
 
             var outcome: CardSummaryOutcome = .failed
+            let inferenceStart = ContinuousClock.now
             do {
                 // The inference may outlive its timeout; measure the worker, not the waiter.
                 let rawResult = try await Self.runWithTimeout(nanoseconds: timeoutNs) { [weak self] in
-                    let finish = self?.logger?.beginMemoryMeasurement(.aiInference)
-                    defer { finish?() }
                     if let structured {
+                        let finish = self?.logger?.beginMemoryMeasurement(.aiInference)
+                        defer { finish?() }
                         return try await structured(request, false)
                     }
                     if let custom {
+                        let finish = self?.logger?.beginMemoryMeasurement(.aiInference)
+                        defer { finish?() }
                         let text = try await custom(request, false)
                         return text.map { CardSummaryResult(text: $0, actionTag: nil) }
                     }
-                    return try await Self.runOnDeviceInference(request: request, prewarmedSessionObj: takenStandby)
+                    return try await Self.runOnDeviceInference(request: request, prewarmedSessionObj: takenStandby, logger: self?.logger)
                 }
                 if Task.isCancelled {
                     outcome = .transientSkip
@@ -567,10 +597,10 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             } catch is CancellationError {
                 outcome = .transientSkip
             } catch is SummaryTimeoutError {
-                self?.logger?.log("ai", "summaryFailed", level: .warning, fields: ["reason": "timeout"])
-                outcome = .failed
+                self?.logSummaryFailure(reason: "timeout", since: inferenceStart)
+                outcome = .timedOut
             } catch {
-                self?.logger?.log("ai", "summaryFailed", level: .warning, fields: ["reason": "inference"])
+                self?.logSummaryFailure(reason: "inference", since: inferenceStart)
                 outcome = .failed
             }
 
@@ -618,6 +648,14 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         return session.map { StandbySessionBox($0) }
     }
 
+    private func logSummaryFailure(reason: LogValue, since start: ContinuousClock.Instant) {
+        guard let logger else { return }
+        var fields = SystemLoad.logFields()
+        fields["reason"] = reason
+        fields["elapsedMs"] = .number(Int((ContinuousClock.now - start) / .milliseconds(1)))
+        logger.log("ai", "summaryFailed", level: .warning, fields: fields)
+    }
+
     private static func runWithTimeout<T: Sendable>(
         nanoseconds: UInt64,
         operation: @escaping @Sendable () async throws -> T
@@ -650,7 +688,8 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
 
     private static func runOnDeviceInference(
         request: InferenceRequest,
-        prewarmedSessionObj: StandbySessionBox?
+        prewarmedSessionObj: StandbySessionBox?,
+        logger: (any LoggerPort)?
     ) async throws -> CardSummaryResult? {
         #if canImport(FoundationModels)
         if #available(macOS 26.0, *) {
@@ -661,8 +700,12 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
                 if let reused = prewarmedSessionObj?.value as? LanguageModelSession {
                     session = reused
                 } else {
+                    let created = logger?.beginMemoryMeasurement(.aiSessionCreate)
                     session = LanguageModelSession(instructions: instructions)
+                    created?()
                 }
+                let finish = logger?.beginMemoryMeasurement(.aiInference)
+                defer { finish?() }
                 let response = try await session.respond(
                     to: request.prompt,
                     generating: GeneratedCardSummary.self,
@@ -674,8 +717,17 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
                 )
             } catch LanguageModelSession.GenerationError.exceededContextWindowSize {
                 guard !Task.isCancelled else { throw CancellationError() }
-                let compactPrompt = Self.buildPrompt(for: request.card, compact: true)
+                let prepared = logger?.beginMemoryMeasurement(.aiCompactPrompt)
+                let compactPrompt = Self.buildPrompt(
+                    title: request.card.title, messages: request.card.messages, compact: true,
+                    isBotCard: request.isBotAlert, includeCompactAttachments: request.includeCompactAttachments
+                )
+                prepared?()
+                let created = logger?.beginMemoryMeasurement(.aiSessionCreate)
                 let compactSession = LanguageModelSession(instructions: instructions)
+                created?()
+                let finish = logger?.beginMemoryMeasurement(.aiCompactInference)
+                defer { finish?() }
                 let compactResponse = try await compactSession.respond(
                     to: compactPrompt,
                     generating: GeneratedCardSummary.self,

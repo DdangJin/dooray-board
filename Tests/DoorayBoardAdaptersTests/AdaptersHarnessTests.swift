@@ -343,10 +343,12 @@ struct AdaptersHarnessTests {
         #expect(results.withLock { $0["slow-fp"] ?? "unexpected" } == nil)
     }
 
-    @Test("Milestone 2/8: AppleIntelligenceSummarizer structured outcome returns actionTag, failed on timeout, and transientSkip on cancellation")
+    @Test("Milestone 2/8: AppleIntelligenceSummarizer structured outcome returns actionTag, timedOut on timeout, and transientSkip on cancellation")
     func summarizerStructuredOutcomeAndTransientSkip() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let logger = StubLogger()
         let summarizer = AppleIntelligenceSummarizer(
+            logger: logger,
             timeoutSeconds: 0.15,
             debounceSeconds: 0.0,
             availabilityOverride: .available,
@@ -387,7 +389,13 @@ struct AdaptersHarnessTests {
         for _ in 0..<60 where timeoutBox.value == nil {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        #expect(timeoutBox.value == .failed)
+        #expect(timeoutBox.value == .timedOut)
+        let failure = logger.messages.first { $0.contains("event=summaryFailed") }
+        #expect(failure?.contains("reason=timeout") == true)
+        // Whether the machine was busy can only be told at the moment of failure.
+        for field in ["elapsedMs=", "load1m=", "cores=", "swapUsedMiB=", "memoryPressure="] {
+            #expect(failure?.contains(field) == true, "\(field)")
+        }
 
         let cancelBox = LockedBox<CardSummaryOutcome?>(nil)
         summarizer.summarizeWithOutcome(card: card, fingerprint: "cancel-fp") { _, _, outcome in

@@ -80,7 +80,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     let readSyncWatcher: (any ReadSyncWatcherPort)?
     let activationAccountGeneration: (@Sendable (String) -> UInt64?)?
     let logger: (any LoggerPort)?
-    var envelopeAnomalies = AnomalyCounter()
 
     var dailyCountDayKey: String = ""
     var countedHandledMessageIds: Set<UUID> = []
@@ -90,8 +89,15 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var summaryCache: [String: CardSummaryResult] = [:]
     var summaryCacheOrder: [String] = []
     var inFlightSummaryFingerprints: Set<String> = []
-    var failedSummaryFingerprints: Set<String> = []
-    var failedSummaryFingerprintOrder: [String] = []
+    enum SummaryFailure: Equatable {
+        case retryAfter(Date)
+        /// The one retry is allowed or running; another timeout is final.
+        case retrying
+        case final
+    }
+    var summaryFailures: [String: SummaryFailure] = [:]
+    var summaryFailureOrder: [String] = []
+    var summaryRetryToken: (any SchedulerToken)?
     var confirmedThreads: [ThreadAccountChannelKey: ThreadIdentity] = [:]
     var confirmedThreadOrder: [ThreadAccountChannelKey] = []
     var bannerNotifications: [DoorayNotification] = []
@@ -412,6 +418,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
     deinit {
         snoozeWakeToken?.cancel()
+        summaryRetryToken?.cancel()
     }
 
     // MARK: - Ingestion & Display

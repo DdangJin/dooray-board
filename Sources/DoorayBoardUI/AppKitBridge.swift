@@ -314,6 +314,84 @@ public enum GlassSurfaceFactory {
     }
 }
 
+// MARK: - Bitmap Text
+
+/// A label that draws into its own bitmap.
+///
+/// When large or long text changes on a Retina display, Core Animation can redraw the layer's backing store on the GPU and
+/// hold tens of megabytes for about a second. Supplying the bitmap avoids the backing store, so it never takes that path.
+@MainActor
+final class BitmapTextField: NSTextField {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        // AppKit never redraws a custom backing layer by default.
+        layerContentsRedrawPolicy = .duringViewResize
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func makeBackingLayer() -> CALayer {
+        let layer = BitmapTextLayer()
+        layer.minimumHeight = { [weak self] in self?.firstLineHeight ?? 0 }
+        return layer
+    }
+
+    // Overriding this makes the field draw its own text. Otherwise a private subview draws it in a layer of its own.
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+    }
+
+    private var firstLineHeight: CGFloat {
+        let text = attributedStringValue
+        let font = text.length > 0 ? text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont ?? font : font
+        return font.map { ceil($0.ascender - $0.descender) } ?? 0
+    }
+
+    // AppKit leaves the scale of a custom backing layer to the view.
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        guard let window, let layer = layer as? BitmapTextLayer else { return }
+        layer.contentsScale = window.backingScaleFactor
+        layer.colorSpace = window.colorSpace?.cgColorSpace
+        needsDisplay = true
+    }
+}
+
+private final class BitmapTextLayer: CALayer {
+    /// Matching the window's color space spares Core Animation a converted copy.
+    var colorSpace: CGColorSpace?
+    /// A field squeezed below one line still shows that line whole, like any label.
+    var minimumHeight: @MainActor () -> CGFloat = { 0 }
+
+    override func display() {
+        let minimumHeight = minimumHeight
+        let height = bounds.isEmpty ? 0 : max(bounds.height, MainActor.assumeIsolated { minimumHeight() })
+        // Unscaled contents pinned to the top can extend below the bounds.
+        contentsGravity = contentsAreFlipped() ? .bottomLeft : .topLeft
+        let space = colorSpace.flatMap { $0.model == .rgb && $0.supportsOutput ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)
+        guard let space, let context = CGContext(
+            data: nil, width: Int((bounds.width * contentsScale).rounded(.up)), height: Int((height * contentsScale).rounded(.up)),
+            bitsPerComponent: 8, bytesPerRow: 0, space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else {
+            contents = nil
+            return
+        }
+        if contentsAreFlipped() {
+            context.translateBy(x: 0, y: CGFloat(context.height))
+            context.scaleBy(x: contentsScale, y: -contentsScale)
+        } else {
+            context.scaleBy(x: contentsScale, y: contentsScale)
+        }
+        draw(in: context)
+        contents = context.makeImage()
+    }
+}
+
 // MARK: - Layout Audit (testing hooks)
 
 @MainActor

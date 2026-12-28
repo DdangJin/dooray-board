@@ -334,6 +334,17 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         case channelLogs(String)
         case rooms(String?)
 
+        var measurement: MemoryOperation? {
+            switch self {
+            case .threadDetail: .threadDetailRequest
+            case .channelLogs: .channelLogsRequest
+            case .members: .memberRequest
+            case .socketAuthorization: .socketAuthorization
+            case .rooms: nil
+            case .mediaPreview: nil // Already covers the entire download, including any retry.
+            }
+        }
+
         func failureFields(reason: LogValue, statusCode: Int?, errorCode: Int?) -> [String: LogValue] {
             var fields: [String: LogValue] = ["reason": reason]
             if let statusCode { fields["statusCode"] = .number(statusCode) }
@@ -887,11 +898,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             self.fetchChannelLogsOnQueue(channelId: channelId, limit: 5, bypassLogCache: true, tenant: tenant) { [weak self] logs, _ in
                 if let self, let logs {
                     for log in logs.reversed() {
-                        let rawText = log["text"] as? String
                         guard DoorayChannelLogEntry.matchesChannel(in: log, expected: channelId),
-                              !MessageEnvelope.isChannelEvent(rawText),
-                              let att = self.extractAttachment(from: log) else { continue }
-                        let summary = self.cleanAttachmentText(rawText) ?? ""
+                              case .message(let content) = ServerLogContent.resolve(log),
+                              let att = self.extractAttachment(from: content) else { continue }
+                        let summary = self.cleanAttachmentText(content["text"] as? String) ?? ""
                         box.lock.lock()
                         box.result = (summary, att)
                         box.lock.unlock()
@@ -1346,8 +1356,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             let sentAt = sentMs / 1000.0
             let delta = abs(sentAt - deliveredAt)
             let recent = sentAt <= deliveredAt && delta <= Self.attachmentBurstWindow
-            let rawText = log["text"] as? String
-            guard delta <= 120.0, scope != .recentExact || recent, !MessageEnvelope.isChannelEvent(rawText) else { continue }
+            guard delta <= 120.0, scope != .recentExact || recent,
+                  case .message(let content) = ServerLogContent.resolve(log) else { continue }
             // The timestamp floor protects inferred matches; for an explicit identity,
             // distinguish an old claimed row from an unseen row with the same timestamp.
             if owned == nil, let channel, let retired = retiredAttachmentSentAt[channel], sentAt <= retired {
@@ -1362,7 +1372,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             let logSender = Self.normalizedAttachmentSender(logSenderName(log, sender: sender, bot: bot))
             if let targetSender, let logSender, logSender != targetSender { continue }
 
-            let logText = cleanAttachmentText(rawText)
+            let logText = cleanAttachmentText(content["text"] as? String)
             let matchText = logText
                 ?? cleanAttachmentText(bot?["name"] as? String)
                 ?? cleanAttachmentText(senderBot?["name"] as? String)
@@ -1370,7 +1380,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 ?? ""
             let wholeMatch = !matchText.isEmpty && matchText.caseInsensitiveCompare(targetClean) == .orderedSame
             let exact = logText != nil && wholeMatch
-            guard scope == .fresh || exact, let attachment = extractAttachment(from: log) else { continue }
+            guard scope == .fresh || exact, let attachment = extractAttachment(from: content) else { continue }
             let matches = wholeMatch
                 || (matchText.count >= 3 && normalizedTargetRaw.range(of: matchText, options: .caseInsensitive) != nil)
                 || (hasSubstringTarget && (
@@ -1915,7 +1925,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     private func makeThreadSocketAuthorization(from data: Data?, host: String) -> (request: URLRequest, memberId: String)? {
         guard deepLinkResolver.apiHost?.lowercased() == host,
-              let content = Self.decodeWAPIResult(from: data)?["content"] as? [String: Any],
+              let content = decodeWAPIResult(from: data)?["content"] as? [String: Any],
               let memberId = content["id"] as? String,
               DoorayDeepLinkResolver.isStrictAsciiDigits(memberId),
               let token = content["accessToken"] as? String, !token.isEmpty,
@@ -2079,16 +2089,16 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
     }
 
-    private static func decodeWAPIResult(from data: Data?) -> [String: Any]? {
-        guard let data,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return json["result"] as? [String: Any]
+    private func decodeWAPIResult(from data: Data?) -> [String: Any]? {
+        guard let data else { return nil }
+        let finish = logger?.beginMemoryMeasurement(.wapiParse)
+        defer { finish?() }
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return json?["result"] as? [String: Any]
     }
 
     private func decodeMemberNamesPayload(from data: Data?) -> [String: String]? {
-        guard let result = Self.decodeWAPIResult(from: data) else { return nil }
+        guard let result = decodeWAPIResult(from: data) else { return nil }
         var mapped: [String: String] = [:]
         if let contents = result["contents"] as? [[String: Any]] {
             var conflicts: Set<String> = []
@@ -2118,7 +2128,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     private func decodeThreadDetail(from data: Data?, channelId: String) -> ThreadDetail {
-        guard let result = Self.decodeWAPIResult(from: data),
+        guard let result = decodeWAPIResult(from: data),
               let item = result["content"] as? [String: Any],
               item["channelId"] as? String == channelId,
               let type = item["type"] as? String, !type.isEmpty else {
@@ -2189,7 +2199,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             parentChannelOpponentId: parentOpponentId,
             parentChannelLogId: parentLogId,
             rootMessageText: rootMessageText,
-            title: MessageEnvelope.isChannelEvent(rawTitle) ? nil : cleanAttachmentText(rawTitle),
+            title: ServerLogContent.isChannelEvent(rawTitle) ? nil : cleanAttachmentText(rawTitle),
             seq: DoorayChannelLogEntry.wireSequence(item["seq"]) ?? 0,
             readSeq: DoorayChannelLogEntry.wireSequence(item["readSeq"]) ?? 0,
             unreadCount: Int(DoorayChannelLogEntry.wireSequence(item["unreadCount"]) ?? 0),
@@ -2232,13 +2242,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             return nil
         }
         let seq = DoorayChannelLogEntry.wireSequence(log["seq"]) ?? 0
-        // Missing types occur on ordinary replies. A new wire type is not evidence of plain text.
-        let logType: Int?
-        if let value = log["type"] {
-            logType = (value as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : $0 as? Int }
-        } else {
-            logType = 0
-        }
+        let logType = ServerLogContent.integer(log["type"])
         let type = logType ?? 0
         let senderDict = log["sender"] as? [String: Any]
         let senderMember = senderDict?["member"] as? [String: Any]
@@ -2254,24 +2258,28 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let isBotMessage = (type == 2 || botDict != nil || senderBot != nil)
         let rawText = log["text"] as? String
         // Keep the sequence number even when a page contains only system events.
-        let envelope = MessageEnvelope.inspect(
-            rawText ?? "", source: .server(logType: logType, isBot: isBotMessage, hasFile: log["file"] is [String: Any])
-        )
-        let isEvent = envelope.isEvent
-        if case .skipped(let issue) = envelope {
+        var isEvent = false
+        var content = log
+        switch ServerLogContent.resolve(log) {
+        case .event: isEvent = true
+        case .message(let row): content = row
+        case .unsupported(let issue):
             envelopeAnomalies.record(issue, source: "server", logType: logType, logger: logger)
+            content["text"] = ServerLogContent.unsupportedText
         }
-        let messageText = envelope.text ?? rawText
+        let messageText = content["text"] as? String
+        let isSticker = ServerLogContent.integer(content["type"]) == ServerLogContent.sticker
         var mentionedMemberIds: Set<String> = []
-        let text = isEvent ? "" : (type == 5 ? "[스티커]" : MessageParser.prepareServerLogText(messageText ?? "") { prose in
-            Self.collectMentionedMembers(in: prose, into: &mentionedMemberIds)
+        let text = isEvent ? "" : (isSticker ? "[스티커]" : MessageParser.prepareServerLogText(messageText ?? "") { prose in
+            // A forwarded mention was addressed in another conversation.
+            if type != ServerLogContent.forward { Self.collectMentionedMembers(in: prose, into: &mentionedMemberIds) }
             return mentionNormalizer(prose)
         })
         let embeddedID = log["id"] as? String
         let channelLogId = embeddedID?.isEmpty == false ? embeddedID : referencedLogId
         let id = channelLogId ?? "\(fallbackChannelId):\(seq)"
 
-        let fileDict = isEvent ? nil : log["file"] as? [String: Any]
+        let fileDict = isEvent ? nil : content["file"] as? [String: Any]
         let mimeType = (fileDict?["mimeType"] as? String)?.lowercased() ?? ""
         let isImageFile = mimeType.hasPrefix("image/")
         let parsedFileName = DoorayChannelLogEntry.fileName(in: fileDict)
@@ -2287,7 +2295,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             sentAt: Date(timeIntervalSince1970: sentMs / 1000.0),
             text: parsedFileName != nil && messageText == parsedFileName ? "" : text,
             isBotMessage: isBotMessage,
-            attachment: isEvent ? nil : extractAttachment(from: log),
+            attachment: isEvent ? nil : extractAttachment(from: content),
             fileName: parsedFileName,
             isImageFile: isImageFile,
             channelLogId: channelLogId,
@@ -2305,10 +2313,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         return entry
     }
 
-    private static func decodeLogsPayload(from data: Data?) -> (logs: [[String: Any]], hasPrev: Bool)? {
-        guard let data,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let result = json["result"] as? [String: Any],
+    private func decodeLogsPayload(from data: Data?) -> (logs: [[String: Any]], hasPrev: Bool)? {
+        guard let result = decodeWAPIResult(from: data),
               let content = result["content"] as? [String: Any],
               let logs = content["logs"] as? [[String: Any]] else {
             return nil
@@ -2323,7 +2329,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private func cachedLogs(channelId: String, limit: Int, requiredAccount: String?) -> (logs: [[String: Any]], hasPrev: Bool)? {
         guard let entry = channelLogsCache.last(where: { $0.channelId == channelId && $0.requiredAccount == requiredAccount }),
               entry.limit >= limit, entry.expiryUptime > uptime() else { return nil }
-        guard let page = Self.decodeLogsPayload(from: entry.data) else { return nil }
+        guard let page = decodeLogsPayload(from: entry.data) else { return nil }
         guard limit > 0, page.logs.count > limit else { return page }
         return (Array(page.logs.suffix(limit)), true)
     }
@@ -2421,7 +2427,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     return
                 }
                 let didSucceed = owner == tenant
-                let decoded = didSucceed ? Self.decodeLogsPayload(from: data) : nil
+                let decoded = didSucceed ? self.decodeLogsPayload(from: data) : nil
                 let parsedLogs = decoded?.logs
                 let hasPrev = decoded?.hasPrev ?? false
                 let resolvedSuccess = didSucceed && (parsedLogs != nil)
@@ -2642,6 +2648,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
         let state = RequestState()
         let recoveryAtStart = recoveryGeneration
+        let finishRequest = operation.measurement.flatMap { logger?.beginMemoryMeasurement($0) }
         let claimCompletion: @Sendable () -> Bool = {
             state.lock.lock()
             guard !state.finished else {
@@ -2654,6 +2661,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             state.lock.unlock()
             cancellation?.clearAttempt()
             watchdog?.cancel()
+            finishRequest?()
             return true
         }
 

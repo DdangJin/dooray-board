@@ -379,6 +379,10 @@ struct DoorayAttachmentEnricherTests {
         }
         let body = "스티커를 전송했습니다."
         #expect(path([photo, sticker], body) == "/messenger/v1/api/stickers/16/01?size=large")
+        let quotedSticker = sticker.merging([
+            "type": 10, "text": #"{"type":5,"text":"{\"stickerPackId\":16,\"stickerId\":\"01\"}"}"#,
+        ]) { $1 }
+        #expect(path([quotedSticker], body) == "/messenger/v1/api/stickers/16/01?size=large")
         #expect(path([sticker, photo], "이미지를 전송했습니다.") == "/messenger/v2/api/channel/12/file/34")
         #expect(path([sticker], "스티커를 전송했습니다. 확인 부탁드립니다.") == nil)
         let photoBody = "이미지를 전송했습니다."
@@ -782,7 +786,56 @@ struct DoorayAttachmentEnricherTests {
         #expect(reply.cleanBody == "[사진] \(name)")
     }
 
-    private func serverReply(wireText: String, file: [String: String]? = nil) async throws -> DoorayNotification {
+    @Test("The row type decides whether text is a payload or the message itself", arguments: [
+        (10, #"{"type":0,"text":"감사합니다."}"#, nil, "감사합니다."),
+        (10, #"{"type":4,"text":"도면.png"}"#, "도면.png", "[사진] 도면.png"),
+        (10, #"{"type":4,"text":"확인 부탁드립니다."}"#, "도면.png", "확인 부탁드립니다."),
+        (10, #"{"type":5,"text":"{\"stickerPackId\":16,\"stickerId\":\"01\"}"}"#, nil, "[스티커]"),
+        (10, #"{"type":77,"text":"private-example"}"#, nil, "지원하지 않는 형식의 메시지"),
+        (9, #"{"channelTitle":"예시","log":{"type":0,"text":"전달한 글"}}"#, nil, "전달한 글"),
+        (9, #"{"channelTitle":"예시","log":{"type":4,"text":"표.csv","file":{"fileName":"표.csv","mimeType":"text/csv"}}}"#, nil, "[파일] 표.csv"),
+        (9, #"{"channelTitle":"예시","log":{"type":10,"text":"{\"type\":0,\"text\":\"전달한 답장\"}"}}"#, nil, "전달한 답장"),
+        (9, #"{"channelTitle":"예시"}"#, nil, "지원하지 않는 형식의 메시지"),
+        (0, #"{"type":0,"text":"직접 쓴 JSON"}"#, nil, #"{"type":0,"text":"직접 쓴 JSON"}"#),
+        (97, #"{"value":1}"#, nil, "지원하지 않는 형식의 메시지"),
+        (97, "새 종류의 일반 글", nil, "새 종류의 일반 글"),
+    ] as [(Int, String, String?, String)])
+    func rowTypeSelectsBody(type: Int, wireText: String, photo: String?, expected: String) async throws {
+        let file = photo.map { ["id": "81", "fileName": $0, "mimeType": "image/png"] }
+        let reply = try await serverReply(wireText: wireText, file: file, type: type)
+        #expect(reply.cleanBody == expected)
+        #expect(reply.body == wireText)
+    }
+
+    @Test("Only a reply can mention the viewer directly; a forwarded mention was addressed elsewhere")
+    func forwardedMentionIsNotDirect() async throws {
+        let mention = #"[@나](dooray://1/members/9000 \"member\") 확인"#
+        let reply = try await serverReply(wireText: #"{"type":0,"text":"\#(mention)"}"#, type: 10)
+        #expect(reply.hasDirectMemberMention && reply.cleanBody == "@나 확인")
+        let forward = try await serverReply(wireText: #"{"channelTitle":"예시","log":{"type":0,"text":"\#(mention)"}}"#, type: 9)
+        #expect(!forward.hasDirectMemberMention && forward.cleanBody == "@나 확인")
+    }
+
+    @Test("A quoted photo reply and its macOS notification become one message in either order", arguments: [true, false])
+    func quotedPhotoMergesWithOSDelivery(osFirst: Bool) async throws {
+        let server = try await serverReply(
+            wireText: #"{"type":4,"text":"도면.png"}"#,
+            file: ["id": "81", "fileName": "도면.png", "mimeType": "image/png"], type: 10
+        )
+        let clock = FakeClock(initialDate: server.deliveredDate)
+        let board = BoardEngine(clock: clock, calendar: SystemCalendar(), settingsStore: InMemorySettingsStore(),
+                                scheduler: FakeScheduler(clock: clock))
+        let os = threadWatcherOSNotification(
+            "7101", title: server.title, body: "발신 예시: 이미지를 전송했습니다.", at: server.deliveredDate
+        )
+        for item in osFirst ? [os, server] : [server, os] { board.showBatch([item], bypassFilter: false) }
+        #expect(board.snapshot.recentNotifications.map(\.cleanBody) == ["[사진] 도면.png"])
+        #expect(board.snapshot.cards.flatMap(\.messages).map(\.cleanBody) == ["[사진] 도면.png"])
+    }
+
+    private func serverReply(
+        wireText: String, file: [String: String]? = nil, type: Int? = nil
+    ) async throws -> DoorayNotification {
         var reply: DoorayNotification?
         try await withTempDirectoryAsync { dir in
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -798,7 +851,7 @@ struct DoorayAttachmentEnricherTests {
             let ms = Int64(now.timeIntervalSince1970 * 1000)
             var log: [String: Any] = [
                 "id": "71", "seq": 1, "channelId": channelId, "sentAt": ms,
-                "text": wireText, "type": file == nil ? 0 : 4, "senderName": "발신 예시",
+                "text": wireText, "type": type ?? (file == nil ? 0 : 4), "senderName": "발신 예시",
             ]
             if let file { log["file"] = file }
             let payload = try JSONSerialization.data(withJSONObject: ["result": [
@@ -1014,7 +1067,7 @@ struct DoorayAttachmentEnricherTests {
             deliveredDate: baseTime, isTest: false, channelId: "701", rule: MentionRule(keywords: [])
         )
         #expect(enricher.matchAttachment(in: [[
-            "sentAt": baseMs, "text": event, "attachments": [["title": "시스템 기록 첨부"]],
+            "type": 1, "sentAt": baseMs, "text": event, "attachments": [["title": "시스템 기록 첨부"]],
         ]], for: pasted) == nil)
     }
 
@@ -2385,16 +2438,16 @@ struct DoorayAttachmentEnricherTests {
                     "5001002": {"channelId": "5001002", "title": "", "opponentId": "9002", "type": "direct"}
                   },
                   "channelLogMap": {
-                    "8001001": {"id": "8001001", "channelId": "5001001", "seq": 10, "type": 0, "senderId": "9001", "sentAt": \#(t1Ms), "text": "{\"type\":0,\"text\":\"검토: 완료\"}"},
-                    "8001002": {"id": "8001002", "channelId": "7001001", "seq": 4, "type": 0, "senderId": "9002", "sentAt": \#(t2Ms - 5000), "text": "  {\"type\":0,\"text\":\"첫 줄\\n\\\"다음 줄\\\" [@예시](dooray://123/members/9001 \\\"member\\\")\"}  "},
+                    "8001001": {"id": "8001001", "channelId": "5001001", "seq": 10, "type": 10, "senderId": "9001", "sentAt": \#(t1Ms), "text": "{\"type\":0,\"text\":\"검토: 완료\"}"},
+                    "8001002": {"id": "8001002", "channelId": "7001001", "seq": 4, "type": 10, "senderId": "9002", "sentAt": \#(t2Ms - 5000), "text": "  {\"type\":0,\"text\":\"첫 줄\\n\\\"다음 줄\\\" [@예시](dooray://123/members/9001 \\\"member\\\")\"}  "},
                     "8001003": {"id": "8001003", "channelId": "7001001", "seq": 5, "type": 4, "senderId": "9003", "sentAt": \#(t2Ms), "text": "deploy.png", "file": {"fileName": "deploy.png", "mimeType": "image/png"}},
-                    "8001004": {"id": "8001004", "channelId": "7001001", "seq": 6, "type": 0, "sentAt": \#(t2Ms), "text": "{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":123}}", "attachments": [{"title":"표시하면 안 되는 첨부"}], "file": {"fileName": "event.png", "mimeType": "image/png"}},
+                    "8001004": {"id": "8001004", "channelId": "7001001", "seq": 6, "type": 1, "sentAt": \#(t2Ms), "text": "{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":123}}", "attachments": [{"title":"표시하면 안 되는 첨부"}], "file": {"fileName": "event.png", "mimeType": "image/png"}},
                     "8001005": {"id": "8001005", "channelId": "7001001", "seq": 7, "type": 5, "sentAt": \#(t2Ms), "text": "{\"stickerPackId\":12,\"stickerId\":\"01\"}"},
                     "8001006": {"seq": 8, "type": 0, "sentAt": \#(t2Ms), "text": "{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":true}}"},
                     "8001010": {"channelId": null, "seq": 8, "sentAt": \#(t2Ms), "text": "Wrong null reference"},
                     "8001011": {"channelId": 7001001, "seq": 8, "sentAt": \#(t2Ms), "text": "Wrong numeric reference"},
                     "8001012": {"channelId": "7001001", "seq": 9, "sentAt": false, "text": "Invalid reply time"},
-                    "8002001": {"id": "8002001", "channelId": "5001002", "seq": 4, "type": 0, "senderId": "9002", "sentAt": \#(t1Ms), "text": "{\"type\":\"joinMember\",\"joinMember\":{\"host\":\"9002\",\"members\":[\"9001\"]}}", "attachments": [{"title":"표시하면 안 되는 원글"}]},
+                    "8002001": {"id": "8002001", "channelId": "5001002", "seq": 4, "type": 1, "senderId": "9002", "sentAt": \#(t1Ms), "text": "{\"type\":\"joinMember\",\"joinMember\":{\"host\":\"9002\",\"members\":[\"9001\"]}}", "attachments": [{"title":"표시하면 안 되는 원글"}]},
                     "8002002": {"id": "8002002", "channelId": "7001002", "seq": 2, "type": 4, "senderId": "9002", "sentAt": \#(t1Ms), "text": "report.pdf", "file": {"fileName": "report.pdf", "mimeType": "application/pdf"}}
                   }
                 }
@@ -2408,22 +2461,22 @@ struct DoorayAttachmentEnricherTests {
             ]
             let logsPayload = #"""
             {"result":{"content":{"logs":[
-              {"seq":1,"sentAt":\#(t1Ms),"text":"{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":\"9001\"}}"},
-              {"id":"8001007","seq":2,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"[@예시](dooray://123/members/9001 \\\"member\\\") [@예시](dooray://123/members/90010)\\n\\\"확인\\\"\"}"},
-              {"id":"8001008","seq":3,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"잘린 본문\""},
+              {"seq":1,"type":1,"sentAt":\#(t1Ms),"text":"{\"type\":\"translate\",\"translate\":true}"},
+              {"id":"8001007","seq":2,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"[@예시](dooray://123/members/9001 \\\"member\\\") [@예시](dooray://123/members/90010)\\n\\\"확인\\\"\"}"},
+              {"id":"8001008","seq":3,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"잘린 본문\""},
               {"id":"8001009","seq":4,"sentAt":\#(t2Ms),"text":"발신자가 대화방에 초대했습니다"},
               {"seq":5,"type":4,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"파일 설명\"}","file":{"fileName":"sample.csv","mimeType":"text/csv"}},
               {"seq":6,"type":0,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"사진 설명\"}","file":{"fileName":"sample.png","mimeType":"image/png"}},
               {"seq":7,"type":0,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"봇 본문\"}","bot":{"name":"예시 봇"}},
               {"seq":8,"type":5,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"스티커 본문\"}"},
-              {"seq":9,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"본문\",\"extra\":true}"},
-              {"seq":10,"sentAt":\#(t2Ms),"text":"{\"type\":false,\"text\":\"본문\"}"},
-              {"seq":11,"sentAt":\#(t2Ms),"text":"{\"type\":\"0\",\"text\":\"본문\"}"},
-              {"seq":12,"sentAt":\#(t2Ms),"text":"{\"type\":1,\"text\":\"본문\"}"},
-              {"seq":13,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"   \"}"},
+              {"seq":9,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"본문\",\"extra\":true}"},
+              {"seq":10,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":false,\"text\":\"본문\"}"},
+              {"seq":11,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":\"0\",\"text\":\"본문\"}"},
+              {"seq":12,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":1,\"text\":\"본문\"}"},
+              {"seq":13,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"   \"}"},
               {"seq":14,"sentAt":\#(t2Ms),"text":"```\n{\"type\":0,\"text\":\"[@팀](dooray://123/members/45)\"}\n```"},
-              {"seq":15,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"{\\\"type\\\":0,\\\"text\\\":\\\"안쪽 본문\\\"}\"}"},
-              {"seq":16,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"{\\\"type\\\":\\\"sampleChannel\\\",\\\"sampleChannel\\\":{\\\"host\\\":123}}\"}"},
+              {"seq":15,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"{\\\"type\\\":0,\\\"text\\\":\\\"안쪽 본문\\\"}\"}"},
+              {"seq":16,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"{\\\"type\\\":\\\"sampleChannel\\\",\\\"sampleChannel\\\":{\\\"host\\\":123}}\"}"},
               {"seq":17,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"감사합니다.\"}"},
               {"seq":18,"type":10,"sentAt":\#(t2Ms),"text":"일반 답글"},
               {"seq":19,"type":97,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"private-example\"}"},
@@ -2538,24 +2591,24 @@ struct DoorayAttachmentEnricherTests {
             #expect(logEntries.map(\.displayText) == [
                 "",
                 "@예시 @예시\n\"확인\"",
-                #"{"type":0,"text":"잘린 본문""#,
+                "지원하지 않는 형식의 메시지",
                 "발신자가 대화방에 초대했습니다",
                 #"{"type":0,"text":"파일 설명"}"#,
                 #"{"type":0,"text":"사진 설명"}"#,
                 #"{"type":0,"text":"봇 본문"}"#,
                 "[스티커]",
-                #"{"type":0,"text":"본문","extra":true}"#,
-                #"{"type":false,"text":"본문"}"#,
-                #"{"type":"0","text":"본문"}"#,
-                #"{"type":1,"text":"본문"}"#,
-                #"{"type":0,"text":"   "}"#,
+                "본문",
+                "지원하지 않는 형식의 메시지",
+                "지원하지 않는 형식의 메시지",
+                "지원하지 않는 형식의 메시지",
+                "",
                 "```\n{\"type\":0,\"text\":\"[@팀](dooray://123/members/45)\"}\n```",
                 #"{"type":0,"text":"안쪽 본문"}"#,
                 #"{"type":"sampleChannel","sampleChannel":{"host":123}}"#,
                 "감사합니다.",
                 "일반 답글",
-                #"{"type":0,"text":"private-example"}"#,
-                #"{"type":0,"text":"unknown format"}"#,
+                "지원하지 않는 형식의 메시지",
+                "지원하지 않는 형식의 메시지",
             ])
             let anomalies = diagnosticLog.messages.filter { $0.contains("event=messageAnomaly") }
             #expect(anomalies.contains { $0.contains("reason=unsupportedLogType") && $0.contains("logType=97") })
@@ -2563,7 +2616,7 @@ struct DoorayAttachmentEnricherTests {
             #expect(anomalies.contains { $0.contains("reason=malformedEnvelope") })
             #expect(anomalies.filter { $0.contains("reason=unsupportedEnvelope") }.map {
                 $0.split(separator: " ").first { $0.hasPrefix("count=") }.map(String.init)
-            } == ["count=1", "count=2", "count=4"])
+            } == ["count=1", "count=2"])
             #expect(anomalies.allSatisfy {
                 $0.contains("source=server") && !$0.contains("private-example") && !$0.contains("7001001")
                     && !$0.contains("9001") && !$0.contains("본문")
@@ -2643,9 +2696,11 @@ struct DoorayAttachmentEnricherTests {
             }
             defer { StubURLProtocol.unregister(host: host) }
 
+            let log = dir.appendingPathComponent("details.log")
+            let logger = ConsoleLogger(filePath: log.path)
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
-                session: session, callbackQueue: nil
+                session: session, logger: logger, callbackQueue: nil
             )
             func fetch(_ ids: [String]) async -> DoorayThreadChannelsSnapshot? {
                 await withCheckedContinuation { continuation in
@@ -2668,6 +2723,11 @@ struct DoorayAttachmentEnricherTests {
             #expect(partial.threads.first?.isFollowing == false)
             #expect(partial.failedChannelIds == ["22", "24"])
             #expect(requests.elements.sorted() == ["21", "21", "21", "22", "22", "23", "24", "24", "25"])
+            logger.flush()
+            let rows = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").filter { $0.contains("[memory]") }
+            #expect(rows.contains { $0.contains("operation=threadDetailRequest ") })
+            #expect(rows.contains { $0.contains("operation=wapiParse ") })
+            #expect(!rows.contains { $0.contains("threadId=") || $0.contains(host) })
         }
     }
 
@@ -5162,9 +5222,9 @@ struct DoorayAttachmentEnricherTests {
     }
 
     @Test("Server-only replies retain raw text separately from display text",
-          arguments: ["if ready:\n    deploy()", #"{"type":0,"text":"if ready:\n    deploy()"}"#])
-    func serverPlainReplyBodyFidelity(wireText: String) async throws {
-        let reply = try await serverReply(wireText: wireText)
+          arguments: [(0, "if ready:\n    deploy()"), (10, #"{"type":0,"text":"if ready:\n    deploy()"}"#)])
+    func serverPlainReplyBodyFidelity(type: Int, wireText: String) async throws {
+        let reply = try await serverReply(wireText: wireText, type: type)
         #expect(reply.body == wireText, "Observed body: \(reply.body.debugDescription)")
         #expect(reply.cleanBody == "if ready:\ndeploy()")
     }
@@ -5187,18 +5247,18 @@ struct DoorayAttachmentEnricherTests {
             let previous = "초기 답글에서 확인한 테스트 결과를 바탕으로 다음 번에 검사할 항목을 정리했습니다."
             let reply = "새 답글에서 남은 검사 항목을 모두 확인했으며 수정할 부분은 별도 목록에 정리했습니다."
             let event = #"{"type":"sampleMember","sampleMember":{"host":"9001"}}"#
-            func log(_ id: String, seq: Int, text: String, at: Int64) -> [String: Any] {
-                ["id": id, "seq": seq, "channelId": channelId, "sentAt": at, "text": text, "senderName": "발신 예시"]
+            func log(_ id: String, seq: Int, type: Int, text: String, at: Int64) -> [String: Any] {
+                ["id": id, "seq": seq, "type": type, "channelId": channelId, "sentAt": at, "text": text, "senderName": "발신 예시"]
             }
             let visibleLogs = [
-                "1": log("1", seq: 1, text: previous, at: ms),
-                "2": log("2", seq: 2, text: event, at: ms + 1),
+                "1": log("1", seq: 1, type: 0, text: previous, at: ms),
+                "2": log("2", seq: 2, type: 1, text: event, at: ms + 1),
             ]
-            var eventLog = log("3", seq: 3, text: event, at: ms + 500)
+            var eventLog = log("3", seq: 3, type: 1, text: event, at: ms + 500)
             eventLog["attachments"] = [["title": "보이면 안 되는 첨부"]]
             var liveLogs = visibleLogs
             liveLogs["3"] = eventLog
-            liveLogs["4"] = log("4", seq: 4, text: #"{"type":0,"text":"\#(reply)"}"#, at: ms + 1_000)
+            liveLogs["4"] = log("4", seq: 4, type: 10, text: #"{"type":0,"text":"\#(reply)"}"#, at: ms + 1_000)
             func payload(seq: Int, readSeq: Int, logs: [String: [String: Any]]) throws -> Data {
                 try JSONSerialization.data(withJSONObject: ["result": [
                     "content": [
@@ -5209,7 +5269,7 @@ struct DoorayAttachmentEnricherTests {
                     ],
                     "references": [
                         "channelMap": ["7100": ["title": "테스트 대화방"]],
-                        "channelLogMap": logs.merging(["0": ["channelId": "7100", "sentAt": ms, "text": event]]) { old, _ in old },
+                        "channelLogMap": logs.merging(["0": ["channelId": "7100", "type": 1, "sentAt": ms, "text": event]]) { old, _ in old },
                     ],
                 ]])
             }

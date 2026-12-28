@@ -2,30 +2,52 @@ import Foundation
 
 // MARK: - Text Normalization & Message Parsing
 
-package enum MessageEnvelope: Equatable, Sendable {
-    package enum Source {
-        case os
-        case server(logType: Int?, isBot: Bool, hasFile: Bool)
+/// What a server log row shows. Only the row's own `type` says whether `text` is a payload:
+/// people and bots also send JSON as ordinary text, so its shape proves nothing.
+package enum ServerLogContent {
+    package static let sticker = 5
+    package static let forward = 9
+    package static let unsupportedText = "지원하지 않는 형식의 메시지"
+
+    case event
+    /// The row holding the visible `type`, `text`, `file` and `attachments`.
+    /// Its ID, sequence, sender and time may belong to a forwarded message, so read those from the original.
+    case message([String: Any])
+    case unsupported(MessageAnomaly)
+
+    package static func resolve(_ row: [String: Any]) -> Self {
+        guard let value = row["type"] else { return .message(row) }
+        let text = row["text"] as? String ?? ""
+        let hasPayload = text.first(where: { !$0.isWhitespace }) == "{"
+        switch integer(value) {
+        case -1, 1:
+            return .event
+        case 0, 2, 4, sticker, 6:
+            return .message(row)
+        case 10 where hasPayload:
+            guard let reply = object(text) else { return .unsupported(.malformedEnvelope) }
+            guard let type = integer(reply["type"]), [0, 2, 4, sticker].contains(type),
+                  let content = reply["text"] as? String else { return .unsupported(.unsupportedEnvelope) }
+            // An uploaded file stays on the outer row.
+            return .message(row.merging(["type": type, "text": content]) { $1 })
+        case forward where hasPayload:
+            guard let payload = object(text) else { return .unsupported(.malformedEnvelope) }
+            guard let original = payload["log"] as? [String: Any] else { return .unsupported(.unsupportedEnvelope) }
+            return resolve(original)
+        default:
+            return hasPayload ? .unsupported(.unsupportedLogType) : .message(row)
+        }
     }
 
-    case plain
-    case channelEvent
-    case decoded(String)
-    case skipped(MessageAnomaly)
-
-    package var isEvent: Bool {
-        if case .channelEvent = self { return true }
-        return false
+    package static func integer(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        return number as? Int
     }
 
+    /// For thread titles, which carry a system record without a row type.
     package static func isChannelEvent(_ text: String?) -> Bool {
-        guard let text, text.first(where: { !$0.isWhitespace }) == "{",
-              let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return false }
-        return isChannelEvent(object)
-    }
-
-    private static func isChannelEvent(_ object: [String: Any]) -> Bool {
-        guard let kind = object["type"] as? String, let payload = object[kind] as? [String: Any],
+        guard let text, text.first(where: { !$0.isWhitespace }) == "{", let record = object(text),
+              let kind = record["type"] as? String, let payload = record[kind] as? [String: Any],
               let host = payload["host"] else { return false }
         if kind == "createChannel" { return true }
         if kind == "joinMember" { return payload["members"] is [Any] }
@@ -35,30 +57,8 @@ package enum MessageEnvelope: Equatable, Sendable {
         return DeepLinkValidator.isStrictAsciiDigits(id.stringValue)
     }
 
-    package var text: String? {
-        if case let .decoded(value) = self { return value }
-        return nil
-    }
-
-    // Only inspect the original transport field. Decoded text can itself be a JSON example.
-    package static func inspect(_ raw: String, source: Source) -> Self {
-        guard raw.first(where: { !$0.isWhitespace }) == "{" else { return .plain }
-        let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
-        if case let .server(type, bot, file) = source {
-            if let object, isChannelEvent(object) { return .channelEvent }
-            if bot || file || type == 5 { return .plain }
-        }
-        guard let object else {
-            return raw.contains("\"type\"") && raw.contains("\"text\"") ? .skipped(.malformedEnvelope) : .plain
-        }
-        guard let kind = object["type"], let content = object["text"] else { return .plain }
-        if case let .server(type, _, _) = source, type != 0 && type != 10 { return .skipped(.unsupportedLogType) }
-        guard object.count == 2, let type = kind as? NSNumber,
-              CFGetTypeID(type) != CFBooleanGetTypeID(), type == 0,
-              let text = content as? String, text.contains(where: { !$0.isWhitespace }) else {
-            return .skipped(.unsupportedEnvelope)
-        }
-        return .decoded(text)
+    private static func object(_ text: String) -> [String: Any]? {
+        try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
     }
 }
 
@@ -92,20 +92,6 @@ public enum MessageParser {
 
     public static func parse(body: String) -> (sender: String?, cleanBody: String) {
         parse(body: body, extractLeadingSender: true)
-    }
-
-    static func threadEnvelope(fromOSBody body: String) -> MessageEnvelope {
-        guard body.utf8.contains(0x7B) else { return .plain }
-        let first = body.prefix { !$0.isNewline }
-        let raw: String
-        if let prefix = extractSenderPrefix(from: String(first)) {
-            raw = prefix.remainder + body[first.endIndex...]
-        } else {
-            raw = body
-        }
-        let envelope = MessageEnvelope.inspect(raw, source: .os)
-        guard let text = envelope.text else { return envelope }
-        return .decoded(cleanBodyPreservingPrefix(text))
     }
 
     public static func cleanBodyPreservingPrefix(_ body: String) -> String {

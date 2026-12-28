@@ -25,7 +25,7 @@
 
 ## Modules (`Sources/`)
 - `DoorayBoardCore`: `DomainModels`, `SettingsSchema`, `Ports`, `RoomReadSync`, `ParsingAndClassification`, `TriageAndSummary`, `LoginItemPolicy`, `AppUpdatePolicy`, `BoardEngineContract`, `BoardEngine` (`+Snooze`, `+Enrichment`, `+ReadSyncAndFilter`, `+Lifecycle`, `+Helpers`)
-- `DoorayBoardAdapters`: `SystemClock`, `StatSnapshot`, `ReadOnlySQLiteProbe`, `UserDefaultsSettingsStore`, `UserNotedWatcher`, `DoorayLogWatcher`, `RoomReadSynchronizer`, `DoorayDeepLinkResolver`, `FocusModeWatcher`, `GlobalHotKeyManager`, `DoorayAttachmentEnricher`, `DoorayThreadReplyWatcher`, `AppleIntelligenceSummarizer`, `ServiceManagementLoginItemManager`, `GitHubReleaseUpdater`, `MacWorkspaceAdapter`
+- `DoorayBoardAdapters`: `SystemClock`, `StatSnapshot`, `SystemLoad`, `ReadOnlySQLiteProbe`, `UserDefaultsSettingsStore`, `UserNotedWatcher`, `DoorayLogWatcher`, `RoomReadSynchronizer`, `DoorayDeepLinkResolver`, `FocusModeWatcher`, `GlobalHotKeyManager`, `DoorayAttachmentEnricher`, `DoorayThreadReplyWatcher`, `AppleIntelligenceSummarizer`, `ServiceManagementLoginItemManager`, `GitHubReleaseUpdater`, `MacWorkspaceAdapter`
 - `DoorayBoardUI`: `DesignTokens`, `AppKitBridge`, `BoardPresenterContract`, `Presenters`, `StatusIconPresenter`, `InteractiveControls`, `BannerCardView`, `BannerPanel`, `BoardCardView`, `BoardHeaderView`, `BoardStandbyView`, `BotTickerBarView`, `DedicatedBoardPanel`, `QuickControlPanel`, `SettingsWindowController`, `OverlayCoordinator`, `AppSessionCoordinator` (`+ControlSurfaces`)
 - `DoorayBoard` (executable): `CLIOptions`, `SingleInstanceLock`, `AppDelegate` (`+Menu`, `+Actions`), `DoorayBoardMain`
 - `DoorayBoardScreenshots` (executable): standalone PNG/iconset generator (`DoorayBoardScreenshotsMain.swift`)

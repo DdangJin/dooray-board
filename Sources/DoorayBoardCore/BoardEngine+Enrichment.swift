@@ -120,7 +120,7 @@ extension BoardEngine {
         func muted(_ message: DoorayNotification) -> Bool {
             !message.isTest && settings.isChannelMuted(message, at: now)
         }
-        func update(_ message: inout DoorayNotification, enrich: Bool = false, observeEnvelope: Bool = false) -> Bool {
+        func update(_ message: inout DoorayNotification, enrich: Bool = false) -> Bool {
             guard !message.isTest, !message.hasUnverifiedTenantOrigin,
                   message.tenantHost == tenantHost, message.roomReadAccountGeneration == accountGeneration,
                   message.foldedReceipts.allSatisfy({ $0.roomReadAccountGeneration == accountGeneration }) else { return false }
@@ -153,9 +153,7 @@ extension BoardEngine {
                 tenantHost: tenantHost, channelId: id, accountGeneration: message.roomReadAccountGeneration
             )], thread != message.thread,
                 message.foldedReceipts.allSatisfy({ $0.roomReadAccountGeneration == message.roomReadAccountGeneration }) {
-                if let issue = message.confirmThread(thread), observeEnvelope {
-                    envelopeAnomalies.record(issue, source: "os", logger: logger)
-                }
+                    message.thread = thread
                 message = reclassifyNotification(message, rule: settings.mentionRule)
             } else if !mapped { return false }
             if mapped && enrich && !muted(message) { backfilled.append(message) }
@@ -216,8 +214,7 @@ extension BoardEngine {
             else { changedBanners.insert(bannerNotifications[i].id) }
         }
         for i in _snapshot.recentNotifications.indices.reversed() {
-            // Count late confirmation once, not once per banner, card and history copy.
-            guard update(&_snapshot.recentNotifications[i], observeEnvelope: true) else { continue }
+            guard update(&_snapshot.recentNotifications[i]) else { continue }
             if muted(_snapshot.recentNotifications[i]) { _snapshot.recentNotifications.remove(at: i) }
         }
         for i in pausedArrivals.indices.reversed() {
@@ -651,7 +648,8 @@ extension BoardEngine {
         fingerprint: String,
         summary: String?,
         actionTag: String? = nil,
-        isTransientFailure: Bool
+        isTransientFailure: Bool,
+        timedOut: Bool = false
     ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
@@ -682,7 +680,7 @@ extension BoardEngine {
         }
 
         if !isTransientFailure {
-            recordFailedSummaryLocked(fingerprint)
+            recordFailedSummaryLocked(fingerprint, timedOut: timedOut)
         }
         if _snapshot.cards[idx].isSummarizing {
             _snapshot.cards[idx].isSummarizing = false
@@ -698,8 +696,7 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        failedSummaryFingerprints.removeAll()
-        failedSummaryFingerprintOrder.removeAll()
+        clearSummaryFailuresLocked()
         let settings = settingsStore.load()
         let isVisible = settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden
         // Enabling out of view must leave the request for the next reveal. Disabling still

@@ -91,6 +91,14 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         }
     }
 
+    public func setMemoryMonitoring(_ enabled: Bool) {
+        if enabled {
+            memory.startMonitoring { [weak self] event in self?.log(event) }
+        } else {
+            memory.stopMonitoring()
+        }
+    }
+
     public func beginMemoryMeasurement(_ operation: MemoryOperation) -> (@Sendable () -> Void)? {
         memory.begin(operation) { [weak self] event in self?.log(event) }
     }
