@@ -1251,7 +1251,7 @@ struct DoorayAttachmentEnricherTests {
         #expect(enricher.matchAttachment(in: [inferred], for: notification)?.title == "Room 701")
     }
 
-    @Test("Offline HTTP 200, 302 redirect cache invalidation, 401/403 cache invalidation, and 1.0s retry via StubURLProtocol")
+    @Test("Offline HTTP 200, 302 redirect cache invalidation, 401/403 cache invalidation, and 1.0s retry via StubURLProtocol", .timeLimit(.minutes(1)))
     func offlineHTTPFlowsAndRetry() async throws {
         try await withTempDirectoryAsync { dir in
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -1262,7 +1262,28 @@ struct DoorayAttachmentEnricherTests {
 
             let host = "mock-\(UUID().uuidString.lowercased()).dooray.com"
             let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
-            let scheduler = FakeScheduler(clock: clock)
+            let (scheduledRetries, retryScheduled) = AsyncStream<TimeInterval>.makeStream()
+            defer { retryScheduled.finish() }
+            final class SignalingScheduler: @unchecked Sendable, SchedulerPort {
+                let base: FakeScheduler
+                let onScheduleOnce: @Sendable (TimeInterval) -> Void
+                init(base: FakeScheduler, onScheduleOnce: @escaping @Sendable (TimeInterval) -> Void) {
+                    self.base = base
+                    self.onScheduleOnce = onScheduleOnce
+                }
+                func scheduleOnce(after delay: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+                    let token = base.scheduleOnce(after: delay, action: action)
+                    onScheduleOnce(delay)
+                    return token
+                }
+                func scheduleRepeating(interval: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+                    base.scheduleRepeating(interval: interval, action: action)
+                }
+            }
+            let baseScheduler = FakeScheduler(clock: clock)
+            let scheduler = SignalingScheduler(base: baseScheduler) { delay in
+                retryScheduled.yield(delay)
+            }
             let logger = StubLogger()
 
             let config = URLSessionConfiguration.ephemeral
@@ -1399,19 +1420,21 @@ struct DoorayAttachmentEnricherTests {
             )
             #expect(enricher.shouldEnrich(notif1))
 
-            let retryResult: NotificationAttachment? = await withCheckedContinuation { cont in
-                enricher.enrich(notification: notif1, channelId: "55501") { _, att in
-                    cont.resume(returning: att)
-                }
-                // Wait until attempt 1 completes and schedules its 1.0s retry, then advance FakeScheduler.
-                Task.detached {
-                    for _ in 0..<200 {
-                        if enricher.hasPendingRetryForTesting { break }
-                        try? await Task.sleep(nanoseconds: 5_000_000)
-                    }
-                    scheduler.advance(by: 1.0)
+            let (resultStream, resultSink) = AsyncStream<NotificationAttachment?>.makeStream()
+            defer { resultSink.finish() }
+            enricher.enrich(notification: notif1, channelId: "55501") { _, att in
+                resultSink.yield(att)
+                resultSink.finish()
+            }
+            let retryTask = Task {
+                for await delay in scheduledRetries where abs(delay - 1.0) < 0.001 {
+                    baseScheduler.advance(by: 1.0)
+                    break
                 }
             }
+            defer { retryTask.cancel() }
+            var resultIter = resultStream.makeAsyncIterator()
+            let retryResult = await resultIter.next() ?? nil
             #expect(retryResult?.title == "릴리즈 #1")
 
             // 2. HTTP 302 invalidates cached v1 cookie and immediately retries with fresh v2 cookie
@@ -1802,12 +1825,20 @@ struct DoorayAttachmentEnricherTests {
             let dupHost = "dup-\(UUID().uuidString.lowercased()).example.dooray.com"
             let dupFetchCount = LockedBox(0)
             let observedDupCookies = LockedArray<String>()
+            let (firstReqStream, firstReqSink) = AsyncStream<Void>.makeStream()
+            let releaseFirstRequest = DispatchSemaphore(value: 0)
             StubURLProtocol.register(host: dupHost) { request in
-                dupFetchCount.withLock { $0 += 1 }
+                let attempt = dupFetchCount.withLock {
+                    $0 += 1
+                    return $0
+                }
                 if let cookie = request.value(forHTTPHeaderField: "Cookie") {
                     observedDupCookies.append(cookie)
                 }
-                Thread.sleep(forTimeInterval: 0.05)
+                if attempt == 1 {
+                    firstReqSink.yield(())
+                    _ = releaseFirstRequest.wait(timeout: .now() + 5)
+                }
                 let payload: [String: Any] = [
                     "result": [
                         "content": [
@@ -1825,7 +1856,11 @@ struct DoorayAttachmentEnricherTests {
                 let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
                 return (resp, data)
             }
-            defer { StubURLProtocol.unregister(host: dupHost) }
+            defer {
+                firstReqSink.finish()
+                releaseFirstRequest.signal()
+                StubURLProtocol.unregister(host: dupHost)
+            }
 
             let dupEnricher = DoorayAttachmentEnricher(
                 cookieDBPath: cookieDB,
@@ -1850,18 +1885,24 @@ struct DoorayAttachmentEnricherTests {
             let cb2Calls = LockedBox(0)
             let cb1Title = LockedBox<String?>(nil)
             let cb2Title = LockedBox<String?>(nil)
+            let (dupDoneStream, dupDoneSink) = AsyncStream<Void>.makeStream()
             dupEnricher.enrich(notification: dupNotif, channelId: "7799") { _, att in
                 cb1Calls.withLock { $0 += 1 }
                 cb1Title.withLock { $0 = att?.title }
+                dupDoneSink.yield(())
             }
+            var firstIter = firstReqStream.makeAsyncIterator()
+            _ = await firstIter.next()
             dupEnricher.enrich(notification: dupNotif, channelId: "7799") { _, att in
                 cb2Calls.withLock { $0 += 1 }
                 cb2Title.withLock { $0 = att?.title }
+                dupDoneSink.yield(())
             }
-            for _ in 0..<80 where cb1Calls.value == 0 || cb2Calls.value == 0 {
-                try await Task.sleep(nanoseconds: 10_000_000)
-            }
-            try await Task.sleep(nanoseconds: 30_000_000)
+            releaseFirstRequest.signal()
+            var dupDoneIter = dupDoneStream.makeAsyncIterator()
+            _ = await dupDoneIter.next()
+            _ = await dupDoneIter.next()
+            dupDoneSink.finish()
             #expect(cb1Calls.value == 1)
             #expect(cb2Calls.value == 1)
             #expect(cb1Title.value == "동시 첨부")

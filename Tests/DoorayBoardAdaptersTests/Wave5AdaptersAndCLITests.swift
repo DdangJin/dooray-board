@@ -64,7 +64,7 @@ struct Wave5AdaptersAndCLITests {
         }
     }
 
-    @Test("AppleIntelligenceSummarizer TimeoutRaceState never hangs when inferencer finishes immediately under tight timeout")
+    @Test("AppleIntelligenceSummarizer TimeoutRaceState never hangs when inferencer finishes immediately under tight timeout", .timeLimit(.minutes(1)))
     func summarizerTimeoutRaceStressTest() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let msg = DoorayNotification(
@@ -79,29 +79,31 @@ struct Wave5AdaptersAndCLITests {
             channelId: "ch-race"
         )
         let summarizer = AppleIntelligenceSummarizer(
-            timeoutSeconds: 0.002,
+            timeoutSeconds: 0.04,
             debounceSeconds: 0.0,
             availabilityOverride: .available,
             structuredInferencer: { request, _ in
                 if request.fingerprint.hasSuffix("-even") {
                     return CardSummaryResult(text: "즉시 완료 요약", actionTag: nil)
                 }
-                try await Task.sleep(nanoseconds: 3_000_000)
+                try await Task.sleep(nanoseconds: 500_000_000)
                 return CardSummaryResult(text: "지연 완료 요약", actionTag: nil)
             }
         )
 
         for idx in 0..<24 {
             let card = ChannelCard(channelId: "ch-\(idx)", title: "배포방 \(idx)", messages: [msg])
-            let box = LockedBox<CardSummaryOutcome?>(nil)
             let suffix = idx.isMultiple(of: 2) ? "even" : "odd"
-            summarizer.summarizeWithOutcome(card: card, fingerprint: "fp-\(idx)-\(suffix)") { _, _, outcome in
-                box.withLock { $0 = outcome }
+            let outcome: CardSummaryOutcome = await withCheckedContinuation { cont in
+                summarizer.summarizeWithOutcome(card: card, fingerprint: "fp-\(idx)-\(suffix)") { _, _, outcome in
+                    cont.resume(returning: outcome)
+                }
             }
-            for _ in 0..<100 where box.value == nil {
-                try await Task.sleep(nanoseconds: 5_000_000)
+            if idx.isMultiple(of: 2) {
+                #expect(outcome == .success(CardSummaryResult(text: "즉시 완료 요약", actionTag: nil)))
+            } else {
+                #expect(outcome == .timedOut)
             }
-            #expect(box.value != nil, "Summarizer timed out / lost wakeup at iteration \(idx)")
         }
     }
 

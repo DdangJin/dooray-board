@@ -148,6 +148,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var dismissStartedAt: TimeInterval?
     private var pausedProgressFraction: Double = 1.0
     private let copyFeedbackWorkItem = WorkItemBox()
+    package var copyFeedbackDuration: TimeInterval = 1.3
     private var isHovered = false
     private var hoverPinnedForTesting = false
     private var isContextMenuOpen = false
@@ -1811,7 +1812,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             }
         }
         copyFeedbackWorkItem.replace(with: restore)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3, execute: restore)
+        DispatchQueue.main.asyncAfter(deadline: .now() + copyFeedbackDuration, execute: restore)
     }
 
     private func handleHoverChanged(_ hovered: Bool) {

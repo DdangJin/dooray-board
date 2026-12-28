@@ -313,4 +313,255 @@ struct ThreadSocketTests {
     private func events(_ json: String) -> [ThreadSocketEvent] {
         ThreadSocket.decode(Data(json.utf8), memberId: "7").events
     }
+
+    @Test(.timeLimit(.minutes(1)))
+    func liveWebSocketLifecycleHandshakeHeartbeatPongResetAndDisconnect() async throws {
+        let logger = StubLogger()
+        let (transportStream, transportSink) = AsyncStream<FakeTransport>.makeStream()
+        let (timerStream, timerSink) = AsyncStream<FakeHeartbeatTimer>.makeStream()
+        let (retries, retrySink) = AsyncStream<Retry>.makeStream()
+        let (eventsStream, eventSink) = AsyncStream<ThreadSocketEvent>.makeStream()
+
+        let socket = ThreadSocket(
+            logger: logger,
+            authorize: {
+                (URLRequest(url: URL(string: "wss://edge.example.invalid/ws")!), "7")
+            },
+            sleep: { delay in
+                let (release, resume) = AsyncStream<Void>.makeStream()
+                retrySink.yield(Retry(delay: delay, resume: resume))
+                var iter = release.makeAsyncIterator()
+                _ = await iter.next()
+            },
+            transportFactory: { _, onOpen, onClose in
+                let t = FakeTransport(onOpen: onOpen, onClose: onClose)
+                transportSink.yield(t)
+                return t
+            },
+            heartbeatFactory: { _ in
+                let timer = FakeHeartbeatTimer()
+                timerSink.yield(timer)
+                return timer
+            }
+        )
+        defer {
+            transportSink.finish()
+            timerSink.finish()
+            retrySink.finish()
+            eventSink.finish()
+            socket.stop()
+        }
+
+        socket.start { event in
+            eventSink.yield(event)
+        }
+
+        var transportIter = transportStream.makeAsyncIterator()
+        var timerIter = timerStream.makeAsyncIterator()
+        var retryIter = retries.makeAsyncIterator()
+        var eventIter = eventsStream.makeAsyncIterator()
+
+        // 1. Handshake timeout on first connection (before didOpen) -> connectFailed, retrySeconds doubles to 2, no .disconnected
+        let t1 = try #require(await transportIter.next())
+        let h1 = try #require(await timerIter.next())
+        try await t1.waitUntilResumed()
+        h1.fire()
+        let retry1 = try #require(await retryIter.next())
+        #expect(retry1.delay == .seconds(1))
+        #expect(t1.isCancelled)
+        #expect(h1.isCancelled)
+        retry1.resume.yield(())
+
+        // 2. Second connection opens -> .connected(memberId: "7"), sends ping, receives pong (resets retrySeconds = 1)
+        let t2 = try #require(await transportIter.next())
+        let h2 = try #require(await timerIter.next())
+        try await t2.waitUntilResumed()
+        t2.triggerOpen()
+        #expect(await eventIter.next() == .connected(memberId: "7"))
+        #expect(h2.repeatingInterval == .seconds(10))
+
+        // Heartbeat sends ping; pong clears awaitingPong and resets retrySeconds back to 1.
+        h2.fire()
+        let pingText = try await t2.waitForSentText()
+        #expect(pingText == #"{"type":"ping"}"#)
+        t2.deliverReceive(.success(.string(#"{"type":"pong"}"#)))
+        // Verify a frame passes after pong too.
+        t2.deliverReceive(.success(.string(#"{"type":"channelLogCreate","content":{"channelId":"201","seq":9}}"#)))
+        #expect(await eventIter.next() == .message(channelId: "201", seq: 9))
+
+        // Next heartbeat with no pong -> pongTimeout -> .disconnected & retrySeconds == 1 (was reset by pong!).
+        h2.fire()
+        _ = try await t2.waitForSentText(count: 2)
+        h2.fire()
+        #expect(await eventIter.next() == .disconnected)
+        let retry2 = try #require(await retryIter.next())
+        #expect(retry2.delay == .seconds(1))
+        retry2.resume.yield(())
+
+        // 3. Third connection: send failure triggers .disconnected and backoff to 2s.
+        let t3 = try #require(await transportIter.next())
+        let h3 = try #require(await timerIter.next())
+        try await t3.waitUntilResumed()
+        t3.triggerOpen()
+        #expect(await eventIter.next() == .connected(memberId: "7"))
+        t3.failNextSend(URLError(.cannotWriteToFile))
+        h3.fire()
+        #expect(await eventIter.next() == .disconnected)
+        let retry3 = try #require(await retryIter.next())
+        #expect(retry3.delay == .seconds(2))
+        retry3.resume.yield(())
+
+        // 4. Fourth connection: receive error -> .disconnected, and stale callbacks from old connection are ignored after stop().
+        let t4 = try #require(await transportIter.next())
+        try await t4.waitUntilResumed()
+        t4.triggerOpen()
+        #expect(await eventIter.next() == .connected(memberId: "7"))
+        t4.deliverReceive(.failure(URLError(.networkConnectionLost)))
+        #expect(await eventIter.next() == .disconnected)
+        let retry4 = try #require(await retryIter.next())
+        #expect(retry4.delay == .seconds(4))
+
+        socket.stop()
+        // Stale callbacks from t1/t2/t4/h2 after stop() must not emit events.
+        t1.triggerOpen()
+        t2.triggerClose()
+        t4.deliverReceive(.success(.string(#"{"type":"channelLogCreate","content":{"channelId":"999","seq":1}}"#)))
+        h2.fire()
+        #expect(logger.messages.contains { $0.contains("reason=handshakeTimeout") })
+        #expect(logger.messages.contains { $0.contains("reason=pongTimeout") })
+        #expect(logger.messages.contains { $0.contains("reason=send") })
+        #expect(logger.messages.contains { $0.contains("reason=receive") })
+    }
+
+    private final class FakeTransport: ThreadSocketConnectionTransport, @unchecked Sendable {
+        let onOpen: @Sendable () -> Void
+        let onClose: @Sendable () -> Void
+        private let lock = NSLock()
+        private var resumed = false
+        private var resumeWaiters: [CheckedContinuation<Void, Never>] = []
+        private var pendingReceive: (@Sendable (Result<URLSessionWebSocketTask.Message, any Error>) -> Void)?
+        private var queuedReceives: [Result<URLSessionWebSocketTask.Message, any Error>] = []
+        private var sentTexts: [String] = []
+        private var sendWaiters: [(Int, CheckedContinuation<String, Never>)] = []
+        private var nextSendError: (any Error)?
+        private(set) var isCancelled = false
+        var httpStatusCode: Int? { 101 }
+
+        init(onOpen: @escaping @Sendable () -> Void, onClose: @escaping @Sendable () -> Void) {
+            self.onOpen = onOpen
+            self.onClose = onClose
+        }
+
+        func resume() {
+            let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+                resumed = true
+                let copy = resumeWaiters
+                resumeWaiters.removeAll()
+                return copy
+            }
+            waiters.forEach { $0.resume() }
+        }
+
+        func waitUntilResumed() async throws {
+            let already = lock.withLock { resumed }
+            if already { return }
+            await withCheckedContinuation { cont in
+                let shouldResume = lock.withLock {
+                    if resumed { return true }
+                    resumeWaiters.append(cont)
+                    return false
+                }
+                if shouldResume { cont.resume() }
+            }
+        }
+
+        func triggerOpen() { onOpen() }
+        func triggerClose() { onClose() }
+
+        func failNextSend(_ error: any Error) {
+            lock.withLock { nextSendError = error }
+        }
+
+        func sendText(_ text: String, completion: @escaping @Sendable ((any Error)?) -> Void) {
+            let (err, satisfied): ((any Error)?, [CheckedContinuation<String, Never>]) = lock.withLock {
+                let err = nextSendError
+                nextSendError = nil
+                sentTexts.append(text)
+                let count = sentTexts.count
+                let ready = sendWaiters.filter { $0.0 <= count }.map(\.1)
+                sendWaiters.removeAll { $0.0 <= count }
+                return (err, ready)
+            }
+            satisfied.forEach { $0.resume(returning: text) }
+            completion(err)
+        }
+
+        func waitForSentText(count: Int = 1) async throws -> String {
+            if let existing = lock.withLock({ sentTexts.count >= count ? sentTexts[count - 1] : nil }) {
+                return existing
+            }
+            return await withCheckedContinuation { cont in
+                let existing: String? = lock.withLock {
+                    if sentTexts.count >= count { return sentTexts[count - 1] }
+                    sendWaiters.append((count, cont))
+                    return nil
+                }
+                if let existing { cont.resume(returning: existing) }
+            }
+        }
+
+        func receive(completion: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, any Error>) -> Void) {
+            let queued: Result<URLSessionWebSocketTask.Message, any Error>? = lock.withLock {
+                if !queuedReceives.isEmpty { return queuedReceives.removeFirst() }
+                pendingReceive = completion
+                return nil
+            }
+            if let queued { completion(queued) }
+        }
+
+        func deliverReceive(_ result: Result<URLSessionWebSocketTask.Message, any Error>) {
+            let handler: (@Sendable (Result<URLSessionWebSocketTask.Message, any Error>) -> Void)? = lock.withLock {
+                if let pending = pendingReceive {
+                    pendingReceive = nil
+                    return pending
+                }
+                queuedReceives.append(result)
+                return nil
+            }
+            handler?(result)
+        }
+
+        func cancel() {
+            lock.withLock { isCancelled = true }
+        }
+    }
+
+    private final class FakeHeartbeatTimer: ThreadSocketHeartbeatTimer, @unchecked Sendable {
+        private let lock = NSLock()
+        private var handler: (@Sendable () -> Void)?
+        private(set) var repeatingInterval: DispatchTimeInterval?
+        private(set) var isCancelled = false
+
+        func setEventHandler(_ handler: @escaping @Sendable () -> Void) {
+            lock.withLock { self.handler = handler }
+        }
+
+        func schedule(deadline: DispatchTime, repeating: DispatchTimeInterval?) {
+            lock.withLock { self.repeatingInterval = repeating }
+        }
+
+        func resume() {}
+
+        func fire() {
+            let cb = lock.withLock { isCancelled ? nil : handler }
+            cb?()
+        }
+
+        func cancel() {
+            lock.withLock {
+                isCancelled = true
+                handler = nil
+            }
+        }
+    }
 }

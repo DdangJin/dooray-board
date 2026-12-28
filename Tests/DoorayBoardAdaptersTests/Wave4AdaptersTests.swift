@@ -191,6 +191,12 @@ struct Wave4AdaptersTests {
         }
 
         let callCounter = Counter()
+        let (hungEnteredStream, hungEnteredSink) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        let hungCont = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+        defer {
+            hungEnteredSink.finish()
+            hungCont.withLock { $0?.resume(); $0 = nil }
+        }
         let summarizer = AppleIntelligenceSummarizer(
             timeoutSeconds: 0.08,
             debounceSeconds: 0,
@@ -198,11 +204,9 @@ struct Wave4AdaptersTests {
             structuredInferencer: { request, _ in
                 let idx = callCounter.inc()
                 if request.prompt.contains("HungRoom") {
-                    // Simulate uncooperative cancellation in XPC call (ignores Task.isCancelled)
+                    // Simulate uncooperative cancellation in XPC call (ignores Task.isCancelled) until test releases it.
                     await withCheckedContinuation { cont in
-                        DispatchQueue.global().asyncAfter(deadline: .now() + 3.0) {
-                            cont.resume()
-                        }
+                        hungEnteredSink.yield(cont)
                     }
                     return CardSummaryResult(text: "늦은 요약", actionTag: nil)
                 }
@@ -215,36 +219,35 @@ struct Wave4AdaptersTests {
         let msgOk = DoorayNotification(recId: 2, title: "HealthyRoom", subtitle: nil, body: String(repeating: "정상본문", count: 50), deliveredDate: Date(), isTest: false)
         let okCard = ChannelCard(channelId: "2", title: "HealthyRoom", messages: [msgOk])
 
-        let start = Date()
         let outcomes = LockedArray<(UUID, CardSummaryOutcome)>()
-        let done = DispatchGroup()
-        done.enter()
-        done.enter()
-        done.enter()
+        let (doneStream, doneSink) = AsyncStream<Void>.makeStream()
 
         summarizer.summarizeWithOutcome(card: hungCard, fingerprint: "fp-hung") { id, _, outcome in
             outcomes.append((id, outcome))
-            done.leave()
+            doneSink.yield(())
         }
         summarizer.summarizeWithOutcome(card: okCard, fingerprint: "fp-ok") { id, _, outcome in
             outcomes.append((id, outcome))
-            done.leave()
+            doneSink.yield(())
         }
         // Duplicate caller for same (okCard.id, "fp-ok") must ALSO receive completion!
         summarizer.summarizeWithOutcome(card: okCard, fingerprint: "fp-ok") { id, _, outcome in
             outcomes.append((id, outcome))
-            done.leave()
+            doneSink.yield(())
         }
 
-        let waitResult = await withCheckedContinuation { cont in
-            DispatchQueue.global().async {
-                cont.resume(returning: done.wait(timeout: .now() + 2.0))
-            }
+        var hungIter = hungEnteredStream.makeAsyncIterator()
+        let capturedHungCont = await hungIter.next()
+        hungCont.withLock { $0 = capturedHungCont }
+
+        var doneIter = doneStream.makeAsyncIterator()
+        for _ in 0..<3 {
+            _ = await doneIter.next()
         }
-        let elapsed = Date().timeIntervalSince(start)
-        #expect(waitResult == .success)
-        // Must NOT wait for the 3s hung sleep; the wide margin keeps slow CI runners from flaking.
-        #expect(elapsed < 1.5)
+        doneSink.finish()
+
+        // Release the still-suspended XPC continuation AFTER both okCard and timedOut hungCard have completed.
+        hungCont.withLock { $0?.resume(); $0 = nil }
 
         let hungOutcomes = outcomes.elements.filter { $0.0 == hungCard.id }.map(\.1)
         let okOutcomes = outcomes.elements.filter { $0.0 == okCard.id }.map(\.1)

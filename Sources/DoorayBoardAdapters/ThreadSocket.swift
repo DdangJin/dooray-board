@@ -17,6 +17,29 @@ public enum ThreadSocketEvent: Equatable, Sendable {
     case disconnected
 }
 
+package protocol ThreadSocketConnectionTransport: AnyObject, Sendable {
+    var httpStatusCode: Int? { get }
+    func resume()
+    func sendText(_ text: String, completion: @escaping @Sendable ((any Error)?) -> Void)
+    func receive(completion: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, any Error>) -> Void)
+    func cancel()
+}
+
+package protocol ThreadSocketHeartbeatTimer: AnyObject, Sendable {
+    func setEventHandler(_ handler: @escaping @Sendable () -> Void)
+    func schedule(deadline: DispatchTime, repeating: DispatchTimeInterval?)
+    func resume()
+    func cancel()
+}
+
+package typealias ThreadSocketTransportFactory = @Sendable (
+    _ request: URLRequest,
+    _ onOpen: @escaping @Sendable () -> Void,
+    _ onClose: @escaping @Sendable () -> Void
+) -> any ThreadSocketConnectionTransport
+
+package typealias ThreadSocketHeartbeatFactory = @Sendable (_ queue: DispatchQueue) -> any ThreadSocketHeartbeatTimer
+
 final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
     private final class Delegate: NSObject, URLSessionWebSocketDelegate {
         let opened: @Sendable () -> Void
@@ -48,28 +71,99 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         }
     }
 
-    // The session, socket and its heartbeat belong to a single authorization attempt.
-    private final class Connection {
-        let memberId: String
+    private final class LiveTransport: ThreadSocketConnectionTransport, @unchecked Sendable {
         let session: URLSession
         let socket: URLSessionWebSocketTask
-        let heartbeat: DispatchSourceTimer
+        var httpStatusCode: Int? { (socket.response as? HTTPURLResponse)?.statusCode }
+
+        init(
+            request: URLRequest,
+            onOpen: @escaping @Sendable () -> Void,
+            onClose: @escaping @Sendable () -> Void
+        ) {
+            let delegate = Delegate(opened: onOpen, closed: onClose)
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpShouldSetCookies = false
+            configuration.httpCookieStorage = nil
+            configuration.urlCredentialStorage = nil
+            configuration.urlCache = nil
+            let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+            let socket = session.webSocketTask(with: request)
+            socket.maximumMessageSize = 1_048_576
+            self.session = session
+            self.socket = socket
+        }
+
+        func resume() { socket.resume() }
+
+        func sendText(_ text: String, completion: @escaping @Sendable ((any Error)?) -> Void) {
+            socket.send(.string(text), completionHandler: completion)
+        }
+
+        func receive(completion: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, any Error>) -> Void) {
+            socket.receive(completionHandler: completion)
+        }
+
+        func cancel() {
+            // Cancels the socket and all outstanding receive/send calls.
+            session.invalidateAndCancel()
+        }
+    }
+
+    private final class LiveHeartbeatTimer: ThreadSocketHeartbeatTimer, @unchecked Sendable {
+        let timer: DispatchSourceTimer
+
+        init(queue: DispatchQueue) {
+            self.timer = DispatchSource.makeTimerSource(queue: queue)
+        }
+
+        func setEventHandler(_ handler: @escaping @Sendable () -> Void) {
+            timer.setEventHandler(handler: handler)
+        }
+
+        func schedule(deadline: DispatchTime, repeating: DispatchTimeInterval?) {
+            if let repeating {
+                timer.schedule(deadline: deadline, repeating: repeating)
+            } else {
+                timer.schedule(deadline: deadline)
+            }
+        }
+
+        func resume() { timer.resume() }
+        func cancel() { timer.cancel() }
+    }
+
+    static let liveTransportFactory: ThreadSocketTransportFactory = { request, onOpen, onClose in
+        LiveTransport(request: request, onOpen: onOpen, onClose: onClose)
+    }
+
+    static let liveHeartbeatFactory: ThreadSocketHeartbeatFactory = { queue in
+        LiveHeartbeatTimer(queue: queue)
+    }
+
+    // The transport and its heartbeat belong to a single authorization attempt.
+    private final class Connection {
+        let memberId: String
+        let transport: any ThreadSocketConnectionTransport
+        let heartbeat: any ThreadSocketHeartbeatTimer
         var opened = false
         var awaitingPong = false
         var pongCount = 0
         var roomMessageCount = 0
 
-        init(memberId: String, session: URLSession, socket: URLSessionWebSocketTask, heartbeat: DispatchSourceTimer) {
+        init(
+            memberId: String,
+            transport: any ThreadSocketConnectionTransport,
+            heartbeat: any ThreadSocketHeartbeatTimer
+        ) {
             self.memberId = memberId
-            self.session = session
-            self.socket = socket
+            self.transport = transport
             self.heartbeat = heartbeat
         }
 
         func cancel() {
             heartbeat.cancel()
-            // Cancels the socket and all outstanding receive/send calls.
-            session.invalidateAndCancel()
+            transport.cancel()
         }
     }
 
@@ -81,6 +175,8 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
     private let logger: (any LoggerPort)?
     private let authorize: @Sendable () async -> (request: URLRequest, memberId: String)?
     private let sleep: @Sendable (Duration) async -> Void
+    private let transportFactory: ThreadSocketTransportFactory
+    private let heartbeatFactory: ThreadSocketHeartbeatFactory
     private let queue = DispatchQueue(label: "io.github.ddangjin.dooray-board.thread-socket", qos: .utility)
     private let queueKey = DispatchSpecificKey<Bool>()
     private var receiver: (@Sendable (ThreadSocketEvent) -> Void)?
@@ -92,11 +188,15 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
     init(
         logger: (any LoggerPort)? = nil,
         authorize: @escaping @Sendable () async -> (request: URLRequest, memberId: String)?,
-        sleep: @escaping @Sendable (Duration) async -> Void = { try? await Task.sleep(for: $0) }
+        sleep: @escaping @Sendable (Duration) async -> Void = { try? await Task.sleep(for: $0) },
+        transportFactory: @escaping ThreadSocketTransportFactory = ThreadSocket.liveTransportFactory,
+        heartbeatFactory: @escaping ThreadSocketHeartbeatFactory = ThreadSocket.liveHeartbeatFactory
     ) {
         self.logger = logger
         self.authorize = authorize
         self.sleep = sleep
+        self.transportFactory = transportFactory
+        self.heartbeatFactory = heartbeatFactory
         queue.setSpecific(key: queueKey, value: true)
     }
 
@@ -157,30 +257,23 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             return
         }
 
-        let delegate = Delegate(
-            opened: { [weak self] in
+        let transport = transportFactory(
+            request,
+            { [weak self] in
                 self?.queue.async { [weak self] in self?.markConnected(token: token) }
             },
-            closed: { [weak self] in
+            { [weak self] in
                 self?.queue.async { [weak self] in self?.disconnect(token: token, reason: .peerClosed) }
             }
         )
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        configuration.urlCache = nil
-        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-        let socket = session.webSocketTask(with: request)
-        socket.maximumMessageSize = 1_048_576
-        let heartbeat = DispatchSource.makeTimerSource(queue: queue)
-        connection = Connection(memberId: memberId, session: session, socket: socket, heartbeat: heartbeat)
+        let heartbeat = heartbeatFactory(queue)
+        connection = Connection(memberId: memberId, transport: transport, heartbeat: heartbeat)
         heartbeat.setEventHandler { [weak self] in self?.heartbeat(token: token) }
         // The first tick also bounds a handshake that never completes.
-        heartbeat.schedule(deadline: .now() + .seconds(10))
+        heartbeat.schedule(deadline: .now() + .seconds(10), repeating: nil)
         heartbeat.resume()
-        socket.resume()
-        receive(from: socket, token: token)
+        transport.resume()
+        receive(from: transport, token: token)
     }
 
     private func markConnected(token: UInt64) {
@@ -198,14 +291,14 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             return
         }
         connection.awaitingPong = true
-        connection.socket.send(.string(#"{"type":"ping"}"#)) { [weak self] error in
+        connection.transport.sendText(#"{"type":"ping"}"#) { [weak self] error in
             guard error != nil else { return }
             self?.queue.async { [weak self] in self?.disconnect(token: token, reason: .send) }
         }
     }
 
-    private func receive(from socket: URLSessionWebSocketTask, token: UInt64) {
-        socket.receive { [weak self] result in
+    private func receive(from transport: any ThreadSocketConnectionTransport, token: UInt64) {
+        transport.receive { [weak self] result in
             self?.queue.async { [weak self] in self?.handle(result, token: token) }
         }
     }
@@ -240,13 +333,13 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             receiver?(event)
         }
         guard token == generation else { return }
-        receive(from: connection.socket, token: token)
+        receive(from: connection.transport, token: token)
     }
 
     private func disconnect(token: UInt64, reason: Failure) {
         guard token == generation, let connection else { return }
         self.connection = nil
-        let status = (connection.socket.response as? HTTPURLResponse)?.statusCode
+        let status = connection.transport.httpStatusCode
         connection.cancel()
         retry(reason: reason, status: status, wasOpen: connection.opened)
         if connection.opened { receiver?(.disconnected) }

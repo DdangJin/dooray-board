@@ -256,22 +256,27 @@ struct AdaptersHarnessTests {
         #expect(defaults.integer(forKey: SettingsKey.fontScalePercent.rawValue) == 155)
     }
 
-    @Test("Step 2: AppleIntelligenceSummarizer prioritizes P1 cards, supports cancelSummary, and enforces timeout")
+    @Test("Step 2: AppleIntelligenceSummarizer prioritizes P1 cards, supports cancelSummary, and enforces timeout", .timeLimit(.minutes(1)))
     func summarizerPriorityQueueCancelAndTimeout() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let startedOrder = LockedArray<String>()
-        let gate = LockedBox(false)
+        let (blockerStarted, blockerStartedSink) = AsyncStream<Void>.makeStream()
+        let (blockerRelease, blockerReleaseSink) = AsyncStream<Void>.makeStream()
+        defer {
+            blockerStartedSink.finish()
+            blockerReleaseSink.finish()
+        }
 
         let summarizer = AppleIntelligenceSummarizer(
             timeoutSeconds: 0.25,
             availabilityOverride: .available,
             inferencer: { request, _ in
                 startedOrder.append(request.fingerprint)
-                // Hold the first in-flight card slightly so remaining queued items reorder by priority
+                // Hold the first in-flight card deterministically so remaining queued items reorder by priority.
                 if request.fingerprint == "blocker-fp" {
-                    for _ in 0..<40 where !gate.value {
-                        try await Task.sleep(nanoseconds: 5_000_000)
-                    }
+                    blockerStartedSink.yield(())
+                    var iter = blockerRelease.makeAsyncIterator()
+                    _ = await iter.next()
                     return "첫 번째 완료"
                 }
                 if request.fingerprint == "slow-fp" {
@@ -307,26 +312,38 @@ struct AdaptersHarnessTests {
         let cancelledCard = makeCard(title: "CancelledRoom", priority: .dm)
 
         let results = LockedBox<[String: String?]>([:])
+        let (doneStream, doneSink) = AsyncStream<String>.makeStream()
+        defer { doneSink.finish() }
+
         summarizer.summarize(card: blockerCard, fingerprint: "blocker-fp") { _, fp, sum in
             results.withLock { $0[fp] = sum }
+            doneSink.yield(fp)
         }
+        var blockerIter = blockerStarted.makeAsyncIterator()
+        _ = await blockerIter.next()
+
         summarizer.summarize(card: botCard, fingerprint: "bot-fp") { _, fp, sum in
             results.withLock { $0[fp] = sum }
+            doneSink.yield(fp)
         }
         summarizer.summarize(card: groupCard, fingerprint: "group-fp") { _, fp, sum in
             results.withLock { $0[fp] = sum }
+            doneSink.yield(fp)
         }
         summarizer.summarize(card: p1Card, fingerprint: "p1-fp") { _, fp, sum in
             results.withLock { $0[fp] = sum }
+            doneSink.yield(fp)
         }
         summarizer.summarize(card: cancelledCard, fingerprint: "cancel-fp") { _, fp, sum in
             results.withLock { $0[fp] = sum }
+            doneSink.yield(fp)
         }
         summarizer.cancelSummary(forCardId: cancelledCard.id)
-        gate.withLock { $0 = true }
+        blockerReleaseSink.yield(())
 
-        for _ in 0..<100 where results.withLock({ $0.count < 5 }) {
-            try await Task.sleep(nanoseconds: 10_000_000)
+        var doneIter = doneStream.makeAsyncIterator()
+        for _ in 0..<5 {
+            _ = await doneIter.next()
         }
         #expect(startedOrder.elements == ["blocker-fp", "p1-fp", "group-fp", "bot-fp"])
         #expect(results.withLock { $0["cancel-fp"] ?? "unexpected" } == nil)
@@ -334,13 +351,12 @@ struct AdaptersHarnessTests {
 
         // Timeout check
         let slowCard = makeCard(title: "Slow", priority: .group)
-        summarizer.summarize(card: slowCard, fingerprint: "slow-fp") { _, fp, sum in
-            results.withLock { $0[fp] = sum }
+        let slowResult: String? = await withCheckedContinuation { cont in
+            summarizer.summarize(card: slowCard, fingerprint: "slow-fp") { _, _, sum in
+                cont.resume(returning: sum)
+            }
         }
-        for _ in 0..<80 where results.withLock({ !$0.keys.contains("slow-fp") }) {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(results.withLock { $0["slow-fp"] ?? "unexpected" } == nil)
+        #expect(slowResult == nil)
     }
 
     @Test("Milestone 2/8: AppleIntelligenceSummarizer structured outcome returns actionTag, timedOut on timeout, and transientSkip on cancellation")

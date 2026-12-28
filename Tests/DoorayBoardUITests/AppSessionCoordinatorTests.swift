@@ -3500,7 +3500,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.enricher.enrichCalls.count, 1)
 
         // Flush DispatchQueue.main.async from enrich completion
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let flushExp = expectation(description: "main async enrich completion")
+        DispatchQueue.main.async { flushExp.fulfill() }
+        wait(for: [flushExp], timeout: 2.0)
 
         XCTAssertEqual(h.engine.visibleCount, 0)
         // Because nil completion routed an empty attachment to engine.applyAttachment,

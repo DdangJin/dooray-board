@@ -415,6 +415,7 @@ final class MessageCopyMenuTests: XCTestCase {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let note = notification(link: link)
         let panel = BannerPanel(notification: note, motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) })
+        panel.copyFeedbackDuration = 0.02
         defer { panel.close() }
         let card = try XCTUnwrap(panel.contentView as? BannerCardView)
         let button = try XCTUnwrap(card.actionButtons.compactMap { $0 as? PillActionButton }.first {
@@ -429,7 +430,10 @@ final class MessageCopyMenuTests: XCTestCase {
         var enriched = note
         enriched.attachment = NotificationAttachment(title: "Draft", text: "Revision three", titleLink: link, colorHex: nil)
         panel.update(with: enriched, settings: SettingsSnapshot(displayMode: .banner))
-        try await Task.sleep(for: .milliseconds(1_500))
+        let deadline = Date().addingTimeInterval(2.0)
+        while panel.isCopyFeedbackPendingForTesting, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         XCTAssertEqual(button.leadingSymbolNameForTesting, "doc.on.doc",
                        "An in-place enrichment must not leave copy feedback on the reused button.")
     }
