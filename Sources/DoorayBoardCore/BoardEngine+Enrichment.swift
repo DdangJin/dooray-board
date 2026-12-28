@@ -411,6 +411,17 @@ extension BoardEngine {
             return (beforePriority != updated.priority || split != nil, upgradedToMention ? updated : nil)
         }
 
+        func finishBannerUpdate(at index: Int, reportPromotion: Bool = true, to effects: inout [BoardEffect]) {
+            let (changed, promoted) = updateBanner(at: index, to: &effects)
+            if changed {
+                let countEffect = BoardEffect.notifyActiveCountChanged(visibleCountLocked)
+                if !effects.contains(countEffect) { effects.append(countEffect) }
+            }
+            if reportPromotion, let promoted {
+                appendActiveMentionPromotionEffects(isTest: promoted.isTest, to: &effects)
+            }
+        }
+
         // 1. Active board cards
         for cIdx in _snapshot.cards.indices {
             if let mIdx = _snapshot.cards[cIdx].retainedMessages.firstIndex(where: matchesRequest) {
@@ -511,6 +522,9 @@ extension BoardEngine {
                     if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
                         effects.append(.renderBoard(_snapshot))
                     }
+                    if let bIdx = bannerNotifications.firstIndex(where: matchesRequest) {
+                        finishBannerUpdate(at: bIdx, to: &effects)
+                    }
                     return result(true, effects)
                 }
                 let regrouped = regroupEnrichedBotReceiptLocked(in: &_snapshot.snoozedCards[sIdx].card, at: mIdx)
@@ -520,8 +534,16 @@ extension BoardEngine {
                 } else {
                     boundCardRetentionLocked(&_snapshot.snoozedCards[sIdx].card)
                 }
-                if upgradedToMention, !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar),
-                   !wakeSnoozedMentionLocked(at: sIdx, message: promotedMsg, settings: settings, to: &effects),
+                let shouldWake = upgradedToMention && !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar)
+                let woke = shouldWake
+                    && wakeSnoozedMentionLocked(at: sIdx, message: promotedMsg, settings: settings, to: &effects)
+                // A replay can show a banner even when its pinned card cannot wake.
+                // A successful banner wake already presents and cues the revised receipt.
+                if !woke || settings.displayMode != .banner,
+                   let bIdx = bannerNotifications.firstIndex(where: matchesRequest) {
+                    finishBannerUpdate(at: bIdx, reportPromotion: !woke, to: &effects)
+                }
+                if shouldWake, !woke,
                    settings.displayMode == .dedicatedBoard, !_snapshot.isScreenLocked, !settings.isBoardHidden {
                     effects.append(.renderBoard(_snapshot))
                 }
@@ -533,14 +555,7 @@ extension BoardEngine {
         if let bIdx = bannerNotifications.firstIndex(where: matchesRequest) {
             cacheAttachmentLocked(attachment, for: notificationId)
             var effects: [BoardEffect] = []
-            let (changed, promoted) = updateBanner(at: bIdx, to: &effects)
-            if changed {
-                let countEffect = BoardEffect.notifyActiveCountChanged(visibleCountLocked)
-                if !effects.contains(countEffect) { effects.append(countEffect) }
-            }
-            if let promoted {
-                appendActiveMentionPromotionEffects(isTest: promoted.isTest, to: &effects)
-            }
+            finishBannerUpdate(at: bIdx, to: &effects)
             return result(true, effects)
         }
 

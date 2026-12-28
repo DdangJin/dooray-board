@@ -3676,6 +3676,75 @@ struct BoardEngineTests {
         #expect(h.scheduler.pendingCount == 0)
     }
 
+    @Test(arguments: ["@Demo review", "excluded-marker @Demo", "excluded-marker"])
+    func lateAttachmentUpdatesPinnedSnoozeAndReplayedBanner(attachmentTitle: String) throws {
+        let excluded = attachmentTitle == "excluded-marker"
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, mentionKeywords: ["@Demo"],
+            playSoundOnHighPriority: true, mutedKeywords: ["excluded-marker"]
+        ))
+        let engine = h.engine
+        let existingPins = try fillPinnedBoard(engine, now: h.clock.now(), count: 29)
+        let item = makeNotif(recId: 1, title: "Deferred", body: "Sender: 사진을 보냈습니다.",
+                             deliveredDate: h.clock.now(), channelId: "1")
+        try #require(item.priority == .group)
+        try #require(engine.show(item).contains(.requestAttachmentEnrichment(notification: item, channelId: "1")))
+        let original = try #require(engine.snapshot.cards.first { $0.messages.contains { $0.id == item.id } })
+        engine.togglePin(cardId: original.id)
+        engine.snoozeCard(cardId: original.id, duration: 60)
+        let snooze = try #require(engine.snapshot.snoozedCards.first)
+        try #require(snooze.card.isPinned && snooze.card.id == original.id)
+        let last = makeNotif(recId: 130, title: "Last pin", body: "Sender: Last message",
+                             deliveredDate: h.clock.now(), channelId: "130")
+        engine.show(last)
+        let lastCard = try #require(engine.snapshot.cards.first { $0.messages.contains { $0.id == last.id } })
+        engine.togglePin(cardId: lastCard.id)
+        let pins = existingPins.union([lastCard.id])
+        try #require(Set(engine.snapshot.cards.map(\.id)) == pins)
+        engine.setDisplayMode(.banner)
+        h.clock.advance(by: 3)
+
+        let replay = engine.replayNotification(id: item.id)
+        try #require(presented(replay) == [item.id])
+        #expect(!replay.contains(.playHighPrioritySound))
+        #expect(!replay.contains(.notifyPromotedToMention))
+        try #require(engine.snapshot.snoozedCards == [snooze])
+        try #require(engine.bannerNotifications.map(\.id) == [item.id])
+
+        let attachment = NotificationAttachment(title: attachmentTitle, text: nil, titleLink: nil,
+                                                colorHex: nil, previewData: Data([1]))
+        let completion = engine.applyAttachment(notificationId: item.id, channelId: "1", attachment: attachment)
+        #expect(completion.applied)
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pins)
+        #expect(engine.snapshot.cards.allSatisfy { $0.isPinned })
+        let retained = try #require(engine.snapshot.snoozedCards.first)
+        #expect(engine.snapshot.snoozedCards.count == 1)
+        #expect(retained.id == snooze.id && retained.wakeAt == snooze.wakeAt && retained.card.isPinned)
+        #expect(retained.card.messages.first?.attachment == attachment)
+        #expect(retained.card.messages.first?.priority == (excluded ? .group : .mention))
+        #expect(presented(completion.effects).isEmpty)
+
+        if excluded {
+            #expect(engine.bannerNotifications.isEmpty)
+            #expect(completion.effects.filter { $0 == .dismissBanner(item.id) }.count == 1)
+        } else {
+            let banner = try #require(engine.bannerNotifications.first)
+            #expect(engine.bannerNotifications.map(\.id) == [item.id])
+            #expect(banner.attachment == attachment && banner.priority == .mention)
+            #expect(completion.effects.filter { $0 == .updateBanner(banner) }.count == 1)
+        }
+        #expect(completion.effects.filter { $0 == .notifyPromotedToMention }.count == (excluded ? 0 : 1))
+        #expect(completion.effects.filter { $0 == .playHighPrioritySound }.count == (excluded ? 0 : 1))
+
+        h.clock.advance(by: 3)
+        let duplicate = engine.applyAttachment(notificationId: item.id, channelId: "1", attachment: attachment)
+        #expect(!duplicate.effects.contains(.notifyPromotedToMention))
+        #expect(!duplicate.effects.contains(.playHighPrioritySound))
+        #expect(presented(duplicate.effects).isEmpty)
+        #expect(engine.snapshot.snoozedCards.map(\.wakeAt) == [snooze.wakeAt])
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pins)
+    }
+
     @Test(arguments: BannerWake.allCases)
     func pinnedBannerWakeProtectsFullBoard(wake: BannerWake) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
