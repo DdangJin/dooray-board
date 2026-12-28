@@ -98,6 +98,7 @@ struct RoomReadSynchronizerTests {
 
         init(
             beforeAccountRead: @escaping @Sendable () -> Void = {},
+            confirmedAccount: (@Sendable (String?) -> UInt64?)? = nil,
             sharedTitles: [String: Set<String>] = [:], callbackQueue: DispatchQueue? = nil, clock: FakeClock = FakeClock(),
             scheduler: FakeScheduler? = nil, directoryWatcher: DoorayLogWatcher? = nil,
             readClockGeneration: @escaping @Sendable () -> UInt64 = { 0 },
@@ -111,8 +112,9 @@ struct RoomReadSynchronizerTests {
             let (applied, completeLists, identified, identifiedDeliveries, order) = (applied, completeLists, identified, identifiedDeliveries, order)
             sync = RoomReadSynchronizer(
                 fetcher: fetcher, clock: clock, scheduler: self.scheduler, logger: logger, callbackQueue: callbackQueue,
-                directoryWatcher: directoryWatcher, accountGenerationProvider: { [accountGeneration] _ in
+                directoryWatcher: directoryWatcher, accountGenerationProvider: { [accountGeneration] host in
                     beforeAccountRead()
+                    if let confirmedAccount { return confirmedAccount(host) }
                     return accountGeneration.value
                 },
                 readClockGeneration: readClockGeneration,
@@ -3398,6 +3400,120 @@ struct RoomReadSynchronizerTests {
         h.resolve(current)
         callbacks.sync {}
         #expect(h.identifiedDeliveries.elements == [current.id])
+    }
+
+    enum Reauthorization: CaseIterable {
+        case same, different, missing, revoked, sameDuringClaim, lostDuringClaim, disconnectFirst, exhausted
+    }
+
+    @Test("Queued identification keeps the original delivery, not its proof, through reauthorization",
+          arguments: Reauthorization.allCases)
+    func queuedIdentificationReauthorization(scenario: Reauthorization) {
+        let callbacks = DispatchQueue(label: "test.room-reauthorization")
+        let key = LockedBox(DispatchSpecificKey<Bool>())
+        callbacks.setSpecific(key: key.value, value: true)
+        let confirmed = LockedBox<UInt64?>(0)
+        let changeDuringClaim = LockedBox(false)
+        let h = Harness(confirmedAccount: { _ in
+            let generation = confirmed.value
+            if DispatchQueue.getSpecific(key: key.value) == true,
+               changeDuringClaim.withLock({ armed in defer { armed = false }; return armed }) {
+                confirmed.value = scenario == .sameDuringClaim ? 0 : nil
+            }
+            return generation
+        }, sharedTitles: ["Shared": ["201", "202"]], callbackQueue: callbacks)
+        h.send(.connected)
+        h.advance(by: 6)
+        let at = h.clock.now()
+        let original = h.delivery(1, "Shared", "Original", at: at)
+        let unconfirmed = h.delivery(2, "Shared", "Unconfirmed", at: at)
+        let attempts = scenario == .exhausted ? 3 : 1
+        if attempts > 1 {
+            // Spend the first two attempts against complete pages that have no match.
+            h.fetcher.pages.value = ["201": page(), "202": page()]
+            h.resolve(original)
+            h.send(.disconnected)
+            h.send(.connected)
+        }
+
+        callbacks.suspend()
+        h.fetcher.pages.value = ["201": page(entry(5, room: "201", at: at, text: "Original")), "202": page()]
+        if attempts == 1 { h.resolve(original) }
+        else {
+            // Reconnect once more only after supplying the winning page.
+            h.send(.disconnected)
+            h.send(.connected)
+        }
+        let firstRequests = Array(repeating: ["201", "202"], count: attempts).flatMap { $0 }
+        #expect(h.fetcher.logRequests.elements == firstRequests)
+        let siblings = scenario == .same ? [
+            h.delivery(5, "Nearby", "Sibling A", at: at), h.delivery(6, "Nearby", "Sibling B", at: at),
+        ] : []
+        if !siblings.isEmpty {
+            h.send(.message(channelId: "203", seq: 12))
+            for sibling in siblings { h.resolve(sibling) }
+            #expect(h.scheduler.pendingCount == 1)
+        }
+        confirmed.value = nil
+        h.resolve(unconfirmed)
+        if scenario == .disconnectFirst { h.send(.disconnected) }
+        if scenario == .lostDuringClaim { confirmed.value = 0 }
+        changeDuringClaim.value = scenario == .sameDuringClaim || scenario == .lostDuringClaim
+        callbacks.resume()
+        callbacks.sync {}
+
+        #expect(h.identifiedDeliveries.elements.isEmpty)
+        #expect(h.fetcher.logRequests.elements == firstRequests)
+        if !siblings.isEmpty {
+            #expect(h.scheduler.pendingCount == 1)
+            h.advance(by: 6)
+            #expect(h.fetcher.logRequests.elements == firstRequests)
+        }
+        if scenario == .sameDuringClaim {
+            // Further activity on the old socket must not rerun the preserved delivery there.
+            h.send(.message(channelId: "201", seq: 5))
+            callbacks.sync {}
+            #expect(h.fetcher.logRequests.elements == firstRequests)
+            #expect(h.identifiedDeliveries.elements.isEmpty)
+        }
+        h.send(.disconnected)
+        h.advance(by: 10)
+        #expect(h.scheduler.pendingCount == 0)
+        h.fetcher.pages.value = [
+            "201": page(entry(6, room: "201", at: at, text: "Unrelated")),
+            "202": page(entry(8, room: "202", at: at, text: "Original"),
+                        entry(9, room: "202", at: at, text: "Unconfirmed"),
+                        entry(10, room: "202", at: h.clock.now(), text: "Current")),
+            "203": page(entry(11, room: "203", at: at, text: "Sibling A"),
+                        entry(12, room: "203", at: at, text: "Sibling B")),
+        ]
+        if scenario == .missing || scenario == .revoked {
+            // Neither a missing session nor a rejected replacement confirms an account.
+            h.sync.handle(.connected, tenantHost: scenario == .missing ? nil : Self.host)
+            h.sync.flushForTesting()
+            h.resolve(h.delivery(3, "Shared", "Current", at: h.clock.now()))
+            callbacks.sync {}
+            #expect(h.fetcher.logRequests.elements == firstRequests)
+            #expect(h.identifiedDeliveries.elements.isEmpty)
+            return
+        }
+        if scenario == .different { h.accountGeneration.value = 1 }
+        confirmed.value = h.accountGeneration.value
+        h.send(.connected)
+        callbacks.sync {}
+        let retries = scenario != .different && scenario != .exhausted
+        let identified = (retries ? [original.id] : []) + siblings.map(\.id)
+        let sequences: [Int64] = (retries ? [8] : []) + (siblings.isEmpty ? [] : [11, 12])
+        #expect(h.fetcher.logRequests.elements == firstRequests + (retries ? ["201", "202"] : []) + (siblings.isEmpty ? [] : ["203"]))
+        #expect(h.identifiedDeliveries.elements == identified)
+        #expect(h.identified.elements.compactMap(\.channelSeq) == sequences)
+        #expect(h.scheduler.pendingCount == 0)
+
+        let newDelivery = h.delivery(4, "Shared", "Current", at: h.clock.now())
+        h.resolve(newDelivery)
+        callbacks.sync {}
+        #expect(h.identifiedDeliveries.elements == identified + [newDelivery.id])
+        #expect(h.identified.elements.compactMap(\.channelSeq) == sequences + [10])
     }
 
     @Test("Queued identification is adopted only with current room candidates",

@@ -235,6 +235,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         var attempts = 0
         var directOpponent: DirectOpponent?
         var isDue = true
+        var awaitsReconnection = false
         var queuedResolution: Resolution?
 
         mutating func recordMessage(in room: String, during window: ClosedRange<Date>, seq: Int64?) -> Bool {
@@ -629,6 +630,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             // Keep the delivery and bounded evidence, not the previous connection's log result.
             unidentified[index].queuedResolution = nil
             unidentified[index].isDue = true
+            unidentified[index].awaitsReconnection = false
         }
     }
 
@@ -1036,7 +1038,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         var wakeAt: Date?
         var isRetry = false
         let now = sample?.date ?? clock.now()
-        for index in unidentified.indices where unidentified[index].isDue && unidentified[index].queuedResolution == nil {
+        for index in unidentified.indices
+        where unidentified[index].isDue && !unidentified[index].awaitsReconnection && unidentified[index].queuedResolution == nil {
             if requiresDirectOpponent(for: unidentified[index].delivery) {
                 guard let opponent = directOpponent(forTitle: unidentified[index].delivery.title) else {
                     unidentified[index].isDue = false
@@ -1256,7 +1259,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 resolved.hasVerifiedDirectOpponent = senderIsOpponent
                 let message = resolved
                 let id = item.delivery.id
-                let generation = item.accountGeneration
                 let deliver: @Sendable () -> Void = { [logger] in
                     handler?(message, id)
                     logger?.log("read-sync", "roomIdentified", fields: message.logFields.merging(
@@ -1269,11 +1271,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                     remaining.append(item)
                     callbackQueue.async { [weak self] in
                         guard let self else { return }
-                        let accountIsCurrent = self.accountGenerationProvider(message.tenantHost) == generation
+                        let observedAccount = self.accountGenerationProvider(message.tenantHost)
                         if self.queue.sync(execute: {
                             self.claimResolution(
                                 resolution, in: message.channelId, pageSequences: pageSequences,
-                                connection: connection, accountIsCurrent: accountIsCurrent
+                                connection: connection, observedAccount: observedAccount
                             )
                         }) {
                             deliver()
@@ -1335,7 +1337,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
 
     private func claimResolution(
         _ resolution: Resolution, in room: String?, pageSequences: [String: Int64],
-        connection: UInt64, accountIsCurrent: Bool
+        connection: UInt64, observedAccount: UInt64?
     ) -> Bool {
         synchronizeIdentificationClock()
         guard self.connection == connection, isLatestConnection(connection),
@@ -1343,8 +1345,17 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             return false
         }
         let item = unidentified[index]
-        guard accountIsCurrent, accountGenerationProvider(item.delivery.tenantHost) == item.accountGeneration else {
-            unidentified.remove(at: index)
+        let confirmedAccount = observedAccount == item.accountGeneration
+            ? accountGenerationProvider(item.delivery.tenantHost) : observedAccount
+        guard confirmedAccount == item.accountGeneration else {
+            if confirmedAccount == nil, item.attempts < Self.maxIdentifyAttempts {
+                // An unconfirmed session doesn't establish an account switch. Retire the proof
+                // and wait for a confirmed connection before looking up the original delivery.
+                unidentified[index].queuedResolution = nil
+                unidentified[index].awaitsReconnection = true
+            } else {
+                unidentified.remove(at: index)
+            }
             return false
         }
         if tenantHost == item.delivery.tenantHost, accountGeneration == item.accountGeneration,
