@@ -78,6 +78,59 @@ struct UserNotedWatcherTests {
         }
     }
 
+    @Test("Repeated fallback from the notification database keeps a late attachment exclusion")
+    func lateAttachmentExclusionSurvivesWatcherHistory() throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let clock = FakeClock()
+            let settings = InMemorySettingsStore(initial: SettingsSnapshot(mutedKeywords: ["[ad]"]))
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil, settingsStore: settings,
+                apiHostProvider: { "api.example.invalid" }, accountGenerationProvider: { 1 }
+            )
+            let delivered = LockedArray<DoorayNotification>()
+            watcher.onEvent = { event in
+                if case .notifications(let batch) = event { delivered.append(contentsOf: batch) }
+            }
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app VALUES (1, 'com.dooray.messenger');")
+                insertTestRecord(db, recId: 1, appId: 1, deliveredDate: clock.now(),
+                                 data: makeNotifPlist(title: "Review room", subtitle: "", body: "Review"))
+            }
+            watcher.pollOnceForTesting()
+            let eligible = try #require(watcher.latestNotification)
+            clock.advance(by: 1)
+            withTempSQLiteDB(at: dbPath) { db in
+                insertTestRecord(db, recId: 2, appId: 1, deliveredDate: clock.now(),
+                                 data: makeNotifPlist(title: "Build room", subtitle: "", body: "[사진]"))
+            }
+            watcher.pollOnceForTesting()
+            try #require(delivered.count == 1)
+            var enriched = try #require(delivered.elements.first)
+            try #require(watcher.latestNotification?.id == enriched.id)
+            try #require(watcher.latestNotification?.channelId == nil)
+            enriched.channelId = "12" // Verified room on the engine copy, not written back to the watcher.
+            let engine = BoardEngine(clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler)
+            engine.show(enriched)
+            try #require(engine.snapshot.isNotificationVisible(enriched))
+            engine.markAllRead()
+            try #require(!engine.snapshot.isNotificationVisible(enriched))
+            engine.applyAttachment(
+                notificationId: enriched.id, channelId: enriched.channelId,
+                attachment: NotificationAttachment(title: "[ad] Renewal", text: nil, titleLink: nil, colorHex: nil)
+            )
+
+            for _ in 0..<3 {
+                #expect(engine.recentHistory(fallbackCandidates: watcher.recentNotifications).map(\.id) == [eligible.id])
+            }
+            #expect(engine.replayNotification(id: enriched.id, fallbackCandidates: watcher.recentNotifications).isEmpty)
+            engine.replayLatest(fallbackCandidates: watcher.recentNotifications)
+            #expect(engine.snapshot.isNotificationVisible(eligible))
+        }
+    }
+
     @Test("Delivers a reused record ID written before the first poll after an in-place reset", arguments: [0.0, 1.0])
     func deliversReusedIDBeforeFirstPollAfterCursorReset(resetOffset: TimeInterval) throws {
         try withTempDirectory { dir in

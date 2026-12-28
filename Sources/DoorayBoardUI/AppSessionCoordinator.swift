@@ -777,7 +777,9 @@ public final class AppSessionCoordinator {
         attachmentEnricher.purgeCachesOnMemoryPressure(critical: critical)
         threadReplyWatcher?.purgeCachesOnMemoryPressure(critical: critical)
         summarizer?.purgeCachesOnMemoryPressure(critical: critical)
-        applyEffects(engine.purgeCachesOnMemoryPressure(critical: critical))
+        applyEffects(engine.purgeCachesOnMemoryPressure(
+            critical: critical, retainingAttachmentsFor: critical ? Set(watcherFallbackCandidates.lazy.map(\.id)) : []
+        ))
         if critical { onStatusIconNeedsUpdate?() }
         logger?.log("app", "memoryPressureHandled", level: .warning, fields: ["critical": .bool(critical)])
     }

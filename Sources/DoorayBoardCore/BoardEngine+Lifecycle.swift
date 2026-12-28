@@ -801,6 +801,10 @@ extension BoardEngine {
 
     @discardableResult
     public func purgeCachesOnMemoryPressure(critical: Bool) -> [BoardEffect] {
+        purgeCachesOnMemoryPressure(critical: critical, retainingAttachmentsFor: [])
+    }
+
+    package func purgeCachesOnMemoryPressure(critical: Bool, retainingAttachmentsFor fallbackIDs: Set<UUID>) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
@@ -848,7 +852,8 @@ extension BoardEngine {
                 summaryDisplayChanged = true
             }
             clearSummaryFailuresLocked()
-            var liveIds: Set<UUID> = []
+            // Watcher history can replay a receipt even after its engine history row was filtered out.
+            var liveIds = fallbackIDs
             for card in _snapshot.cards { liveIds.formUnion(card.retainedMessages.map(\.id)) }
             for entry in _snapshot.snoozedCards { liveIds.formUnion(entry.card.retainedMessages.map(\.id)) }
             for card in _snapshot.dismissedHistory { liveIds.formUnion(card.retainedMessages.map(\.id)) }

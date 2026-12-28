@@ -7,8 +7,9 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        if let cached = attachmentCache[id] {
-            return cached
+        let cached = attachmentCache[id]
+        if let cached, !cached.isFromPreviewAttachment {
+            return cached.metadata
         }
         for card in _snapshot.cards {
             if let att = card.retainedMessages.first(where: { $0.id == id })?.attachment {
@@ -28,7 +29,7 @@ extension BoardEngine {
                 return att
             }
         }
-        return nil
+        return cached?.metadata
     }
 
     @discardableResult
@@ -310,6 +311,12 @@ extension BoardEngine {
         let settings = settingsStore.load()
         let now = clock.now()
         let rule = settings.mentionRule
+        var cachedMetadata = false
+        func cacheMetadata() {
+            guard !cachedMetadata else { return }
+            cacheAttachmentLocked(attachment, for: notificationId)
+            cachedMetadata = true
+        }
 
         func isolateForAttachment(_ messages: inout [DoorayNotification], at index: Int) -> FoldedReceiptSplit? {
             guard messages[index].attachment != attachment else { return nil }
@@ -317,6 +324,7 @@ extension BoardEngine {
         }
         func updateStoredCard(_ card: inout ChannelCard) {
             guard let index = card.retainedMessages.firstIndex(where: matchesRequest) else { return }
+            cacheMetadata()
             let split = isolateForAttachment(&card.retainedMessages, at: index)
             _ = attachAndReclassifyLocked(&card.retainedMessages[index], attachment: attachment, rule: rule)
             let regrouped = regroupEnrichedBotReceiptLocked(in: &card, at: index)
@@ -335,6 +343,8 @@ extension BoardEngine {
         }
         var controlsChanged = false
         if let index = _snapshot.recentNotifications.firstIndex(where: matchesRequest) {
+            // A filtered history row can disappear while the watcher still offers its original receipt.
+            cacheMetadata()
             let previous = _snapshot.recentNotifications[index]
             _ = attachAndReclassifyLocked(&_snapshot.recentNotifications[index], attachment: attachment, rule: rule)
             let updated = _snapshot.recentNotifications[index]
@@ -422,7 +432,7 @@ extension BoardEngine {
         func updateSnoozedCopy(at index: Int, messageIndex: Int, to effects: inout [BoardEffect])
             -> (removed: Bool, promoted: DoorayNotification?) {
             let split = isolateForAttachment(&_snapshot.snoozedCards[index].card.retainedMessages, at: messageIndex)
-            cacheAttachmentLocked(attachment, for: notificationId)
+            cacheMetadata()
             let promoted = attachAndReclassifyLocked(
                 &_snapshot.snoozedCards[index].card.retainedMessages[messageIndex], attachment: attachment, rule: rule
             )
@@ -463,7 +473,7 @@ extension BoardEngine {
                     ? _snapshot.cards[cIdx] : nil
                 let beforeRetentionCount = _snapshot.cards[cIdx].totalMessageCount
                 let split = isolateForAttachment(&_snapshot.cards[cIdx].retainedMessages, at: mIdx)
-                cacheAttachmentLocked(attachment, for: notificationId)
+                cacheMetadata()
                 let upgradedToMention = attachAndReclassifyLocked(
                     &_snapshot.cards[cIdx].retainedMessages[mIdx],
                     attachment: attachment,
@@ -557,7 +567,7 @@ extension BoardEngine {
 
         // 3. Active banner notifications
         if let bIdx = bannerNotifications.firstIndex(where: matchesRequest) {
-            cacheAttachmentLocked(attachment, for: notificationId)
+            cacheMetadata()
             var effects: [BoardEffect] = []
             finishBannerUpdate(at: bIdx, to: &effects)
             return result(true, effects)
@@ -566,7 +576,7 @@ extension BoardEngine {
         // 4. Filtered dmAndMentionOnly pending enrichment promotion
         if var pending = pendingFilteredForEnrichment[notificationId], pending.awaitingAttachment, matchesRequest(pending.item),
            !readRecentIDs.contains(notificationId), !countedHandledMessageIds.contains(notificationId) {
-            cacheAttachmentLocked(attachment, for: notificationId)
+            cacheMetadata()
             if attachAndReclassifyLocked(&pending.item, attachment: attachment, rule: rule) {
                 removePendingEnrichmentLocked(notificationId)
                 let item = pending.item

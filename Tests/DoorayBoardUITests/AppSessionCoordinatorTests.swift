@@ -6404,6 +6404,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             h.enricher.deferEnrichment = true
             let eligible = bannerNote(1, "Review", room: "41")
             let excluded = bannerNote(2, "[사진]", room: "42")
+            h.watcher.recentNotifications = [excluded, eligible]
             h.coordinator.handleWatcherEvent(.notifications([eligible]))
             h.coordinator.handleReadSyncEvent(.allRead)
             let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
@@ -6425,9 +6426,135 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
             XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
             XCTAssertTrue(h.engine.snapshot.dismissedHistory.isEmpty)
+            for _ in 0..<2 {
+                XCTAssertEqual(h.coordinator.recentNotificationMenuItems().map(\.id), [eligible.id])
+            }
             XCTAssertTrue(button.toolTip?.contains(eligible.title) == true, button.toolTip ?? "")
             XCTAssertTrue(button.accessibilityPerformPress())
             XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [eligible.id])
+        }
+    }
+
+    func testWatcherFallbackKeepsLateAttachmentExclusionAcrossReplayLookups() async throws {
+        for mode in [DisplayMode.dedicatedBoard, .banner] {
+            for readBeforeCompletion in [true, false] {
+                let context = "\(mode), read=\(readBeforeCompletion)"
+                let eligible = bannerNote(1, "Review", room: "41")
+                let vip = bannerNote(2, "[사진]", room: "42")
+                let excluded = bannerNote(3, "[사진]", room: "43")
+                let hidden = bannerNote(4, "Hidden", room: "44")
+                let h = makeHarness(initialSettings: SettingsSnapshot(
+                    displayMode: mode, hiddenChannelTitles: [hidden.title], toastDuration: 0,
+                    vipChannelTitles: [vip.title], mutedKeywords: ["[ad]"]
+                ))
+                defer { h.overlay.stop() }
+                h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+                h.enricher.deferEnrichment = true
+                var raw = excluded
+                raw.channelId = nil // The watcher still holds the receipt from before room confirmation.
+                if readBeforeCompletion {
+                    h.watcher.recentNotifications = [hidden, raw, vip, eligible]
+                } else {
+                    h.watcher.recentNotifications = [hidden, vip, eligible]
+                    h.watcher.latestNotification = raw
+                }
+                let notes = [eligible, vip, excluded, hidden]
+
+                func visible() -> [DoorayNotification] {
+                    mode == .banner ? h.overlay.presentedBannerDeliveries : h.engine.snapshot.cards.flatMap(\.messages)
+                }
+                h.coordinator.handleWatcherEvent(.notifications(notes))
+                XCTAssertEqual(Set(visible().map(\.id)), [eligible.id, vip.id, excluded.id], context)
+                if readBeforeCompletion {
+                    h.coordinator.handleReadSyncEvent(.allRead)
+                } else if mode == .banner {
+                    for banner in h.overlay.activeBannerPanelsForTesting {
+                        try XCTUnwrap(banner.onDismissRequested)(banner)
+                    }
+                } else {
+                    h.coordinator.dismissVisible()
+                }
+                XCTAssertTrue(visible().isEmpty, context)
+
+                let panel = QuickControlPanel(
+                    callbacks: h.coordinator.buildQuickControlCallbacks(),
+                    motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+                )
+                defer {
+                    h.coordinator.onStatusIconNeedsUpdate = nil
+                    panel.dismiss()
+                }
+                func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: []) }
+                h.coordinator.onStatusIconNeedsUpdate = { panel.update(state: state()) }
+                panel.show(
+                    anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24), state: state(),
+                    visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+                )
+                panel.simulateRecentDrawerToggleForTesting()
+                XCTAssertEqual(state().recentItems.map(\.id), [excluded.id, vip.id, eligible.id], context)
+                let attachment = NotificationAttachment(
+                    title: "[ad] Renewal", text: "Example attachment", titleLink: nil, colorHex: nil,
+                    previewData: Data(repeating: 1, count: 1024)
+                )
+                try h.enricher.complete(vip.id, with: attachment)
+                try h.enricher.complete(excluded.id, with: attachment)
+                await drainSummaryCallbacks()
+
+                XCTAssertTrue(visible().isEmpty, context)
+                let expected = [vip.id, eligible.id]
+                XCTAssertEqual(state().recentItems.map(\.id), expected, context)
+                XCTAssertTrue(panel.recentDrawerRowLabelsListForTesting.allSatisfy { !$0.contains(excluded.title) }, context)
+                for _ in 0..<2 {
+                    XCTAssertEqual(h.coordinator.recentNotificationMenuItems().map(\.id), expected, context)
+                    XCTAssertEqual(state().recentItems.map(\.id), expected, context)
+                }
+                h.coordinator.handleMemoryPressure(critical: true)
+                XCTAssertEqual(h.coordinator.recentNotificationMenuItems().map(\.id), expected, context)
+                h.coordinator.replayNotification(id: excluded.id)
+                XCTAssertTrue(visible().isEmpty, context)
+                XCTAssertTrue(panel.recentDrawerRowLabelsListForTesting.contains("\(eligible.title) — Review"), context)
+                h.coordinator.togglePrivacyMode()
+                XCTAssertTrue(h.settings.load().privacyModeEnabled, context)
+                XCTAssertEqual(state().recentItems.map(\.id), expected, context)
+                XCTAssertEqual(panel.recentDrawerRowLabelsListForTesting, [vip.title, eligible.title], context)
+                h.coordinator.togglePrivacyMode()
+                h.coordinator.toggleHideFromScreenSharing()
+                XCTAssertEqual(panel.sharingType, .none)
+                XCTAssertEqual(state().recentItems.map(\.id), expected, context)
+                XCTAssertEqual(panel.recentDrawerRowLabelsListForTesting, [vip.title, eligible.title], context)
+                h.coordinator.toggleHideFromScreenSharing()
+
+                // A row still offered by the real drawer remains deliberately replayable.
+                panel.simulateRecentRowTapForTesting(index: 0)
+                XCTAssertEqual(visible().map(\.id), [vip.id], context)
+                XCTAssertEqual(visible().first?.attachment?.title, attachment.title, context)
+                h.coordinator.replayAllDisappeared()
+                XCTAssertEqual(Set(visible().map(\.id)), Set(expected), context)
+                h.coordinator.handleReadSyncEvent(.allRead)
+                if mode == .dedicatedBoard && !readBeforeCompletion {
+                    let undoCount = h.engine.snapshot.dismissedHistory.count
+                    XCTAssertGreaterThan(undoCount, 0, context)
+                    for _ in 0..<undoCount {
+                        h.coordinator.handleHotKeyAction(.undoDismissed)
+                        XCTAssertFalse(visible().contains { $0.id == excluded.id }, context)
+                    }
+                    XCTAssertTrue(h.engine.snapshot.dismissedHistory.isEmpty, context)
+                    h.coordinator.handleReadSyncEvent(.allRead)
+                }
+                h.coordinator.handleHotKeyAction(.undoDismissed)
+                XCTAssertEqual(visible().map(\.id), [vip.id], context)
+
+                // A settings change reevaluates the enriched input, rather than permanently blocking its ID.
+                h.coordinator.updateMutedKeywords([])
+                XCTAssertTrue(h.coordinator.recentNotificationMenuItems().contains { $0.id == excluded.id }, context)
+                h.coordinator.replayNotification(id: excluded.id)
+                let replayed = visible().first { $0.id == excluded.id }
+                XCTAssertEqual(replayed?.attachment?.title, attachment.title, context)
+                XCTAssertEqual(replayed?.attachment?.text, attachment.text, context)
+                XCTAssertNil(replayed?.attachment?.previewData, context)
+                h.coordinator.updateMutedKeywords(["[ad]"])
+                XCTAssertFalse(h.coordinator.recentNotificationMenuItems().contains { $0.id == excluded.id }, context)
+            }
         }
     }
 

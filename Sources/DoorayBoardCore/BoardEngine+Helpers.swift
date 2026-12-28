@@ -199,19 +199,27 @@ extension BoardEngine {
     }
 
     func cacheAttachmentLocked(_ attachment: NotificationAttachment, for notificationId: UUID) {
-        // Visible cards, recent items and undo history already retain previews.
-        guard attachment.previewData == nil else { return }
-        if attachmentCache[notificationId] != nil {
-            attachmentCache[notificationId] = attachment
+        // Cache only metadata needed to rebuild a history row; presentation copies own the preview.
+        let metadata: NotificationAttachment
+        if attachment.previewData == nil {
+            metadata = attachment
+        } else {
+            guard !isPreviewOnlyAttachment(attachment) else { return }
+            metadata = NotificationAttachment(
+                title: attachment.title, text: attachment.text, titleLink: attachment.titleLink, colorHex: attachment.colorHex,
+                extraCount: attachment.extraCount, extraSearchableText: attachment.extraSearchableText
+            )
+        }
+        if attachmentCache[notificationId] == nil {
+            if attachmentCache.count == maxAttachmentCache {
+                attachmentCache.removeValue(forKey: attachmentCacheOrder.removeFirst())
+            }
+        } else {
             attachmentCacheOrder.removeAll { $0 == notificationId }
-            attachmentCacheOrder.append(notificationId)
-            return
         }
-        while attachmentCache.count >= maxAttachmentCache, !attachmentCacheOrder.isEmpty {
-            let oldestId = attachmentCacheOrder.removeFirst()
-            attachmentCache.removeValue(forKey: oldestId)
-        }
-        attachmentCache[notificationId] = attachment
+        attachmentCache[notificationId] = CachedAttachment(
+            metadata: metadata, isFromPreviewAttachment: attachment.previewData != nil
+        )
         attachmentCacheOrder.append(notificationId)
     }
 
@@ -813,8 +821,8 @@ extension BoardEngine {
 
     func recordRecentNotificationLocked(_ notification: DoorayNotification, batch: [DoorayNotification]) {
         var copy = notification
-        if copy.attachment == nil, let cachedAtt = attachmentCache[copy.id] {
-            copy.attachment = cachedAtt
+        if copy.attachment == nil {
+            copy.attachment = attachmentCache[copy.id]?.metadata
         }
         if let idx = copy.matchingDeliveryIndex(in: _snapshot.recentNotifications, batch: batch) {
             _snapshot.recentNotifications[idx] = _snapshot.recentNotifications[idx].mergingDelivery(
@@ -862,7 +870,7 @@ extension BoardEngine {
         let existingIDs = Set(candidates.map(\.id))
         for raw in fallbackCandidates {
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
-            if item.attachment == nil { item.attachment = attachmentCache[item.id] }
+            if item.attachment == nil { item.attachment = attachmentCache[item.id]?.metadata }
             item = reclassifyNotification(item, rule: settings.mentionRule)
             if let index = item.matchingDeliveryIndex(in: candidates, batch: fallbackCandidates) {
                 candidates[index] = candidates[index].mergingDelivery(item, rule: settings.mentionRule)
@@ -891,7 +899,7 @@ extension BoardEngine {
             date: clock.now()
         )
         if replayed.attachment == nil {
-            replayed.attachment = attachmentCache[replayed.id]
+            replayed.attachment = attachmentCache[replayed.id]?.metadata
         }
         replayed = reclassifyNotification(replayed, rule: settings.mentionRule)
         return replayed
@@ -1480,14 +1488,17 @@ extension BoardEngine {
         target.isSummarizing = false
     }
 
+    private func isPreviewOnlyAttachment(_ attachment: NotificationAttachment) -> Bool {
+        attachment.title == nil && attachment.text == nil && attachment.titleLink == nil
+            && attachment.colorHex == nil && attachment.extraCount == 0 && attachment.extraSearchableText == nil
+    }
+
     func attachAndReclassifyLocked(
         _ notification: inout DoorayNotification,
         attachment: NotificationAttachment,
         rule: MentionRule
     ) -> Bool {
-        if let preview = attachment.previewData, attachment.title == nil, attachment.text == nil,
-           attachment.titleLink == nil, attachment.colorHex == nil, attachment.extraCount == 0,
-           attachment.extraSearchableText == nil {
+        if let preview = attachment.previewData, isPreviewOnlyAttachment(attachment) {
             if let existing = notification.attachment {
                 notification.attachment = NotificationAttachment(
                     title: existing.title, text: existing.text, titleLink: existing.titleLink, colorHex: existing.colorHex,

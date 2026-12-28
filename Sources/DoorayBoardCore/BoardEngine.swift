@@ -84,7 +84,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var dailyCountDayKey: String = ""
     var countedHandledMessageIds: Set<UUID> = []
     var countedHandledMessageOrder: [UUID] = []
-    var attachmentCache: [UUID: NotificationAttachment] = [:]
+    struct CachedAttachment {
+        let metadata: NotificationAttachment
+        let isFromPreviewAttachment: Bool
+    }
+    var attachmentCache: [UUID: CachedAttachment] = [:]
     var attachmentCacheOrder: [UUID] = []
     var summaryCache: [String: CardSummaryResult] = [:]
     var summaryCacheOrder: [String] = []
@@ -501,7 +505,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     boardDirty: &dummyDirty,
                     effects: &pausedEffects
                 )
-                if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
+                if item.attachment == nil, let cachedAtt = attachmentCache[item.id]?.metadata {
                     item.attachment = cachedAtt
                 } else if let att = item.attachment {
                     cacheAttachmentLocked(att, for: item.id)
@@ -605,7 +609,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 effects: &effects
             )
 
-            if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
+            if item.attachment == nil, let cachedAtt = attachmentCache[item.id]?.metadata {
                 item.attachment = cachedAtt
             } else if let att = item.attachment {
                 cacheAttachmentLocked(att, for: item.id)
@@ -802,7 +806,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 effects: &effects
             )
 
-            if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
+            if item.attachment == nil, let cachedAtt = attachmentCache[item.id]?.metadata {
                 item.attachment = cachedAtt
             } else if let att = item.attachment {
                 cacheAttachmentLocked(att, for: item.id)
