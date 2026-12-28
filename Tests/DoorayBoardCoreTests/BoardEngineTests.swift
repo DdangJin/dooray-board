@@ -8222,4 +8222,102 @@ struct BoardEngineTests {
         #expect(snoozeHarness.engine.visibleCount == 0)
         #expect(snoozeHarness.engine.snapshot.snoozedCards.first?.card.messages.map(\.id) == snoozeBurst.reversed().map(\.id))
     }
+
+    @Test("F-09: attachment promotion while paused emits notifyActiveCountChanged without sound or promotion banner alert")
+    func attachmentPromotionWhilePausedNotifiesCountChanged() {
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: .banner,
+            filterMode: .dmAndMentionOnly,
+            mentionKeywords: ["@김개발"],
+            isPaused: false,
+            playSoundOnHighPriority: true
+        ))
+        let now = h.clock.now()
+        let botNote = makeNotif(
+            recId: 700,
+            title: "모니터링방",
+            body: "Jenkins: [배포] 빌드 알림",
+            deliveredDate: now,
+            channelId: "101"
+        )
+        #expect(botNote.priority == .bot)
+        _ = h.engine.show(botNote)
+        #expect(h.engine.pendingFilteredForEnrichment[botNote.id]?.awaitingAttachment == true)
+
+        _ = h.store.update { $0.isPaused = true }
+        let result = h.engine.applyAttachment(
+            notificationId: botNote.id,
+            channelId: "101",
+            attachment: NotificationAttachment(
+                title: "확인 요청",
+                text: "@김개발 확인 부탁드립니다",
+                titleLink: nil,
+                colorHex: nil
+            )
+        )
+        #expect(result.applied == false)
+        #expect(result.effects.contains(.notifyActiveCountChanged(0)))
+        #expect(!result.effects.contains(.notifyPromotedToMention))
+        #expect(!result.effects.contains { if case .playHighPrioritySound = $0 { return true }; return false })
+        #expect(h.engine.snapshot.pausedArrivalCount == 1)
+    }
+
+    @Test("F-10: snoozing a coalesced banner uses latest title/VIP and preserves any known channelId")
+    func snoozingCoalescedBannerUsesLatestMetadataAndPreservesChannelId() throws {
+        // 1. Renamed room sharing channelId: snoozing older banner uses latest title.
+        let h1 = makeHarness(settings: SettingsSnapshot(displayMode: .banner, filterMode: .priorityAll))
+        let now = h1.clock.now()
+        let b1 = makeNotif(recId: 1, title: "Old Title", body: "김: 첫 번째", deliveredDate: now, channelId: "100")
+        let b2 = makeNotif(recId: 2, title: "New Title", body: "박: 두 번째", deliveredDate: now.addingTimeInterval(5), channelId: "100")
+        _ = h1.engine.showBatch([b1, b2], bypassFilter: false)
+        _ = h1.engine.snoozeCard(cardId: b1.id, duration: 600)
+        let snoozed1 = try #require(h1.engine.snapshot.snoozedCards.first?.card)
+        #expect(snoozed1.title == "New Title")
+        #expect(snoozed1.channelId == "100")
+
+        // 2. Title-coalesced room: snoozing older nil-channelId banner preserves newer channelId.
+        let h2 = makeHarness(settings: SettingsSnapshot(displayMode: .banner, filterMode: .priorityAll))
+        let a1 = makeNotif(recId: 3, title: "방 이름", body: "김: 첫 번째", deliveredDate: now, channelId: nil)
+        let a2 = makeNotif(recId: 4, title: "방 이름", body: "박: 두 번째", deliveredDate: now.addingTimeInterval(5), channelId: "100")
+        _ = h2.engine.showBatch([a1, a2], bypassFilter: false)
+        _ = h2.engine.snoozeCard(cardId: a1.id, duration: 600)
+        let snoozed2 = try #require(h2.engine.snapshot.snoozedCards.first?.card)
+        #expect(snoozed2.channelId == "100")
+
+        // 3. Title-coalesced room: snoozing newer nil-channelId banner preserves older channelId.
+        let h3 = makeHarness(settings: SettingsSnapshot(displayMode: .banner, filterMode: .priorityAll))
+        let r1 = makeNotif(recId: 11, title: "방 이름", body: "김: 첫 번째", deliveredDate: now, channelId: "100")
+        let r2 = makeNotif(recId: 12, title: "방 이름", body: "박: 두 번째", deliveredDate: now.addingTimeInterval(5), channelId: nil)
+        _ = h3.engine.showBatch([r1, r2], bypassFilter: false)
+        _ = h3.engine.snoozeCard(cardId: r2.id, duration: 600)
+        let snoozed3 = try #require(h3.engine.snapshot.snoozedCards.first?.card)
+        #expect(snoozed3.channelId == "100")
+    }
+
+    @Test("F-11: hidden banner stack suppresses updateBanner on backfill and preview attachment")
+    func hiddenBannerStackSuppressesUpdateBanner() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, filterMode: .priorityAll))
+        let now = h.clock.now()
+        let unknownBanner = makeNotif(recId: 101, title: "미확인방", body: "김: 안녕", deliveredDate: now, channelId: nil)
+        let knownBanner = makeNotif(recId: 102, title: "확인방", body: "박: 첨부", deliveredDate: now.addingTimeInterval(1), channelId: "202")
+        _ = h.engine.showBatch([unknownBanner, knownBanner], bypassFilter: false)
+        _ = h.engine.setBannerStackHidden(true)
+
+        let backfillEffects = h.engine.backfillChannelId(title: "미확인방", channelId: "101").effects
+        #expect(!backfillEffects.contains { if case .updateBanner = $0 { return true }; return false })
+
+        let attachEffects = h.engine.applyAttachment(
+            notificationId: knownBanner.id,
+            channelId: "202",
+            attachment: NotificationAttachment(
+                title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: Data([1, 2, 3])
+            )
+        ).effects
+        #expect(!attachEffects.contains { if case .updateBanner = $0 { return true }; return false })
+
+        let revealed = h.engine.setBannerStackHidden(false)
+        let shownIds = revealed.compactMap { if case .showBanner(let item) = $0 { return (item.id, item.channelId, item.attachment?.previewData) }; return nil }
+        #expect(shownIds.contains { $0.0 == unknownBanner.id && $0.1 == "101" })
+        #expect(shownIds.contains { $0.0 == knownBanner.id && $0.2 == Data([1, 2, 3]) })
+    }
 }

@@ -270,7 +270,7 @@ extension BoardEngine {
             autoExpireGraceByCardId.removeValue(forKey: card.id)
         }
         effects += applyFilterAndRenderLocked()
-        if canPresentBackgroundAlertsLocked {
+        if canPresentBackgroundAlertsLocked, !_snapshot.isBannerStackHidden {
             for item in bannerNotifications where changedBanners.contains(item.id) { effects.append(.updateBanner(item)) }
         }
         if let mapping {
@@ -411,7 +411,7 @@ extension BoardEngine {
             if let split {
                 enforceBannerCapacityLocked(to: &effects)
                 presentSplitBannerLocked(split, to: &effects)
-            } else if settings.displayMode != .dedicatedBoard, canPresentBackgroundAlertsLocked {
+            } else if settings.displayMode != .dedicatedBoard, canPresentBackgroundAlertsLocked, !_snapshot.isBannerStackHidden {
                 if attachment.previewData == nil { appendBannerPresentationLocked(updated, to: &effects) }
                 else { effects.append(.updateBanner(updated)) }
             }
@@ -589,6 +589,10 @@ extension BoardEngine {
                 if accepted {
                     effects.append(.notifyPromotedToMention)
                     return result(true, effects)
+                }
+                if pausedArrivals.contains(where: containsPromotedReceipt) {
+                    controlsChanged = true
+                    return result(false, effects)
                 }
                 return result(matchedPausedArrival != nil || _snapshot.snoozedCards.contains {
                     $0.card.retainedMessages.contains(where: containsPromotedReceipt)

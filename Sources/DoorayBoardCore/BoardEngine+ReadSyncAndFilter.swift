@@ -822,6 +822,7 @@ extension BoardEngine {
                 mutedCardRestoreBuffer[index].undoRequested = false
             }
         }
+        var didSplitCard = false
         for index in _snapshot.cards.indices.reversed() {
             let card = _snapshot.cards[index]
             let (removed, remaining) = splitCardForMuteLocked(card, target: target)
@@ -832,10 +833,14 @@ extension BoardEngine {
             cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
             if let remaining {
                 _snapshot.cards[index] = remaining
+                didSplitCard = true
             } else {
                 _snapshot.cards.remove(at: index)
                 autoExpireGraceByCardId.removeValue(forKey: card.id)
             }
+        }
+        if didSplitCard {
+            sortAndCapCardsLocked()
         }
 
         let beforeSnoozed = _snapshot.snoozedCards.count
@@ -891,6 +896,12 @@ extension BoardEngine {
             retryDueBannerSnoozesLocked(to: &effects)
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        if didSplitCard {
+            let settings = settingsStore.load()
+            if settings.displayMode == .dedicatedBoard, !_snapshot.isScreenLocked, !settings.isBoardHidden {
+                syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+            }
+        }
         effects.append(.renderBoard(_snapshot))
         if boardRecoveryOpportunityLocked(since: admission) { retryBoardRecoveriesLocked(to: &effects) }
         return effects

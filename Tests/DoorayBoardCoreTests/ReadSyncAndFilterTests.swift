@@ -760,4 +760,60 @@ struct ReadSyncAndFilterTests {
         engine.toggleVIPChannel(title: roomFull)
         #expect(store.load().vipChannelTitles.isEmpty)
     }
+
+    @Test func conversationMuteSplitRequestsSummaryForRemainingCardAndReorders() throws {
+        let (engine, store) = makeEngine(SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            filterMode: .priorityAll,
+            enableOnDeviceSummary: true
+        ))
+        let verifiedHigh = DoorayNotification(
+            recId: 0, title: "동명이인방", subtitle: nil, body: "김: 긴급 장애 확인 부탁드립니다",
+            priority: .mention, deliveredDate: now.addingTimeInterval(30), isTest: false,
+            channelId: "101", channelSeq: 1
+        )
+        let inferred1 = DoorayNotification(
+            recId: 11, title: "동명이인방", subtitle: nil, body: "박: 현재 원인 분석 및 로그 확인을 계속 진행하고 있습니다",
+            priority: .group, deliveredDate: now.addingTimeInterval(1), isTest: false, channelId: nil
+        )
+        let inferred2 = DoorayNotification(
+            recId: 12, title: "동명이인방", subtitle: nil, body: "이: 영향 범위 정리해서 공유드리겠습니다 조금만 기다려주세요",
+            priority: .group, deliveredDate: now.addingTimeInterval(2), isTest: false, channelId: nil
+        )
+        let inferred3 = DoorayNotification(
+            recId: 13, title: "동명이인방", subtitle: nil, body: "최: 추가 모니터링 지표도 이상 없는지 같이 보고 있습니다",
+            priority: .group, deliveredDate: now.addingTimeInterval(3), isTest: false, channelId: nil
+        )
+        let newerRoom = DoorayNotification(
+            recId: 0, title: "다른일반방", subtitle: nil, body: "정: 최신 일반 메시지",
+            priority: .group, deliveredDate: now.addingTimeInterval(20), isTest: false,
+            channelId: "103", channelSeq: 1
+        )
+
+        engine.showBatch([inferred1, inferred2, inferred3, verifiedHigh, newerRoom], bypassFilter: false)
+        try #require(engine.snapshot.cards.count == 2)
+        try #require(engine.snapshot.cards[0].title == "동명이인방")
+
+        let muteEffects = engine.muteRoom(.conversation("101"))
+        let remainingCard = try #require(engine.snapshot.cards.first { $0.title == "동명이인방" })
+        #expect(muteEffects.contains {
+            if case .requestCardSummary(let card, _) = $0 { return card.id == remainingCard.id }
+            return false
+        })
+        #expect(engine.snapshot.cards.map(\.title) == ["다른일반방", "동명이인방"])
+
+        // When hidden/locked/banner mode, splitting should not emit requestCardSummary.
+        store.update { $0.isBoardHidden = true }
+        let verified2 = DoorayNotification(
+            recId: 0, title: "숨김테스트방", subtitle: nil, body: "김: 검증됨",
+            priority: .group, deliveredDate: now.addingTimeInterval(40), isTest: false,
+            channelId: "102", channelSeq: 1
+        )
+        let infA = DoorayNotification(recId: 21, title: "숨김테스트방", subtitle: nil, body: String(repeating: "가", count: 45), priority: .group, deliveredDate: now.addingTimeInterval(5), isTest: false, channelId: nil)
+        let infB = DoorayNotification(recId: 22, title: "숨김테스트방", subtitle: nil, body: String(repeating: "나", count: 45), priority: .group, deliveredDate: now.addingTimeInterval(6), isTest: false, channelId: nil)
+        let infC = DoorayNotification(recId: 23, title: "숨김테스트방", subtitle: nil, body: String(repeating: "다", count: 45), priority: .group, deliveredDate: now.addingTimeInterval(7), isTest: false, channelId: nil)
+        engine.showBatch([infA, infB, infC, verified2], bypassFilter: false)
+        let hiddenEffects = engine.muteRoom(.conversation("102"))
+        #expect(!hiddenEffects.contains { if case .requestCardSummary = $0 { return true }; return false })
+    }
 }

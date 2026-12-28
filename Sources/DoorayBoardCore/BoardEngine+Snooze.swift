@@ -99,11 +99,13 @@ extension BoardEngine {
             let group = removeBannerGroupLocked(containing: cardId)
             logMessagesLocked(group, category: "toast", event: "snoozed", reason: "user")
             var effects: [BoardEffect] = []
-            let isVIP = settingsStore.load().isVIPChannel(title: banner.title, thread: banner.thread)
             // Match the banner's date order, with the last arrival first on ties.
             let messages = group.reversed().sorted { $0.deliveredDate > $1.deliveredDate }
-            var card = ChannelCard(channelId: banner.channelId, title: banner.title, messages: messages, isPinned: false, isVIP: isVIP)
-            if let index = findCardIndexLocked(banner), _snapshot.cards[index].isPinned,
+            let latest = messages[0]
+            let primaryID = messages.lazy.compactMap(\.conversationChannelId).first
+            let isVIP = settingsStore.load().isVIPChannel(title: latest.title, thread: latest.thread)
+            var card = ChannelCard(channelId: primaryID, title: latest.title, messages: messages, isPinned: false, isVIP: isVIP)
+            if let index = findCardIndexLocked(latest), _snapshot.cards[index].isPinned,
                _snapshot.cards[index].retainedMessages.contains(where: { row in
                    group.contains { row.hasSameLocalDelivery(as: $0) || row.sharesFoldedDelivery(with: $0) }
                }) {
