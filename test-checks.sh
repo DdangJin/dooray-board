@@ -60,6 +60,9 @@ strip_swift_comments() {
         ]}xx;
         my $ascii_operator_run = qr{(?:(?!/[*/])[-/=+!*%<>&|^?~])++};
         my $right_separator = qr{(?=\s|[),;\}\]]|/[*/]|\z)};
+        # Operand starters are lookahead only: leave quotes and delimiters to
+        # the normal lexer, and do not include a slash or a bare pound sign.
+        my $prefix_operand = qr/(?=[a-zA-Z0-9_(\[\{\$`".\\]|#(?:#*"|[a-zA-Z_]))/;
 
         # Decode only candidate scalars; pos and comment spans stay in bytes.
         sub consume_swift_slash_operator {
@@ -174,8 +177,10 @@ strip_swift_comments() {
                     # With no closing delimiter, accept an operator at a token
                     # boundary or attached to the start of a prefix operand.
                     consume_swift_slash_operator($source);
-                    next if $$source =~ /\G(?:$right_separator|(?=[a-zA-Z0-9_(\$`]))/gc ||
-                            swift_unicode_identifier_starts_at($source, pos($$source));
+                    next if $$source =~ /\G(?:$right_separator|$prefix_operand)/gc;
+                    my $start = pos($$source);
+                    ++$start if substr($$source, $start, 1) eq "#"; # Macro identifier.
+                    next if swift_unicode_identifier_starts_at($source, $start);
                     last;
                 } else {
                     $$source =~ m{\G(?:[^/"#()]+|.)}gcs;

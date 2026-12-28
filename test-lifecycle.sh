@@ -2140,7 +2140,7 @@ SWIFT
         expect_for_ending "$sharing_diagnostic"
     done
 
-    slash_operator=$'infix operator /?!\nfunc /?!(lhs: Int, rhs: Int) -> Int { lhs / rhs }\nprefix operator /+\nprefix func /+(value: Int) -> Int { value }'
+    slash_operator=$'infix operator /?!\nfunc /?!(lhs: Int, rhs: Int) -> Int { lhs / rhs }\nprefix operator /+\nprefix func /+<T>(value: T) -> T { value }'
     for slash_expression in \
         'var value = 4; value /= 2' \
         'var value = 4; value /=/* divisor */2' \
@@ -2148,6 +2148,16 @@ SWIFT
         'var value = 4; value /* Dividend. */ /= "/tmp".count' \
         'let value = 4 /?! 2' \
         'let value = /+2' \
+        'let value = /+"x"' \
+        'let value = /+"/* comment-looking */"' \
+        'let value = /+##"x"##' \
+        $'let value = /+"""\n    x\n    """' \
+        'let value = /+[1]' \
+        'let value = /+[1: 2]' \
+        'let value = /+{ 1 }' \
+        'let value = /+\String.count' \
+        'let value: Int? = /+.some(1)' \
+        'let value = /+#fileID' \
         'let copy = 4; let value = copy/2' \
         'let 총량 = 4, 수량 = 2; let value = 총량/수량' \
         'let 총량return = 4; let value = 총량return/"/*".count' \
@@ -2171,6 +2181,21 @@ SWIFT
             "$slash_operator" "$slash_expression" > "$panel"
         expect_static_rejection 'QuickControlPanel.swift must enforce window sharingType' || failed=1
     done
+
+    printf '%s\n' '// Readable Swift source' > "$fixture"
+    quoted_operand='let url = /+"https://example.com"'
+    printf '%s\n' 'import AppKit' "$slash_operator" "$quoted_operand; $sharing_assignment" > "$panel"
+    expect_static_rejection "$sharing_diagnostic" || failed=1
+    printf '%s\n' 'import AppKit' "$slash_operator" "$quoted_operand" "$sharing_assignment" > "$panel"
+    if ! run_scanner > "$work/prefix-operand-cutoff.log" 2>&1; then
+        echo 'A real sharingType on the line after a quoted prefix operand must satisfy the check.' >&2
+        cat "$work/prefix-operand-cutoff.log" >&2
+        failed=1
+    fi
+
+    printf '%s\n' 'import Foundation' "$slash_operator" 'let value = /+"\(/* comment */ Date())"' > "$fixture"
+    expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
+
     mixed_operator=$(/usr/bin/perl -e 'binmode STDOUT, ":encoding(UTF-8)"; print "/+\x{a1}\x{300}\x{2016}\x{1dc0}\x{2794}?\x{20d0}\x{2e00}\x{fe0f}\x{3030}\x{fe20}\x{e0100}"')
     for unicode_operator in 'prefix /×' 'infix /⊕' "prefix $mixed_operator"; do
         fixity=${unicode_operator%% *}
@@ -2241,7 +2266,7 @@ SWIFT
     fi
     [[ $failed == 0 ]] || exit 1
     printf 'Shell lint: malformed signing fixture rejected before compilation.\n'
-    printf 'Static scanner: 103 compiler-free cases passed.\n'
+    printf 'Static scanner: 136 compiler-free cases passed.\n'
 )
 
 # Exercise the actual publish verification shell and both onboarding surfaces.
