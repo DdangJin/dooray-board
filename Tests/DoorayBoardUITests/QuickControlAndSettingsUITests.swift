@@ -144,7 +144,12 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         callbacks.onToggleOnDeviceSummary = { toggledSummary += 1 }
         callbacks.onReplayLatest = { recallCount += 1 }
         callbacks.onReplayAllDisappeared = { replayAllCount += 1 }
-        callbacks.onActivateHighPriority = { id, _ in activatedIds.append(id) }
+        callbacks.openingForShortcut = { _ in CardRoomOpening(click: false, optionClick: false) }
+        callbacks.onOpenShortcut = { shortcut, _, _ in
+            guard case .important(let id) = shortcut else { return false }
+            activatedIds.append(id)
+            return true
+        }
         callbacks.onOpenSettingsWindow = { openedSettingsCount += 1 }
         callbacks.onSelectDisplayMode = { selectedModes.append($0) }
 
@@ -890,7 +895,12 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         var replayedIds: [UUID] = []
 
         var callbacks = QuickControlCallbacks()
-        callbacks.onActivateRecentNotification = { id, opt in activatedRecent.append((id, opt)) }
+        callbacks.openingForShortcut = { _ in CardRoomOpening(click: false, optionClick: false) }
+        callbacks.onOpenShortcut = { shortcut, _, opt in
+            guard case .recent(let id) = shortcut else { return false }
+            activatedRecent.append((id, opt))
+            return true
+        }
         callbacks.onReplayNotification = { id in replayedIds.append(id) }
 
         let state = QuickControlState(

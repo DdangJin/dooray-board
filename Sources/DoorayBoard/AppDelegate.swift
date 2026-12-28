@@ -324,6 +324,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         sessionCoordinator.onStatusIconNeedsUpdate = { [weak self] in
             self?.updateStatusIcon()
         }
+        sessionCoordinator.onOpeningDestinationsNeedUpdate = { [weak self] in
+            self?.quickControlPanel?.refreshShortcutOpenings()
+        }
         sessionCoordinator.onRescheduleSnoozeTimer = { [weak self] in
             self?.rescheduleSnoozeTimerIfNeeded()
         }

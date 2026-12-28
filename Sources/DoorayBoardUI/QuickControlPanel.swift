@@ -114,6 +114,11 @@ public struct QuickControlState: Sendable {
     }
 }
 
+package enum QuickControlShortcut: Hashable {
+    case important(UUID)
+    case recent(UUID)
+}
+
 @MainActor
 public struct QuickControlCallbacks {
     public var onTogglePause: () -> Void = {}
@@ -123,10 +128,10 @@ public struct QuickControlCallbacks {
     public var onTogglePrivacyMode: () -> Void = {}
     public var onSelectFilterMode: (FilterMode) -> Void = { _ in }
     public var onToggleOnDeviceSummary: () -> Void = {}
-    public var onActivateHighPriority: (UUID, Bool) -> Void = { _, _ in }
+    package var openingForShortcut: (QuickControlShortcut) -> CardRoomOpening? = { _ in nil }
+    package var onOpenShortcut: (QuickControlShortcut, CardRoomOpening, Bool) -> Bool = { _, _, _ in false }
     public var onReplayLatest: () -> Void = {}
     public var onReplayNotification: (UUID) -> Void = { _ in }
-    public var onActivateRecentNotification: (UUID, Bool) -> Void = { _, _ in }
     public var onReplayAllDisappeared: () -> Void = {}
     public var onDismissVisible: (Bool) -> Void = { _ in }
     public var onRestoreLastDismissed: () -> Void = {}
@@ -204,6 +209,9 @@ private final class EscapeCancelBox: @unchecked Sendable {
 
 @MainActor
 public final class QuickControlPanel: NonActivatingOverlayPanel {
+    static let importantRowLimit = 3
+    static let recentRowLimit = 20
+
     private var callbacks: QuickControlCallbacks
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
     private let nowProvider: () -> Date
@@ -232,6 +240,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private weak var snoozedMenuButton: PillActionButton?
     private var isPopupMenuOpen = false
     private var isShown = false
+    private var shortcutSession: UInt64 = 0
+    private var recentDrawerSession: UInt64 = 0
     private var isUsingScrollFallback = false
     private var hasOpaqueBgTint = false
 
@@ -253,6 +263,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         var highPriorityItems: [HighPriorityMenuItem]
         var highPriorityRoomCount: Int
         var recentItems: [RecentNotificationMenuItem]
+        var shortcutOpenings: [QuickControlShortcut: CardRoomOpening]
         var bannerReplayAllCount: Int
         var dismissedHistory: [ChannelCard]
         var snoozedCount: Int
@@ -281,6 +292,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         init(
             state: QuickControlState,
             recentDrawerExpanded: Bool,
+            shortcutOpenings: [QuickControlShortcut: CardRoomOpening],
             motion: AccessibilityMotionInput,
             anchorRect: NSRect,
             visibleFrameOverride: NSRect?
@@ -293,6 +305,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             self.highPriorityItems = state.highPriorityItems
             self.highPriorityRoomCount = state.highPriorityRoomCount
             self.recentItems = state.recentItems
+            self.shortcutOpenings = shortcutOpenings
             self.bannerReplayAllCount = state.bannerReplayAllCount
             self.dismissedHistory = state.dismissedHistory
             self.snoozedCount = state.snoozedCards.count
@@ -424,6 +437,12 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     public func updateCallbacks(_ callbacks: QuickControlCallbacks) {
         self.callbacks = callbacks
+        refreshShortcutOpenings()
+    }
+
+    package func refreshShortcutOpenings() {
+        guard isShown, let state = currentState else { return }
+        rebuildAndPosition(state: state)
     }
 
     public func show(
@@ -459,6 +478,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         lastRenderKey = nil
         guard isShown else { return }
         isShown = false
+        shortcutSession &+= 1
         orderOut(nil)
         onDismissCallback?()
     }
@@ -485,9 +505,21 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private func rebuildAndPosition(state: QuickControlState) {
         self.sharingType = state.settings.hideFromScreenSharing ? .none : .readOnly
         let motion = motionInputProvider()
+        var shortcutOpenings: [QuickControlShortcut: CardRoomOpening] = [:]
+        for item in state.highPriorityItems.prefix(Self.importantRowLimit) {
+            let shortcut = QuickControlShortcut.important(item.id)
+            shortcutOpenings[shortcut] = callbacks.openingForShortcut(shortcut)
+        }
+        if isRecentDrawerExpanded {
+            for item in state.recentItems.prefix(Self.recentRowLimit) where item.isCurrentlyVisible {
+                let shortcut = QuickControlShortcut.recent(item.id)
+                shortcutOpenings[shortcut] = callbacks.openingForShortcut(shortcut)
+            }
+        }
         let renderKey = RenderKey(
             state: state,
             recentDrawerExpanded: isRecentDrawerExpanded,
+            shortcutOpenings: shortcutOpenings,
             motion: motion,
             anchorRect: currentAnchorRect,
             visibleFrameOverride: currentVisibleFrameOverride
@@ -560,7 +592,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         }
 
         if !state.highPriorityItems.isEmpty {
-            rootStack.addArrangedSubview(buildHighPrioritySection(state: state, increaseContrast: motion.increaseContrast))
+            rootStack.addArrangedSubview(buildHighPrioritySection(
+                state: state, openings: shortcutOpenings, increaseContrast: motion.increaseContrast
+            ))
         }
 
         let alertHeading = sectionHeading("알림 제어", increaseContrast: motion.increaseContrast)
@@ -581,6 +615,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         if isRecentDrawerExpanded && !state.recentItems.isEmpty {
             let built = buildRecentDrawerComponents(
                 state: state,
+                openings: shortcutOpenings,
                 increaseContrast: motion.increaseContrast,
                 inlineList: false
             )
@@ -1194,7 +1229,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         return box
     }
 
-    private func buildHighPrioritySection(state: QuickControlState, increaseContrast: Bool) -> NSView {
+    private func buildHighPrioritySection(
+        state: QuickControlState, openings: [QuickControlShortcut: CardRoomOpening], increaseContrast: Bool
+    ) -> NSView {
         let box = NSStackView()
         box.translatesAutoresizingMaskIntoConstraints = false
         box.orientation = .vertical
@@ -1222,7 +1259,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         headerRow.addArrangedSubview(headerLabel)
         box.addArrangedSubview(headerRow)
 
-        for item in state.highPriorityItems.prefix(3) {
+        for item in state.highPriorityItems.prefix(Self.importantRowLimit) {
+            let shortcut = QuickControlShortcut.important(item.id)
             let baseBadgeText = item.priority == .mention ? "@멘션" : "DM"
             let badgeText = item.thread == nil ? baseBadgeText : "\(baseBadgeText) · 글타래"
             let badgeColor: NSColor = item.priority == .mention ? .systemOrange : .systemBlue
@@ -1238,10 +1276,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 isActiveDot: false,
                 increaseContrast: increaseContrast,
                 toolTip: "클릭하여 두레이 메신저에서 열기",
-                onTap: { [weak self] optionPressed in
-                    self?.dismiss()
-                    self?.callbacks.onActivateHighPriority(item.id, optionPressed)
-                }
+                onTap: shortcutPress(shortcut, opening: openings[shortcut])
             )
             highPriorityRows.append(row)
             box.addArrangedSubview(row)
@@ -1489,6 +1524,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             onTap: hasRecent ? { [weak self] in
                 guard let self, let current = self.currentState else { return }
                 self.isRecentDrawerExpanded.toggle()
+                self.recentDrawerSession &+= 1
                 self.rebuildAndPosition(state: current)
             } : nil
         )
@@ -1540,8 +1576,43 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         return row
     }
 
+    private func shortcutPress(_ shortcut: QuickControlShortcut, opening: CardRoomOpening?) -> (Bool) -> Bool {
+        let session = shortcutSession
+        let drawer = recentDrawerSession
+        return { [weak self] optionPressed in
+            guard let self, self.isShown, self.shortcutSession == session, let state = self.currentState else { return false }
+            switch shortcut {
+            case .important(let id):
+                guard state.highPriorityItems.prefix(Self.importantRowLimit).contains(where: { $0.id == id })
+                else { return false }
+            case .recent(let id):
+                guard self.isRecentDrawerExpanded, self.recentDrawerSession == drawer,
+                      state.recentItems.prefix(Self.recentRowLimit).contains(where: { $0.id == id && $0.isCurrentlyVisible })
+                else { return false }
+            }
+            guard let opening, self.callbacks.onOpenShortcut(shortcut, opening, optionPressed) else { return false }
+            self.dismiss()
+            return true
+        }
+    }
+
+    private func recentReplayPress(id: UUID) -> (Bool) -> Bool {
+        let session = shortcutSession
+        let drawer = recentDrawerSession
+        return { [weak self] _ in
+            guard let self, self.isShown, self.shortcutSession == session,
+                  self.isRecentDrawerExpanded, self.recentDrawerSession == drawer,
+                  self.currentState?.recentItems.prefix(Self.recentRowLimit).contains(where: {
+                      $0.id == id && !$0.isCurrentlyVisible
+                  }) == true else { return false }
+            self.callbacks.onReplayNotification(id)
+            return true
+        }
+    }
+
     private func buildRecentDrawerComponents(
         state: QuickControlState,
+        openings: [QuickControlShortcut: CardRoomOpening],
         increaseContrast: Bool,
         inlineList: Bool = false
     ) -> (rootContainer: NSView, outer: NSStackView, scrollContainer: NSScrollView?, listStack: NSStackView) {
@@ -1559,8 +1630,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         listStack.alignment = .leading
         listStack.spacing = 4
 
-        let entries = Array(state.recentItems.prefix(20))
+        let entries = state.recentItems.prefix(Self.recentRowLimit)
         for entry in entries {
+            let shortcut = QuickControlShortcut.recent(entry.id)
             let isThread = entry.thread != nil
             let badge: String
             let badgeColor: NSColor
@@ -1606,14 +1678,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 isActiveDot: entry.isCurrentlyVisible,
                 increaseContrast: increaseContrast,
                 toolTip: rowToolTip,
-                onTap: { [weak self] optionPressed in
-                    if entry.isCurrentlyVisible {
-                        self?.dismiss()
-                        self?.callbacks.onActivateRecentNotification(entry.id, optionPressed)
-                    } else {
-                        self?.callbacks.onReplayNotification(entry.id)
-                    }
-                }
+                onTap: entry.isCurrentlyVisible
+                    ? shortcutPress(shortcut, opening: openings[shortcut])
+                    : recentReplayPress(id: entry.id)
             )
             recentActionRows.append(row)
             listStack.addArrangedSubview(row)
@@ -2141,7 +2208,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
 @MainActor
 private final class ClickableActionRow: NSView {
-    private let onTap: (Bool) -> Void
+    private let onTap: (Bool) -> Bool
     private var trackingArea: NSTrackingArea?
     private let increaseContrast: Bool
     private var isHovered = false { didSet { updateAppearance() } }
@@ -2157,7 +2224,7 @@ private final class ClickableActionRow: NSView {
         isActiveDot: Bool,
         increaseContrast: Bool,
         toolTip: String? = nil,
-        onTap: @escaping (Bool) -> Void
+        onTap: @escaping (Bool) -> Bool
     ) {
         self.increaseContrast = increaseContrast
         self.onTap = onTap
@@ -2293,7 +2360,7 @@ private final class ClickableActionRow: NSView {
         guard wasPressed else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
-            onTap(event.modifierFlags.contains(.option))
+            _ = onTap(event.modifierFlags.contains(.option))
         }
     }
     override func isAccessibilityElement() -> Bool { true }
@@ -2302,6 +2369,5 @@ private final class ClickableActionRow: NSView {
     override func accessibilityHelp() -> String? { toolTip }
     override func accessibilityPerformPress() -> Bool {
         onTap(false)
-        return true
     }
 }

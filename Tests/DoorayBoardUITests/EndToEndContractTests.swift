@@ -227,6 +227,11 @@ final class EndToEndContractTests: XCTestCase {
 
     private final class FakeReadSyncWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         var activeChannelId: String?
+        var ownsTitleMappingCache = false
+        var routingAccountGeneration: UInt64?
+        func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool {
+            accountGeneration == routingAccountGeneration
+        }
         var onEvent: (@Sendable (ReadSyncEvent) -> Void)?
         var titleToChannelId: [String: String] = [:]
         func start() {}
@@ -841,6 +846,187 @@ final class EndToEndContractTests: XCTestCase {
         )
         XCTAssertEqual(status.countTitle, " \(messageCount)")
         XCTAssertEqual(status.tooltip, "DoorayBoard (미확인 \(messageCount)건 · 중요 \(highPriorityCount)건)")
+    }
+
+    func testRetainedQuickControlOpeningDoesNotChangeDestination() throws {
+        for recent in [false, true] {
+            for (preferDeepLink, option, changesDestination) in [
+                (true, false, true), (false, true, true), (true, true, false)
+            ] {
+                let h = makeHarness(initialSettings: SettingsSnapshot(
+                    displayMode: .dedicatedBoard, toastDuration: 0, useDeepLinkOnCardClick: preferDeepLink
+                ))
+                defer { h.overlay.stop() }
+                h.readSyncWatcher.activeChannelId = "42"
+                h.readSyncWatcher.ownsTitleMappingCache = true
+                h.readSyncWatcher.routingAccountGeneration = 1
+                var notification = DoorayNotification(
+                    recId: 1, title: "Shortcut Room", subtitle: nil, body: "Review", priority: .dm,
+                    deliveredDate: h.clock.now(), isTest: false, channelId: "42"
+                )
+                notification.tenantHost = "example.dooray.com"
+                notification.roomReadAccountGeneration = 1
+                h.coordinator.handleWatcherEvent(.notifications([notification]))
+                let panel = showShortcutPanel(h, recent: recent)
+                defer { panel.dismiss() }
+                let retained = try shortcutRow(in: panel, recent: recent)
+                h.readSyncWatcher.activeChannelId = "99"
+                let context = "recent: \(recent), Option: \(option), changed: \(changesDestination)"
+                if option {
+                    try optionClickShortcut(retained, in: panel)
+                } else {
+                    XCTAssertEqual(retained.accessibilityPerformPress(), !changesDestination, context)
+                }
+                XCTAssertTrue(h.workspace.openedURLs.isEmpty, context)
+                XCTAssertEqual(h.workspace.activateCount, changesDestination ? 0 : 1, context)
+                guard changesDestination else { continue }
+
+                XCTAssertTrue(panel.isPanelVisibleForTesting, context)
+                h.coordinator.onOpeningDestinationsNeedUpdate = { [weak panel] in
+                    panel?.refreshShortcutOpenings()
+                }
+                h.coordinator.handleReadSyncEvent(.channelTransition(ChannelTransitionRecord(
+                    fromChannelId: "42", toChannelId: "99", fromTitle: notification.title, toKnownTitles: []
+                )))
+                let fresh = try shortcutRow(in: panel, recent: recent)
+                XCTAssertFalse(fresh === retained)
+                if option {
+                    try optionClickShortcut(fresh, in: panel)
+                } else {
+                    XCTAssertTrue(fresh.accessibilityPerformPress(), context)
+                }
+                XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/42"], context)
+                XCTAssertEqual(h.workspace.activateCount, 0, context)
+            }
+        }
+    }
+
+    func testQuickControlRechecksRecorrelatedRoomAfterRepaint() throws {
+        for recent in [false, true] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .banner, toastDuration: 0, useDeepLinkOnCardClick: true
+            ))
+            defer { h.overlay.stop() }
+            var notification = DoorayNotification(
+                recId: 1, title: "Shortcut Room", subtitle: nil, body: "Review", priority: .dm,
+                deliveredDate: h.clock.now(), isTest: false, channelId: "42"
+            )
+            h.readSyncWatcher.routingAccountGeneration = 1
+            notification.channelIdInferredFromTitle = true
+            notification.tenantHost = "example.dooray.com"
+            notification.roomReadAccountGeneration = 1
+            h.coordinator.handleWatcherEvent(.notifications([notification]))
+            let panel = showShortcutPanel(h, recent: recent)
+            defer { panel.dismiss() }
+            let retained = try shortcutRow(in: panel, recent: recent)
+            // A repaint without a different destination must not revoke the action.
+            h.settings.update { $0.enableGlobalHotKeys.toggle() }
+            panel.update(state: h.coordinator.buildQuickControlState(displays: [h.display]))
+            let repainted = try shortcutRow(in: panel, recent: recent)
+            XCTAssertFalse(retained === repainted)
+
+            var correlated = DoorayNotification(
+                recId: 0, title: notification.title, subtitle: nil, body: notification.body,
+                priority: .dm, deliveredDate: notification.deliveredDate, isTest: false, channelId: "43"
+            )
+            correlated.tenantHost = notification.tenantHost
+            correlated.roomReadAccountGeneration = 1
+            try XCTUnwrap(h.threadReplyWatcher.onDeliveryMatched)(correlated, notification.id)
+            XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.first?.notification.id, notification.id)
+            XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.first?.notification.channelId, "43")
+            panel.update(state: h.coordinator.buildQuickControlState(displays: [h.display]))
+            XCTAssertFalse(retained.accessibilityPerformPress())
+            XCTAssertFalse(repainted.accessibilityPerformPress())
+            XCTAssertTrue(h.workspace.openedURLs.isEmpty)
+            XCTAssertEqual(h.workspace.activateCount, 0)
+
+            XCTAssertTrue(try shortcutRow(in: panel, recent: recent).accessibilityPerformPress())
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/43"])
+        }
+    }
+
+    func testRetainedQuickControlRowsRespectVisibilityAndKeepIntentionalReplay() throws {
+        for recent in [false, true] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard, toastDuration: 0, useDeepLinkOnCardClick: true
+            ))
+            defer { h.overlay.stop() }
+            let notification = DoorayNotification(
+                recId: 1, title: "Shortcut Room", subtitle: nil, body: "Review", priority: .dm,
+                deliveredDate: h.clock.now(), isTest: false, channelId: "42"
+            )
+            h.coordinator.handleWatcherEvent(.notifications([notification]))
+            let panel = showShortcutPanel(h, recent: recent)
+            defer { panel.dismiss() }
+            let retained = try shortcutRow(in: panel, recent: recent)
+            h.settings.update { $0.enableGlobalHotKeys.toggle() }
+            panel.update(state: h.coordinator.buildQuickControlState(displays: [h.display]))
+            XCTAssertFalse(retained === (try shortcutRow(in: panel, recent: recent)))
+            XCTAssertTrue(retained.accessibilityPerformPress(), "unchanged destination survives repaint")
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/42"])
+
+            panel.show(anchoredTo: panel.frame, state: h.coordinator.buildQuickControlState(displays: [h.display]))
+            let current = try shortcutRow(in: panel, recent: recent)
+            panel.dismiss()
+            XCTAssertFalse(current.accessibilityPerformPress(), "retained control from a hidden panel")
+            panel.show(anchoredTo: panel.frame, state: h.coordinator.buildQuickControlState(displays: [h.display]))
+            let onScreen = try shortcutRow(in: panel, recent: recent)
+            XCTAssertFalse(current.accessibilityPerformPress(), "old action from a prior panel session")
+            if recent {
+                panel.simulateRecentDrawerToggleForTesting()
+                XCTAssertFalse(onScreen.accessibilityPerformPress(), "closed drawer")
+                panel.simulateRecentDrawerToggleForTesting()
+                let visible = try shortcutRow(in: panel, recent: true)
+                h.coordinator.setBoardHidden(true)
+                XCTAssertFalse(visible.accessibilityPerformPress(), "no longer presented even before the panel repaints")
+                XCTAssertTrue(h.settings.load().isBoardHidden)
+                panel.update(state: h.coordinator.buildQuickControlState(displays: [h.display]))
+                let replay = try XCTUnwrap(allSubviews(in: try XCTUnwrap(panel.contentView)).first {
+                    $0.accessibilityHelp() == "클릭하여 보드에 다시 표시"
+                })
+                XCTAssertTrue(replay.accessibilityPerformPress())
+                XCTAssertFalse(h.settings.load().isBoardHidden)
+                XCTAssertEqual(h.coordinator.recentNotificationMenuItems().first?.isCurrentlyVisible, true)
+            } else {
+                h.coordinator.applyEffects(h.engine.markChannelRead(channelId: "42", knownTitles: []))
+                XCTAssertFalse(onScreen.accessibilityPerformPress(), "removed important shortcut before repaint")
+                panel.update(state: h.coordinator.buildQuickControlState(displays: [h.display]))
+                XCTAssertTrue(panel.highPriorityRowLabelsListForTesting.isEmpty)
+                XCTAssertFalse(onScreen.accessibilityPerformPress(), "removed important shortcut after repaint")
+            }
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/42"])
+            XCTAssertEqual(h.workspace.activateCount, 0)
+        }
+    }
+
+    private func showShortcutPanel(_ h: Harness, recent: Bool) -> QuickControlPanel {
+        let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
+        panel.show(
+            anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
+            state: h.coordinator.buildQuickControlState(displays: [h.display]),
+            visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+        )
+        if recent { panel.simulateRecentDrawerToggleForTesting() }
+        return panel
+    }
+
+    private func shortcutRow(in panel: QuickControlPanel, recent: Bool) throws -> NSView {
+        let help = recent ? "표시 중 — 클릭하여 두레이 메신저에서 열기" : "클릭하여 두레이 메신저에서 열기"
+        return try XCTUnwrap(allSubviews(in: try XCTUnwrap(panel.contentView)).first {
+            $0.accessibilityRole() == .button && $0.accessibilityHelp() == help
+        })
+    }
+
+    private func optionClickShortcut(_ row: NSView, in panel: QuickControlPanel) throws {
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let location = row.convert(NSPoint(x: row.bounds.midX, y: row.bounds.midY), to: nil)
+        for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: location, modifierFlags: [.option], timestamp: 0,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+            if type == .leftMouseDown { row.mouseDown(with: event) } else { row.mouseUp(with: event) }
+        }
     }
 
     func testImportantShortcutRowsKeepSameRoomIDSeparateAcrossAccountGenerations() throws {
@@ -2045,7 +2231,7 @@ final class EndToEndContractTests: XCTestCase {
     }
 
     // 3. Live production-wired QuickControlPanel E2E loop, 20-item drawer cap, and tile mouseUp guard
-    func testProductionQuickControlPanelLoopDrawerCapAndTileMouseUpGuard() {
+    func testProductionQuickControlPanelLoopDrawerCapAndTileMouseUpGuard() throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         var statusUpdateCount = 0
         let h = makeHarness(now: now)
@@ -2154,7 +2340,8 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertEqual(qc.recentDrawerRowLabelsListForTesting.count, 20)
         XCTAssertTrue(qc.recentDrawerRowLabelsListForTesting.first?.contains("백엔드 · PR #99") ?? false)
 
-        // Production QuickControlCallbacks wires onActivateRecentNotification to open active board notification in Dooray
+        // Open the visible recent notification through the production-wired accessibility control.
+        coordinator.resumePause()
         let activeMsg = NotificationClassifier.makeNotification(
             recId: 501,
             title: "활성대화방",
@@ -2168,8 +2355,10 @@ final class EndToEndContractTests: XCTestCase {
         h.settings.update { $0.doorayMemberId = "123456"; $0.useDeepLinkOnCardClick = true }
         coordinator.handleWatcherEvent(.notifications([activeMsg]))
         let openedBefore = h.workspace.openedURLs.count
-        let liveCallbacks = coordinator.buildQuickControlCallbacks()
-        liveCallbacks.onActivateRecentNotification(activeMsg.id, false)
+        qc.update(state: coordinator.buildQuickControlState(displays: [h.display]))
+        let visibleRow = try shortcutRow(in: qc, recent: true)
+        XCTAssertTrue(visibleRow.accessibilityLabel()?.contains(activeMsg.title) == true)
+        XCTAssertTrue(visibleRow.accessibilityPerformPress())
         XCTAssertEqual(h.workspace.openedURLs.count, openedBefore + 1)
         XCTAssertTrue(h.workspace.openedURLs.last?.absoluteString.contains("5501") ?? false)
     }

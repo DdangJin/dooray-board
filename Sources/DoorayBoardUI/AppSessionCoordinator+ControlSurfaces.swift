@@ -93,7 +93,7 @@ extension AppSessionCoordinator {
     /// Builds canonical `QuickControlCallbacks` directly wired to this coordinator so production and E2E tests execute the same graph.
     public func buildQuickControlCallbacks(
         hostActions: ControlSurfaceHostActions = ControlSurfaceHostActions(),
-        performAction: @escaping (@escaping () -> Void) -> Void = { action in action() }
+        performAction: @escaping (() -> Void) -> Void = { action in action() }
     ) -> QuickControlCallbacks {
         var callbacks = QuickControlCallbacks()
         callbacks.onTogglePause = { [weak self] in
@@ -117,17 +117,21 @@ extension AppSessionCoordinator {
         callbacks.onToggleOnDeviceSummary = { [weak self] in
             performAction { self?.toggleEnableOnDeviceSummary() }
         }
-        callbacks.onActivateHighPriority = { [weak self] cardId, optionPressed in
-            performAction { self?.activateCardFromMenu(cardId: cardId, optionPressed: optionPressed) }
+        callbacks.openingForShortcut = { [weak self] shortcut in
+            self?.quickControlOpening(for: shortcut)
+        }
+        callbacks.onOpenShortcut = { [weak self] shortcut, opening, optionPressed in
+            var accepted = false
+            performAction {
+                accepted = self?.openQuickControlShortcut(shortcut, matching: opening, optionPressed: optionPressed) ?? false
+            }
+            return accepted
         }
         callbacks.onReplayLatest = { [weak self] in
             performAction { self?.replayLatest() }
         }
         callbacks.onReplayNotification = { [weak self] id in
             performAction { self?.replayNotification(id: id) }
-        }
-        callbacks.onActivateRecentNotification = { [weak self] id, optionPressed in
-            performAction { self?.activateRecentNotification(id: id, optionPressed: optionPressed) }
         }
         callbacks.onReplayAllDisappeared = { [weak self] in
             performAction { self?.replayAllDisappeared() }

@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Activation, Deep-Link Policy & Display Lifecycle
 
-package struct CardRoomOpening {
+package struct CardRoomOpening: Equatable {
     package let click: Bool
     package let optionClick: Bool
     private let roomURL: URL?
@@ -57,6 +57,23 @@ extension BoardEngine {
         let context = prepareActivationContext(cardId: cardId)
         guard let context else { return [] }
         return completeActivation(context: context, optionPressed: optionPressed)
+    }
+
+    package func activateCard(cardId: UUID, optionPressed: Bool, matching opening: CardRoomOpening) -> [BoardEffect] {
+        guard opening.matches(cardRoomOpening(cardId: cardId), optionPressed: optionPressed),
+              let context = prepareActivationContext(cardId: cardId) else { return [] }
+        return completeActivation(context: context, optionPressed: optionPressed, matching: opening)
+    }
+
+    package func recentShortcutCardID(notificationID: UUID, displayMode: DisplayMode) -> UUID? {
+        lock.withLock {
+            if displayMode == .banner {
+                return bannerNotifications.first { $0.containsReceipt(id: notificationID) }?.id
+            }
+            return _snapshot.cards.first { card in
+                card.retainedMessages.contains { $0.containsReceipt(id: notificationID) }
+            }?.id
+        }
     }
 
     package func cardRoomOpening(cardId: UUID) -> CardRoomOpening {
@@ -225,16 +242,23 @@ extension BoardEngine {
         return activationAccountGeneration(host) == generation
     }
 
-    private func completeActivation(context: ActivationContext, optionPressed: Bool) -> [BoardEffect] {
+    private func completeActivation(
+        context: ActivationContext, optionPressed: Bool, matching opening: CardRoomOpening? = nil
+    ) -> [BoardEffect] {
         // Recheck the session only for actual activation, outside BoardEngine.lock.
         // Render-time labels use the passive routing state.
         let isRunning = workspace?.isDoorayMessengerRunning() ?? true
         let activeCh = readSyncWatcher?.activeChannelId
 
-        let action: ActivationAction
-        if let url = activationURL(
+        let candidateURL = activationURL(
             context: context, optionPressed: optionPressed, isRunning: isRunning, activeChannelId: activeCh
-        ), matchesCurrentActivationSession(context) {
+        )
+        let url = candidateURL != nil && matchesCurrentActivationSession(context) ? candidateURL : nil
+        let current = CardRoomOpening(click: url != nil, optionClick: url != nil, roomURL: url)
+        let action: ActivationAction?
+        if let opening, !opening.matches(current, optionPressed: optionPressed) {
+            action = nil
+        } else if let url {
             action = .openDeepLink(url)
             logger?.log("activate", "deepLink", fields: [
                 "hasChannelId": .bool(context.navChannelId != nil),
@@ -253,10 +277,12 @@ extension BoardEngine {
         }
 
         var effects = context.cancelledEffects
-        if let id = context.bannerNotificationId {
-            effects.append(.executeBannerActivation(action, notificationId: id))
-        } else {
-            effects.append(.executeActivation(action))
+        if let action {
+            if let id = context.bannerNotificationId {
+                effects.append(.executeBannerActivation(action, notificationId: id))
+            } else {
+                effects.append(.executeActivation(action))
+            }
         }
         if context.boardCardsMutated {
             effects.append(.notifyActiveCountChanged(context.visibleCountAfter))

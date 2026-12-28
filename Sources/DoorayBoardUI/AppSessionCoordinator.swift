@@ -23,6 +23,7 @@ public final class AppSessionCoordinator {
     public let overlayCoordinator: OverlayCoordinator
 
     public var onStatusIconNeedsUpdate: (() -> Void)?
+    package var onOpeningDestinationsNeedUpdate: (() -> Void)?
     public var onRescheduleSnoozeTimer: (() -> Void)?
     public var onMaintenanceScheduleNeedsUpdate: (() -> Void)?
     public var onOpenSettingsMenu: ((NSView) -> Void)?
@@ -498,7 +499,7 @@ public final class AppSessionCoordinator {
                 engine.backfillChannelId(title: title, channelId: channelId, tenantHost: tenantHost,
                                          accountGeneration: accountGeneration).effects
             }
-            overlayCoordinator.refreshOpenActionLabels()
+            refreshOpeningDestinations()
         case .channelRead(let channelId, let knownTitles, let observedAt, let tenantHost, let accountGeneration, let clockGeneration):
             if let clockGeneration, clockGeneration != doorayLogWatcher.captureReadClockGeneration() { return }
             guard !engine.hasRetainedVerifiedThread(channelId: channelId, tenantHost: tenantHost,
@@ -527,7 +528,7 @@ public final class AppSessionCoordinator {
             ))
         case .channelTransition(let transition):
             threadReplyWatcher?.recordChannelTransition(transition, activeChannelId: doorayLogWatcher.activeChannelId)
-            overlayCoordinator.refreshOpenActionLabels()
+            refreshOpeningDestinations()
         case .unreadCountIncreased(let oldCount, let newCount):
             threadReplyWatcher?.recordUnreadCountIncreased(
                 delta: max(1, newCount - oldCount),
@@ -676,8 +677,13 @@ public final class AppSessionCoordinator {
     }
 
     public func handleExternalWindowActivationOrSpaceChange() {
-        overlayCoordinator.refreshOpenActionLabels()
         overlayCoordinator.bringBannersToFrontIfNeeded()
+        refreshOpeningDestinations()
+    }
+
+    private func refreshOpeningDestinations() {
+        overlayCoordinator.refreshOpenActionLabels()
+        onOpeningDestinationsNeedUpdate?()
     }
 
     public func handleLowPowerModeChanged(_ isLowPower: Bool) {
@@ -1169,14 +1175,41 @@ public final class AppSessionCoordinator {
         }
     }
 
-    public func activateCardFromMenu(cardId: UUID, optionPressed: Bool) {
-        applyEffects(engine.activateCard(cardId: cardId, optionPressed: optionPressed))
-        onStatusIconNeedsUpdate?()
+    func quickControlOpening(for shortcut: QuickControlShortcut) -> CardRoomOpening? {
+        quickControlCardID(for: shortcut).map { engine.cardRoomOpening(cardId: $0) }
     }
 
-    public func activateRecentNotification(id: UUID, optionPressed: Bool = false) {
-        applyEffects(engine.activateNotification(notificationId: id, fallbackCandidates: watcherFallbackCandidates, optionPressed: optionPressed))
+    func openQuickControlShortcut(
+        _ shortcut: QuickControlShortcut, matching opening: CardRoomOpening, optionPressed: Bool
+    ) -> Bool {
+        guard !engine.snapshot.isScreenLocked else { return false }
+        switch shortcut {
+        case .important(let id):
+            guard engine.activeHighPriorityItems.prefix(QuickControlPanel.importantRowLimit).contains(where: { $0.id == id })
+            else { return false }
+        case .recent(let id):
+            guard recentHistoryForControls().items.prefix(QuickControlPanel.recentRowLimit).contains(where: {
+                $0.id == id && $0.isCurrentlyVisible
+            }) else { return false }
+        }
+        guard let cardID = quickControlCardID(for: shortcut) else { return false }
+        let effects = engine.activateCard(cardId: cardID, optionPressed: optionPressed, matching: opening)
+        applyEffects(effects)
+        guard effects.contains(where: {
+            switch $0 {
+            case .executeActivation, .executeBannerActivation: true
+            default: false
+            }
+        }) else { return false }
         onStatusIconNeedsUpdate?()
+        return true
+    }
+
+    private func quickControlCardID(for shortcut: QuickControlShortcut) -> UUID? {
+        switch shortcut {
+        case .important(let id): id
+        case .recent(let id): engine.recentShortcutCardID(notificationID: id, displayMode: settingsStore.load().displayMode)
+        }
     }
 
     public func selectQuietHours(_ opt: QuietHoursOption) {
