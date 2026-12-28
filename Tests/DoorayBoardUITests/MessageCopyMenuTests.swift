@@ -5,19 +5,16 @@ import ObjectiveC
 import XCTest
 
 @MainActor
-private final class PasteboardDouble: NSObject {
-    var text: String?
+private final class PasteboardDouble {
+    // AppKit also accesses the general pasteboard while dispatching menu actions.
+    let board = NSPasteboard.withUniqueName()
 
-    @objc func clearContents() -> Int {
-        text = nil
-        return 0
-    }
-
-    @objc(setString:forType:)
-    func setString(_ value: String, forType type: String) -> Bool {
-        guard type == NSPasteboard.PasteboardType.string.rawValue else { return false }
-        text = value
-        return true
+    var text: String? {
+        get { board.string(forType: .string) }
+        set {
+            board.clearContents()
+            if let newValue { XCTAssertTrue(board.setString(newValue, forType: .string)) }
+        }
     }
 }
 
@@ -51,7 +48,8 @@ final class MessageCopyMenuTests: XCTestCase {
 
     private static func withPasteboardDouble(_ test: (PasteboardDouble) throws -> Void) throws {
         let pasteboard = PasteboardDouble()
-        try Self.substituteClassGetter(on: NSPasteboard.self, selector: "generalPasteboard", returning: pasteboard) {
+        defer { pasteboard.board.releaseGlobally() }
+        try Self.substituteClassGetter(on: NSPasteboard.self, selector: "generalPasteboard", returning: pasteboard.board) {
             try Self.withSilentHaptics { try test(pasteboard) }
         }
     }
