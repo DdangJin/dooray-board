@@ -54,8 +54,10 @@ extension BoardEngine {
             : roomReadCursorLocked(channelId: channelId, tenantHost: tenantHost, accountGeneration: accountGeneration)?.through
         return markReadLocked(reason: "channelRead") { item in
             if let tenantHost, item.receipt.tenantHost != tenantHost { return false }
-            if let cutoffDate, item.receipt.roomReadAccountGeneration != accountGeneration || item.receipt.date > cutoffDate {
-                return false
+            if let cutoffDate {
+                // A room hint may already be queued when this delivery gets verified as a thread.
+                guard !item.isVerifiedThreadDelivery, item.receipt.roomReadAccountGeneration == accountGeneration,
+                      item.receipt.date <= cutoffDate else { return false }
             }
             // An automatic log cutoff does not advance the server's confirmed position.
             if let readThrough, let seq = item.channelSeq, seq > readThrough,
@@ -88,6 +90,26 @@ extension BoardEngine {
         }
     }
 
+    /// A confirmed reply can survive the watcher's tracking window, including in snooze.
+    public func hasRetainedVerifiedThread(channelId: String, tenantHost: String?, accountGeneration: UInt64?) -> Bool {
+        lock.withLock {
+            containsRetainedDeliveryLocked { message in
+                message.thread?.channelId == channelId && message.isVerifiedThreadDelivery
+                    && message.tenantHost == tenantHost && message.roomReadAccountGeneration == accountGeneration
+            }
+        }
+    }
+
+    private func containsRetainedDeliveryLocked(where matches: (DoorayNotification) -> Bool) -> Bool {
+        _snapshot.cards.contains { $0.retainedMessages.contains(where: matches) }
+            || _snapshot.snoozedCards.contains { $0.card.retainedMessages.contains(where: matches) }
+            || bannerNotifications.contains(where: matches)
+            || mutedCardRestoreBuffer.contains { $0.card.retainedMessages.contains(where: matches) }
+            || pausedArrivals.contains(where: matches)
+            || pendingFilteredForEnrichment.values.contains { matches($0.item) }
+            || _snapshot.recentNotifications.contains(where: matches)
+    }
+
     /// True when a verified first detail can reconcile a retained sequenced delivery.
     public func needsInitialThreadRead(
         channelId: String, through seq: Int64, tenantHost: String?, accountGeneration: UInt64?
@@ -101,13 +123,7 @@ extension BoardEngine {
                       message.tenantHost == tenantHost, message.roomReadAccountGeneration == accountGeneration else { return false }
                 return !requiresVerifiedRoomIdentity || !message.channelIdInferredFromTitle
             }
-            return _snapshot.cards.contains { $0.retainedMessages.contains(where: covered) }
-                || _snapshot.snoozedCards.contains { $0.card.retainedMessages.contains(where: covered) }
-                || bannerNotifications.contains(where: covered)
-                || mutedCardRestoreBuffer.contains { $0.card.retainedMessages.contains(where: covered) }
-                || pausedArrivals.contains(where: covered)
-                || pendingFilteredForEnrichment.values.contains { covered($0.item) }
-                || _snapshot.recentNotifications.contains(where: covered)
+            return containsRetainedDeliveryLocked(where: covered)
         }
     }
 

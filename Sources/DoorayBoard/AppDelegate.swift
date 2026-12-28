@@ -119,9 +119,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             accountGenerationProvider: { attachmentEnricher.observedAccountGeneration },
             matchesObservedViewer: { attachmentEnricher.matchesObservedThreadViewer(host: $0, memberId: $1) }
         )
-        doorayLogWatcher.isConfirmedThread = { [weak threadReplyWatcher] channelId, tenantHost in
-            threadReplyWatcher?.isConfirmedThread(channelId: channelId, tenantHost: tenantHost) == true
-        }
         doorayLogWatcher.onThreadCandidates = { [weak threadReplyWatcher] ids, tenantHost in
             threadReplyWatcher?.seedThreadCandidates(ids, tenantHost: tenantHost)
         }
@@ -164,6 +161,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             activationAccountGeneration: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: $0) },
             logger: logger
         )
+        doorayLogWatcher.isConfirmedThread = { [weak threadReplyWatcher, weak engine] channelId, tenantHost, generation in
+            // The watcher may already have dropped tracking. Neither lookup holds the log watcher's map lock.
+            threadReplyWatcher?.isConfirmedThread(channelId: channelId, tenantHost: tenantHost) == true
+                || engine?.hasRetainedVerifiedThread(channelId: channelId, tenantHost: tenantHost,
+                                                     accountGeneration: generation) == true
+        }
         threadReplyWatcher.needsInitialThreadRead = { id, seq, host, generation in
             engine.needsInitialThreadRead(channelId: id, through: seq, tenantHost: host, accountGeneration: generation)
         }

@@ -314,6 +314,9 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     }
 
     public var isThread: Bool { thread != nil }
+    var isVerifiedThreadDelivery: Bool {
+        isThread && !isTest && !hasUnverifiedTenantOrigin && !channelIdInferredFromTitle
+    }
 
     public init(
         id: UUID = UUID(),
@@ -890,6 +893,7 @@ struct NotificationReadMetadata: Equatable, Sendable {
     let channelIdInferredFromTitle: Bool
     let title: String
     let isTest: Bool
+    let isVerifiedThreadDelivery: Bool
 
     init(_ message: DoorayNotification, receipt: NotificationReceipt? = nil) {
         self.receipt = receipt ?? NotificationReceipt(message)
@@ -898,6 +902,7 @@ struct NotificationReadMetadata: Equatable, Sendable {
         channelIdInferredFromTitle = message.channelIdInferredFromTitle
         title = message.title
         isTest = message.isTest
+        isVerifiedThreadDelivery = message.isVerifiedThreadDelivery
     }
 }
 

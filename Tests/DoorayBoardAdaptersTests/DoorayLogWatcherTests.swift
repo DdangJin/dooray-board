@@ -990,18 +990,25 @@ struct DoorayLogWatcherTests {
                 default: break
                 }
             }
+            watcher.isConfirmedThread = { [weak engine] id, host, account in
+                engine?.hasRetainedVerifiedThread(channelId: id, tenantHost: host, accountGeneration: account) == true
+            }
             let channel = "201"
-            let title = "Shared Room | Shared Topic"
-            func reply(_ body: String, host: String?, channelId: String = "201", account: UInt64? = nil) -> DoorayNotification {
+            func delivery(
+                _ body: String, host: String?, channelId: String = "201", account: UInt64? = nil, previousOwner: Bool = false
+            ) -> DoorayNotification {
+                // A retained thread from the previous owner must not block an ordinary-room hint for the current owner.
+                let thread = allRead || previousOwner
+                    ? ThreadIdentity(channelId: channelId, parentRoom: "Shared Room", topic: "Shared Topic") : nil
+                let title = thread == nil ? "Shared Room" : "Shared Room | Shared Topic"
                 var item = DoorayNotification(recId: 0, title: title, subtitle: nil, body: body,
-                                              deliveredDate: clock.now(), isTest: false, channelId: channelId,
-                                              thread: ThreadIdentity(channelId: channelId, parentRoom: "Shared Room", topic: "Shared Topic"))
+                                              deliveredDate: clock.now(), isTest: false, channelId: channelId, thread: thread)
                 item.tenantHost = host
                 item.roomReadAccountGeneration = account
                 return item
             }
             func visibleIDs() -> Set<UUID> { Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) }
-            let alpha = reply("alpha", host: resolver.apiHost, account: sameHost ? generation.value : nil)
+            let alpha = delivery("alpha", host: resolver.apiHost, account: sameHost ? generation.value : nil, previousOwner: true)
             engine.show(alpha)
             if sameHost {
                 generation.withLock { $0 += 1 }
@@ -1013,13 +1020,14 @@ struct DoorayLogWatcherTests {
             try append("[info] ViewUrlStore.data :: Set\n[info] TenantDataStore.data :: Set\n\"\" -> \"\(channel)\"\n", to: log.path)
             watcher.readIncrementalForTesting()
             try #require(watcher.activeChannelId == channel)
-            let beta = reply("beta", host: resolver.apiHost, account: sameHost ? generation.value : nil)
-            let betaOther = reply("beta other room", host: resolver.apiHost, channelId: "202", account: sameHost ? generation.value : nil)
+            let beta = delivery("beta", host: resolver.apiHost, account: sameHost ? generation.value : nil)
+            let betaOther = delivery("beta other room", host: resolver.apiHost, channelId: "202", account: sameHost ? generation.value : nil)
             engine.showBatch([beta, betaOther])
             try #require(visibleIDs() == [alpha.id, beta.id, betaOther.id])
-            let lateAlpha = reply("late alpha", host: alpha.tenantHost, account: alpha.roomReadAccountGeneration)
-            let lateBeta = reply("late beta", host: beta.tenantHost, account: beta.roomReadAccountGeneration)
-            let unowned = reply("unowned", host: beta.tenantHost)
+            let lateAlpha = delivery("late alpha", host: alpha.tenantHost,
+                                     account: alpha.roomReadAccountGeneration, previousOwner: true)
+            let lateBeta = delivery("late beta", host: beta.tenantHost, account: beta.roomReadAccountGeneration)
+            let unowned = delivery("unowned", host: beta.tenantHost)
 
             try append("[info] CountStore.data :: Set\n3 -> \(allRead ? 0 : 2)\n", to: log.path)
             watcher.readIncrementalForTesting()

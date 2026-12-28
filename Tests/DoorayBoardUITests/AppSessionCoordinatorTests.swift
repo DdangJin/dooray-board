@@ -6462,6 +6462,26 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.threadReplyWatcher.channelReadTimes, [observedAt])
     }
 
+    func testDelayedRoomReadDoesNotForwardCutoffForRetainedVerifiedThread() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let thread = ThreadIdentity(channelId: "9101", parentRoom: "Release Room", topic: "Schedule")
+        let reply = NotificationClassifier.makeNotification(
+            recId: 0, title: "Release Room | Schedule", subtitle: nil, body: "Still unread",
+            deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId, rule: MentionRule(),
+            thread: thread, channelSeq: 5
+        )
+        h.coordinator.applyEffects(h.engine.show(reply))
+        XCTAssertEqual(try XCTUnwrap(h.engine.snapshot.cards.first).messages.map(\.id), [reply.id])
+
+        h.coordinator.handleReadSyncEvent(.channelRead(
+            channelId: thread.channelId, knownTitles: [], observedAt: h.clock.now()
+        ))
+
+        XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [reply.id])
+        XCTAssertTrue(h.threadReplyWatcher.channelReadTimes.isEmpty)
+    }
+
     func testGlobalReadForwardsObservationCutoffInsteadOfConfirmationTime() {
         let h = makeHarness()
         defer { h.overlay.stop() }

@@ -501,6 +501,8 @@ public final class AppSessionCoordinator {
             overlayCoordinator.refreshOpenActionLabels()
         case .channelRead(let channelId, let knownTitles, let observedAt, let tenantHost, let accountGeneration, let clockGeneration):
             if let clockGeneration, clockGeneration != doorayLogWatcher.captureReadClockGeneration() { return }
+            guard !engine.hasRetainedVerifiedThread(channelId: channelId, tenantHost: tenantHost,
+                                                     accountGeneration: accountGeneration) else { return }
             threadReplyWatcher?.recordChannelRead(
                 channelId: channelId, at: observedAt, tenantHost: tenantHost, accountGeneration: accountGeneration,
                 originatingClockGeneration: clockGeneration

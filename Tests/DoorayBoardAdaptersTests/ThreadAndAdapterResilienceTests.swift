@@ -1391,9 +1391,15 @@ struct ThreadAndAdapterResilienceTests {
         #expect(board.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted() == [6])
     }
 
-    @Test("Opening a confirmed thread and aggregate unread decreases are not reply receipts",
-          arguments: [true, false])
-    func activeThreadCountDecreasePreservesUnreadReplies(duringReload: Bool) throws {
+    enum ThreadLogRetention: CaseIterable {
+        case tracked, reload, expiredOnBoard, expiredSnoozed
+
+        var expired: Bool { self == .expiredOnBoard || self == .expiredSnoozed }
+    }
+
+    @Test("Opening a confirmed thread and a partial unread decrease are not reply receipts",
+          arguments: ThreadLogRetention.allCases)
+    func activeThreadCountDecreasePreservesUnreadReplies(retention: ThreadLogRetention) throws {
         try withTempDirectory { dir in
             let path = dir.appendingPathComponent("log.log")
             try Data().write(to: path)
@@ -1407,8 +1413,12 @@ struct ThreadAndAdapterResilienceTests {
                                     settingsStore: MemSettings(SettingsSnapshot(displayMode: .dedicatedBoard)),
                                     scheduler: h.scheduler, readSyncWatcher: logs)
             let replies = h.watcher
-            logs.isConfirmedThread = { [weak replies] id, host in
+            replies.needsInitialThreadRead = { id, seq, host, account in
+                board.needsInitialThreadRead(channelId: id, through: seq, tenantHost: host, accountGeneration: account)
+            }
+            logs.isConfirmedThread = { [weak replies, weak board] id, host, account in
                 replies?.isConfirmedThread(channelId: id, tenantHost: host) == true
+                    || board?.hasRetainedVerifiedThread(channelId: id, tenantHost: host, accountGeneration: account) == true
             }
             let threadID = "9101"
             let roomID = "100"
@@ -1444,7 +1454,12 @@ struct ThreadAndAdapterResilienceTests {
                 replies.flushForTesting()
             }
             func visibleSequences() -> [Int64] {
-                board.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted()
+                let snapshot = board.snapshot
+                let cards = retention == .expiredSnoozed ? snapshot.snoozedCards.map(\.card) : snapshot.cards
+                return cards.flatMap(\.messages).compactMap(\.channelSeq).sorted()
+            }
+            func visibleRoomSequences() -> [Int64] {
+                board.snapshot.cards.filter { $0.channelId == roomID }.flatMap(\.messages).compactMap(\.channelSeq)
             }
 
             logs.seedForTesting()
@@ -1459,19 +1474,31 @@ struct ThreadAndAdapterResilienceTests {
                 recId: 1, title: "Release Room", subtitle: nil, body: "Room message", deliveredDate: h.clock.now(),
                 isTest: false, channelId: roomID, channelSeq: 8
             ))
-            try #require(visibleSequences() == [8])
+            try #require(visibleRoomSequences() == [8])
             try appendLog("[info] CountStore.data :: Set\n4 -> 3\n")
-            #expect(visibleSequences().isEmpty)
+            #expect(visibleRoomSequences().isEmpty)
             #expect(readChannels.elements == [roomID, roomID])
 
             h.clock.advance(by: 2)
             h.setFeed(5, read: 3, entries: [h.entry(4), h.entry(5)])
             stream.send(.changed(channelId: threadID))
             replies.flushForTesting()
-            try #require(visibleSequences() == [4, 5])
-            try #require(board.snapshot.cards.first?.messages.allSatisfy { $0.thread?.channelId == threadID } == true)
+            let threadCard = try #require(board.snapshot.cards.first)
+            try #require(threadCard.messages.compactMap(\.channelSeq).sorted() == [4, 5])
+            try #require(threadCard.messages.allSatisfy { $0.thread?.channelId == threadID })
 
-            if duringReload { try appendLog("[info] ViewUrlStore.data :: Set\n") }
+            if retention == .expiredSnoozed {
+                board.snoozeCard(cardId: threadCard.id, duration: 8 * 3600)
+            }
+            if retention.expired {
+                h.clock.advance(by: 4 * 3600 + 1)
+                replies.purgeCachesOnMemoryPressure(critical: false)
+                replies.flushForTesting()
+                try #require(!replies.isConfirmedThread(channelId: threadID, tenantHost: nil))
+            }
+            try #require(visibleSequences() == [4, 5])
+
+            if retention == .reload { try appendLog("[info] ViewUrlStore.data :: Set\n") }
             try appendLog("[info] TenantDataStore.data :: Set\n\"\(roomID)\" -> \"\(threadID)\"\n")
             #expect(logs.activeChannelId == threadID)
             #expect(visibleSequences() == [4, 5])
@@ -1483,11 +1510,27 @@ struct ThreadAndAdapterResilienceTests {
             #expect(readChannels.elements == [roomID, roomID])
             #expect(!logs.isAlreadyRead(channelId: threadID, title: "개발팀 | 운영", deliveredDate: h.clock.now()))
 
+            // A queued room hint can precede thread confirmation; application must independently
+            // preserve replies even if no publisher was able to classify the channel.
+            board.markChannelRead(channelId: threadID, knownTitles: [],
+                                  before: h.clock.now().addingTimeInterval(AppConstants.readSuppressionWindowSeconds))
+            #expect(visibleSequences() == [4, 5])
+
+            if retention.expired {
+                stream.send(.changed(channelId: threadID))
+                replies.flushForTesting()
+                try #require(replies.isConfirmedThread(channelId: threadID, tenantHost: nil))
+                #expect(visibleSequences() == [4, 5])
+            }
             stream.send(.read(channelId: threadID, through: 4))
             replies.flushForTesting()
             #expect(visibleSequences() == [5])
-            stream.send(.read(channelId: threadID, through: 5))
-            replies.flushForTesting()
+            if retention == .expiredSnoozed {
+                board.markChannelRead(channelId: threadID, knownTitles: [])
+            } else {
+                stream.send(.read(channelId: threadID, through: 5))
+                replies.flushForTesting()
+            }
             #expect(visibleSequences().isEmpty)
         }
     }

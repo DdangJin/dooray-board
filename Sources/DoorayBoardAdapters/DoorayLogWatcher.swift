@@ -209,9 +209,9 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var recentSeedTransitions: [ChannelTransitionRecord] = []
     private var recentThreadCandidates: [String] = []
     private var _onThreadCandidates: (@Sendable ([String], String?) -> Void)?
-    private var _isConfirmedThread: (@Sendable (String, String?) -> Bool)?
+    private var _isConfirmedThread: (@Sendable (String, String?, UInt64?) -> Bool)?
 
-    public var isConfirmedThread: (@Sendable (_ channelId: String, _ tenantHost: String?) -> Bool)? {
+    public var isConfirmedThread: (@Sendable (_ channelId: String, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Bool)? {
         get { mapLock.withLock { _isConfirmedThread } }
         set { mapLock.withLock { _isConfirmedThread = newValue } }
     }
@@ -1701,7 +1701,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                             } else {
                                 let origin = mapLock.withLock { localReadOriginLocked() }
                                 // Entering a confirmed thread does not establish a reply read sequence.
-                                guard isConfirmedThread?(unquoted, origin.host) != true else { return true }
+                                guard isConfirmedThread?(unquoted, origin.host, origin.generation) != true else { return true }
                                 guard let clockGeneration = recordChannelReadTime(unquoted, at: observedAt) else { return true }
                                 logger?.log("dooray-log", "channelOpened", level: .debug)
                                 emit(.channelRead(channelId: unquoted, knownTitles: toKnownTitles, observedAt: observedAt,
@@ -1742,7 +1742,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                     } else {
                         let origin = mapLock.withLock { localReadOriginLocked() }
                         // The aggregate count cannot establish which reply was read.
-                        guard isConfirmedThread?(active, origin.host) != true else { return true }
+                        guard isConfirmedThread?(active, origin.host, origin.generation) != true else { return true }
                         let observedAt = timestamp ?? clock.now()
                         guard let clockGeneration = recordChannelReadTime(active, at: observedAt) else { return true }
                         let titles = titlesForChannel(active)
