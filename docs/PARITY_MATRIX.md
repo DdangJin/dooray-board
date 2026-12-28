@@ -7,7 +7,7 @@
 | Metric | Count / Scope | Status |
 |---|---|---|
 | Legacy Runtime Assertions (`Tests/DoorayBoardTests.swift` `L124–993`) | **172/172** assertions (167 active sites; 5 assertions execute ×2 in 2-size loop at `L541–563`, plus 3 `else`-branch guards at `L258/267/273`) | **172/172 `[x] Migrated`** (100% parity verified) |
-| SwiftPM Test Suite (`Core` / `Adapters` / `UI`) | Wave 3 완료 시점 **85** tests → 현행 (`v1.15.0`, 전 타깃 Swift 6 엄격 동시성) | `./test.sh`에서 XCTest와 Swift Testing 결과를 타깃별로 확인 |
+| SwiftPM Test Suite (`Core` / `Adapters` / `UI`) | Wave 3 완료 시점 **85** tests → 현행 (`v1.16.0`, 전 타깃 Swift 6 엄격 동시성) | `./test.sh`에서 XCTest와 Swift Testing 결과를 타깃별로 확인 |
 | `UserDefaults` Key Contract (`ADR-0005`) | **27/27** 레거시 호환 + **17** 확장 설정 (`44/44` `SettingsKey.allCases`) | **44/44 `[x] Migrated`** (`AdaptersHarnessTests.settingsKeysRoundTrip`) |
 | Static & Architectural Invariants (`test.sh` stage 4/4) | **16** automated checks (기존 11종 + `QuickControlPanel` `sharingType`, `"✕ "`/`"↩ "` 금지, `SettingsWindowController` `bell.slash.fill`/`AppDelegate` `customStartMinute:`, E2E 계약 스위트 3종 검증, `./bump-version.sh --check` 버전·릴리즈 배지 동기화) | Active & Passing |
 
