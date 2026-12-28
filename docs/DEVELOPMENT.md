@@ -35,9 +35,16 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
 - **`FocusModeWatcher`**: read-only `kqueue` on `~/Library/DoNotDisturb/DB` + `Assertions.json` (`DirectoryEventMonitor` + `FileEventMonitor`, with 30s fallback poll when unattached; `checkIfChanged()` preserves cached state when assertions file unchanged); parse all `Assertions.json` entries (`parseAssertionsData`); `.noAccess` resets focus to false without spin loops; `focusSyncOverrideUntil` is separate from `quietHoursOverrideUntil`. **`GlobalHotKeyManager`**: Carbon `RegisterEventHotKey` (no Accessibility permission): `⌃⌥⌘B` hide/show board (or switch `.banner -> .dedicatedBoard`), `P` pause, `C` clear, `Z` undo/recall (restoring dismissed board cards in `.dedicatedBoard` or replaying banner alerts in `.banner`), `O` open top P1/unread room (falling back to unread board P1s in `.banner`); ignored while screen-locked; also provides `registerTransientEscape` for permission-free `ESC` dismissal of `QuickControlPanel`.
 - **TCC & Runtime Adapters**: never bypass Full Disk Access. `ReadOnlySQLiteProbe.canOpenReadOnly` pre-checks `access(path, R_OK)`; permission denial triggers a 3s retry. `DispatchScheduler` uses `wallDeadline` for long timers (`>= 30s`); `MacWorkspaceAdapter` plays the selected `NSSound`.
 - **Operation memory**: pair `LoggerPort.beginMemoryMeasurement` with `defer` or a single terminal callback. Measure actual work, not queue wait or a timeout proxy. UI intervals cover synchronous calls, not deferred drawing or object reclamation.
+  - Separate prompt preparation, session creation, prewarming and response generation. A first request is local to the summarizer, not proof of a cold system model. Queue only the six selected rows from retained history without preview bytes. Preserve the original priority and compact attachment rule.
+  - Select messages by body and attachment text, never preview availability. The fingerprint and both prompt lengths must select the same rows before and after removing preview bytes.
+  - Opening and closing start the same 10 s/30 s follow-up as placement changes. Track closed panels and their card views weakly, independently of whether a new board opens. Cancel pending checks on shutdown.
   - After a placement change, finish `boardRender` before starting a separate 10 s settling interval. Sample the app's `TASK_VM_INFO` graphics ledger including compressed bytes, then take a single follow-up at 30 s from transition. Cancel both on reversal, geometry change, sleep or close.
+  - On a frame or backing-scale change, restart that sampling window as `boardRelayoutFollowUp` after layout. Ignore duplicate geometry and intermediate drag frames; measure the committed frame.
   - `OperationMemoryMeter` reads `proc_pid_rusage` at both boundaries and shares a 100 ms timer while active. Never attribute process lifetime peaks to a single operation. See [field semantics](USAGE.md#작업별-메모리-로그).
   - Cap diagnostics at 32 simultaneous intervals. Expire a stalled worker's measurement after 60 seconds without cancelling the worker; ignore late completions.
+- **Memory investigation**: compare `unscoped` and operation intervals for the same PID. The display-awake 5 s check skips active work. It cannot detect every short peak below the lifetime high-water mark.
+  - Profile a synthetic reproduction with Instruments: align `DoorayBoardOperation` signposts (category `Memory`) with Allocations and VM Tracker. Use the operation name and interval number, not a channel ID. Compare repeated runs and inspect retained objects with Memory Graph or Leaks.
+  - Probe actual DB opens, individual HTTP attempts (including timeout/cancellation), and JSON parsing separately. Routine I/O records are rate limited; signposts still cover individual measured intervals.
 - **Structured logging**: use `LoggerPort.log(category, event, level:fields:)`. The stable category/event pair names an occurrence. Put variable data in typed fields, never in the event name. Use `debug` for detailed steps, `info` for outcomes, `warning` for recoverable failures and `error` for failed operations.
   - `threadId` + `seq` correlate replies; generic channel receipts use `channelId` + `readSeq`. Use `.id` only for these channel identifiers. `.code` is for controlled enum labels and numeric versions, never user/server strings. Do not record bodies, titles, credentials, URLs, member IDs or raw errors.
   - Capture time at the call site, serialize file writes and trimming on one utility queue, and flush on shutdown. `os.Logger` gets only the public rendering. File failures must not stop message handling.
@@ -157,6 +164,36 @@ accuracy of either.
   For a directory name beginning with a single hyphen, use `--output -draft`. The help flag `-h` is reserved; use `--output ./-h` for that directory.
   `banner-mode.png` shows the collapsed group on a synthetic desktop. `banner-expanded.png` shows the same messages and summary in the expanded panel. No live account or model is required.
 - Check grouped banners with `swift test -Xswiftc -warnings-as-errors --filter 'BannerMediaTests|BannerExpansionPlacementTests|BannerMessageListViewTests|BannerSummaryTests|BannerCardInputTests|AppSessionCoordinatorTests|IntegrationWiringTests'`.
+
+### Recording Allocations with a local debug copy
+
+If Instruments reports `Failed to attach to target process` even after macOS authorizes process analysis, check the **target's signature**.
+For a synthetic board and banner run, use a private copy of the debug renderer. Never grant `com.apple.security.get-task-allow` to the installed app or a release artifact.
+
+```bash
+(
+  set -eu
+  swift build --product DoorayBoardScreenshots
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/board-profile.XXXXXXXX")
+  target="$dir/DoorayBoardScreenshots"
+  trap 'rm -f "$target" "$dir/debug.plist"' EXIT
+  cp "$(swift build --show-bin-path)/DoorayBoardScreenshots" "$target"
+  plutil -create xml1 "$dir/debug.plist"
+  /usr/libexec/PlistBuddy -c 'Add :com.apple.security.get-task-allow bool true' "$dir/debug.plist"
+  codesign --force --sign - --entitlements "$dir/debug.plist" "$target"
+  codesign --verify --strict "$target"
+  xcrun xctrace record --template Allocations --instrument os_signpost \
+    --time-limit 30s --output "$dir/board.trace" \
+    --launch -- "$target" --output "$dir/screens"
+  test -s "$dir/screens/board-multi.png"
+  printf 'Open in Instruments: %s/board.trace\n' "$dir"
+)
+```
+
+Allow normal macOS authorization if prompted. No change to global developer security or Full Disk Access is required.
+Inspect **Allocations → Call Tree** in Instruments; `xctrace export --toc` may list signposts without an allocation table.
+The renderer exercises synthetic views, not live AI or network requests. Use an instrumented test target for those paths.
+Remove the temporary directory after analysis. Do not commit traces.
 
 ## 4. Runtime Verification & Gotchas
 - Universal packages use `SHA256SUMS.txt`. With `DMG_UNIVERSAL=0`, verify the native image against `SHA256SUMS-arm64.txt` or `SHA256SUMS-x86_64.txt` in the same output directory.

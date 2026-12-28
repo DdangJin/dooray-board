@@ -5,8 +5,183 @@ import Foundation
 import Testing
 
 struct OperationMemoryTests {
-    @Test("Post-render measurements capture delayed graphics growth and stop without another UI event")
-    func delayedGraphics() throws {
+    @Test("Idle sampling captures missed peaks, stays quiet on stable readings and resets across sleep")
+    func idleSampling() {
+        let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 0))
+        let scheduler = FakeScheduler(clock: clock)
+        let peak = LockedBox<UInt64>(20_000)
+        let meter = OperationMemoryMeter(scheduler: scheduler, uptime: {
+            UInt64(clock.now().timeIntervalSince1970 * 1_000_000_000)
+        }, read: { .init(footprintKiB: 10_000, rssKiB: 50_000, processPeakKiB: peak.value) })
+        let records = LockedArray<String>()
+        for _ in 0..<2 { meter.startMonitoring { records.append($0.message) } }
+        #expect(scheduler.pendingCount == 1)
+        scheduler.advance(by: 5)
+        #expect(records.isEmpty)
+        peak.value = 100_000
+        scheduler.advance(by: 10)
+        #expect(records.count == 1)
+        #expect(records.last?.contains("event=unscoped ") == true)
+        let finish = meter.begin(.aiInference) { records.append($0.message) }
+        peak.value = 150_000
+        scheduler.advance(by: 6)
+        finish?()
+        scheduler.advance(by: 5)
+        #expect(records.elements.filter { $0.contains("event=unscoped ") }.count == 1)
+        meter.stopMonitoring()
+        #expect(scheduler.pendingCount == 0)
+        peak.value = 200_000
+        meter.startMonitoring { records.append($0.message) }
+        scheduler.advance(by: 5)
+        #expect(records.count == 2)
+        meter.stopMonitoring()
+    }
+
+    @Test("Routine scans are rate limited, but transient growth and new lifetime peaks are always recorded")
+    func volumeLimit() {
+        let value = LockedBox<UInt64>(10_000)
+        let meter = OperationMemoryMeter(scheduler: FakeScheduler(clock: FakeClock()), read: {
+            .init(footprintKiB: value.value, rssKiB: 50_000, processPeakKiB: 100_000)
+        })
+        let records = LockedArray<String>()
+        for _ in 0..<100 { meter.begin(.notificationDB) { records.append($0.message) }?() }
+        #expect(records.count == 1)
+        let finish = meter.begin(.notificationDB) { records.append($0.message) }
+        value.value += 2048
+        finish?()
+        #expect(records.count == 2)
+        #expect(records.last?.contains("suppressed=99") == true)
+        #expect(records.last?.contains("deltaKiB=2048 ") == true)
+    }
+
+    @Test("Polling captures rises and falls between operations without assigning them to a request")
+    func idleDeltasAndCleanup() {
+        let scheduler = FakeScheduler(clock: FakeClock())
+        let value = LockedBox<UInt64>(10_000)
+        let records = LockedArray<String>()
+        weak var released: OperationMemoryMeter?
+        do {
+            let meter = OperationMemoryMeter(scheduler: scheduler, read: {
+                .init(footprintKiB: value.value, rssKiB: 40_000, processPeakKiB: 90_000)
+            })
+            released = meter
+            meter.startMonitoring { records.append($0.message) }
+            value.value += 4096
+            scheduler.advance(by: 5)
+            value.value -= 4096
+            scheduler.advance(by: 5)
+            #expect(records.count == 2)
+            #expect(records.elements.first?.contains("deltaKiB=4096 ") == true)
+            #expect(records.last?.contains("deltaKiB=-4096 ") == true)
+            meter.stopMonitoring()
+            #expect(scheduler.pendingCount == 0)
+            meter.startMonitoring { records.append($0.message) }
+        }
+        #expect(released == nil)
+        #expect(scheduler.pendingCount == 0)
+    }
+
+    @Test("A peak between completed operations is not attributed to the next operation")
+    func betweenOperations() {
+        let scheduler = FakeScheduler(clock: FakeClock())
+        let peak = LockedBox<UInt64>(12_000)
+        let meter = OperationMemoryMeter(scheduler: scheduler, read: {
+            .init(footprintKiB: 11_000, rssKiB: 40_000, processPeakKiB: peak.value)
+        })
+        let records = LockedArray<String>()
+        meter.begin(.aiPrompt) { records.append($0.message) }?()
+        peak.value = 90_000
+        meter.begin(.boardRender) { records.append($0.message) }?()
+        meter.begin(.boardRender) { records.append($0.message) }?()
+        let gaps = records.elements.filter { $0.contains("event=unscoped") }
+        #expect(gaps.count == 1)
+        #expect(gaps.first?.contains("processPeakAfterKiB=90000") == true)
+        #expect(gaps.first?.contains("deltaKiB=0 ") == true)
+        #expect(gaps.first?.contains("operation=") == false)
+        #expect(scheduler.pendingCount == 0)
+    }
+
+    @Test("A photo preview cannot change the text selected for summary or its fingerprint")
+    func previewIndependentSelection() {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        var photo = DoorayNotification(recId: 1, title: "Sample", subtitle: nil, body: "확인", cleanBody: "확인",
+                                       deliveredDate: date, isTest: false)
+        photo.isCaptionedPhoto = true
+        let text = DoorayNotification(recId: 2, title: "Sample", subtitle: nil, body: "Review the release schedule.",
+                                      deliveredDate: date, isTest: false)
+        var card = ChannelCard(channelId: "1", title: "Sample", messages: [photo, text])
+        let fingerprint = CardSummaryPolicy.fingerprint(for: card)
+        card.messages[0].attachment = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil,
+                                                            previewData: Data([1]))
+        #expect(CardSummaryPolicy.fingerprint(for: card) == fingerprint)
+        let input = CardSummaryPolicy.inferenceCard(card)
+        for compact in [true, false] {
+            let prompt = AppleIntelligenceSummarizer.buildPrompt(for: card, compact: compact)
+            #expect(prompt == AppleIntelligenceSummarizer.buildPrompt(for: input, compact: compact))
+            #expect(prompt.contains("Review the release schedule."))
+        }
+    }
+
+    @Test("Queued prompts keep the six selected messages beyond the display limit", arguments: [1, 8])
+    func retainedSummaryWindow(displayLimit: Int) async throws {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let attachment = NotificationAttachment(title: "Report", text: "Review", titleLink: nil, colorHex: nil,
+                                                previewData: Data([1, 2, 3]))
+        let rows = (1...15).map { (index: Int) -> DoorayNotification in
+            let body = index <= 8 ? "OK" : "Release step \(index)"
+            let priority: PriorityTier = index == 1 ? .mention : .bot
+            return DoorayNotification(recId: Int64(index), title: "Sample", subtitle: nil,
+                                      body: body, priority: priority, deliveredDate: date, isTest: false,
+                                      attachment: index == 9 ? attachment : nil)
+        }
+        var card = ChannelCard(channelId: "1", title: "Sample", messages: rows)
+        card.messageDisplayLimit = displayLimit
+        let input = card
+        let ai = AppleIntelligenceSummarizer(availabilityOverride: .available, inferencer: { request, _ in
+            #expect(request.card.messages.map(\.recId) == [9, 10, 11, 12, 13, 14])
+            #expect(request.card.overflowMessageCount == 0)
+            #expect(request.card.messages.allSatisfy { $0.attachment?.previewData == nil })
+            #expect(request.priority == .mention)
+            #expect(request.prompt == AppleIntelligenceSummarizer.buildPrompt(for: input))
+            #expect(request.compactPrompt == AppleIntelligenceSummarizer.buildPrompt(for: input, compact: true))
+            #expect(request.compactPrompt.contains("Report") == (displayLimit == 1))
+            return "Review requested"
+        })
+        let result = await withCheckedContinuation { continuation in
+            ai.summarizeWithOutcome(card: input, fingerprint: CardSummaryPolicy.fingerprint(for: input)) {
+                _, _, value in continuation.resume(returning: value)
+            }
+        }
+        guard case .success = result else { Issue.record("Missing result"); return }
+    }
+
+    @Test("Summary workers keep text and identity but never hold a preview or hidden rows")
+    func summaryPayload() async throws {
+        let attachment = NotificationAttachment(title: "Report", text: "Review", titleLink: nil, colorHex: nil,
+                                                previewData: Data(repeating: 7, count: 65_536))
+        let msg = DoorayNotification(recId: 1, title: "Sample", subtitle: nil, body: "Review this item.",
+                                     deliveredDate: Date(), isTest: true, attachment: attachment)
+        var card = ChannelCard(channelId: "1", title: "Sample", messages: [msg, msg])
+        card.messageDisplayLimit = 1
+        let input = card
+        let ai = AppleIntelligenceSummarizer(availabilityOverride: .available, inferencer: { request, _ in
+            #expect(request.card.id == input.id)
+            #expect(request.card.overflowMessageCount == 0)
+            #expect(request.card.messages.first?.attachment?.previewData == nil)
+            #expect(request.prompt == AppleIntelligenceSummarizer.buildPrompt(for: input))
+            #expect(request.compactPrompt == AppleIntelligenceSummarizer.buildPrompt(for: input, compact: true))
+            return "Review requested"
+        })
+        let result = await withCheckedContinuation { continuation in
+            ai.summarizeWithOutcome(card: input, fingerprint: "test") { _, _, value in continuation.resume(returning: value) }
+        }
+        guard case .success = result else { Issue.record("Missing result"); return }
+        #expect(card.messages.first?.attachment?.previewData?.count == 65_536)
+    }
+
+    @Test("Post-render measurements capture delayed graphics growth and stop without another UI event",
+          arguments: [MemoryOperation.boardFullScreenSettle, .boardOpenFollowUp, .boardCloseFollowUp, .boardRelayoutFollowUp])
+    func delayedGraphics(operation: MemoryOperation) throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 0))
         let scheduler = FakeScheduler(clock: clock)
         let graphics = LockedBox<UInt64>(10)
@@ -16,7 +191,7 @@ struct OperationMemoryTests {
             .init(footprintKiB: 100 + graphics.value, rssKiB: 400, processPeakKiB: 900)
         })
         let records = LockedArray<String>()
-        let stop = meter.begin(.boardFullScreenSettle) { records.append($0.message) }
+        let stop = meter.begin(operation) { records.append($0.message) }
         scheduler.advance(by: 6.4)
         graphics.value = 200
         scheduler.advance(by: 0.2)
@@ -27,7 +202,7 @@ struct OperationMemoryTests {
         #expect(scheduler.pendingCount == 1)
         #expect(records.count == 1)
         let line = try #require(records.last)
-        #expect(line.contains("event=interval ") && line.contains("operation=boardFullScreenSettle"))
+        #expect(line.contains("event=interval ") && line.contains("operation=\(operation.rawValue)"))
         #expect(line.contains("sampleMaxKiB=300") && line.contains("afterKiB=120"))
         #expect(line.contains("graphicsBeforeKiB=10") && line.contains("graphicsAfterKiB=20"))
         #expect(line.contains("graphicsMaxKiB=200") && line.contains("graphicsAtMaxKiB=200"))
@@ -194,6 +369,8 @@ struct OperationMemoryTests {
             guard case .failed = outcome else { Issue.record("Expected inference failure"); return }
             logger.flush()
             let lines = try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
+            #expect(lines.contains { $0.contains("operation=aiPrompt ") })
+            #expect(lines.contains { $0.contains("event=inferenceStarted") && $0.contains("first=true") })
             let records = lines.filter { $0.contains("[memory]") && $0.contains("operation=aiInference") }
             #expect(records.count == 1)
             let record = try #require(records.first)

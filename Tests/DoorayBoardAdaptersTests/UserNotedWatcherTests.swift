@@ -12,6 +12,26 @@ struct UserNotedWatcherTests {
     CREATE TABLE IF NOT EXISTS record (rec_id INTEGER PRIMARY KEY, app_id INTEGER, delivered_date REAL, data BLOB);
     """
 
+    @Test("Measure a real notification DB scan but not an unchanged signature")
+    func scanMemory() throws {
+        try withTempDirectory { dir in
+            withTempSQLiteDB(at: dir.appendingPathComponent("db").path) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app VALUES (1, 'com.dooray.messenger');")
+            }
+            let log = dir.appendingPathComponent("scan.log")
+            let logger = ConsoleLogger(filePath: log.path)
+            let clock = FakeClock()
+            let watcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: FakeScheduler(clock: clock),
+                                          logger: logger, callbackQueue: nil)
+            watcher.pollOnceForTesting()
+            watcher.pollOnceForTesting(force: false)
+            logger.flush()
+            let lines = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
+            #expect(lines.filter { $0.contains("operation=notificationDB ") }.count == 1)
+        }
+    }
+
     @Test("A database-delivered photo matches its literal upload filename",
           arguments: ["", " ", "\t", "\u{00A0}"])
     func literalPhotoFilenameSurvivesWatcher(suffix: String) throws {

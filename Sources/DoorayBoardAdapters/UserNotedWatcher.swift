@@ -438,6 +438,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         // high-water mark may predate the switch, even if their timestamps look new.
         let captureOrigin = originChanged ? .unverifiedHistory : currentOrigin
 
+        let finishScan = logger?.beginMemoryMeasurement(.notificationDB)
+        defer { finishScan?() }
         var db: OpaquePointer?
         let openRC = sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil)
         guard openRC == SQLITE_OK, let db else {

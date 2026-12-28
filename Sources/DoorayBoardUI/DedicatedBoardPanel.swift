@@ -252,6 +252,24 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         scrollObserverBox.clear()
     }
 
+    @MainActor
+    final class ReleaseProbe {
+        private struct CardReference {
+            weak var view: BoardCardView?
+        }
+        private weak var panel: DedicatedBoardPanel?
+        private let cards: [CardReference]
+
+        init(_ panel: DedicatedBoardPanel) {
+            self.panel = panel
+            cards = panel.cardViews.map { CardReference(view: $0) }
+        }
+
+        var panelAlive: Bool { panel != nil }
+        var totalCards: Int { cards.count }
+        var liveCards: Int { cards.reduce(0) { $0 + ($1.view == nil ? 0 : 1) } }
+    }
+
     override public func close() {
         delegate = nil
         windowInteraction = nil
@@ -259,6 +277,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         clockTimerFireInterval = nil
         hideUndoToast(animated: false)
         scrollObserverBox.clear()
+        // AppKit may outlive the close callback. A closed panel no longer needs its message graph.
+        for card in cardViews { card.setAnimationsPaused(true) }
+        canvasContainer.subviews.forEach { $0.removeFromSuperview() }
+        cardViewsById.removeAll()
+        cardViews.removeAll()
+        snapshot = BoardSnapshot()
         super.close()
     }
 

@@ -309,6 +309,17 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         case channelLogs(String)
         case rooms(String?)
 
+        var measurement: MemoryOperation? {
+            switch self {
+            case .threadDetail: .threadDetailRequest
+            case .channelLogs: .channelLogsRequest
+            case .members: .memberRequest
+            case .socketAuthorization: .socketAuthorization
+            case .rooms: nil
+            case .mediaPreview: nil // Already covers the entire download, including any retry.
+            }
+        }
+
         func failureFields(reason: LogValue, statusCode: Int?, errorCode: Int?) -> [String: LogValue] {
             var fields: [String: LogValue] = ["reason": reason]
             if let statusCode { fields["statusCode"] = .number(statusCode) }
@@ -1701,7 +1712,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     private func makeThreadSocketAuthorization(from data: Data?, host: String) -> (request: URLRequest, memberId: String)? {
         guard deepLinkResolver.apiHost?.lowercased() == host,
-              let content = Self.decodeWAPIResult(from: data)?["content"] as? [String: Any],
+              let content = decodeWAPIResult(from: data)?["content"] as? [String: Any],
               let memberId = content["id"] as? String,
               DoorayDeepLinkResolver.isStrictAsciiDigits(memberId),
               let token = content["accessToken"] as? String, !token.isEmpty,
@@ -1846,16 +1857,16 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         return nil
     }
 
-    private static func decodeWAPIResult(from data: Data?) -> [String: Any]? {
-        guard let data,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return json["result"] as? [String: Any]
+    private func decodeWAPIResult(from data: Data?) -> [String: Any]? {
+        guard let data else { return nil }
+        let finish = logger?.beginMemoryMeasurement(.wapiParse)
+        defer { finish?() }
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return json?["result"] as? [String: Any]
     }
 
     private func decodeMemberNamesPayload(from data: Data?) -> [String: String]? {
-        guard let result = Self.decodeWAPIResult(from: data) else { return nil }
+        guard let result = decodeWAPIResult(from: data) else { return nil }
         var mapped: [String: String] = [:]
         if let contents = result["contents"] as? [[String: Any]] {
             for item in contents {
@@ -1878,7 +1889,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     private func decodeThreadDetail(from data: Data?, channelId: String) -> ThreadDetail {
-        guard let result = Self.decodeWAPIResult(from: data),
+        guard let result = decodeWAPIResult(from: data),
               let item = result["content"] as? [String: Any],
               item["channelId"] as? String == channelId,
               let type = item["type"] as? String, !type.isEmpty else {
@@ -2052,10 +2063,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         return entry
     }
 
-    private static func decodeLogsPayload(from data: Data?) -> (logs: [[String: Any]], hasPrev: Bool)? {
-        guard let data,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let result = json["result"] as? [String: Any],
+    private func decodeLogsPayload(from data: Data?) -> (logs: [[String: Any]], hasPrev: Bool)? {
+        guard let result = decodeWAPIResult(from: data),
               let content = result["content"] as? [String: Any],
               let logs = content["logs"] as? [[String: Any]] else {
             return nil
@@ -2067,7 +2076,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private func cachedLogs(channelId: String, limit: Int) -> (logs: [[String: Any]], hasPrev: Bool)? {
         guard let entry = channelLogsCache.last(where: { $0.channelId == channelId }),
               entry.limit >= limit, entry.expiryUptime > logCacheUptime() else { return nil }
-        guard let page = Self.decodeLogsPayload(from: entry.data) else { return nil }
+        guard let page = decodeLogsPayload(from: entry.data) else { return nil }
         guard limit > 0, page.logs.count > limit else { return page }
         return (Array(page.logs.suffix(limit)), true)
     }
@@ -2156,7 +2165,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     return
                 }
                 let didSucceed = owner == tenant
-                let decoded = didSucceed ? Self.decodeLogsPayload(from: data) : nil
+                let decoded = didSucceed ? self.decodeLogsPayload(from: data) : nil
                 let parsedLogs = decoded?.logs
                 let hasPrev = decoded?.hasPrev ?? false
                 let resolvedSuccess = didSucceed && (parsedLogs != nil)
@@ -2362,6 +2371,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
         let state = RequestState()
         let recoveryAtStart = recoveryGeneration
+        let finishRequest = operation.measurement.flatMap { logger?.beginMemoryMeasurement($0) }
         let claimCompletion: @Sendable () -> Bool = {
             state.lock.lock()
             guard !state.finished else {
@@ -2374,6 +2384,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             state.lock.unlock()
             cancellation?.clearAttempt()
             watchdog?.cancel()
+            finishRequest?()
             return true
         }
 
