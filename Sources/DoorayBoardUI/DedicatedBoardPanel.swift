@@ -61,7 +61,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         didSet {
             if let menu = openUnmaskedBotTickerMenu, settings.masksNotificationContent {
                 openUnmaskedBotTickerMenu = nil
-                menu.cancelTrackingWithoutAnimation()
+                menu.withdrawNotificationContent()
             }
         }
     }

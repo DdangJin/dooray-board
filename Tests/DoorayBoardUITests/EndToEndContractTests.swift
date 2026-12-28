@@ -1690,6 +1690,14 @@ final class EndToEndContractTests: XCTestCase {
     }
 
     func testPrivacyCommandClosesTrackedBoardContentMenus() throws {
+        try assertMaskClosesTrackedBoardContentMenus(sharing: false)
+    }
+
+    func testSharingProtectionClosesTrackedBoardContentMenus() throws {
+        try assertMaskClosesTrackedBoardContentMenus(sharing: true)
+    }
+
+    private func assertMaskClosesTrackedBoardContentMenus(sharing: Bool) throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         for surface in ["board snoozed", "bot ticker", "quick control snoozed"] {
             let isTicker = surface == "bot ticker"
@@ -1751,20 +1759,38 @@ final class EndToEndContractTests: XCTestCase {
             defer { h.coordinator.onStatusIconNeedsUpdate = nil }
 
             let center = NotificationCenter()
-            let command = Notification.Name("SyntheticPrivacyCommand")
+            let command = Notification.Name("SyntheticContentMaskCommand")
             let commandObserver = center.addObserver(forName: command, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated { h.coordinator.handleRemoteCommand("privacy:on") }
+                MainActor.assumeIsolated {
+                    if sharing {
+                        h.coordinator.toggleHideFromScreenSharing()
+                    } else {
+                        h.coordinator.handleRemoteCommand("privacy:on")
+                    }
+                }
             }
             defer { center.removeObserver(commandObserver) }
             @MainActor final class Tracking {
                 var menu: NSMenu?
-                var cleanupTimer: Timer?
+                var childMenus: [NSMenu] = []
                 var deliveryTimer: Timer?
                 var requiredCleanup = false
                 var delivered = false
                 var reopening = false
+                var ended = false
             }
             let tracking = Tracking()
+            let end = NotificationCenter.default.addObserver(
+                forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main
+            ) { note in
+                nonisolated(unsafe) let tracked = note.object as? NSMenu
+                MainActor.assumeIsolated {
+                    if let tracked, tracked === tracking.menu {
+                        tracking.ended = true
+                    }
+                }
+            }
+            defer { NotificationCenter.default.removeObserver(end) }
             let begin = NotificationCenter.default.addObserver(
                 forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
             ) { note in
@@ -1773,6 +1799,7 @@ final class EndToEndContractTests: XCTestCase {
                 MainActor.assumeIsolated {
                     guard let menu = tracked, tracking.menu == nil else { return }
                     tracking.menu = menu
+                    tracking.childMenus = menu.items.compactMap(\.submenu)
                     let titles = menu.items.flatMap { [$0.title] + ($0.submenu?.items.map(\.title) ?? []) }
                     XCTAssertEqual(titles.contains { $0.contains(thread.topic) }, !tracking.reopening, surface)
                     if isTicker {
@@ -1782,19 +1809,24 @@ final class EndToEndContractTests: XCTestCase {
                         MainActor.assumeIsolated {
                             XCTAssertEqual(RunLoop.current.currentMode, .eventTracking)
                             if tracking.reopening {
-                                tracking.menu?.cancelTrackingWithoutAnimation()
+                                tracking.menu?.cancelTracking()
                                 return
                             }
                             center.post(name: command, object: nil)
-                            tracking.delivered = h.settings.load().privacyModeEnabled
-                            let cleanup = Timer(timeInterval: 0, repeats: false) { _ in
-                                MainActor.assumeIsolated {
-                                    tracking.requiredCleanup = true
-                                    tracking.menu?.cancelTrackingWithoutAnimation()
-                                }
+                            let settings = h.settings.load()
+                            tracking.delivered = settings.privacyModeEnabled == !sharing && settings.hideFromScreenSharing == sharing
+                            let remainingCount = tracking.menu?.numberOfItems
+                            XCTAssertEqual(remainingCount, 0, "\(surface) must withdraw the tracked content synchronously")
+                            XCTAssertTrue(
+                                tracking.childMenus.allSatisfy { $0.numberOfItems == 0 },
+                                "\(surface) must withdraw submenu content too"
+                            )
+                            if remainingCount != 0 {
+                                // Rescue only a failed withdrawal, not AppKit's deferred
+                                // tracking end after a successful cancellation request.
+                                tracking.requiredCleanup = true
+                                tracking.menu?.cancelTracking()
                             }
-                            tracking.cleanupTimer = cleanup
-                            RunLoop.main.add(cleanup, forMode: .eventTracking)
                         }
                     }
                     tracking.deliveryTimer = delivery
@@ -1803,18 +1835,20 @@ final class EndToEndContractTests: XCTestCase {
             }
             defer {
                 tracking.deliveryTimer?.invalidate()
-                tracking.cleanupTimer?.invalidate()
                 NotificationCenter.default.removeObserver(begin)
             }
             XCTAssertTrue(try press(), surface)
             XCTAssertNotNil(tracking.menu, surface)
-            XCTAssertTrue(tracking.delivered, "Privacy command did not reach the coordinator during \(surface) menu tracking")
+            XCTAssertTrue(tracking.delivered, "Mask command did not reach the coordinator during \(surface) menu tracking")
             XCTAssertFalse(tracking.requiredCleanup, "\(surface) menu kept tracking after notification content was masked")
+            XCTAssertTrue(tracking.ended, "\(surface) tracking must end after withdrawal")
 
             tracking.reopening = true
+            tracking.ended = false
             tracking.menu = nil
             XCTAssertTrue(try press(), surface)
             let maskedMenu = try XCTUnwrap(tracking.menu)
+            XCTAssertTrue(tracking.ended, "\(surface) reopened menu stopped tracking")
             maskedMenu.performActionForItem(at: 0)
             if isTicker {
                 XCTAssertEqual(h.workspace.activateCount + h.workspace.openedURLs.count, 1)
@@ -2361,6 +2395,105 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertTrue(visibleRow.accessibilityPerformPress())
         XCTAssertEqual(h.workspace.openedURLs.count, openedBefore + 1)
         XCTAssertTrue(h.workspace.openedURLs.last?.absoluteString.contains("5501") ?? false)
+    }
+
+    func testSettingsMaskDuringModalControlAction() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+
+        final class OffscreenStatusItem: NSStatusItem {
+            private let offscreenButton: NSStatusBarButton
+            override var button: NSStatusBarButton? { offscreenButton }
+
+            @MainActor init(offscreenButton: NSStatusBarButton) {
+                self.offscreenButton = offscreenButton
+                super.init()
+            }
+        }
+
+        let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: frame, visibleFrame: frame, isPrimary: true)
+        let domain = "DoorayBoard.ModalMaskTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let settings = UserDefaultsSettingsStore(defaults: defaults)
+        settings.save(SettingsSnapshot(displayMode: .dedicatedBoard, isBoardHidden: true))
+        let delegate = AppDelegate(
+            settingsStore: settings, logger: ConsoleLogger(), updater: FakeAppUpdater(), displaysProvider: { [display] },
+            workspace: FakeWorkspace(), loginItemManager: FakeLoginItemManager(), summarizer: FakeMessageSummarizer()
+        )
+        let topic = "Example Modal Topic"
+        let thread = ThreadIdentity(channelId: "42", parentRoom: "Example Parent", topic: topic)
+        _ = delegate.engine.showBatch([DoorayNotification(
+            recId: 1, title: "\(thread.parentRoom) | \(topic)", subtitle: nil, body: "Example reply",
+            deliveredDate: delegate.clock.now(), isTest: false, channelId: thread.channelId, thread: thread
+        )])
+        delegate.statusItem = OffscreenStatusItem(offscreenButton: NSStatusBarButton(frame: .zero))
+        delegate.sessionCoordinator.onStatusIconNeedsUpdate = { [weak delegate] in delegate?.updateStatusIcon() }
+        let controller = SettingsWindowController(state: delegate.buildQuickControlState(), callbacks: SettingsWindowCallbacks())
+        delegate.settingsWindowController = controller
+        defer { controller.close() }
+        controller.selectTabForTesting(index: 2)
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+        let window = try XCTUnwrap(controller.window)
+        window.setFrameOrigin(NSPoint(x: frame.x, y: frame.y))
+        window.orderFrontRegardless()
+        let containsTopic: @MainActor @Sendable () -> Bool = {
+            self.allSubviews(in: page).contains { view in
+                [view.toolTip, view.accessibilityLabel(), view.accessibilityHelp(),
+                 view.accessibilityValue() as? String, (view as? NSTextField)?.stringValue]
+                    .contains { $0?.contains(topic) == true }
+            }
+        }
+
+        let prompt = NSPanel(
+            contentRect: NSRect(x: frame.x + 600, y: frame.y, width: 160, height: 80),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
+        )
+        defer { prompt.orderOut(nil) }
+        let center = NotificationCenter()
+        let command = Notification.Name("SyntheticModalMaskCommand")
+        @MainActor final class Delivery {
+            var observedInModal = false
+        }
+        for sharing in [false, true] {
+            XCTAssertTrue(containsTopic())
+            let observation = center.addObserver(forName: command, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated {
+                    if sharing {
+                        delegate.sessionCoordinator.toggleHideFromScreenSharing()
+                    } else {
+                        delegate.sessionCoordinator.handleRemoteCommand("privacy:on")
+                    }
+                }
+            }
+            defer { center.removeObserver(observation) }
+            let delivery = Delivery()
+            let callbacks = delegate.buildQuickControlCallbacks(hostActions: ControlSurfaceHostActions(onPromptCustomDisplay: {
+                let timer = Timer(timeInterval: 0, repeats: false) { _ in
+                    MainActor.assumeIsolated {
+                        defer { NSApp.stopModal() }
+                        XCTAssertTrue(NSApp.modalWindow === prompt)
+                        center.post(name: command, object: nil)
+                        delivery.observedInModal = true
+                        XCTAssertEqual(settings.load().privacyModeEnabled, !sharing)
+                        XCTAssertEqual(settings.load().hideFromScreenSharing, sharing)
+                        XCTAssertFalse(containsTopic(), "Settings must mask before the modal returns (sharing: \(sharing))")
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .modalPanel)
+                NSApp.runModal(for: prompt)
+                timer.invalidate()
+                prompt.orderOut(nil)
+            }))
+            callbacks.onPromptCustomDisplay()
+            XCTAssertTrue(delivery.observedInModal)
+            XCTAssertFalse(containsTopic(), "Settings must remain masked after the modal")
+            if sharing {
+                delegate.sessionCoordinator.toggleHideFromScreenSharing()
+            } else {
+                delegate.sessionCoordinator.handleRemoteCommand("privacy:off")
+            }
+        }
     }
 
     func testSettingsRecentRoomsMaskConfirmedThreadTopicInPrivacyMode() throws {

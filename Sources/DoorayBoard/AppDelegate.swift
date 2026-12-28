@@ -12,15 +12,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     let calendar: SystemCalendar
     let scheduler: DispatchScheduler
     let logger: ConsoleLogger
-    let workspace: MacWorkspaceAdapter
+    let workspace: any WorkspacePort
     let deepLinkResolver: DoorayDeepLinkResolver
     let watcher: UserNotedWatcher
     let doorayLogWatcher: DoorayLogWatcher
     let focusWatcher: FocusModeWatcher
     let attachmentEnricher: DoorayAttachmentEnricher
     let threadReplyWatcher: DoorayThreadReplyWatcher
-    let summarizer: AppleIntelligenceSummarizer
-    let loginItemManager: ServiceManagementLoginItemManager
+    let loginItemManager: any LoginItemPort
     let updater: any AppUpdaterPort
     let hotKeyManager: GlobalHotKeyManager
     let engine: BoardEngine
@@ -30,7 +29,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     var statusItem: NSStatusItem?
     var quickControlPanel: QuickControlPanel?
     var settingsWindowController: SettingsWindowController?
-    var isInsideControlAction = false
+    var deferredControlRefreshMask: Bool?
     var isPresentingManualUpdateResult = false
     var isPresentingUpdateRestart = false
     var lastStatusIconViewState: StatusIconViewState?
@@ -71,12 +70,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         logger: ConsoleLogger,
         updater: any AppUpdaterPort,
         clock: any ClockPort = SystemClock(),
-        displaysProvider: (@MainActor () -> [DisplayDescriptor])? = nil
+        displaysProvider: (@MainActor () -> [DisplayDescriptor])? = nil,
+        workspace: any WorkspacePort = MacWorkspaceAdapter(),
+        loginItemManager: any LoginItemPort = ServiceManagementLoginItemManager(),
+        summarizer: (any MessageSummarizerPort)? = nil
     ) {
         let readClock = ReadClock(clock: clock)
         let calendar = SystemCalendar()
         let scheduler = DispatchScheduler(queue: .main)
-        let workspace = MacWorkspaceAdapter()
         let deepLinkResolver = DoorayDeepLinkResolver()
         let attachmentEnricher = DoorayAttachmentEnricher(
             deepLinkResolver: deepLinkResolver,
@@ -148,8 +149,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             roomReadSynchronizer.handle(signal, tenantHost: tenantHost, connectedAccountGeneration: generation)
         }
-        let summarizer = AppleIntelligenceSummarizer(logger: logger)
-        let loginItemManager = ServiceManagementLoginItemManager()
         let engine = BoardEngine(
             clock: clock,
             calendar: calendar,
@@ -198,7 +197,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             attachmentEnricher: attachmentEnricher,
             threadReplyWatcher: threadReplyWatcher,
             roomResolver: roomReadSynchronizer,
-            summarizer: summarizer,
+            summarizer: summarizer ?? AppleIntelligenceSummarizer(logger: logger),
             loginItemManager: loginItemManager,
             updater: updater,
             hotKeyManager: hotKeyManager,
@@ -218,7 +217,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.focusWatcher = focusWatcher
         self.attachmentEnricher = attachmentEnricher
         self.threadReplyWatcher = threadReplyWatcher
-        self.summarizer = summarizer
         self.loginItemManager = loginItemManager
         self.updater = updater
         self.hotKeyManager = hotKeyManager

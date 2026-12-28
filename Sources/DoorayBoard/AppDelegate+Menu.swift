@@ -28,8 +28,9 @@ extension AppDelegate {
             topUnreadTitles = items.prefix(2).map(\.title)
             highestPrio = items.map(\.priority).min()
         }
+        let settings = settingsStore.load()
         let viewState = StatusIconPresenter.build(
-            settings: settingsStore.load(),
+            settings: settings,
             watcherStatus: snapshot.watcherStatus,
             visibleCount: engine.visibleStatusCount,
             visibleHighPriorityCount: engine.visibleHighPriorityCount,
@@ -75,9 +76,12 @@ extension AppDelegate {
             button.setAccessibilityLabel(viewState.tooltip)
             button.setAccessibilityHelp("클릭하면 빠른 제어, 우클릭하면 작업 메뉴를 엽니다.")
         }
-        if !isInsideControlAction {
-            refreshControlSurfacesIfVisible()
+        if let deferredControlRefreshMask {
+            guard settings.masksNotificationContent != deferredControlRefreshMask else { return }
+            // A nested AppKit modal can receive a mask change before the action returns.
+            self.deferredControlRefreshMask = settings.masksNotificationContent
         }
+        refreshControlSurfacesIfVisible()
     }
 
     @objc func statusItemClicked(_ sender: NSStatusBarButton) {
@@ -359,18 +363,21 @@ extension AppDelegate {
     }
 
     private func performControlAction(_ action: () -> Void) {
-        let wasInside = isInsideControlAction
-        isInsideControlAction = true
-        action()
-        isInsideControlAction = wasInside
-        if !wasInside {
+        guard deferredControlRefreshMask == nil else {
+            action()
+            return
+        }
+        deferredControlRefreshMask = settingsStore.load().masksNotificationContent
+        defer {
+            deferredControlRefreshMask = nil
             refreshControlSurfacesIfVisible()
         }
+        action()
     }
 
-    func buildQuickControlCallbacks() -> QuickControlCallbacks {
+    func buildQuickControlCallbacks(hostActions: ControlSurfaceHostActions? = nil) -> QuickControlCallbacks {
         sessionCoordinator.buildQuickControlCallbacks(
-            hostActions: makeControlSurfaceHostActions(),
+            hostActions: hostActions ?? makeControlSurfaceHostActions(),
             performAction: { [weak self] action in
                 self?.performControlAction(action)
             }

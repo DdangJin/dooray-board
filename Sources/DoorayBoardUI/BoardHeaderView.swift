@@ -454,7 +454,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         self.currentPrivacyModeEnabled = settings.masksNotificationContent
         if currentPrivacyModeEnabled, let menu = openUnmaskedSnoozedMenu {
             openUnmaskedSnoozedMenu = nil
-            menu.cancelTrackingWithoutAnimation()
+            menu.withdrawNotificationContent()
         }
 
         let motion = motionInputProvider()

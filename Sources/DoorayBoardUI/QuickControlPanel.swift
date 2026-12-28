@@ -224,7 +224,11 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                before.settings.masksNotificationContent != after.settings.masksNotificationContent
                 || !before.snoozedCards.elementsEqual(after.snoozedCards, by: { $0.card.id == $1.card.id }) {
                 openSnoozedMenu = nil
-                menu.cancelTrackingWithoutAnimation()
+                if after.settings.masksNotificationContent && !before.settings.masksNotificationContent {
+                    menu.withdrawNotificationContent()
+                } else {
+                    menu.cancelTrackingWithoutAnimation()
+                }
             }
         }
     }

@@ -3,7 +3,7 @@ import Foundation
 
 extension SettingsSnapshot {
     // Window sharing restrictions alone cannot exclude content from modern capture APIs.
-    var masksNotificationContent: Bool { privacyModeEnabled || hideFromScreenSharing }
+    public var masksNotificationContent: Bool { privacyModeEnabled || hideFromScreenSharing }
 }
 
 enum ConversationLabel {
