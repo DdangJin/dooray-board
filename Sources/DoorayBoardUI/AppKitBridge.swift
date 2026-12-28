@@ -305,20 +305,17 @@ public enum GlassSurfaceFactory {
 
 // MARK: - Bitmap Text
 
-/// Single-line text that supplies its own bitmap as the layer contents.
+/// A label that draws into its own bitmap.
 ///
-/// When large text changes on a Retina display, Core Animation can redraw the layer's backing store on the GPU and hold
-/// tens of megabytes for about a second. A bitmap drawn here never takes that path. `NSTextField` cannot do this: a
-/// private subview draws its text.
+/// When large or long text changes on a Retina display, Core Animation can redraw the layer's backing store on the GPU and
+/// hold tens of megabytes for about a second. Supplying the bitmap avoids the backing store, so it never takes that path.
 @MainActor
-final class BitmapTextView: NSView {
-    private let cell = NSTextFieldCell(textCell: "")
-
+final class BitmapTextField: NSTextField {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        setAccessibilityElement(true)
-        setAccessibilityRole(.staticText)
+        // AppKit never redraws a custom backing layer by default.
+        layerContentsRedrawPolicy = .duringViewResize
     }
 
     @available(*, unavailable)
@@ -326,74 +323,61 @@ final class BitmapTextView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    var stringValue: String {
-        get { cell.stringValue }
-        set {
-            guard cell.stringValue != newValue else { return }
-            cell.stringValue = newValue
-            setAccessibilityValue(newValue)
-            textDidChange()
-        }
+    override func makeBackingLayer() -> CALayer {
+        let layer = BitmapTextLayer()
+        layer.minimumHeight = { [weak self] in self?.firstLineHeight ?? 0 }
+        return layer
     }
 
-    var font: NSFont? {
-        get { cell.font }
-        set {
-            guard cell.font != newValue else { return }
-            cell.font = newValue
-            textDidChange()
-        }
+    // Overriding this makes the field draw its own text. Otherwise a private subview draws it in a layer of its own.
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
     }
 
-    var textColor: NSColor? {
-        get { cell.textColor }
-        set {
-            guard cell.textColor != newValue else { return }
-            cell.textColor = newValue
-            needsDisplay = true
-        }
+    private var firstLineHeight: CGFloat {
+        let text = attributedStringValue
+        let font = text.length > 0 ? text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont ?? font : font
+        return font.map { ceil($0.ascender - $0.descender) } ?? 0
     }
 
-    private func textDidChange() {
-        invalidateIntrinsicContentSize()
-        needsDisplay = true
-    }
-
-    override var intrinsicContentSize: NSSize {
-        let size = cell.cellSize
-        return NSSize(width: size.width.rounded(.up), height: size.height.rounded(.up))
-    }
-    override var isFlipped: Bool { true }
-    override var wantsUpdateLayer: Bool { true }
-
-    // The backing scale or the color space of the display changed.
+    // AppKit leaves the scale of a custom backing layer to the view.
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        guard let window, let layer = layer as? BitmapTextLayer else { return }
+        layer.contentsScale = window.backingScaleFactor
+        layer.colorSpace = window.colorSpace?.cgColorSpace
         needsDisplay = true
     }
+}
 
-    override func updateLayer() {
-        guard let layer else { return }
-        let scale = window?.backingScaleFactor ?? 1
-        // Matching the window's color space spares Core Animation a converted copy.
-        let windowSpace = window?.colorSpace?.cgColorSpace
-        let space = windowSpace.flatMap { $0.model == .rgb && $0.supportsOutput ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)
+private final class BitmapTextLayer: CALayer {
+    /// Matching the window's color space spares Core Animation a converted copy.
+    var colorSpace: CGColorSpace?
+    /// A field squeezed below one line still shows that line whole, like any label.
+    var minimumHeight: @MainActor () -> CGFloat = { 0 }
+
+    override func display() {
+        let minimumHeight = minimumHeight
+        let height = bounds.isEmpty ? 0 : max(bounds.height, MainActor.assumeIsolated { minimumHeight() })
+        // Unscaled contents pinned to the top can extend below the bounds.
+        contentsGravity = contentsAreFlipped() ? .bottomLeft : .topLeft
+        let space = colorSpace.flatMap { $0.model == .rgb && $0.supportsOutput ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)
         guard let space, let context = CGContext(
-            data: nil, width: Int((bounds.width * scale).rounded(.up)), height: Int((bounds.height * scale).rounded(.up)),
+            data: nil, width: Int((bounds.width * contentsScale).rounded(.up)), height: Int((height * contentsScale).rounded(.up)),
             bitsPerComponent: 8, bytesPerRow: 0, space: space,
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         ) else {
-            layer.contents = nil
+            contents = nil
             return
         }
-        context.translateBy(x: 0, y: CGFloat(context.height))
-        context.scaleBy(x: scale, y: -scale)
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
-        cell.draw(withFrame: bounds, in: self)
-        NSGraphicsContext.restoreGraphicsState()
-        layer.contentsScale = scale
-        layer.contents = context.makeImage()
+        if contentsAreFlipped() {
+            context.translateBy(x: 0, y: CGFloat(context.height))
+            context.scaleBy(x: contentsScale, y: -contentsScale)
+        } else {
+            context.scaleBy(x: contentsScale, y: contentsScale)
+        }
+        draw(in: context)
+        contents = context.makeImage()
     }
 }
 
@@ -411,7 +395,7 @@ enum LayoutAudit {
     private static func visit(_ view: NSView, container: NSView, issues: inout [String]) {
         guard !view.isHidden else { return }
         let name = describe(view)
-        if view is NSTextField || view is BitmapTextView || view is PillActionButton || view is NSImageView {
+        if view is NSTextField || view is PillActionButton || view is NSImageView {
             let rect = view.convert(view.bounds, to: container)
             if rect.minX < -0.5 || rect.minY < -0.5 || rect.maxX > container.bounds.width + 0.5 || rect.maxY > container.bounds.height + 0.5 {
                 issues.append("outside: \(name)")
@@ -430,10 +414,6 @@ enum LayoutAudit {
                     issues.append("cut off: \(name)")
                 }
             }
-            if view is BitmapTextView,
-               view.frame.width + 1 < view.intrinsicContentSize.width || view.frame.height + 0.5 < view.intrinsicContentSize.height {
-                issues.append("cut off: \(name)")
-            }
             if view.frame.width < 0.5 {
                 issues.append("collapsed: \(name)")
             }
@@ -445,7 +425,6 @@ enum LayoutAudit {
 
     private static func describe(_ view: NSView) -> String {
         if let label = view as? NSTextField { return label.stringValue }
-        if let text = view as? BitmapTextView { return text.stringValue }
         if let button = view as? PillActionButton { return "button \(button.toolTip ?? "")" }
         return String(describing: type(of: view))
     }

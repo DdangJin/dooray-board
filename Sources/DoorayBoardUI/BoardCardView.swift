@@ -860,7 +860,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             threadParts?.parentRoom ?? card.title,
             hidingThreadTopic: threadParts == nil && privacyModeEnabled
         )
-        let titleLabel = NSTextField(wrappingLabelWithString: displayedTitle)
+        let titleLabel = BitmapTextField(wrappingLabelWithString: displayedTitle)
         titleLabel.font = NSFont.systemFont(ofSize: scale.titleFontSize(multiplier: fontMultiplier, isDense: isDense), weight: .bold)
         titleLabel.textColor = prio == .bot ? BoardColors.textWhite(alpha: 0.84) : BoardColors.textPrimary
         titleLabel.usesSingleLineMode = (scale.titleMaxLines == 1)
@@ -1035,7 +1035,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
                 let hasBodyOrSender = !displayBody.isEmpty || !(msg.sender ?? "").isEmpty
                 if hasBodyOrSender || !hasAttachment {
-                    let msgLabel = NSTextField(wrappingLabelWithString: "")
+                    let msgLabel = BitmapTextField(wrappingLabelWithString: "")
                     msgLabel.attributedStringValue = formatMessageAttributedString(
                         message: msg,
                         displayBody: displayBody,
@@ -1431,7 +1431,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         self.summaryActionTagPill = tagPill
         self.summaryActionTagLabel = tagLabel
 
-        let label = NSTextField(wrappingLabelWithString: "")
+        let label = BitmapTextField(wrappingLabelWithString: "")
         label.translatesAutoresizingMaskIntoConstraints = false
         label.isSelectable = false
         label.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -1605,7 +1605,9 @@ public final class BoardCardView: AccessibleCardContainerView {
         var titleRowViews: [NSView] = []
         if let title = attachment.title, !title.isEmpty {
             let displayTitle = linkURL != nil ? "\(title) ↗" : title
-            let titleLbl = NSTextField(wrappingLabelWithString: "")
+            let titleLbl = BitmapTextField(wrappingLabelWithString: "")
+            // In single-line mode the field's own font sets the baseline.
+            titleLbl.font = titleFont
             titleLbl.attributedStringValue = mentionBuilder.attributedString(
                 text: displayTitle,
                 baseFont: titleFont,
@@ -1657,7 +1659,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
 
         if let text = attachment.text, !text.isEmpty {
-            let textLbl = NSTextField(wrappingLabelWithString: "")
+            let textLbl = BitmapTextField(wrappingLabelWithString: "")
             textLbl.attributedStringValue = mentionBuilder.attributedString(
                 text: text,
                 baseFont: NSFont.systemFont(ofSize: metrics.textSize, weight: .regular),

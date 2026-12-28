@@ -5,7 +5,7 @@ import Foundation
 @MainActor
 public final class BoardStandbyView: NSView {
     private let iconView = NSImageView()
-    private let clockLabel = BitmapTextView()
+    private let clockLabel = BitmapTextField(labelWithString: "")
     private let dateLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let summaryLabel = NSTextField(labelWithString: "")

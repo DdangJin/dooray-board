@@ -1398,7 +1398,7 @@ final class BannerAndBoardUITests: XCTestCase {
             now: now
         )
         standbyHost.contentView = standby
-        let clockLbl = try XCTUnwrap(standby.clockViewForTesting as? BitmapTextView)
+        let clockLbl = try XCTUnwrap(standby.clockViewForTesting as? NSTextField)
         XCTAssertGreaterThanOrEqual(clockLbl.textColor?.alphaComponent ?? 0, 0.72)
 
         // Clicking inside ClickableAttachmentBox in BoardCardView must not trigger onActivate
