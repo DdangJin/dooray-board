@@ -521,7 +521,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 boardWindowUsedDisplayOverride = usesDisplayOverride
                 let reference = previous?.referenceVisibleFrame ?? (current == nil && !usesDisplayOverride
                     ? settings.boardWindowReferenceVisibleFrame : nil)
-                if let intended = current ?? settings.boardWindowFrame, let reference,
+                let intended = current ?? settings.boardWindowFrame
+                if let intended, let reference,
                    Self.losesVisibleArea(intended, from: reference, to: display.visibleFrame) {
                     // Keep the reference geometry until the original placement is usable again.
                     boardWindowPlacement = BoardWindowPlacement(target: display, frame: intended, referenceVisibleFrame: reference)
@@ -533,7 +534,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                         target: display,
                         displays: displays
                     )
-                    boardWindowPlacement = BoardWindowPlacement(target: display, frame: resolved.unclippedFrame ?? resolved.frame)
+                    let resolvedIntended = resolved.unclippedFrame ?? resolved.frame
+                    // Extra visible area does not redefine which part of an existing placement must stay visible.
+                    boardWindowPlacement = BoardWindowPlacement(
+                        target: display,
+                        frame: resolvedIntended,
+                        referenceVisibleFrame: intended == resolvedIntended ? reference : nil
+                    )
                     boardRect = NSRect(displayRect: resolved.frame)
                     if persistWindowPlacement && resolved.shouldPersist && !usesDisplayOverride {
                         placedFrameToPersist = resolved.frame

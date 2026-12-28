@@ -519,6 +519,74 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(commits, 0)
     }
 
+    func testDockAreaExpansionAndReturnPreservesSavedOverhang() throws {
+        let screen = displayA.frame
+        func display(leftInset: Double, id: UInt32) -> DisplayDescriptor {
+            DisplayDescriptor(
+                displayId: id, name: displayA.name, frame: screen,
+                visibleFrame: DisplayRect(x: screen.x + leftInset, y: screen.y, width: screen.width - leftInset, height: screen.height),
+                isPrimary: true, uuid: "dock-display"
+            )
+        }
+
+        let original = display(leftInset: 80, id: 1)
+        let expanded = display(leftInset: 0, id: 2)
+        let reduced = display(leftInset: 140, id: 2)
+        let saved = DisplayRect(x: -5000, y: -4900, width: 900, height: 600)
+        var settings = windowSettings(target: original, saved: saved)
+        settings.boardWindowReferenceVisibleFrame = original.visibleFrame
+        let box = DisplaysBox([original])
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { box.displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        defer { coordinator.stop() }
+
+        var commits = 0
+        coordinator.onBoardWindowFrameCommitted = { frame, reference, _ in
+            commits += 1
+            settings.boardWindowFrame = frame
+            settings.boardWindowReferenceVisibleFrame = reference
+        }
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertFalse(panel.occlusionState.contains(.visible))
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved)
+
+        box.displays = [expanded]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved)
+
+        box.displays = [original]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Returning the Dock must not fit the original overhang")
+        coordinator.refreshBoardIfEligible()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved)
+
+        box.displays = [reduced]
+        coordinator.relayoutIfNeeded()
+        let fitted = DisplayRect(x: -4860, y: -4900, width: 900, height: 600)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "Fit when the Dock covers part of the originally visible area")
+        box.displays = [original]
+        coordinator.relayoutIfNeeded()
+        XCTAssertTrue(coordinator.boardPanelForTesting === panel)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved)
+
+        coordinator.stop()
+        box.displays = [expanded]
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let reopened = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(DisplayRect(nsRect: reopened.frame), saved)
+        box.displays = [original]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: reopened.frame), saved, "Opening while expanded must retain the persisted reference")
+        XCTAssertEqual(commits, 0)
+        XCTAssertEqual(settings.boardWindowFrame, saved)
+        XCTAssertEqual(settings.boardWindowReferenceVisibleFrame, original.visibleFrame)
+    }
+
     func testDisplayShrinkFitsBoardWithItsHeaderAboveTheScreen() throws {
         func display(height: Double, id: UInt32 = 1) -> DisplayDescriptor {
             let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: height)
