@@ -987,7 +987,7 @@ public final class AppSessionCoordinator {
         return LoginItemPolicy.menuState(
             status: mgr.status,
             location: mgr.locationState,
-            hasLegacyStartupConfiguration: mgr.legacyLaunchAgentPath != nil
+            launchAgentConfigured: mgr.launchAgentConfigured
         )
     }
 
@@ -996,6 +996,10 @@ public final class AppSessionCoordinator {
         guard let mgr = loginItemManager else {
             logger?.log("app", "launchAtLoginFailed", level: .error, fields: ["reason": "managerUnavailable"])
             return .failed("로그인 항목 관리자를 사용할 수 없습니다.")
+        }
+        if mgr.launchAgentConfigured {
+            logger?.log("app", "launchAtLoginBlocked", level: .warning, fields: ["reason": "launchAgentConfigured"])
+            return .managedByLaunchAgent
         }
         switch mgr.status {
         case .enabled:
@@ -1019,10 +1023,6 @@ public final class AppSessionCoordinator {
                     "reason": Self.loginItemLocationCode(location),
                 ])
                 return .blockedByLocation(location)
-            }
-            if let legacyPath = mgr.legacyLaunchAgentPath {
-                logger?.log("app", "launchAtLoginBlocked", level: .warning, fields: ["reason": "legacyLaunchAgent"])
-                return .legacyLaunchAgentConfigured(plistPath: legacyPath)
             }
             do {
                 try mgr.register()

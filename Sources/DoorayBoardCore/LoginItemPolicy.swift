@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Launch at Login Policy (SMAppService.mainApp + DMG Safeguards)
+// MARK: - Launch at Login Policy
 
 public enum LoginItemStatus: String, Equatable, Sendable {
     case notRegistered
@@ -47,7 +47,7 @@ public enum LoginItemToggleResult: Equatable, Sendable {
     case updated(LoginItemStatus)
     case requiresApproval
     case blockedByLocation(LoginItemLocationState)
-    case legacyLaunchAgentConfigured(plistPath: String)
+    case managedByLaunchAgent
     case failed(String)
 }
 
@@ -73,8 +73,17 @@ public enum LoginItemPolicy {
     public static func menuState(
         status: LoginItemStatus,
         location: LoginItemLocationState,
-        hasLegacyStartupConfiguration: Bool
+        launchAgentConfigured: Bool
     ) -> LoginItemMenuState {
+        if launchAgentConfigured {
+            return LoginItemMenuState(
+                title: "로그인 시 자동 시작 (LaunchAgent에서 관리)",
+                isChecked: true,
+                isMixed: false,
+                isEnabled: false,
+                toolTip: "자동 시작은 LaunchAgent에서 관리하므로 앱에서 바꿀 수 없습니다. 등록·실행 상태는 확인하지 않았습니다."
+            )
+        }
         switch status {
         case .enabled:
             return LoginItemMenuState(
@@ -100,15 +109,6 @@ public enum LoginItemPolicy {
                     isMixed: false,
                     isEnabled: true,
                     toolTip: "DMG·임시 경로에서는 자동 시작을 등록할 수 없습니다. 응용 프로그램(/Applications) 폴더로 이동 후 설정하세요."
-                )
-            }
-            if hasLegacyStartupConfiguration {
-                return LoginItemMenuState(
-                    title: "로그인 시 자동 시작 (LaunchAgent 설정 있음)",
-                    isChecked: true,
-                    isMixed: false,
-                    isEnabled: true,
-                    toolTip: "기존 LaunchAgent 파일에서 자동 시작 설정을 찾았습니다. 등록·실행 상태는 확인하지 않았습니다. 클릭해 전환 방법을 확인하세요."
                 )
             }
             return LoginItemMenuState(

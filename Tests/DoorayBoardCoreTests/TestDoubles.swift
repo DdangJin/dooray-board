@@ -182,6 +182,35 @@ enum ServerFixture {
     }
 }
 
+enum RoomRuleFixture {
+    static let accountDiscriminator = String(repeating: "a", count: 64)
+
+    static func key(_ channelId: String) -> String {
+        RoomRuleTarget.accountKey(channelId, accountDiscriminator: accountDiscriminator)
+    }
+
+    static func target(_ channelId: String) -> RoomRuleTarget {
+        RoomRuleTarget(key: key(channelId))!
+    }
+
+    static func scoped(_ notification: DoorayNotification) -> DoorayNotification {
+        var item = notification
+        item.accountDiscriminator = accountDiscriminator
+        return item
+    }
+
+    final class Directory: RoomDirectoryPort {
+        var onRoomsRead: (@Sendable ([RoomReadReceipt], String?, UInt64, Bool) -> Void)?
+        let ruleRooms: [RoomRuleOption]
+
+        init(channelId: String, title: String) {
+            ruleRooms = [RoomRuleOption(key: RoomRuleFixture.key(channelId), title: title)]
+        }
+
+        func simulateRead() -> SimulatedChannelRead? { nil }
+    }
+}
+
 final class InMemorySettingsStore: @unchecked Sendable, SettingsStorePort {
     private let lock = NSLock()
     private var snapshot: SettingsSnapshot

@@ -89,8 +89,8 @@ struct UpdateBundleSwapTests {
             #expect(updater.inPlaceInstallRefusal == .unwritableInstallDirectory)
 
             let release = AppReleaseInfo(tagName: "v1.99.0", version: "1.99.0", releasePageURL: page,
-                                         dmgDownloadURL: page.appendingPathComponent("DoorayBoard.dmg"),
-                                         dmgFilename: "DoorayBoard.dmg",
+                                         dmgDownloadURL: page.appendingPathComponent("DoorayBoard-1.99.0-universal.dmg"),
+                                         dmgFilename: "DoorayBoard-1.99.0-universal.dmg",
                                          sha256SumsURL: page.appendingPathComponent("SHA256SUMS.txt"))
             let result = await withCheckedContinuation { continuation in
                 updater.installUpdate(release: release) { continuation.resume(returning: $0) }

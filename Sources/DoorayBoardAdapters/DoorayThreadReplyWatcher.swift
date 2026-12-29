@@ -140,7 +140,6 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let connectionMonitor: ServerConnectionMonitor?
     private let hasSession: @Sendable (_ host: String) -> Bool
     private var tenantHost: String?
-    private var tenantDiscriminator: String?
     private var sessionGeneration: UInt64?
     private var accountGeneration: UInt64?
     private var socketGeneration: UInt64 = 0
@@ -328,7 +327,6 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             self.isRunning = true
             self.watcherStartup = self.readClock.sampleWithElapsed()
             self.tenantHost = self.apiHostProvider?()?.lowercased()
-            self.tenantDiscriminator = self.tenantHost.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
             self.sessionGeneration = self.sessionObserver?.authenticatedSessionGeneration
             self.accountGeneration = self.accountGenerationProvider?()
             self.updateSocketLocked()
@@ -427,7 +425,6 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         accountGeneration = observedAccount
         changeViewerLocked(to: nil, retaining: hostChanged ? [] : accountReconciliationCandidates)
         if hostChanged {
-            tenantDiscriminator = host.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
             watcherStartup = readClock.sampleWithElapsed()
             feedBaselined = false
         }
@@ -1379,7 +1376,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             for: entry, title: Self.title(for: identity), thread: identity, isDirect: false,
             viewerId: viewerId(for: thread), sender: sender, mentionRule: mentionRule,
             scope: .init(tenantHost: tenantHost, accountGeneration: accountGeneration,
-                         tenantDiscriminator: tenantDiscriminator, accountDiscriminator: accountDiscriminator),
+                         accountDiscriminator: accountDiscriminator),
             visibility: contentVisibility
         )
     }

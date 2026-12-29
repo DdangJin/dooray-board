@@ -6,7 +6,6 @@ enum ServerMessageFactory {
     struct Scope: Sendable {
         let tenantHost: String?
         let accountGeneration: UInt64?
-        let tenantDiscriminator: String?
         let accountDiscriminator: String?
     }
 
@@ -40,7 +39,6 @@ enum ServerMessageFactory {
         }
         notification.tenantHost = scope.tenantHost
         notification.roomReadAccountGeneration = scope.accountGeneration
-        notification.tenantDiscriminator = scope.tenantDiscriminator
         notification.accountDiscriminator = scope.accountDiscriminator
         notification.isCaptionedPhoto = !isHidden && entry.isImageFile && body == entry.text
         return notification

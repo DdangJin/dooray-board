@@ -78,22 +78,13 @@ extension AppDelegate {
 
     func toggleLaunchAtLogin() {
         switch sessionCoordinator.toggleLaunchAtLogin() {
-        case .updated, .requiresApproval:
+        case .updated, .requiresApproval, .managedByLaunchAgent:
             break
         case .blockedByLocation:
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = "응용 프로그램(/Applications) 폴더 이동 필요"
             alert.informativeText = "DMG 이미지나 임시(AppTranslocation) 경로에서는 '로그인 시 자동 시작'을 등록할 수 없습니다.\nDoorayBoard.app을 응용 프로그램(/Applications) 폴더로 옮긴 뒤 실행해 설정해 주세요."
-            alert.alertStyle = .informational
-            alert.addButton(withTitle: "확인")
-            alert.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
-            alert.runModal()
-        case .legacyLaunchAgentConfigured(let plistPath):
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = "기존 LaunchAgent 자동 시작 설정이 있습니다"
-            alert.informativeText = Self.legacyLaunchAgentMigrationInstructions(plistPath: plistPath)
             alert.alertStyle = .informational
             alert.addButton(withTitle: "확인")
             alert.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
@@ -111,29 +102,6 @@ extension AppDelegate {
                 loginItemManager.openSystemSettingsLoginItems()
             }
         }
-    }
-
-    static func legacyLaunchAgentMigrationInstructions(plistPath: String) -> String {
-        let domain = "gui/$(id -u)"
-        let service = "\(domain)/\(AppConstants.bundleID)"
-        return """
-            설정 파일을 찾았지만 LaunchAgent의 등록·실행 상태는 확인하지 않았습니다. 터미널에서 sudo 없이 먼저 등록 상태를 조회하세요.
-
-            launchctl print \(service)
-
-            등록된 작업의 path가 아래 설정 파일을 가리키는지 확인하세요.
-            설정 파일: \(plistPath)
-
-            등록된 작업의 program(없으면 arguments의 첫 항목)과 설정 파일의 Program(없으면 ProgramArguments의 첫 항목)이 같은 설치본의 DoorayBoard.app/Contents/MacOS/DoorayBoard를 가리키는지도 확인하세요. Label이나 설정 파일만 보고 판단하지 마세요.
-
-            경로가 다르거나 확인할 수 없으면 등록을 해제하지 마세요. 작업이 없다는 결과가 나왔을 때는 launchctl print \(domain)도 성공해야 미등록으로 판단할 수 있습니다.
-
-            등록된 작업의 두 경로가 모두 일치함을 확인한 경우에만 다음 명령을 실행하세요.
-
-            launchctl bootout \(service)
-
-            등록 해제 명령을 실행했다면 위 조회 명령으로 다시 미등록 상태를 확인하세요. 미등록을 확인한 경우에만 Finder에서 설정 파일을 LaunchAgents 폴더 밖으로 옮긴 뒤 앱에서 ‘로그인 시 자동 시작’을 다시 선택하세요.
-            """
     }
 
     func promptCustomDisplayName() {

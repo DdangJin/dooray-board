@@ -76,9 +76,10 @@ struct AppleIntelligenceSummarizer { let availability = SummarizerAvailability.u
 struct DoorayAttachmentEnricher {
     func hasSessionCookie(forHost host: String?) -> Bool { host == "inbox.example.invalid" }
 }
-struct ServiceManagementLoginItemManager {
+@MainActor struct ServiceManagementLoginItemManager {
+    static var configured = false
     let status = LoginItemStatus.notRegistered
-    let legacyLaunchAgentPath: String? = nil
+    var launchAgentConfigured: Bool { Self.configured }
 }
 @MainActor struct DistributedNotificationCenter {
     static func `default`() -> Self { Self() }
@@ -159,6 +160,25 @@ let saved = DisplayDescriptor(displayId: 1, name: "Saved A", frame: bounds, visi
 let temporary = DisplayDescriptor(displayId: 2, name: "Override B", frame: bounds, visibleFrame: bounds, isPrimary: false)
 let settings = SettingsSnapshot(targetDisplayName: saved.name, targetDisplayId: saved.displayId, cliDisplayOverride: display)
 let store = UserDefaultsSettingsStore(saved: settings)
+
+for configured in [false, true] {
+    ServiceManagementLoginItemManager.configured = configured
+    Probe.lines.removeAll()
+    printStatus(settingsStore: store, jsonOutput: false)
+    expect(Probe.lines.contains("launchAtLogin: notRegistered (launchAgentConfigured=\(configured))"),
+           "text distinguishes LaunchAgent configuration from login item registration")
+    expect(!Probe.lines.contains { $0.hasPrefix("hotKeysEnabled:") }, "text has one hot-key status field")
+
+    Probe.lines.removeAll()
+    printStatus(settingsStore: store, jsonOutput: true)
+    let payload = try JSONSerialization.jsonObject(with: Data(Probe.lines.joined().utf8)) as? [String: Any]
+    expect(payload?["launchAtLogin"] as? String == "notRegistered" &&
+           payload?["launchAgentConfigured"] as? Bool == configured && payload?["legacyLaunchAgent"] == nil,
+           "JSON distinguishes LaunchAgent configuration from login item registration")
+    expect(payload?["globalHotKeys"] as? Bool == settings.enableGlobalHotKeys && payload?["hotKeysEnabled"] == nil,
+           "JSON has one hot-key status field")
+}
+ServiceManagementLoginItemManager.configured = false
 
 for (connected, resolution) in [([saved, temporary], saved.name), ([temporary], nil)] {
     ScreenBridge.connected = connected

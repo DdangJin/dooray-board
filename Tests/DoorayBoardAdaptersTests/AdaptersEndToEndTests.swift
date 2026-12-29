@@ -64,7 +64,7 @@ struct AdaptersEndToEndTests {
 
             let host = "e2e-\(UUID().uuidString.lowercased()).dooray.com"
             let configURL = dir.appendingPathComponent("config.json")
-            try #"{"currentTenantId":"t-1","tenantDomains":[{"id":"t-1","default":true,"domain":"\#(host)"}]}"#
+            try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"\#(host)"}]}"#
                 .write(to: configURL, atomically: true, encoding: .utf8)
             let cookieDBURL = dir.appendingPathComponent("Cookies")
             withTempSQLiteDB(at: cookieDBURL.path) { db in

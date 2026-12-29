@@ -283,7 +283,6 @@ final class RoomMessageFeed {
         let scope = connection.scope
         let messageScope = ServerMessageFactory.Scope(
             tenantHost: scope.host, accountGeneration: scope.accountGeneration,
-            tenantDiscriminator: DoorayDeepLinkResolver.tenantDiscriminator(for: scope.host),
             accountDiscriminator: connection.accountDiscriminator
         )
         // The engine classifies the message again if the user's rule differs from this default.

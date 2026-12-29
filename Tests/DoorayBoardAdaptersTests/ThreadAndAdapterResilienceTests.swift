@@ -2193,7 +2193,7 @@ struct ThreadAndAdapterResilienceTests {
             let beta = "beta.dooray.com"
             let config = dir.appendingPathComponent("config.json")
             func selectTenant(_ host: String) throws {
-                try #"{"tenantDomains":[{"domain":"\#(host)"}]}"#.write(to: config, atomically: true, encoding: .utf8)
+                try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"\#(host)"}]}"#.write(to: config, atomically: true, encoding: .utf8)
             }
             try selectTenant(alpha)
             let resolver = DoorayDeepLinkResolver(configPath: config.path)
@@ -2246,7 +2246,7 @@ struct ThreadAndAdapterResilienceTests {
         try withTempDirectory { dir in
             let config = dir.appendingPathComponent("config.json")
             func selectTenant(_ host: String) throws {
-                try #"{"tenantDomains":[{"domain":"\#(host)"}]}"#.write(to: config, atomically: true, encoding: .utf8)
+                try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"\#(host)"}]}"#.write(to: config, atomically: true, encoding: .utf8)
             }
             try selectTenant("alpha.dooray.com")
             let resolver = DoorayDeepLinkResolver(configPath: config.path)
@@ -2553,7 +2553,7 @@ struct ThreadAndAdapterResilienceTests {
             let cookies = dir.appendingPathComponent("Cookies")
             let replacement = dir.appendingPathComponent("Replacement")
             let third = dir.appendingPathComponent("Third")
-            try #"{"tenantDomains":[{"id":"1","default":true,"domain":"\#(host)"}]}"#
+            try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"\#(host)"}]}"#
                 .write(to: config, atomically: true, encoding: .utf8)
             Self.makeValidCookiesSQLite(at: cookies.path, host: host, cookieValue: "fixture-a")
             Self.makeValidCookiesSQLite(at: replacement.path, host: host,
@@ -4211,7 +4211,7 @@ struct ThreadAndAdapterResilienceTests {
         let statusJSON = try run(["--status", "--json"])
         #expect(statusJSON.status == 0)
         let obj = try JSONSerialization.jsonObject(with: Data(statusJSON.stdout.utf8)) as? [String: Any]
-        #expect(obj?["legacyLaunchAgent"] != nil)
+        #expect(obj?["launchAgentConfigured"] is Bool)
         #expect(obj?["summarizerDetail"] != nil)
         #expect(obj?["useDeepLinkOnCardClick"] != nil)
         #expect(obj?["customQuietStartMinute"] != nil)

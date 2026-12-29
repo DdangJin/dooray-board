@@ -526,7 +526,7 @@ final class BannerAndBoardUITests: XCTestCase {
         ]
         let settings = SettingsSnapshot(
             filterMode: .dmAndMentionOnly,
-            hiddenChannelIds: ["11", "12"],
+            hiddenChannelIds: [uiRoomRuleKey("11"), uiRoomRuleKey("12")],
             isPaused: true
         )
         let snapshot = BoardSnapshot(
@@ -772,7 +772,7 @@ final class BannerAndBoardUITests: XCTestCase {
                     isTest: false,
                     channelId: "501",
                     attachment: NotificationAttachment(title: "이슈 #99", text: "상세 내용", titleLink: link.absoluteString, colorHex: "#0a84ff")
-                ),
+                ).withUIRoomRuleAccount(),
             ]
         )
 
@@ -824,7 +824,7 @@ final class BannerAndBoardUITests: XCTestCase {
         }
         XCTAssertEqual(copied, link.absoluteString)
         XCTAssertTrue(dismissed)
-        XCTAssertEqual(muted, RoomRuleTarget(key: "501")!)
+        XCTAssertEqual(muted, uiRoomRuleTarget("501"))
         XCTAssertTrue(toggledPin)
     }
 
@@ -874,7 +874,7 @@ final class BannerAndBoardUITests: XCTestCase {
         let title = "\(thread.parentRoom) | \(thread.topic)"
         let note = DoorayNotification(title: title, subtitle: nil, body: "메시지",
                                       deliveredDate: Date(timeIntervalSince1970: 1_800_000_000), isTest: false,
-                                      channelId: thread.channelId, thread: thread, channelSeq: 1)
+                                      channelId: thread.channelId, thread: thread, channelSeq: 1).withUIRoomRuleAccount()
         let card = ChannelCard(channelId: "874", title: title, messages: [note])
         let snapshot = BoardSnapshot(cards: [card])
         let open = SettingsSnapshot()
@@ -904,7 +904,7 @@ final class BannerAndBoardUITests: XCTestCase {
             board.triggerUndoToastTapForTesting()
             XCTAssertEqual(board.undoToastMessageForTesting, "")
         }
-        XCTAssertEqual(restored, Array(repeating: RoomRuleTarget(key: "874")!, count: 3))
+        XCTAssertEqual(restored, Array(repeating: uiRoomRuleTarget("874"), count: 3))
 
         board.update(snapshot: snapshot, settings: masked)
         board.triggerCardActionForTesting(.mute, cardId: card.id)
@@ -1009,7 +1009,7 @@ final class BannerAndBoardUITests: XCTestCase {
     func testHeldUndoToastPressDoesNotActivateCatchUpReplacement() throws {
         let title = "Review room"
         let note = DoorayNotification(title: title, subtitle: nil, body: "Review requested",
-                                      deliveredDate: Date(timeIntervalSince1970: 1_800_000_000), isTest: false, channelId: "875")
+                                      deliveredDate: Date(timeIntervalSince1970: 1_800_000_000), isTest: false, channelId: "875").withUIRoomRuleAccount()
         let card = ChannelCard(channelId: "875", title: title, messages: [note])
         let settings = SettingsSnapshot(displayMode: .dedicatedBoard)
         let board = DedicatedBoardPanel(
@@ -1050,7 +1050,7 @@ final class BannerAndBoardUITests: XCTestCase {
         showCatchUp()
         let catchUp = try button("보기")
         try performClick(on: catchUp, in: board, at: center(catchUp))
-        XCTAssertEqual(actions, ["undo 875", "catch up"])
+        XCTAssertEqual(actions, ["undo \(uiRoomRuleKey("875"))", "catch up"])
         actions.removeAll()
 
         showUndo()
@@ -2037,7 +2037,7 @@ final class BannerAndBoardUITests: XCTestCase {
                 deliveredDate: now.addingTimeInterval(Double(idx)),
                 isTest: false,
                 channelId: "\(900 + idx)", channelSeq: Int64(idx * 10 + 1)
-            )
+            ).withUIRoomRuleAccount()
             let msg2 = DoorayNotification(
                 title: "방 \(idx)",
                 subtitle: nil,
@@ -2048,7 +2048,7 @@ final class BannerAndBoardUITests: XCTestCase {
                 deliveredDate: now.addingTimeInterval(Double(idx) + 0.5),
                 isTest: false,
                 channelId: "\(900 + idx)", channelSeq: Int64(idx * 10 + 2)
-            )
+            ).withUIRoomRuleAccount()
             let older = (0..<overflow).map { offset -> DoorayNotification in
                 let recordID = Int64(idx * 10 + 3 + offset)
                 let deliveredDate = now.addingTimeInterval(Double(-offset - 1))
@@ -2056,7 +2056,7 @@ final class BannerAndBoardUITests: XCTestCase {
                     title: msg1.title, subtitle: nil,
                     body: "Older update \(offset)", deliveredDate: deliveredDate,
                     isTest: false, channelId: msg1.channelId, channelSeq: recordID
-                )
+                ).withUIRoomRuleAccount()
             }
             var card = ChannelCard(channelId: msg1.channelId, title: msg1.title, messages: [msg2, msg1] + older)
             card.messageDisplayLimit = 2
@@ -2646,7 +2646,7 @@ final class BannerAndBoardUITests: XCTestCase {
                 colorHex: "#0a84ff"
             ),
             thread: ThreadIdentity(channelId: "77", parentRoom: "플랫폼개발팀", topic: "배포 스레드")
-        )
+        ).withUIRoomRuleAccount()
         let wakeAt = now.addingTimeInterval(7200)
         let banner = BannerPanel(
             notification: threadNotif,
@@ -2727,8 +2727,8 @@ final class BannerAndBoardUITests: XCTestCase {
             deliveredDate: now,
             isTest: false,
             channelId: "78"
-        )
-        banner.update(with: roomNotif, settings: SettingsSnapshot(displayMode: .banner, vipChannelIds: ["78"]))
+        ).withUIRoomRuleAccount()
+        banner.update(with: roomNotif, settings: SettingsSnapshot(displayMode: .banner, vipChannelIds: [uiRoomRuleKey("78")]))
         let roomTitles = banner.contextMenuForTesting().items.map(\.title)
         XCTAssertTrue(roomTitles.contains("VIP 해제"))
         XCTAssertTrue(roomTitles.contains("이 대화방 숨기기"))
@@ -3142,7 +3142,7 @@ final class BannerAndBoardUITests: XCTestCase {
         let thread = ThreadIdentity(channelId: "300300", parentRoom: parent, topic: rootText)
         func makeCard(_ title: String, topic: String? = nil, priority: PriorityTier = .mention) -> ChannelCard {
             let identity = topic.map { ThreadIdentity(channelId: thread.channelId, parentRoom: parent, topic: $0) } ?? thread
-            let msg = DoorayNotification(title: title, subtitle: nil, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", priority: priority, deliveredDate: now, isTest: false, channelId: thread.channelId, thread: identity, channelSeq: 1)
+            let msg = DoorayNotification(title: title, subtitle: nil, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", priority: priority, deliveredDate: now, isTest: false, channelId: thread.channelId, thread: identity, channelSeq: 1).withUIRoomRuleAccount()
             return ChannelCard(channelId: "300300", title: title, messages: [msg])
         }
         func makeCardView(_ card: ChannelCard) -> BoardCardView {
@@ -3223,7 +3223,7 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertFalse(boardPanel.botTickerMenuForTesting(for: [botCard]).items.contains { $0.title.contains("\n") })
         boardPanel.triggerCardActionForTesting(.mute, cardId: card.id)
         XCTAssertFalse(boardPanel.undoToastMessageForTesting.contains("\n"))
-        XCTAssertEqual(muted, [RoomRuleTarget(key: "300300")!])
+        XCTAssertEqual(muted, [uiRoomRuleTarget("300300")])
 
         // Quick Control high-priority and recent rows
         let quickState = QuickControlState(
@@ -3296,7 +3296,7 @@ final class BannerAndBoardUITests: XCTestCase {
             DoorayNotification(
                 id: id, title: title, subtitle: nil, body: "Review requested", deliveredDate: date,
                 isTest: false, channelId: room, channelSeq: 1
-            )
+            ).withUIRoomRuleAccount()
         }
         let panel = BannerPanel(notification: note(title: "Shared room", room: "2201"), settings: settings)
         defer { panel.close() }
@@ -3312,14 +3312,14 @@ final class BannerAndBoardUITests: XCTestCase {
         panel.update(with: note(title: "Renamed room", room: "2201"), settings: settings)
         menu.dispatchEnabledItem(at: hide)
         XCTAssertTrue(vip.handler?() == true)
-        XCTAssertEqual(muted, [RoomRuleTarget(key: "2201")!])
-        XCTAssertEqual(promoted, [RoomRuleTarget(key: "2201")!])
+        XCTAssertEqual(muted, [uiRoomRuleTarget("2201")])
+        XCTAssertEqual(promoted, [uiRoomRuleTarget("2201")])
 
         panel.update(with: note(title: "Shared room", room: "2202"), settings: settings)
         menu.dispatchEnabledItem(at: hide)
         XCTAssertFalse(vip.handler?() == true)
-        XCTAssertEqual(muted, [RoomRuleTarget(key: "2201")!])
-        XCTAssertEqual(promoted, [RoomRuleTarget(key: "2201")!])
+        XCTAssertEqual(muted, [uiRoomRuleTarget("2201")])
+        XCTAssertEqual(promoted, [uiRoomRuleTarget("2201")])
     }
 
     func testCoalescedBannerContextMenuCopiesAllMergedMessages() throws {

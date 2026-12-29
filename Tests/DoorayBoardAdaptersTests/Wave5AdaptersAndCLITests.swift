@@ -272,10 +272,8 @@ struct Wave5AdaptersAndCLITests {
         #expect(jsonObject?["pauseState"] != nil)
         #expect(jsonObject?["filterMode"] != nil)
         let globalHotKeys = try #require(jsonObject?["globalHotKeys"] as? NSNumber)
-        let hotKeysEnabled = try #require(jsonObject?["hotKeysEnabled"] as? NSNumber)
         #expect(CFGetTypeID(globalHotKeys) == CFBooleanGetTypeID())
-        #expect(CFGetTypeID(hotKeysEnabled) == CFBooleanGetTypeID())
-        #expect(globalHotKeys.boolValue == hotKeysEnabled.boolValue)
+        #expect(jsonObject?["hotKeysEnabled"] == nil)
 
         // Invalid combinations exit with 2
         let conflictingPause = try CLIAndLockIntegrationTests.runCLI(arguments: ["--pause", "--resume"])

@@ -362,7 +362,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         let h = makeTestEngine(
             initialSettings: SettingsSnapshot(
                 autoExpireOption: .minutes30,
-                vipChannelIds: ["8888"]
+                vipChannelIds: [RoomRuleFixture.key("8888")]
             )
         )
         let now = h.clock.now()
@@ -391,8 +391,8 @@ struct Wave5CoreReliabilityAndFeaturesTests {
             #expect(nextDate > now.addingTimeInterval(25 * 60))
         }
 
-        // A woken card whose title is VIP gets isVIP = true
-        let vipNotif = DoorayNotification(
+        // A woken card in the VIP room gets isVIP = true
+        let vipNotif = RoomRuleFixture.scoped(DoorayNotification(
             title: "VIP룸",
             subtitle: nil,
             body: "안내",
@@ -401,7 +401,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
             isTest: false,
             channelId: "8888",
             channelSeq: 1
-        )
+        ))
         _ = h.engine.showBatch([vipNotif], bypassFilter: false)
         if let vipId = h.engine.snapshot.cards.first(where: { $0.channelId == "8888" })?.id {
             _ = h.engine.snoozeCard(cardId: vipId, duration: 600)
@@ -423,7 +423,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         let h = makeTestEngine(
             initialSettings: SettingsSnapshot(
                 mentionKeywords: ["@김개발"],
-                vipChannelIds: ["902"],
+                vipChannelIds: [RoomRuleFixture.key("902")],
                 mutedKeywords: ["dependabot", "[staging]"]
             )
         )
@@ -450,7 +450,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
             channelId: "901",
             channelSeq: 2
         )
-        let vipMutedKw = DoorayNotification(
+        let vipMutedKw = RoomRuleFixture.scoped(DoorayNotification(
             title: "중요VIP방",
             subtitle: nil,
             body: "김개발: [staging] 긴급",
@@ -461,7 +461,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
             isTest: false,
             channelId: "902",
             channelSeq: 1
-        )
+        ))
         _ = h.engine.showBatch([noisy, noisyMention, vipMutedKw], bypassFilter: false)
         #expect(h.engine.snapshot.cards.count == 2)
         #expect(h.engine.snapshot.cards.contains(where: { $0.channelId == "902" }))

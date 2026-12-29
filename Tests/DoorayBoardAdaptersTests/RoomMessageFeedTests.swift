@@ -21,7 +21,6 @@ struct RoomMessageFeedTests {
         #expect(message.title == "배포 알림" && message.sender == "홍길동" && message.cleanBody == "확인 부탁드립니다")
         #expect(message.tenantHost == Harness.host && message.roomReadAccountGeneration == 1)
         #expect(message.roomRuleKey == RoomRuleTarget.accountKey("101", accountDiscriminator: Harness.account(for: 1)))
-        #expect(message.tenantDiscriminator == DoorayDeepLinkResolver.tenantDiscriminator(for: Harness.host))
         #expect(message.priority == .group && message.messageKind == .group)
         #expect(h.logger.messages.contains { $0.contains("event=detected") && $0.contains("channelId=101 seq=5 source=server") })
 

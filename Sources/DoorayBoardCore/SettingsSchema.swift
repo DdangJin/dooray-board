@@ -6,14 +6,6 @@ public enum DisplayMode: String, CaseIterable, Sendable {
     case dedicatedBoard
     case banner
 
-    public static func fromStoredRawValue(_ raw: String?) -> DisplayMode {
-        guard let raw else { return .dedicatedBoard }
-        if raw == "fullScreen" {
-            return .dedicatedBoard
-        }
-        return DisplayMode(rawValue: raw) ?? .dedicatedBoard
-    }
-
     public var displayTitle: String {
         switch self {
         case .dedicatedBoard: return "전용 보드 (항상 표시)"
@@ -81,10 +73,7 @@ public enum FontScale {
     public static let maxPercent = 160
     public static let stepPercent = 5
     public static let defaultPercent = 100
-    /// Former fixed options, kept as slider tick marks.
     public static let presetPercents = [85, 100, 115, 130]
-    /// Pre-percent UserDefaults key holding a `compact`/`normal`/`large`/`extraLarge` raw value; read only for migration.
-    public static let legacyStorageKey = "fontScale"
 
     public static func normalized(_ percent: Int) -> Int {
         normalized(Double(percent))
@@ -105,16 +94,6 @@ public enum FontScale {
 
     public static func multiplier(forPercent percent: Int) -> Double {
         Double(normalized(percent)) / 100
-    }
-
-    public static func migratedPercent(fromLegacyRawValue raw: String) -> Int? {
-        switch raw {
-        case "compact": return 85
-        case "normal": return 100
-        case "large": return 115
-        case "extraLarge": return 130
-        default: return nil
-        }
     }
 
     public static func displayText(forPercent percent: Int) -> String {
@@ -630,7 +609,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
 
     package func isChannelMuted(_ item: DoorayNotification, at now: Date) -> Bool {
         guard !hiddenChannelIds.isEmpty || !mutedUntilByChannelId.isEmpty else { return false }
-        return item.containsMuteRule {
+        return item.containsRoomRule {
             hiddenChannelIds.contains($0) || (mutedUntilByChannelId[$0].map { $0 > now } ?? false)
         }
     }
@@ -680,8 +659,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
     }
 
     package func isVIPChannel(_ item: DoorayNotification) -> Bool {
-        guard !vipChannelIds.isEmpty else { return false }
-        return hasExplicitVIPRule(item) || item.parentRoomRuleKey.map(vipChannelIds.contains) == true
+        !vipChannelIds.isEmpty && item.containsRoomRule(where: vipChannelIds.contains)
     }
 
     package func hasExplicitVIPRule(_ item: DoorayNotification) -> Bool {

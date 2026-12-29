@@ -6,25 +6,22 @@ import Testing
 
 @Suite("DoorayBoardAdapters Harness")
 struct AdaptersHarnessTests {
-    @Test("Saving room rules leaves unsupported title settings on disk for recovery")
-    func leavesLegacyTitleRulesUntouched() {
+    @Test("Only account-scoped room rules and percent font sizes are used")
+    func accountSettingsOnly() {
         let (suiteName, defaults) = makeIsolatedUserDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
+        let room = "a/" + String(repeating: "a", count: 64) + "/42"
+        let keys = ["42", String(repeating: "b", count: 64) + "/42", room]
         let expires = 1_800_010_800.0
-        defaults.set(["same title"], forKey: "mutedTitles")
-        defaults.set(["same title": expires], forKey: "mutedUntilByTitle")
-        defaults.set(["same title"], forKey: "vipChannelTitles")
-
-        let store = UserDefaultsSettingsStore(defaults: defaults)
-        let loaded = store.load()
-        #expect(loaded.hiddenChannelIds.isEmpty)
-        #expect(loaded.mutedUntilByChannelId.isEmpty)
-        #expect(loaded.vipChannelIds.isEmpty)
-        store.save(SettingsSnapshot())
-
-        #expect(defaults.stringArray(forKey: "mutedTitles") == ["same title"])
-        #expect(defaults.dictionary(forKey: "mutedUntilByTitle") as? [String: Double] == ["same title": expires])
-        #expect(defaults.stringArray(forKey: "vipChannelTitles") == ["same title"])
+        defaults.set("compact", forKey: "fontScale")
+        defaults.set(keys, forKey: "mutedChannelIds")
+        defaults.set(keys, forKey: "vipChannelIds")
+        defaults.set(Dictionary(uniqueKeysWithValues: keys.map { ($0, expires) }), forKey: "mutedUntilByChannelId")
+        let loaded = UserDefaultsSettingsStore(defaults: defaults).load()
+        #expect(loaded.fontScalePercent == FontScale.defaultPercent)
+        #expect(loaded.hiddenChannelIds == [room])
+        #expect(loaded.vipChannelIds == [room])
+        #expect(loaded.mutedUntilByChannelId == [room: Date(timeIntervalSince1970: expires)])
     }
 
     @Test("UserDefaultsSettingsStore round-trips settings without touching UserDefaults.standard")
@@ -38,8 +35,7 @@ struct AdaptersHarnessTests {
         let overrideDate = Date(timeIntervalSince1970: 1_800_003_600)
         let focusOverrideDate = Date(timeIntervalSince1970: 1_800_007_200)
         let mutedUntilDate = Date(timeIntervalSince1970: 1_800_010_800)
-        let scopedHidden = "\(DoorayDeepLinkResolver.tenantDiscriminator(for: "alpha.example"))/55502"
-        let scopedTemporary = "\(DoorayDeepLinkResolver.tenantDiscriminator(for: "beta.example"))/55503"
+        let unscopedRoom = String(repeating: "b", count: 64) + "/55502"
         let account = DoorayDeepLinkResolver.accountDiscriminator(host: "alpha.example", memberId: "42")
         let accountRoom = RoomRuleTarget.accountKey("55502", accountDiscriminator: account)
 
@@ -48,8 +44,8 @@ struct AdaptersHarnessTests {
             filterMode: .humanOnly,
             includeChannelMention: true,
             mentionKeywords: ["@김개발", "긴급"],
-            hiddenChannelIds: ["55502", scopedHidden, accountRoom],
-            mutedUntilByChannelId: ["55503": mutedUntilDate, scopedTemporary: mutedUntilDate, accountRoom: mutedUntilDate],
+            hiddenChannelIds: [accountRoom],
+            mutedUntilByChannelId: [accountRoom: mutedUntilDate],
             doorayMemberId: "998877",
             targetDisplayName: "DELL U2723QE",
             targetDisplayId: 4242,
@@ -87,13 +83,12 @@ struct AdaptersHarnessTests {
         input.boardWindowReferenceVisibleFrame = DisplayRect(x: -1280, y: 0, width: 1280, height: 775)
         store.save(input)
 
-        // Verify raw physical keys match legacy contract (ADR-0005)
         for key in SettingsKey.allCases {
             #expect(defaults.object(forKey: key.rawValue) != nil, "Expected raw key \(key.rawValue) to be written")
         }
-        #expect(Set(defaults.stringArray(forKey: SettingsKey.mutedChannelIds.rawValue) ?? []) == ["55502", scopedHidden, accountRoom])
-        #expect(Set(defaults.dictionary(forKey: SettingsKey.mutedUntilByChannelId.rawValue)?.keys.map { $0 } ?? [])
-                == ["55503", scopedTemporary, accountRoom])
+        #expect(defaults.stringArray(forKey: SettingsKey.mutedChannelIds.rawValue) == [accountRoom])
+        #expect(defaults.dictionary(forKey: SettingsKey.mutedUntilByChannelId.rawValue) as? [String: Double]
+                == [accountRoom: mutedUntilDate.timeIntervalSince1970])
         #expect(defaults.stringArray(forKey: SettingsKey.vipChannelIds.rawValue) == [accountRoom])
 
         let loaded = store.load()
@@ -103,7 +98,9 @@ struct AdaptersHarnessTests {
             $0.hiddenChannelIds.insert("alpha.example/55502")
             $0.mutedUntilByChannelId["beta.example/55503"] = mutedUntilDate
             $0.vipChannelIds.insert("Room that has no ID")
-            $0.vipChannelIds.insert(scopedHidden)
+            $0.vipChannelIds.insert(unscopedRoom)
+            $0.hiddenChannelIds.insert(unscopedRoom)
+            $0.mutedUntilByChannelId["55503"] = mutedUntilDate
         }
         let cached = store.load()
         #expect(cached.hiddenChannelIds == input.hiddenChannelIds)
@@ -129,8 +126,7 @@ struct AdaptersHarnessTests {
         #expect(corrupted.boardWindowFrame == nil)
         #expect(corrupted.boardPlacement == .fullScreen)
 
-        // Legacy "fullScreen" raw value compatibility
-        defaults.set("fullScreen", forKey: SettingsKey.displayStyle.rawValue)
+        defaults.set("invalid", forKey: SettingsKey.displayStyle.rawValue)
         #expect(store.load().displayMode == .dedicatedBoard)
     }
 
@@ -220,39 +216,10 @@ struct AdaptersHarnessTests {
         #expect(store.load().targetDisplayName == "External 32")
     }
 
-    @Test("Room titles saved by an earlier version are erased at launch, and other settings stay")
-    func savedRoomTitlesAreErased() {
+    @Test("UserDefaultsSettingsStore normalizes stored percents")
+    func settingsStoreFontScalePercent() {
         let (suiteName, defaults) = makeIsolatedUserDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
-        defaults.set(["개발팀": "9100"], forKey: "cachedTitleToChannelId")
-        defaults.set(["운영팀"], forKey: "cachedAmbiguousTitles")
-        defaults.set(["공지"], forKey: "cachedServerOnlyTitles")
-        defaults.set(["discriminator": "fixture"], forKey: "cachedTitleMappingScope")
-        defaults.set("External 27", forKey: SettingsKey.targetDisplayName.rawValue)
-
-        let store = UserDefaultsSettingsStore(defaults: defaults)
-
-        for key in ["cachedTitleToChannelId", "cachedAmbiguousTitles", "cachedServerOnlyTitles", "cachedTitleMappingScope"] {
-            #expect(defaults.object(forKey: key) == nil, "\(key)")
-        }
-        #expect(store.load().targetDisplayName == "External 27")
-    }
-
-    @Test("UserDefaultsSettingsStore migrates the legacy fontScale enum and normalizes stored percents")
-    func settingsStoreFontScalePercentMigration() {
-        let legacyCases: [(String?, Int)] = [
-            ("compact", 85), ("normal", 100), ("large", 115), ("extraLarge", 130), ("bogus", 100), (nil, 100),
-        ]
-        for (legacyRaw, expected) in legacyCases {
-            let (suiteName, defaults) = makeIsolatedUserDefaults()
-            defer { defaults.removePersistentDomain(forName: suiteName) }
-            if let legacyRaw { defaults.set(legacyRaw, forKey: "fontScale") }
-            #expect(UserDefaultsSettingsStore(defaults: defaults).load().fontScalePercent == expected)
-        }
-
-        let (suiteName, defaults) = makeIsolatedUserDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        defaults.set("extraLarge", forKey: "fontScale")
         defaults.set(90, forKey: SettingsKey.fontScalePercent.rawValue)
         #expect(UserDefaultsSettingsStore(defaults: defaults).load().fontScalePercent == 90)
 

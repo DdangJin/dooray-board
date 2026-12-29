@@ -1,3 +1,4 @@
+import CoreFoundation
 import CryptoKit
 import DoorayBoardCore
 import Foundation
@@ -5,9 +6,8 @@ import Foundation
 public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolverPort {
     private let configPath: String
     private let lock = NSLock()
-    private var cachedDomain: String?
+    private var cachedTenant: (id: UInt64, domain: String)?
     private var cachedConfigStat: StatSnapshot?
-    private var cachedTenantIdentity: TenantIdentity?
 
     public init(
         configPath: String = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.doorayConfigRelativePath)
@@ -19,18 +19,10 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
         resolveDomain()
     }
 
-    // Local preferences need a stable scope, not the raw tenant domain.
-    package static func tenantDiscriminator(for host: String) -> String {
-        scopeDiscriminator(host)
-    }
-
+    // Local preferences need a stable scope, not the raw host or member ID.
     static func accountDiscriminator(host: String, memberId: String) -> String {
-        scopeDiscriminator("account:\(host):\(memberId)")
-    }
-
-    private static func scopeDiscriminator(_ value: String) -> String {
         var hasher = SHA256()
-        hasher.update(data: Data(value.utf8))
+        hasher.update(data: Data("account:\(host):\(memberId)".utf8))
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
@@ -47,31 +39,22 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
         defer { lock.unlock() }
 
         let stat = StatSnapshot.capture(path: configPath)
-        if stat.exists, cachedConfigStat == stat {
-            return cachedDomain
+        if cachedConfigStat == stat {
+            return cachedTenant?.domain
         }
-        guard stat.exists,
-              let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
-              let config = Self.tenantConfig(data) else { return cachedDomain }
+        guard stat.exists, let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)) else {
+            return cachedTenant?.domain
+        }
 
-        let entry = Self.preferredEntry(in: config)
-        let resolved = entry.flatMap(Self.domain(in:))
-        let identity: TenantIdentity?
-        if let domains = config.domains {
-            identity = entry.flatMap { Self.identity(of: $0, tenantCount: domains.count) }
-        } else {
-            // A partial config can report a tenant switch before its domain list is usable.
-            guard let currentId = config.currentId else { return cachedDomain }
-            identity = .id(currentId)
+        let selection = Self.tenantSelection(from: data)
+        if let selection, let domain = selection.domain {
+            cachedTenant = (selection.id, domain)
+        } else if selection?.id != cachedTenant?.id {
+            // Only a confirmed selection of the same tenant may reuse a missing access domain.
+            cachedTenant = nil
         }
-        // A transient domain failure can only reuse a host from the same selection.
-        if resolved == nil, let identity, identity == cachedTenantIdentity {
-            return cachedDomain
-        }
-        cachedDomain = resolved
-        cachedTenantIdentity = resolved == nil ? nil : identity
         cachedConfigStat = stat
-        return resolved
+        return cachedTenant?.domain
     }
 
     public static func sanitizeDomain(_ raw: String?) -> String? {
@@ -79,41 +62,37 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     }
 
     public static func parseDomain(fromConfigData data: Data) -> String? {
-        tenantConfig(data).flatMap(preferredEntry(in:)).flatMap(domain(in:))
+        tenantSelection(from: data)?.domain
     }
 
-    private typealias TenantConfig = (currentId: String?, domains: [[String: Any]]?)
+    // A missing domain differs from an invalid config: only the former proves the selected ID.
+    private static func tenantSelection(from data: Data) -> (id: UInt64, domain: String?)? {
+        guard let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let currentId = tenantID(config["currentTenantId"]),
+              let domains = config["tenantDomains"] as? [[String: Any]] else { return nil }
 
-    private enum TenantIdentity: Equatable {
-        case id(String)
-        case soleAnonymousTenant
-    }
-
-    private static func identity(of entry: [String: Any], tenantCount: Int) -> TenantIdentity? {
-        if let id = entry["id"] as? String, !id.isEmpty {
-            return .id(id)
+        var selected: [String: Any]?
+        for entry in domains {
+            guard let id = tenantID(entry["id"]) else { return nil }
+            guard id == currentId else { continue }
+            guard selected == nil else { return nil }
+            selected = entry
         }
-        // Legacy single-tenant configs can omit the ID. With multiple entries there is no stable match.
-        return tenantCount == 1 ? .soleAnonymousTenant : nil
+        guard let selected else { return nil }
+        guard let value = selected["accessDomainName"], !(value is NSNull) else { return (currentId, nil) }
+        guard let raw = value as? String else { return nil }
+        if raw.isEmpty { return (currentId, nil) }
+        guard let domain = sanitizeDomain(raw) else { return nil }
+        return (currentId, domain)
     }
 
-    private static func tenantConfig(_ data: Data) -> TenantConfig? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        let currentId = (obj["currentTenantId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (currentId?.isEmpty == false ? currentId : nil, obj["tenantDomains"] as? [[String: Any]])
-    }
-
-    private static func preferredEntry(in config: TenantConfig) -> [String: Any]? {
-        guard let domains = config.domains else { return nil }
-        if let currentId = config.currentId {
-            return domains.first(where: { ($0["id"] as? String) == currentId })
-        }
-        return domains.first(where: { ($0["default"] as? Bool) == true }) ?? domains.first
-    }
-
-    private static func domain(in entry: [String: Any]) -> String? {
-        sanitizeDomain(entry["accessDomainName"] as? String)
-            ?? sanitizeDomain(entry["domain"] as? String)
+    private static func tenantID(_ value: Any?) -> UInt64? {
+        // Do not coerce booleans or round a floating-point value into a tenant ID.
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(number as CFNumber),
+              number.compare(0) == .orderedDescending else { return nil }
+        return number.uint64Value
     }
 
     public static func isStrictAsciiDigits(_ value: String?) -> Bool {

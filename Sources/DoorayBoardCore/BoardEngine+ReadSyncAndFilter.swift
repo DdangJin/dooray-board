@@ -299,7 +299,6 @@ extension BoardEngine {
 
     private func canAddRoomRuleLocked(_ target: RoomRuleTarget) -> Bool {
         let key = target.key
-        guard target.isAccountScoped else { return DeepLinkValidator.isStrictAsciiDigits(key) }
         if recentRoomRules.contains(where: {
             $0.option.key == key
                 && isCurrentRoutingAccount(tenantHost: $0.tenantHost, accountGeneration: $0.accountGeneration)

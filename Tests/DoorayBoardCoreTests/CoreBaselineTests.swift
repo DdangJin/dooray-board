@@ -14,8 +14,8 @@ struct CoreBaselineTests {
         #expect(CardSummaryPolicy.sanitizeActionTag("일정 공유") == "일정 공유")
     }
 
-    @Test("Settings preserve legacy keys and defaults")
-    func settingsCompatibility() {
+    @Test("Settings use percent sizes and dedicated board defaults")
+    func settingsDefaults() {
         #expect(SettingsKey.fontScalePercent.rawValue == "fontScalePercent")
         #expect(SettingsKey(rawValue: "fontScale") == nil)
         let defaults = SettingsSnapshot()
@@ -28,8 +28,8 @@ struct CoreBaselineTests {
         #expect(defaults.boardWindowFrame == nil)
     }
 
-    @Test("FontScale clamps to 70...160, snaps to 5% steps, and migrates legacy enum values")
-    func fontScalePercentNormalizationAndMigration() {
+    @Test("FontScale limits sizes to 70...160 and snaps to 5% steps")
+    func fontScalePercentNormalization() {
         #expect(FontScale.minPercent == 70)
         #expect(FontScale.maxPercent == 160)
         #expect(FontScale.stepPercent == 5)
@@ -60,11 +60,6 @@ struct CoreBaselineTests {
         #expect(FontScale.multiplier(forPercent: 160) == 1.6)
         #expect(FontScale.multiplier(forPercent: 999) == 1.6)
 
-        #expect(FontScale.migratedPercent(fromLegacyRawValue: "compact") == 85)
-        #expect(FontScale.migratedPercent(fromLegacyRawValue: "normal") == 100)
-        #expect(FontScale.migratedPercent(fromLegacyRawValue: "large") == 115)
-        #expect(FontScale.migratedPercent(fromLegacyRawValue: "extraLarge") == 130)
-        #expect(FontScale.migratedPercent(fromLegacyRawValue: "bogus") == nil)
         #expect(FontScale.accessibilityValue(forPercent: 85) == "글자 크기 85%")
 
         var settings = SettingsSnapshot()
@@ -87,12 +82,12 @@ struct CoreBaselineTests {
 
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         func message(_ id: String) -> DoorayNotification {
-            DoorayNotification(title: "Same room label", subtitle: nil, body: "A message",
-                               deliveredDate: now, isTest: false, channelId: id)
+            RoomRuleFixture.scoped(DoorayNotification(title: "Same room label", subtitle: nil, body: "A message",
+                                                      deliveredDate: now, isTest: false, channelId: id))
         }
         var settings = SettingsSnapshot(
-            hiddenChannelIds: ["1"],
-            mutedUntilByChannelId: ["2": now.addingTimeInterval(600), "3": now]
+            hiddenChannelIds: [RoomRuleFixture.key("1")],
+            mutedUntilByChannelId: [RoomRuleFixture.key("2"): now.addingTimeInterval(600), RoomRuleFixture.key("3"): now]
         )
         #expect(settings.isChannelMuted(message("1"), at: now))
         #expect(settings.isChannelMuted(message("2"), at: now))
@@ -100,7 +95,7 @@ struct CoreBaselineTests {
         #expect(settings.activeTemporaryMuteCount(at: now) == 1)
 
         settings.pruneExpiredTemporaryMutes(at: now)
-        #expect(settings.mutedUntilByChannelId == ["2": now.addingTimeInterval(600)])
+        #expect(settings.mutedUntilByChannelId == [RoomRuleFixture.key("2"): now.addingTimeInterval(600)])
     }
 
     @Test("Room rules do not cross accounts even when the room number and title coincide")
@@ -114,7 +109,6 @@ struct CoreBaselineTests {
         var first = DoorayNotification(title: "Same room label", subtitle: nil, body: "Message",
                                        deliveredDate: now, isTest: false, channelId: "42")
         first.tenantHost = "rooms.example.invalid"
-        first.tenantDiscriminator = tenant
         first.accountDiscriminator = firstAccount
         var second = first
         second.accountDiscriminator = secondAccount
@@ -129,15 +123,18 @@ struct CoreBaselineTests {
         #expect(settings.isChannelMuted(first, at: now))
         #expect(!settings.isChannelMuted(second, at: now))
 
-        let tenantKey = RoomRuleTarget.tenantKey("42", tenantDiscriminator: tenant)
+        let tenantKey = "\(tenant)/42"
         settings.hiddenChannelIds = [tenantKey]
         settings.vipChannelIds = [tenantKey]
         #expect(!settings.isVIPChannel(first))
         #expect(!settings.hasExplicitVIPRule(second))
-        #expect(settings.isChannelMuted(first, at: now))
-        #expect(settings.isChannelMuted(second, at: now))
-        second.tenantDiscriminator = String(repeating: "d", count: 64)
+        #expect(!settings.isChannelMuted(first, at: now))
         #expect(!settings.isChannelMuted(second, at: now))
+        #expect(RoomRuleTarget(key: tenantKey) == nil)
+        #expect(RoomRuleTarget(key: "42") == nil)
+        let unowned = DoorayNotification(title: "Same room label", subtitle: nil, body: "Message",
+                                         deliveredDate: now, isTest: false, channelId: "42")
+        #expect(unowned.roomRuleKey == nil)
     }
 
     @Test("A rule cannot be made from a title or a partial account key",
@@ -153,15 +150,16 @@ struct CoreBaselineTests {
         let topic = "재시작 일정"
         let title = "\(parent) | \(topic)"
         let identity = ThreadIdentity(channelId: "42", parentChannelId: "40", parentRoom: parent, topic: topic)
-        let settings = SettingsSnapshot(hiddenChannelIds: ["40"], vipChannelIds: ["40"])
-        let room = NotificationClassifier.makeNotification(
+        let key = RoomRuleFixture.key("40")
+        let settings = SettingsSnapshot(hiddenChannelIds: [key], vipChannelIds: [key])
+        let room = RoomRuleFixture.scoped(NotificationClassifier.makeNotification(
             title: title, subtitle: nil, body: "확인", deliveredDate: now,
             isTest: false, channelId: "41", rule: MentionRule(), channelSeq: 1
-        )
-        let thread = NotificationClassifier.makeNotification(
+        ))
+        let thread = RoomRuleFixture.scoped(NotificationClassifier.makeNotification(
             title: title, subtitle: nil, body: "확인", deliveredDate: now,
             isTest: false, channelId: "42", rule: MentionRule(), thread: identity, channelSeq: 1
-        )
+        ))
         #expect(!room.isThread)
         #expect(room.priority == .group)
         #expect(!settings.isChannelMuted(room, at: now))
@@ -175,15 +173,15 @@ struct CoreBaselineTests {
         #expect(!settings.hasExplicitVIPRule(thread))
         #expect(ChannelTitleFormatter.displayTitle(thread.title, hidingThreadTopic: true, thread: identity) == parent)
 
-        let sameThreadNewTitle = DoorayNotification(
+        let sameThreadNewTitle = RoomRuleFixture.scoped(DoorayNotification(
             title: "변경된 제목", subtitle: nil, body: "다음 답글",
             deliveredDate: now, isTest: false, channelId: "42", thread: identity, channelSeq: 2
-        )
-        let otherThread = DoorayNotification(
+        ))
+        let otherThread = RoomRuleFixture.scoped(DoorayNotification(
             title: title, subtitle: nil, body: "다른 답글",
             deliveredDate: now, isTest: false, channelId: "43",
             thread: ThreadIdentity(channelId: "43", parentRoom: parent, topic: topic), channelSeq: 1
-        )
+        ))
         let snapshot = BoardSnapshot(cards: [
             ChannelCard(channelId: "42", title: title, messages: [thread]),
         ])
@@ -227,14 +225,6 @@ struct CoreBaselineTests {
         #expect(original.isSameConversation(as: message("다른 말", seq: 6)))
         #expect(!original.isSameConversation(as: message(channel: "43")))
         #expect(!original.isSameConversation(as: message(account: 2)))
-    }
-
-    @Test("Legacy fullScreen displayStyle maps cleanly to dedicatedBoard")
-    func legacyDisplayModeCompatibility() {
-        #expect(DisplayMode.fromStoredRawValue("fullScreen") == .dedicatedBoard)
-        #expect(DisplayMode.fromStoredRawValue("banner") == .banner)
-        #expect(DisplayMode.fromStoredRawValue(nil) == .dedicatedBoard)
-        #expect(DisplayMode.fromStoredRawValue("unknown") == .dedicatedBoard)
     }
 
     @Test("DoorayColorParser handles named colors, hex codes, and fallback")
@@ -447,27 +437,31 @@ struct CoreBaselineTests {
         #expect(LoginItemPolicy.validateBundlePath("\(home)/Downloads/DoorayBoard.app", homeDirectory: home) == .outsideApplications)
         #expect(LoginItemPolicy.validateBundlePath("/tmp/DoorayBoard", homeDirectory: home) == .notAppBundle)
 
-        let enabledState = LoginItemPolicy.menuState(status: .enabled, location: .eligible, hasLegacyStartupConfiguration: false)
+        let enabledState = LoginItemPolicy.menuState(status: .enabled, location: .eligible, launchAgentConfigured: false)
         #expect(enabledState.isChecked)
         #expect(!enabledState.isMixed)
         #expect(enabledState.title == "로그인 시 자동 시작")
 
-        let approvalState = LoginItemPolicy.menuState(status: .requiresApproval, location: .eligible, hasLegacyStartupConfiguration: false)
+        let approvalState = LoginItemPolicy.menuState(status: .requiresApproval, location: .eligible, launchAgentConfigured: false)
         #expect(!approvalState.isChecked)
         #expect(approvalState.isMixed)
         #expect(approvalState.title.contains("승인 필요"))
 
-        let dmgBlocked = LoginItemPolicy.menuState(status: .notRegistered, location: .mountedVolume, hasLegacyStartupConfiguration: false)
+        let dmgBlocked = LoginItemPolicy.menuState(status: .notRegistered, location: .mountedVolume, launchAgentConfigured: false)
         #expect(!dmgBlocked.isChecked)
         #expect(dmgBlocked.isEnabled)
         #expect(dmgBlocked.title.contains("/Applications 이동 필요"))
 
-        let legacyConfigured = LoginItemPolicy.menuState(status: .notRegistered, location: .eligible, hasLegacyStartupConfiguration: true)
-        #expect(legacyConfigured.isChecked)
-        #expect(legacyConfigured.title.contains("LaunchAgent 설정 있음"))
-        #expect(legacyConfigured.toolTip.contains("등록·실행 상태는 확인하지 않았습니다"))
+        for status: LoginItemStatus in [.notRegistered, .notFound, .enabled, .requiresApproval] {
+            let managed = LoginItemPolicy.menuState(status: status, location: .mountedVolume, launchAgentConfigured: true)
+            #expect(managed.isChecked)
+            #expect(!managed.isMixed)
+            #expect(!managed.isEnabled)
+            #expect(managed.title.contains("LaunchAgent에서 관리"))
+            #expect(managed.toolTip.contains("등록·실행 상태는 확인하지 않았습니다"))
+        }
 
-        let offState = LoginItemPolicy.menuState(status: .notRegistered, location: .eligible, hasLegacyStartupConfiguration: false)
+        let offState = LoginItemPolicy.menuState(status: .notRegistered, location: .eligible, launchAgentConfigured: false)
         #expect(!offState.isChecked)
         #expect(!offState.isMixed)
         #expect(offState.title == "로그인 시 자동 시작")
@@ -508,6 +502,68 @@ struct CoreBaselineTests {
         #expect(selected == canonical)
         #expect(release.dmgDownloadURL?.absoluteString == "\(downloadURL)/\(canonical)")
         #expect(AppUpdatePolicy.parseExpectedSHA256(from: sums, filename: selected) == hash)
+    }
+
+    @Test(arguments: [
+        ["DoorayBoard-1.15.0-preview-universal.dmg", "SHA256SUMS.txt"],
+        ["DoorayBoard-v1.15.0-universal.dmg", "SHA256SUMS.txt"],
+        ["doorayboard-1.15.0-universal.dmg", "SHA256SUMS.txt"],
+        ["DoorayBoard-1.14.0-universal.dmg", "SHA256SUMS.txt"],
+        ["DoorayBoard-universal.dmg", "SHA256SUMS.txt"],
+        ["DoorayBoard.dmg", "SHA256SUMS.txt"],
+        ["DoorayBoard.zip", "SHA256SUMS.txt"],
+        ["DoorayBoard-1.15.0-arm64.dmg", "SHA256SUMS-arm64.txt"],
+        ["DoorayBoard-1.15.0-arm64.dmg", "SHA256SUMS-arm64.txt", "SHA256SUMS.txt"],
+        ["DoorayBoard-1.15.0-x86_64.dmg", "SHA256SUMS-x86_64.txt", "SHA256SUMS.txt"],
+        ["DoorayBoard-1.15.0-universal.dmg", "SHA256SUMS-arm64.txt"],
+        ["DoorayBoard-1.15.0-universal.dmg"],
+        ["SHA256SUMS.txt"],
+    ])
+    func appUpdatePolicyOffersOnlyManualUpdatesWithoutCanonicalPair(filenames: [String]) throws {
+        let page = "https://github.com/DdangJin/dooray-board/releases/tag/v1.15.0"
+        let download = "https://github.com/DdangJin/dooray-board/releases/download/v1.15.0"
+        let json = try JSONSerialization.data(withJSONObject: [
+            "tag_name": "v1.15.0",
+            "html_url": page,
+            "assets": filenames.map { ["name": $0, "browser_download_url": "\(download)/\($0)"] },
+        ])
+        let release = try #require(AppUpdatePolicy.parseLatestReleaseJSON(json, currentVersion: "1.14.0"))
+        #expect(release.releasePageURL.absoluteString == page)
+        #expect(release.version == "1.15.0")
+        #expect(release.dmgFilename == nil)
+        #expect(release.dmgDownloadURL == nil)
+        #expect(release.sha256SumsURL == nil)
+    }
+
+    @Test(arguments: ["mismatched DMG path", "mismatched checksum path", "untrusted DMG", "untrusted checksum"])
+    func appUpdatePolicyDoesNotAdvertiseInvalidCanonicalAssetURLs(problem: String) throws {
+        let root = "https://github.com/DdangJin/dooray-board/releases"
+        let download = "\(root)/download/v1.15.0"
+        let dmg = "DoorayBoard-1.15.0-universal.dmg"
+        let sums = "SHA256SUMS.txt"
+        let dmgURL = switch problem {
+        case "mismatched DMG path": "\(download)/DoorayBoard.dmg"
+        case "untrusted DMG": "https://untrusted.example.invalid/\(dmg)"
+        default: "\(download)/\(dmg)"
+        }
+        let sumsURL = switch problem {
+        case "mismatched checksum path": "\(download)/SHA256SUMS-arm64.txt"
+        case "untrusted checksum": "https://untrusted.example.invalid/\(sums)"
+        default: "\(download)/\(sums)"
+        }
+        let data = try JSONSerialization.data(withJSONObject: [
+            "tag_name": "v1.15.0",
+            "html_url": "\(root)/tag/v1.15.0",
+            "assets": [
+                ["name": dmg, "browser_download_url": dmgURL],
+                ["name": sums, "browser_download_url": sumsURL],
+            ],
+        ])
+        let release = try #require(AppUpdatePolicy.parseLatestReleaseJSON(data, currentVersion: "1.14.0"))
+        #expect(release.releasePageURL.absoluteString == "\(root)/tag/v1.15.0")
+        #expect(release.dmgFilename == nil)
+        #expect(release.dmgDownloadURL == nil)
+        #expect(release.sha256SumsURL == nil)
     }
 
     @Test("AppUpdatePolicy parses SemVer, validates GitHub Releases JSON/SHA-256, and checks installation eligibility")

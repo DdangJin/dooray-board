@@ -117,7 +117,6 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "macOSFocusActive": settings.isMacOSFocusActive,
             "hideFromScreenSharing": settings.hideFromScreenSharing,
             "globalHotKeys": settings.enableGlobalHotKeys,
-            "hotKeysEnabled": settings.enableGlobalHotKeys,
             "useDeepLinkOnCardClick": settings.useDeepLinkOnCardClick,
             "lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled,
             "playSoundOnHighPriority": settings.playSoundOnHighPriority,
@@ -127,7 +126,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "wapiHost": deepLinkHost ?? "missing",
             "sessionCookie": hasSessionCookie ? "present" : "missing",
             "launchAtLogin": loginManager.status.rawValue,
-            "legacyLaunchAgent": loginManager.legacyLaunchAgentPath != nil,
+            "launchAgentConfigured": loginManager.launchAgentConfigured,
             "readSync": readSync.rawValue,
             "roomDirectory": roomDirectory.map {
                 ["rooms": $0.rooms, "untitledRooms": $0.untitledRooms, "unnamedDirect": $0.unnamedDirect] as Any
@@ -174,7 +173,6 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("focusSync: \(settings.syncWithMacOSFocus) (macOSFocus=\(settings.isMacOSFocusActive))")
     print("hideFromScreenSharing: \(settings.hideFromScreenSharing)")
     print("globalHotKeys: \(settings.enableGlobalHotKeys)")
-    print("hotKeysEnabled: \(settings.enableGlobalHotKeys)")
     print("useDeepLinkOnCardClick: \(settings.useDeepLinkOnCardClick)")
     print("lowPowerMode: \(ProcessInfo.processInfo.isLowPowerModeEnabled)")
     print("playSoundOnHighPriority: \(settings.playSoundOnHighPriority)")
@@ -182,7 +180,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("summarizerDetail: \(summarizerAvailability.userDescription)")
     print("wapiHost: \(deepLinkHost ?? "missing")")
     print("sessionCookie: \(hasSessionCookie ? "present" : "missing")")
-    print("launchAtLogin: \(loginManager.status.rawValue) (legacyLaunchAgent=\(loginManager.legacyLaunchAgentPath != nil))")
+    print("launchAtLogin: \(loginManager.status.rawValue) (launchAgentConfigured=\(loginManager.launchAgentConfigured))")
     print("readSync: \(readSync.rawValue)"
         + (readSync == .stopped ? " · 읽은 대화방의 카드가 자동으로 정리되지 않습니다" : ""))
     print("roomDirectory: " + (roomDirectory.map {

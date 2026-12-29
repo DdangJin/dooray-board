@@ -23,43 +23,49 @@ struct DeepLinkAndFocusTests {
         #expect(!DoorayDeepLinkResolver.isStrictAsciiDigits(""))
     }
 
-    @Test("DoorayDeepLinkResolver.parseDomain prefers currentTenantId + accessDomainName, falls back to default then first")
-    func parseDomainPrecedence() throws {
-        // PARITY_MATRIX §1.3 L217-229 (4 assertions)
-        let migrationConfig = try #require("""
-        {"currentTenantId":"t-2","tenantDomains":[
-          {"id":"t-1","default":true,"domain":"alpha.dooray.com"},
-          {"id":"t-2","default":false,"domain":"alpha.dooray.com","accessDomainName":"beta.dooray.com"}
+    @Test("Tenant IDs above the floating-point precision limit select the exact access domain")
+    func tenantSelectionUsesExactIntegerAndAccessDomain() {
+        let config = """
+        {"currentTenantId":9007199254740993,"tenantDomains":[
+          {"id":9007199254740992,"default":true,"accessDomainName":"alpha.dooray.com"},
+          {"id":9007199254740993,"accessDomainName":"beta.dooray.com","domain":"legacy.dooray.com"}
         ]}
-        """.data(using: .utf8))
-        #expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: migrationConfig) == "beta.dooray.com")
-
-        let defaultConfig = try #require("""
-        {"tenantDomains":[
-          {"id":"t-1","default":false,"domain":"first.dooray.com"},
-          {"id":"t-2","default":true,"domain":"default.dooray.com"}
-        ]}
-        """.data(using: .utf8))
-        #expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: defaultConfig) == "default.dooray.com")
-
-        let firstConfig = try #require("""
-        {"tenantDomains":[{"id":"t-1","domain":"only.dooray.com"}]}
-        """.data(using: .utf8))
-        #expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: firstConfig) == "only.dooray.com")
-
-        #expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: Data("{bad".utf8)) == nil)
+        """
+        #expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: Data(config.utf8)) == "beta.dooray.com")
     }
 
-    @Test("DoorayDeepLinkResolver invalidates cached config via StatSnapshot on atomic replace and builds valid URLs")
+    @Test("Only a unique positive integer selection with a valid access domain is routable", arguments: [
+        #"{"tenantDomains":[{"id":1,"default":true,"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"tenantDomains":[{"id":1,"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"tenantDomains":[{"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":1,"tenantDomains":[{"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":1,"tenantDomains":[{"id":2,"default":true,"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"alpha.dooray.com"},{"id":1}]}"#,
+        #"{"currentTenantId":true,"tenantDomains":[{"id":1,"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":1,"tenantDomains":[{"id":true,"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":"1","tenantDomains":[{"id":"1","accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":1,"tenantDomains":[{"id":"1","accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":0,"tenantDomains":[{"id":0,"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":-1,"tenantDomains":[{"id":-1,"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":1.0,"tenantDomains":[{"id":1,"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":1,"tenantDomains":[{"id":1e0,"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":1.00000000000000001,"tenantDomains":[{"id":1,"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":18446744073709551616,"tenantDomains":[{"id":18446744073709551616,"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":1,"tenantDomains":[{"id":1,"domain":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"invalid","domain":"alpha.dooray.com"}]}"#,
+        "{bad"
+    ])
+    func tenantSelectionRejectsInexactOrLegacyConfig(config: String) {
+        #expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: Data(config.utf8)) == nil)
+    }
+
+    @Test("An atomic config replacement changes the host and preserves strict deep-link validation")
     func liveStatInvalidationAndURLBuilder() throws {
         try withTempDirectory { dir in
-            let configURL = dir.appendingPathComponent("config.json")
-            let initialJSON = """
-            {"currentTenantId":"t1","tenantDomains":[{"id":"t1","domain":"alpha.dooray.com"}]}
-            """
-            try initialJSON.write(to: configURL, atomically: true, encoding: .utf8)
-
-            let resolver = DoorayDeepLinkResolver(configPath: configURL.path)
+            let config = dir.appendingPathComponent("config.json")
+            try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"alpha.dooray.com"}]}"#
+                .write(to: config, atomically: true, encoding: .utf8)
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
             #expect(resolver.apiHost == "alpha.dooray.com")
             #expect(
                 resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.absoluteString
@@ -68,12 +74,10 @@ struct DeepLinkAndFocusTests {
             #expect(resolver.buildChannelURL(channelId: "55501?x=1", memberId: "998877") == nil)
             #expect(resolver.buildChannelURL(channelId: "55501", memberId: nil) == nil)
 
-            let nextURL = dir.appendingPathComponent("config.json.next")
-            let updatedJSON = """
-            {"currentTenantId":"t2","tenantDomains":[{"id":"t2","accessDomainName":"beta.dooray.com","domain":"alpha.dooray.com"}]}
-            """
-            try updatedJSON.write(to: nextURL, atomically: false, encoding: .utf8)
-            #expect(rename(nextURL.path, configURL.path) == 0)
+            let next = dir.appendingPathComponent("config.json.next")
+            try #"{"currentTenantId":2,"tenantDomains":[{"id":2,"accessDomainName":"beta.dooray.com"}]}"#
+                .write(to: next, atomically: false, encoding: .utf8)
+            try #require(rename(next.path, config.path) == 0)
 
             #expect(resolver.apiHost == "beta.dooray.com")
             #expect(
@@ -83,90 +87,80 @@ struct DeepLinkAndFocusTests {
         }
     }
 
-    @Test("A valid config with no tenants clears the cached domain, but transient failures do not")
-    func emptyTenantConfigInvalidatesCachedLink() throws {
+    @Test("Only a transient read failure or a missing access domain on the same selected row keeps the cached host",
+          arguments: ["", #","accessDomainName":null"#, #","accessDomainName":"""#])
+    func missingDomainRetainsOnlySameSelection(domainField: String) throws {
         try withTempDirectory { dir in
             let config = dir.appendingPathComponent("config.json")
-            try #"{"tenantDomains":[{"domain":"alpha.dooray.com"}]}"#
-                .write(to: config, atomically: true, encoding: .utf8)
+            func replaceConfig(_ json: String) throws {
+                try json.write(to: config, atomically: true, encoding: .utf8)
+            }
+
+            try replaceConfig(#"{"currentTenantId":9007199254740992,"tenantDomains":[{"id":9007199254740992,"accessDomainName":"alpha.dooray.com"}]}"#)
             let resolver = DoorayDeepLinkResolver(configPath: config.path)
-            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.host == "alpha.dooray.com")
+            try #require(resolver.apiHost == "alpha.dooray.com")
 
             try FileManager.default.removeItem(at: config)
             #expect(resolver.apiHost == "alpha.dooray.com")
-            try "{bad".write(to: config, atomically: true, encoding: .utf8)
+            try FileManager.default.createDirectory(at: config, withIntermediateDirectories: false)
             #expect(resolver.apiHost == "alpha.dooray.com")
-            try #"{"tenantDomains":[{"domain":"invalid"}]}"#
-                .write(to: config, atomically: true, encoding: .utf8)
+            try FileManager.default.removeItem(at: config)
+
+            try replaceConfig(#"{"currentTenantId":9007199254740992,"tenantDomains":[{"id":9007199254740992,"domain":"legacy.dooray.com"\#(domainField)}]}"#)
             #expect(resolver.apiHost == "alpha.dooray.com")
 
-            try #"{"tenantDomains":[]}"#.write(to: config, atomically: true, encoding: .utf8)
+            try replaceConfig(#"{"currentTenantId":9007199254740993,"tenantDomains":[{"id":9007199254740993\#(domainField)}]}"#)
             #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877") == nil)
-
-            try "{bad".write(to: config, atomically: true, encoding: .utf8)
+            try FileManager.default.removeItem(at: config)
             #expect(resolver.apiHost == nil)
 
-            try #"{"tenantDomains":[{"domain":"beta.dooray.com"}]}"#
-                .write(to: config, atomically: true, encoding: .utf8)
+            try replaceConfig(#"{"currentTenantId":9007199254740993,"tenantDomains":[{"id":9007199254740993,"accessDomainName":"beta.dooray.com"}]}"#)
             #expect(resolver.apiHost == "beta.dooray.com")
         }
     }
 
-    @Test("An explicit tenant switch disables the previous host until the selected tenant has a valid domain", arguments: [
-        #"{"id":"t2"},"#,
-        #"{"id":"t2","domain":"invalid"},"#,
-        ""
+    @Test("Readable invalid config clears the cached host rather than reopening an old room", arguments: [
+        #"{"currentTenantId":1}"#,
+        #"{"currentTenantId":1,"tenantDomains":null}"#,
+        #"{"currentTenantId":1,"tenantDomains":{}}"#,
+        #"{"currentTenantId":1,"tenantDomains":[null]}"#,
+        #"{"currentTenantId":1,"tenantDomains":[]}"#,
+        #"{"currentTenantId":1,"tenantDomains":[{"id":2,"default":true,"accessDomainName":"beta.dooray.com"}]}"#,
+        #"{"currentTenantId":1,"tenantDomains":[{"id":1},{"id":1}]}"#,
+        #"{"tenantDomains":[{"id":1,"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":true,"tenantDomains":[{"id":1,"accessDomainName":"alpha.dooray.com"}]}"#,
+        #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"invalid"}]}"#,
+        #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":true}]}"#,
+        "{bad"
     ])
-    func unresolvedTenantSwitchInvalidatesCachedHost(selectedTenant: String) throws {
+    func invalidConfigClearsCachedRoute(invalid: String) throws {
         try withTempDirectory { dir in
             let config = dir.appendingPathComponent("config.json")
-            let previousTenant = #"{"id":"t1","default":true,"domain":"alpha.dooray.com"}"#
-            func replaceConfig(_ json: String) throws {
-                try json.write(to: config, atomically: true, encoding: .utf8)
-            }
-
-            try replaceConfig(#"{"currentTenantId":"t1","tenantDomains":[\#(previousTenant)]}"#)
+            try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"alpha.dooray.com"}]}"#
+                .write(to: config, atomically: true, encoding: .utf8)
             let resolver = DoorayDeepLinkResolver(configPath: config.path)
-            #expect(resolver.apiHost == "alpha.dooray.com")
+            try #require(resolver.apiHost == "alpha.dooray.com")
 
-            try replaceConfig(#"{"currentTenantId":" t1 ","tenantDomains":[{"id":"t1","domain":"invalid"}]}"#)
-            #expect(resolver.apiHost == "alpha.dooray.com")
-            try replaceConfig(#"{"currentTenantId":" ","tenantDomains":[{"id":"t1","domain":"invalid"}]}"#)
-            #expect(resolver.apiHost == "alpha.dooray.com")
-            try replaceConfig("{bad")
-            #expect(resolver.apiHost == "alpha.dooray.com")
-
-            let switched = #"{"currentTenantId":"t2","tenantDomains":[\#(selectedTenant)\#(previousTenant)]}"#
-            try replaceConfig(switched)
-            #expect(resolver.apiHost == nil)
+            try invalid.write(to: config, atomically: true, encoding: .utf8)
             #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877") == nil)
 
-            try replaceConfig("{bad")
+            try FileManager.default.removeItem(at: config)
             #expect(resolver.apiHost == nil)
-            try replaceConfig(switched)
-            #expect(resolver.apiHost == nil)
-
-            try replaceConfig(#"{"currentTenantId":"t2","tenantDomains":[\#(previousTenant),{"id":"t2","domain":"beta.dooray.com"}]}"#)
-            #expect(resolver.apiHost == "beta.dooray.com")
-            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.host == "beta.dooray.com")
         }
     }
 
-    @Test("A partial tenant switch opens Messenger without routing to the previous tenant", arguments: [
-        nil, "null", "{}", #"[{"id":"t1","domain":"alpha.dooray.com"},null]"#
-    ] as [String?])
-    func partialTenantSwitchDoesNotActivatePreviousRoom(domains: String?) throws {
+    @Test("After a partial tenant switch, board activation opens Messenger without routing to the previous tenant")
+    func partialTenantSwitchDoesNotActivatePreviousRoom() throws {
         try withTempDirectory { dir in
             let config = dir.appendingPathComponent("config.json")
             func replaceConfig(_ json: String) throws {
                 try json.write(to: config, atomically: true, encoding: .utf8)
             }
-            try replaceConfig(#"{"currentTenantId":"t1","tenantDomains":[{"id":"t1","domain":"alpha.dooray.com"}]}"#)
+            try replaceConfig(#"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"alpha.dooray.com"}]}"#)
             let resolver = DoorayDeepLinkResolver(configPath: config.path)
             let host = "alpha.dooray.com"
             let generation: UInt64 = 7
             let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
             let settings = InMemorySettingsStore(initial: SettingsSnapshot(
                 displayMode: .dedicatedBoard, filterMode: .priorityAll,
                 doorayMemberId: "998877", useDeepLinkOnCardClick: true
@@ -176,7 +170,7 @@ struct DeepLinkAndFocusTests {
                 accountProvider: { _ in .init(generation: generation) }
             )
             let engine = BoardEngine(
-                clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
+                clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: FakeScheduler(clock: clock),
                 deepLinkResolver: resolver, roomDirectory: directory,
                 activationAccountGeneration: { $0 == host ? generation : nil }
             )
@@ -191,144 +185,16 @@ struct DeepLinkAndFocusTests {
             let url = try #require(URL(string: "dooray-messenger-pubo://alpha.dooray.com/messenger/channel/55501?memberId=998877"))
             let openRoom: [BoardEffect] = [.executeActivation(.openDeepLink(url))]
             let openMessenger: [BoardEffect] = [.executeActivation(.activateMessenger)]
-            let domainField = domains.map { #","tenantDomains":\#($0)"# } ?? ""
             try #require(engine.activateNotification(notificationId: item.id) == openRoom)
 
-            try replaceConfig(#"{"currentTenantId":" t1 "\#(domainField)}"#)
-            #expect(engine.activateNotification(notificationId: item.id) == openRoom)
-            try replaceConfig("{bad")
+            try replaceConfig(#"{"currentTenantId":1,"tenantDomains":[{"id":1}]}"#)
             #expect(engine.activateNotification(notificationId: item.id) == openRoom)
 
-            try replaceConfig(#"{"currentTenantId":"t2"\#(domainField)}"#)
+            try replaceConfig(#"{"currentTenantId":2}"#)
             #expect(engine.activateNotification(notificationId: item.id) == openMessenger)
-            #expect(resolver.apiHost == nil)
-            try replaceConfig("{bad")
-            #expect(engine.activateNotification(notificationId: item.id) == openMessenger)
-            #expect(resolver.apiHost == nil)
-
-            try replaceConfig(#"{"currentTenantId":"t2","tenantDomains":[{"id":"t2","domain":"beta.dooray.com"}]}"#)
+            try replaceConfig(#"{"currentTenantId":2,"tenantDomains":[{"id":2,"accessDomainName":"beta.dooray.com"}]}"#)
             #expect(resolver.apiHost == "beta.dooray.com")
             #expect(engine.activateNotification(notificationId: item.id) == openMessenger)
-        }
-    }
-
-    @Test("Host retention follows the selected tenant, not the way it was selected",
-          arguments: ["explicit", "default", "first"], ["explicit", "default", "first"])
-    func effectiveTenantSelectionPreservesOnlyItsOwnHost(from: String, to: String) throws {
-        try withTempDirectory { dir in
-            let config = dir.appendingPathComponent("config.json")
-            let resolver = DoorayDeepLinkResolver(configPath: config.path)
-            func select(_ id: String, using mode: String, domain: String) throws {
-                let selected = #"{"id":"\#(id)","default":\#(mode == "default"),"domain":"\#(domain)"}"#
-                let other = id == "t2"
-                    ? #"{"id":"t1","default":false,"domain":"alpha.dooray.com"}"#
-                    : #"{"id":"t2","default":false,"domain":"beta.dooray.com"}"#
-                let entries = mode == "first" ? [selected, other] : [other, selected]
-                let selector = mode == "explicit" ? #""currentTenantId":"\#(id)","# : ""
-                try #"{\#(selector)"tenantDomains":[\#(entries.joined(separator: ","))]}"#
-                    .write(to: config, atomically: true, encoding: .utf8)
-            }
-
-            try select("t1", using: from, domain: "alpha.dooray.com")
-            #expect(resolver.apiHost == "alpha.dooray.com")
-            try select("t1", using: to, domain: "")
-            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.host == "alpha.dooray.com")
-
-            try select("t2", using: to, domain: "")
-            #expect(resolver.apiHost == nil)
-            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877") == nil)
-            try "{bad".write(to: config, atomically: true, encoding: .utf8)
-            #expect(resolver.apiHost == nil)
-
-            try select("t2", using: to, domain: "beta.dooray.com")
-            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.host == "beta.dooray.com")
-        }
-    }
-
-    @Test("An anonymous selection among several tenants cannot reuse another host")
-    func ambiguousAnonymousSelectionInvalidatesCachedHost() throws {
-        try withTempDirectory { dir in
-            let config = dir.appendingPathComponent("config.json")
-            let resolver = DoorayDeepLinkResolver(configPath: config.path)
-
-            try #"{"tenantDomains":[{"default":true,"domain":"alpha.dooray.com"},{"id":"t2","domain":"beta.dooray.com"}]}"#
-                .write(to: config, atomically: true, encoding: .utf8)
-            #expect(resolver.apiHost == "alpha.dooray.com")
-
-            try #"{"tenantDomains":[{"domain":"alpha.dooray.com"},{"default":true,"domain":""}]}"#
-                .write(to: config, atomically: true, encoding: .utf8)
-            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877") == nil)
-        }
-    }
-
-    @Test("Removing the selected tenant clears the routing host even without a selector change")
-    func removedSelectedTenantInvalidatesCachedHost() throws {
-        try withTempDirectory { dir in
-            let config = dir.appendingPathComponent("config.json")
-            let resolver = DoorayDeepLinkResolver(configPath: config.path)
-            func replaceConfig(_ json: String) throws {
-                try json.write(to: config, atomically: true, encoding: .utf8)
-            }
-
-            try replaceConfig(#"{"currentTenantId":"t1","tenantDomains":[{"id":"t1","domain":"alpha.dooray.com"}]}"#)
-            #expect(resolver.apiHost == "alpha.dooray.com")
-
-            try replaceConfig("{bad")
-            #expect(resolver.apiHost == "alpha.dooray.com")
-            try replaceConfig(#"{"currentTenantId":"t1","tenantDomains":[{"id":"t1","domain":"invalid"}]}"#)
-            #expect(resolver.apiHost == "alpha.dooray.com")
-
-            let removed = #"{"currentTenantId":"t1","tenantDomains":[{"id":"t2","default":true,"domain":"beta.dooray.com"}]}"#
-            try replaceConfig(removed)
-            #expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: Data(removed.utf8)) == nil)
-            #expect(resolver.apiHost == nil)
-            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877") == nil)
-
-            try replaceConfig("{bad")
-            #expect(resolver.apiHost == nil)
-
-            try replaceConfig(#"{"currentTenantId":"t1","tenantDomains":[{"id":"t1","domain":"restored.dooray.com"}]}"#)
-            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.host == "restored.dooray.com")
-        }
-    }
-
-    @Test("A selected tenant missing from the config cannot borrow the default tenant's host", arguments: [false, true])
-    func missingSelectedTenantDoesNotUseDefault(warmDefault: Bool) throws {
-        try withTempDirectory { dir in
-            let config = dir.appendingPathComponent("config.json")
-            let defaultTenant = #"{"id":"t1","default":true,"domain":"alpha.dooray.com"}"#
-            let resolver = DoorayDeepLinkResolver(configPath: config.path)
-
-            if warmDefault {
-                try #"{"tenantDomains":[\#(defaultTenant)]}"#
-                    .write(to: config, atomically: true, encoding: .utf8)
-                #expect(resolver.apiHost == "alpha.dooray.com")
-            }
-
-            let missing = #"{"currentTenantId":"t2","tenantDomains":[\#(defaultTenant)]}"#
-            try missing.write(to: config, atomically: true, encoding: .utf8)
-            #expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: Data(missing.utf8)) == nil)
-            #expect(resolver.apiHost == nil)
-            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877") == nil)
-
-            try "{bad".write(to: config, atomically: true, encoding: .utf8)
-            #expect(resolver.apiHost == nil)
-
-            try #"{"currentTenantId":"t2","tenantDomains":[\#(defaultTenant),{"id":"t2","accessDomainName":"invalid"}]}"#
-                .write(to: config, atomically: true, encoding: .utf8)
-            #expect(resolver.apiHost == nil)
-
-            try #"{"currentTenantId":"t2","tenantDomains":[\#(defaultTenant),{"id":"t2","accessDomainName":"invalid","domain":"beta.dooray.com"}]}"#
-                .write(to: config, atomically: true, encoding: .utf8)
-            #expect(resolver.apiHost == "beta.dooray.com")
-            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.host == "beta.dooray.com")
-
-            try #"{"currentTenantId":" ","tenantDomains":[\#(defaultTenant)]}"#
-                .write(to: config, atomically: true, encoding: .utf8)
-            #expect(resolver.apiHost == "alpha.dooray.com")
-
-            try missing.write(to: config, atomically: true, encoding: .utf8)
-            #expect(resolver.apiHost == nil)
         }
     }
 
@@ -854,45 +720,34 @@ struct DeepLinkAndFocusTests {
         #expect(room.message == "[board] level=info event=accepted channelId=42")
     }
 
-    @Test("Status counts this run's deliveries without a room by the reason recorded")
-    func roomlessDeliveryCounts() throws {
-        try withTempDirectory { dir in
-            let file = dir.appendingPathComponent("history.log")
-            let logger = ConsoleLogger(filePath: file.path)
-            logger.log("board", "accepted", fields: ["room": "unknownTitle", "source": "os"])
-            logger.log("app", "started")
-            logger.log("board", "accepted", fields: ["room": "unknownTitle", "source": "os", "coalesced": .bool(false)])
-            logger.log("board", "accepted", fields: ["channelId": .id("101"), "source": "os"])
-            logger.log("board", "accepted", fields: ["room": "sharedTitle", "source": "os"])
-            logger.log("board", "accepted", fields: ["room": "unknownTitle", "source": "os"])
-            logger.log("toast", "accepted", fields: ["room": "unknownTitle", "source": "os"])
-            logger.log("board", "filtered", fields: ["room": "unknownTitle", "source": "os"])
-            logger.flush()
-            let run = ConsoleLogger.currentRun(at: file.path)
-            #expect(run.fieldCounts(category: "board", event: "accepted", field: "room") == ["unknownTitle": 2, "sharedTitle": 1])
-            #expect(run.fieldCounts(category: "toast", event: "accepted", field: "room") == ["unknownTitle": 1])
-            #expect(run.fieldCounts(category: "board", "toast", event: "accepted", field: "room")
-                == ["unknownTitle": 3, "sharedTitle": 1])
-            #expect(ConsoleLogger.currentRun(at: file.path, runningPIDs: [])
-                .fieldCounts(category: "board", event: "accepted", field: "room").isEmpty)
-        }
-    }
-
-    @Test("Status separates server heartbeats from replies, ignores legacy lines, and does not cross launches")
+    @Test("Status separates heartbeats from replies without mixing launch IDs or accepting untagged readiness")
     func latestLogEvents() throws {
         try withTempDirectory { dir in
             let file = dir.appendingPathComponent("history.log")
-            try "[2026-01-01 12:00:00.000] [thread-socket] connected\n".write(to: file, atomically: false, encoding: .utf8)
-            #expect(ConsoleLogger.latestEvents(at: file.path).isEmpty)
-            let logger = ConsoleLogger(filePath: file.path)
-            logger.log("thread-watcher", "detected", fields: ["threadId": .id("123")])
-            logger.log("app", "started")
+            let boot = UUID()
+            let otherLaunch = ConsoleLogger.LaunchContext(bootSession: boot, pid: 123, startTicks: 1)
+            let launch = ConsoleLogger.LaunchContext(bootSession: boot, pid: 456, startTicks: 2)
+            let other = ConsoleLogger(filePath: file.path, launchContext: otherLaunch)
+            other.log("app", "started")
+            other.log("thread-watcher", "detected", fields: ["threadId": .id("123")])
+            other.flush()
+
+            let logger = ConsoleLogger(filePath: file.path, launchContext: launch)
             logger.log("connection", "status", fields: ["state": "connected"])
             logger.log("thread-socket", "connected")
             logger.log("thread-socket-rx", "channelLogCreate", fields: ["threadId": .id("456"), "seq": .number(10)])
             logger.log("thread-socket", "pong", fields: ["count": .number(1)])
             logger.flush()
-            let latest = ConsoleLogger.latestEvents(at: file.path)
+
+            let tail = try FileHandle(forWritingTo: file)
+            try tail.seekToEnd()
+            try tail.write(contentsOf: Data("[2099-01-01T00:00:00.000Z] [read-sync-server] level=info event=ready\n".utf8))
+            try tail.close()
+
+            // With two candidate processes, use the one with the newest matching record, without mixing the two.
+            let run = ConsoleLogger.currentRun(at: file.path, launches: [otherLaunch, launch])
+            let latest = run.latestEvents
+            #expect(run.readSyncSource(isRunning: true) == .stopped)
             #expect(latest["thread-watcher"] == nil)
             #expect(latest["connection"]?.hasSuffix("event=status state=connected") == true)
             #expect(latest["thread-socket-rx"]?.hasSuffix("event=channelLogCreate seq=10 threadId=456") == true)
@@ -904,7 +759,10 @@ struct DeepLinkAndFocusTests {
     func statusAfterPriorPartialLogLine() throws {
         try withTempDirectory { dir in
             let file = dir.appendingPathComponent("history.log")
-            let oldLaunch = ConsoleLogger(filePath: file.path)
+            let boot = UUID()
+            let previous = ConsoleLogger.LaunchContext(bootSession: boot, pid: 123, startTicks: 1)
+            let launch = ConsoleLogger.LaunchContext(bootSession: boot, pid: 123, startTicks: 2)
+            let oldLaunch = ConsoleLogger(filePath: file.path, launchContext: previous)
             oldLaunch.log("app", "started")
             oldLaunch.log("thread-socket", "connected")
             oldLaunch.flush()
@@ -915,12 +773,12 @@ struct DeepLinkAndFocusTests {
             try tail.write(contentsOf: Data(fragment.utf8))
             try tail.close()
 
-            let newLaunch = ConsoleLogger(filePath: file.path)
+            let newLaunch = ConsoleLogger(filePath: file.path, launchContext: launch)
             newLaunch.log("app", "started")
             newLaunch.log("connection", "status", fields: ["state": "connected"])
             newLaunch.flush()
 
-            let latest = ConsoleLogger.latestEvents(at: file.path)
+            let latest = ConsoleLogger.currentRun(at: file.path, launches: [launch]).latestEvents
             #expect(latest["connection"]?.hasSuffix("event=status state=connected") == true)
             #expect(latest["thread-socket"] == nil)
             #expect(try !String(contentsOf: file, encoding: .utf8).contains(fragment))
@@ -932,13 +790,15 @@ struct DeepLinkAndFocusTests {
     func activeLogRotation() throws {
         try withTempDirectory { dir in
             let url = dir.appendingPathComponent("active.log")
-            let logger = ConsoleLogger(filePath: url.path, maxBytes: 1024, keepBytes: 256)
+            let launch = ConsoleLogger.LaunchContext(bootSession: UUID(), pid: 123, startTicks: 1)
+            let logger = ConsoleLogger(filePath: url.path, maxBytes: 1024, keepBytes: 256,
+                                       launchContext: launch, retryClock: { .now() })
             for i in 1...100 { logger.log("connection", "status", fields: ["count": .number(i)]) }
             logger.flush()
             let contents = try String(contentsOf: url, encoding: .utf8)
             #expect(contents.utf8.count <= 1024)
             #expect(contents.contains("event=rotated"))
-            #expect(ConsoleLogger.latestEvents(at: url.path)["connection"]?.hasSuffix("count=100") == true)
+            #expect(ConsoleLogger.currentRun(at: url.path, launches: [launch]).latestEvents["connection"]?.hasSuffix("count=100") == true)
         }
     }
 
@@ -990,7 +850,8 @@ struct DeepLinkAndFocusTests {
             let start = DispatchTime.now()
             let time = LockedBox(start)
             let writes = LockedBox(0)
-            let logger = ConsoleLogger(filePath: file.path, retryClock: { time.value }, write: { handle, data in
+            let launch = ConsoleLogger.LaunchContext(bootSession: UUID(), pid: 123, startTicks: 1)
+            let logger = ConsoleLogger(filePath: file.path, launchContext: launch, retryClock: { time.value }, write: { handle, data in
                 let attempt = writes.withLock { $0 += 1; return $0 }
                 if attempt == 2 {
                     try handle.write(contentsOf: data.prefix(10))
@@ -1009,22 +870,25 @@ struct DeepLinkAndFocusTests {
             logger.log("thread-socket-rx", "channelLogCreate", fields: ["threadId": .id("333"), "seq": .number(4)])
             logger.flush()
             let text = try String(contentsOf: file, encoding: .utf8)
-            #expect(text.contains("event=started\n"))
+            #expect(text.contains("event=started |run="))
             #expect(!text.contains("threadId=111") && !text.contains("threadId=222"))
             #expect(text.split(separator: "\n").filter { $0.contains("event=recovered") }.count == 1)
-            #expect(ConsoleLogger.latestEvents(at: file.path)["thread-socket-rx"]?.hasSuffix("seq=4 threadId=333") == true)
+            #expect(ConsoleLogger.currentRun(at: file.path, launches: [launch]).latestEvents["thread-socket-rx"]?
+                .hasSuffix("seq=4 threadId=333") == true)
         }
     }
 
-    @Test("Status never uses a partial thread ID, even after logging recovers")
-    func logPartialThreadID() throws {
+    @Test("Status never uses an unfinished tagged record, even after logging recovers")
+    func logPartialTaggedRecord() throws {
         try withTempDirectory { dir in
             let file = dir.appendingPathComponent("board.log")
             let start = DispatchTime.now()
             let time = LockedBox(start)
-            let logger = ConsoleLogger(filePath: file.path, retryClock: { time.value }, write: { handle, data in
-                if String(decoding: data, as: UTF8.self).hasSuffix("threadId=123456\n") {
-                    try handle.write(contentsOf: data.dropLast("456\n".utf8.count))
+            let launch = ConsoleLogger.LaunchContext(bootSession: UUID(), pid: 123, startTicks: 1)
+            let logger = ConsoleLogger(filePath: file.path, launchContext: launch, retryClock: { time.value }, write: { handle, data in
+                if String(decoding: data, as: UTF8.self).contains("threadId=123456 |run=") {
+                    // Without the newline, the thread ID and launch ID still look valid.
+                    try handle.write(contentsOf: data.dropLast())
                     throw CocoaError(.fileWriteOutOfSpace)
                 }
                 try handle.write(contentsOf: data)
@@ -1033,31 +897,20 @@ struct DeepLinkAndFocusTests {
             logger.log("app", "started")
             logger.log("thread-socket-rx", "channelLogCreate", fields: ["threadId": .id("789"), "seq": .number(3)])
             logger.flush()
-            let complete = try #require(ConsoleLogger.latestEvents(at: file.path)["thread-socket-rx"])
+            let complete = try #require(ConsoleLogger.currentRun(at: file.path, launches: [launch]).latestEvents["thread-socket-rx"])
 
             logger.log("thread-socket-rx", "channelLogCreate", fields: ["threadId": .id("123456"), "seq": .number(4)])
             logger.flush()
-            #expect(ConsoleLogger.latestEvents(at: file.path)["thread-socket-rx"] == complete)
+            #expect(try String(contentsOf: file, encoding: .utf8).contains("threadId=123456 |run="))
+            #expect(ConsoleLogger.currentRun(at: file.path, launches: [launch]).latestEvents["thread-socket-rx"] == complete)
 
             time.value = start + .seconds(30)
             logger.log("connection", "status", fields: ["state": "connected"])
             logger.flush()
-            let recovered = ConsoleLogger.latestEvents(at: file.path)
+            let recovered = ConsoleLogger.currentRun(at: file.path, launches: [launch]).latestEvents
             #expect(recovered["connection"]?.hasSuffix("event=status state=connected") == true)
             #expect(recovered["thread-socket-rx"] == complete)
-            #expect(try !String(contentsOf: file, encoding: .utf8).contains("threadId=123\n"))
-        }
-    }
-
-    @Test func rotatedStatusUsesRunningAppLaunchTime() throws {
-        try withTempDirectory { dir in
-            let file = dir.appendingPathComponent("board.log")
-            let logger = ConsoleLogger(filePath: file.path)
-            logger.log("thread-socket", "connected")
-            logger.flush()
-            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: []).isEmpty)
-            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [12], launchedAt: .distantFuture).isEmpty)
-            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [12], launchedAt: .distantPast)["thread-socket"]?.hasSuffix("event=connected") == true)
+            #expect(try !String(contentsOf: file, encoding: .utf8).contains("threadId=123456"))
         }
     }
 
@@ -1106,59 +959,26 @@ struct DeepLinkAndFocusTests {
         }
     }
 
-    @Test("Status rejects an older launch marker for a reused PID")
-    func statusRejectsReusedPID() throws {
-        try withTempDirectory { dir in
-            let file = dir.appendingPathComponent("board.log")
-            let previousLog = """
-            [2001-01-01T00:00:00.000Z] [app] level=info event=started pid=8101
-            [2001-01-01T00:00:01.000Z] [thread-socket] level=info event=connected
-
-            """
-            try previousLog.write(to: file, atomically: true, encoding: .utf8)
-
-            let launchedAt = Date(timeIntervalSinceReferenceDate: 757_382_400.0014)
-            let current = ConsoleLogger(filePath: file.path, retryClock: { .now() }, write: { _, _ in
-                throw CocoaError(.fileWriteOutOfSpace)
-            })
-            current.log("app", "started", fields: ["pid": .number(8101)])
-            current.flush()
-
-            let previous = ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8101], launchedAt: .distantPast)
-            try #require(previous["thread-socket"]?.hasSuffix("event=connected") == true)
-            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8102], launchedAt: launchedAt).isEmpty)
-            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8101], launchedAt: launchedAt).isEmpty)
-            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8101]).isEmpty)
-
-            let currentLog = """
-            [2025-01-01T00:00:00.001Z] [app] level=info event=started pid=8101
-            [2025-01-01T00:00:01.000Z] [connection] level=info event=status state=connected
-
-            """
-            try (previousLog + currentLog).write(to: file, atomically: true, encoding: .utf8)
-            let recovered = ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8101], launchedAt: launchedAt)
-            #expect(recovered["connection"]?.hasSuffix("state=connected") == true)
-            #expect(recovered["thread-socket"] == nil)
-        }
-    }
-
-    @Test("Status excludes the previous launch after a startup write failure", arguments: [false, true])
+    @Test("Status excludes a previous launch with the same PID after a startup write failure", arguments: [false, true])
     func logStartupWriteRecovery(shortWrite: Bool) throws {
         try withTempDirectory { dir in
             let file = dir.appendingPathComponent("board.log")
+            let boot = UUID()
+            let previousLaunch = ConsoleLogger.LaunchContext(bootSession: boot, pid: 8101, startTicks: 1)
+            let launch = ConsoleLogger.LaunchContext(bootSession: boot, pid: 8101, startTicks: 2)
             do {
-                let previous = ConsoleLogger(filePath: file.path)
+                let previous = ConsoleLogger(filePath: file.path, launchContext: previousLaunch)
                 previous.log("app", "started", fields: ["pid": .number(8101)])
                 previous.log("thread-socket", "connected")
                 previous.flush()
-                try #require(ConsoleLogger.latestEvents(at: file.path)["thread-socket"]?.hasSuffix("event=connected") == true)
+                try #require(ConsoleLogger.currentRun(at: file.path, launches: [previousLaunch]).latestEvents["thread-socket"]?
+                    .hasSuffix("event=connected") == true)
             }
 
-            let launchedAt = Date.now
             let start = DispatchTime.now()
             let time = LockedBox(start)
             let writes = LockedBox(0)
-            let current = ConsoleLogger(filePath: file.path, retryClock: { time.value }, write: { handle, data in
+            let current = ConsoleLogger(filePath: file.path, launchContext: launch, retryClock: { time.value }, write: { handle, data in
                 let attempt = writes.withLock { $0 += 1; return $0 }
                 if attempt <= 2 {
                     if shortWrite { try handle.write(contentsOf: data.dropLast()) }
@@ -1166,24 +986,24 @@ struct DeepLinkAndFocusTests {
                 }
                 try handle.write(contentsOf: data)
             })
-            current.log("app", "started", fields: ["pid": .number(8102)])
+            current.log("app", "started", fields: ["pid": .number(8101)])
             current.flush()
-            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8102], launchedAt: launchedAt)["thread-socket"] == nil)
+            #expect(ConsoleLogger.currentRun(at: file.path, launches: [launch]).latestEvents.isEmpty)
 
             time.value = start + .seconds(30)
             current.log("thread-socket", "retryDropped")
             current.flush()
-            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8102], launchedAt: launchedAt)["thread-socket"] == nil)
+            #expect(ConsoleLogger.currentRun(at: file.path, launches: [launch]).latestEvents.isEmpty)
 
             time.value = start + .seconds(60)
             current.log("connection", "status", fields: ["state": "connected"])
             current.flush()
-            let recovered = ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8102], launchedAt: launchedAt)
+            let recovered = ConsoleLogger.currentRun(at: file.path, launches: [launch]).latestEvents
             #expect(recovered["connection"]?.hasSuffix("event=status state=connected") == true)
             #expect(recovered["thread-socket"] == nil)
             let text = try String(contentsOf: file, encoding: .utf8)
             #expect(text.split(separator: "\n").filter { $0.contains("event=started pid=") }.count == 2)
-            #expect(text.split(separator: "\n").filter { $0.hasSuffix("event=recovered") }.count == 1)
+            #expect(text.split(separator: "\n").filter { $0.contains("event=recovered |run=") }.count == 1)
         }
     }
 
@@ -1265,7 +1085,7 @@ struct DeepLinkAndFocusTests {
                 launchAgentsDir: dir.path
             )
             #expect(mgrWithoutPlist.locationState == .eligible)
-            #expect(mgrWithoutPlist.legacyLaunchAgentPath == nil)
+            #expect(!mgrWithoutPlist.launchAgentConfigured)
 
             let dmgMgr = ServiceManagementLoginItemManager(
                 bundlePath: "/Volumes/DoorayBoard/DoorayBoard.app",
@@ -1276,8 +1096,8 @@ struct DeepLinkAndFocusTests {
         }
     }
 
-    @Test("Only a usable legacy plist counts as configured startup, even without an active job")
-    func r4LegacyLoginItemFixture() throws {
+    @Test("Only a usable LaunchAgent plist counts as configured, even without an active job")
+    func launchAgentConfigurationRequiresOwnedStartupJob() throws {
         try withTempDirectory { home in
             let bundle = home.appendingPathComponent("Applications/DoorayBoard.app")
             let executable = bundle.appendingPathComponent("Contents/MacOS/DoorayBoard")
@@ -1290,14 +1110,6 @@ struct DeepLinkAndFocusTests {
             let manager = ServiceManagementLoginItemManager(bundlePath: bundle.path, homeDirectory: home.path)
             try #require(manager.locationState == .eligible)
 
-            func menuState() -> LoginItemMenuState {
-                LoginItemPolicy.menuState(
-                    status: .notRegistered,
-                    location: manager.locationState,
-                    hasLegacyStartupConfiguration: manager.legacyLaunchAgentPath != nil
-                )
-            }
-
             let valid = try PropertyListSerialization.data(fromPropertyList: [
                 "Label": AppConstants.bundleID,
                 "ProgramArguments": [executable.path],
@@ -1306,7 +1118,7 @@ struct DeepLinkAndFocusTests {
                 "LimitLoadToSessionType": "Aqua",
             ], format: .xml, options: 0)
             try valid.write(to: plist)
-            #expect(menuState().isChecked)
+            #expect(manager.launchAgentConfigured)
 
             // None of these fixtures is registered with launchd; only their startup configuration differs.
             let startupCases: [(name: String, triggers: [String: Any], configured: Bool)] = [
@@ -1337,19 +1149,18 @@ struct DeepLinkAndFocusTests {
                 for (key, value) in fixture.triggers { job[key] = value }
                 try PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0).write(to: plist)
 
-                #expect((manager.legacyLaunchAgentPath != nil) == fixture.configured, "\(fixture.name): configured legacy startup")
-                #expect(menuState().isChecked == fixture.configured, "\(fixture.name): automatic startup checkbox")
+                #expect(manager.launchAgentConfigured == fixture.configured, "\(fixture.name): LaunchAgent configured")
             }
 
             try Data().write(to: plist)
-            #expect(!menuState().isChecked, "zero-byte plist")
+            #expect(!manager.launchAgentConfigured, "zero-byte plist")
 
             let invalid = try PropertyListSerialization.data(fromPropertyList: [
                 "Label": AppConstants.bundleID,
                 "RunAtLoad": true,
             ], format: .xml, options: 0)
             try invalid.write(to: plist)
-            #expect(!menuState().isChecked, "plist without a program")
+            #expect(!manager.launchAgentConfigured, "plist without a program")
 
             let alias = home.appendingPathComponent("executable-alias")
             try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: executable)
@@ -1360,17 +1171,17 @@ struct DeepLinkAndFocusTests {
                 try data.write(to: plist)
             }
             try writeJob(program: alias.path, argv0: "custom-name")
-            #expect(menuState().isChecked)
+            #expect(manager.launchAgentConfigured)
 
             try writeJob(program: "/bin/sh", argv0: executable.path)
-            #expect(!menuState().isChecked, "Program overrides argv[0]")
+            #expect(!manager.launchAgentConfigured, "Program overrides argv[0]")
 
             try writeJob(label: "other.job", program: executable.path, argv0: executable.path)
-            #expect(!menuState().isChecked, "filename alone is not the job's label")
+            #expect(!manager.launchAgentConfigured, "filename alone is not the job's label")
 
             try writeJob(program: executable.path, argv0: executable.path)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: executable.path)
-            #expect(!menuState().isChecked, "the configured app must be executable")
+            #expect(!manager.launchAgentConfigured, "the configured app must be executable")
         }
     }
 
@@ -1483,16 +1294,16 @@ struct DeepLinkAndFocusTests {
             tagName: "v1.12.0",
             version: "1.12.0",
             releasePageURL: URL(string: "https://oversize.example.com/releases/tag/v1.12.0")!,
-            dmgDownloadURL: URL(string: "https://oversize.example.com/app.dmg")!,
-            dmgFilename: "app.dmg",
+            dmgDownloadURL: URL(string: "https://oversize.example.com/DoorayBoard-1.12.0-universal.dmg")!,
+            dmgFilename: "DoorayBoard-1.12.0-universal.dmg",
             sha256SumsURL: URL(string: "https://oversize.example.com/SHA256SUMS.txt")!
         )
         let oversizeUpdater = GitHubReleaseUpdater(
             apiBaseURL: URL(string: "https://oversize.example.com")!,
             allowedHosts: [oversizedSumsHost],
             currentVersion: "1.11.0",
-            bundlePath: "/Applications/DoorayBoard.app",
-            homeDirectory: "/Users/tester",
+            bundlePath: applications.appendingPathComponent("DoorayBoard.app").path,
+            homeDirectory: home.path,
             session: session
         )
         let oversizeResult: Result<AppUpdateInstallResult, AppUpdateError> = await withCheckedContinuation { cont in

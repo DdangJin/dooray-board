@@ -42,8 +42,8 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             deliveredDate: now.addingTimeInterval(-1900),
             isTest: false,
             channelId: "180", channelSeq: 11
-        )
-        let card = ChannelCard(channelId: "180", title: "홍길동", messages: [dm, dm2], isVIP: false)
+        ).withUIRoomRuleAccount()
+        let card = ChannelCard(channelId: "180", title: "홍길동", messages: [dm.withUIRoomRuleAccount(), dm2], isVIP: false)
 
         @MainActor
         final class MotionBox {
@@ -309,7 +309,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             recentItems: [],
             dismissedHistory: [],
             snoozedCards: [],
-            roomRuleOptions: [.init(key: "19", title: "최근일반방")],
+            roomRuleOptions: [.init(key: uiRoomRuleKey("19"), title: "최근일반방")],
             visibleCount: 0,
             hasPinnedCards: false,
             hasUnpinnedCards: false,
@@ -378,7 +378,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         let tab2Buttons = collectSubviews(ofType: NSButton.self, in: tab2)
         let vipBtn = try XCTUnwrap(tab2Buttons.first(where: { $0.title == "VIP 지정" }))
         vipBtn.performClick(nil)
-        XCTAssertEqual(addedVIP, ["19"])
+        XCTAssertEqual(addedVIP, [uiRoomRuleKey("19")])
     }
 
     func testThreadCardAndBannerRenderThreadBadgeParentRoomTopicSenderAndVoiceOver() {

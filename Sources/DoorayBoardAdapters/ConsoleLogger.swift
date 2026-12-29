@@ -247,66 +247,23 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         }
     }
 
-    /// The structured records of one run, newest first.
+    /// The status records of one live run.
     public struct RunRecords: Sendable {
-        fileprivate let records: [(category: Substring, event: Substring, line: Substring)]
-
         /// The newest record of each category that reports a status.
-        public var latestEvents: [String: String] {
-            var result: [String: String] = [:]
-            for record in records {
-                let category = String(record.category)
-                guard result[category] == nil else { continue }
-                switch category {
-                case "connection", "thread-watcher", "thread-socket", "thread-socket-rx",
-                     "read-sync" where record.event.hasPrefix("directory"):
-                    result[category] = String(record.line)
-                default: break
-                }
-            }
-            return result
-        }
+        public let latestEvents: [String: String]
+        fileprivate let serverReady: Bool
 
-        /// Uses this run's readiness for the current server connection.
         public func readSyncSource(isRunning: Bool) -> ReadSyncSource {
             guard isRunning else { return .notRunning }
-            let latest = records.first { $0.category == ReadSyncReadiness.category.description }
-            return latest?.event == "ready" ? .server : .stopped
-        }
-
-        /// Counts the records of one event across the given categories by the value of one field.
-        public func fieldCounts(category categories: String..., event: String, field: String) -> [String: Int] {
-            let prefix = field + "="
-            var counts: [String: Int] = [:]
-            for record in records where record.event == event && categories.contains(where: { $0 == record.category }) {
-                guard let fieldValue = record.line.split(separator: " ").first(where: { $0.hasPrefix(prefix) }) else { continue }
-                counts[String(fieldValue.dropFirst(prefix.count)), default: 0] += 1
-            }
-            return counts
+            return serverReady ? .server : .stopped
         }
     }
 
-    public static func latestEvents(at path: String, runningPIDs: [Int32]? = nil, launchedAt: Date? = nil) -> [String: String] {
-        currentRun(at: path, runningPIDs: runningPIDs, launchedAt: launchedAt).latestEvents
-    }
-
-    /// Reads standalone log files, including legacy records with no per-launch metadata.
-    public static func currentRun(at path: String, runningPIDs: [Int32]? = nil, launchedAt: Date? = nil) -> RunRecords {
-        readRun(at: path, runningPIDs: runningPIDs, launchedAt: launchedAt)
-    }
-
-    /// Live status never falls back to timestamps when it cannot prove which process wrote a record.
+    /// Status only accepts records bearing an exact live launch ID.
     package static func currentRun(at path: String, launches: [LaunchContext]) -> RunRecords {
-        readRun(at: path, launchTokens: Set(launches.map { $0.launchID[...] }))
-    }
-
-    private static func readRun(
-        at path: String, launchTokens: Set<Substring>? = nil, runningPIDs: [Int32]? = nil, launchedAt: Date? = nil
-    ) -> RunRecords {
-        let none = RunRecords(records: [])
-        if launchTokens?.isEmpty == true { return none }
-        if let runningPIDs, runningPIDs.isEmpty || launchedAt == nil { return none }
-        guard let file = handle(path, writing: false), let end = try? file.seekToEnd() else { return none }
+        let none = RunRecords(latestEvents: [:], serverReady: false)
+        guard !launches.isEmpty, let file = handle(path, writing: false),
+              let end = try? file.seekToEnd() else { return none }
         // Read one byte before the budget only to determine whether the first record is complete.
         let limit = diagnosticsReadLimit
         let offset = end > limit ? end - limit - 1 : 0
@@ -318,44 +275,29 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
             guard let boundary = data.firstIndex(of: 0x0a), boundary < newline else { return none }
             first = boundary + 1
         }
-        let isAtOrAfterLaunch: ((Substring) -> Bool)? = launchedAt.map { launch in
-            // Compare in whole milliseconds: the parsed Date can be a fraction below the encoded millisecond.
-            let cutoffMillis = floor(launch.timeIntervalSinceReferenceDate * 1_000)
-            let parser = ISO8601DateFormatter()
-            parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            return { line in
-                guard let end = line.firstIndex(of: "]"),
-                      let date = parser.date(from: String(line[..<end].dropFirst())) else { return false }
-                return (date.timeIntervalSinceReferenceDate * 1_000).rounded() >= cutoffMillis
-            }
-        }
-        let record = #/^(?<line>\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{12}(?:Z|[+-][0-9]{2}:[0-9]{2})\] \[(?<category>[a-z-]+)\] level=(?:debug|info|warning|error) event=(?<event>[a-zA-Z0-9_-]+)(?: [A-Za-z0-9_-]+=[a-zA-Z0-9_.-]+)*)(?: \|run=(?<launch>[A-F0-9-]{36}\.[1-9][0-9]*\.[1-9][0-9]*))?$/#
-        var records: [(category: Substring, event: Substring, line: Substring)] = []
+        let record = #/^(?<line>\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{12}(?:Z|[+-][0-9]{2}:[0-9]{2})\] \[(?<category>[a-z-]+)\] level=(?:debug|info|warning|error) event=(?<event>[a-zA-Z0-9_-]+)(?: [A-Za-z0-9_-]+=[a-zA-Z0-9_.-]+)*) \|run=(?<launch>[A-F0-9-]{36}\.[1-9][0-9]*\.[1-9][0-9]*)$/#
+        let launchIDs = Set(launches.map { $0.launchID[...] })
+        let readinessCategory = ReadSyncReadiness.category.description
         var matchedLaunch: Substring?
+        var latestEvents: [String: String] = [:]
+        var serverReady: Bool?
         for line in String(decoding: data[first..<newline], as: UTF8.self).split(separator: "\n").reversed() {
-            guard let match = line.wholeMatch(of: record) else { continue }
-            if let launchTokens {
-                guard let launch = match.launch, matchedLaunch.map({ $0 == launch }) ?? launchTokens.contains(launch) else { continue }
-                matchedLaunch = launch
-            } else if let launch = match.launch {
-                guard runningPIDs == nil else { return none }
-                guard matchedLaunch == launch || (matchedLaunch == nil && records.isEmpty) else { break }
-                matchedLaunch = launch
-            } else if matchedLaunch != nil {
+            guard let match = line.wholeMatch(of: record),
+                  matchedLaunch.map({ $0 == match.launch }) ?? launchIDs.contains(match.launch) else { continue }
+            // If multiple live processes were found, never mix records across them.
+            matchedLaunch = match.launch
+            if match.category == "app", match.event == "started" { break }
+            switch match.category {
+            case readinessCategory:
+                if serverReady == nil { serverReady = match.event == "ready" }
+            case "connection", "thread-watcher", "thread-socket", "thread-socket-rx",
+                 "read-sync" where match.event.hasPrefix("directory"):
+                let category = String(match.category)
+                if latestEvents[category] == nil { latestEvents[category] = String(match.line) }
+            default:
                 break
             }
-            if match.category == "app", match.event == "started" {
-                if let runningPIDs {
-                    let fields = line.split(separator: " ")
-                    guard runningPIDs.contains(where: { fields.contains("pid=\($0)") }),
-                          isAtOrAfterLaunch?(line) == true else { return none }
-                }
-                return RunRecords(records: records)
-            }
-            records.append((match.category, match.event, match.line))
         }
-        // Only legacy log inspection uses the timestamp cutoff when the marker was lost.
-        guard runningPIDs != nil else { return RunRecords(records: records) }
-        return RunRecords(records: records.filter { isAtOrAfterLaunch?($0.line) == true })
+        return RunRecords(latestEvents: latestEvents, serverReady: serverReady == true)
     }
 }

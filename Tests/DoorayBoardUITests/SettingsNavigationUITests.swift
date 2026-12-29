@@ -160,15 +160,15 @@ final class SettingsNavigationUITests: XCTestCase {
     func testRoomSearchRefreshUpdatesSectionTotalsForNonmatchingRooms() throws {
         let expiry = Date(timeIntervalSince1970: 1_800_003_600)
         var settings = SettingsSnapshot(
-            hiddenChannelIds: ["1", "2"],
-            mutedUntilByChannelId: ["3": expiry],
-            vipChannelIds: ["4"]
+            hiddenChannelIds: [uiRoomRuleKey("1"), uiRoomRuleKey("2")],
+            mutedUntilByChannelId: [uiRoomRuleKey("3"): expiry],
+            vipChannelIds: [uiRoomRuleKey("4")]
         )
         let rooms: [RoomRuleOption] = [
-            .init(key: "1", title: "주간 회의"), .init(key: "2", title: "일일 회의"),
-            .init(key: "3", title: "주간 업무"), .init(key: "4", title: "주간 알림"),
-            .init(key: "5", title: "월간 회의"), .init(key: "6", title: "월간 알림"),
-            .init(key: "7", title: "월간 업무"),
+            .init(key: uiRoomRuleKey("1"), title: "주간 회의"), .init(key: uiRoomRuleKey("2"), title: "일일 회의"),
+            .init(key: uiRoomRuleKey("3"), title: "주간 업무"), .init(key: uiRoomRuleKey("4"), title: "주간 알림"),
+            .init(key: uiRoomRuleKey("5"), title: "월간 회의"), .init(key: uiRoomRuleKey("6"), title: "월간 알림"),
+            .init(key: uiRoomRuleKey("7"), title: "월간 업무"),
         ]
         let controller = makeController(state: makeState(settings: settings, roomRuleOptions: rooms))
         defer { controller.close() }
@@ -176,9 +176,9 @@ final class SettingsNavigationUITests: XCTestCase {
         controller.setRoomsSearchQueryForTesting("주간")
         let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
 
-        settings.hiddenChannelIds.insert("5")
-        settings.vipChannelIds.insert("6")
-        settings.mutedUntilByChannelId["7"] = expiry
+        settings.hiddenChannelIds.insert(uiRoomRuleKey("5"))
+        settings.vipChannelIds.insert(uiRoomRuleKey("6"))
+        settings.mutedUntilByChannelId[uiRoomRuleKey("7")] = expiry
         controller.refresh(state: makeState(settings: settings, roomRuleOptions: rooms))
 
         XCTAssertEqual(controller.roomsSearchFieldForTesting.stringValue, "주간")
@@ -197,7 +197,7 @@ final class SettingsNavigationUITests: XCTestCase {
         let after = midnight.addingTimeInterval(60)
         let expiry = midnight.addingTimeInterval(3_600)
         let title = "대화방 (ID 3)"
-        let settings = SettingsSnapshot(mutedUntilByChannelId: ["3": expiry])
+        let settings = SettingsSnapshot(mutedUntilByChannelId: [uiRoomRuleKey("3"): expiry])
         let controller = makeController(state: makeState(settings: settings, now: before, calendar: calendar))
         defer { controller.close() }
         controller.selectTabForTesting(index: 2)
@@ -219,8 +219,8 @@ final class SettingsNavigationUITests: XCTestCase {
     }
 
     func testSameNamedRoomsOfferSeparateHideActions() throws {
-        let first = RoomRuleOption(key: "11", title: "공용 회의")
-        let second = RoomRuleOption(key: "12", title: "공용 회의")
+        let first = RoomRuleOption(key: uiRoomRuleKey("11"), title: "공용 회의")
+        let second = RoomRuleOption(key: uiRoomRuleKey("12"), title: "공용 회의")
         var muted: [RoomRuleTarget] = []
         var callbacks = SettingsWindowCallbacks()
         callbacks.onMuteRoom = { muted.append($0) }
@@ -238,16 +238,16 @@ final class SettingsNavigationUITests: XCTestCase {
         let secondButton = try XCTUnwrap(buttons.first { $0.accessibilityLabel()?.contains("ID 12") == true })
         firstButton.performClick(nil)
         secondButton.performClick(nil)
-        XCTAssertEqual(muted, [RoomRuleTarget(key: "11")!, RoomRuleTarget(key: "12")!])
+        XCTAssertEqual(muted, [uiRoomRuleTarget("11"), uiRoomRuleTarget("12")])
 
         controller.refresh(state: makeState(settings: SettingsSnapshot(), roomRuleOptions: [second]))
         firstButton.performClick(nil)
-        XCTAssertEqual(muted, [RoomRuleTarget(key: "11")!, RoomRuleTarget(key: "12")!], "A removed row must not apply another room's rule")
+        XCTAssertEqual(muted, [uiRoomRuleTarget("11"), uiRoomRuleTarget("12")], "A removed row must not apply another room's rule")
     }
 
     func testRoomSearchRefreshUpdatesRecentVIPActionForMatchingRoom() throws {
-        var settings = SettingsSnapshot(vipChannelIds: ["1"])
-        let rooms = [RoomRuleOption(key: "2", title: "주간 회의")]
+        var settings = SettingsSnapshot(vipChannelIds: [uiRoomRuleKey("1")])
+        let rooms = [RoomRuleOption(key: uiRoomRuleKey("2"), title: "주간 회의")]
         let controller = makeController(state: makeState(settings: settings, roomRuleOptions: rooms))
         defer { controller.close() }
         controller.selectTabForTesting(index: 2)
@@ -255,7 +255,7 @@ final class SettingsNavigationUITests: XCTestCase {
         let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
         XCTAssertTrue(descendants(of: NSButton.self, in: page).contains { $0.title == "VIP 지정" })
 
-        settings.vipChannelIds = ["2"]
+        settings.vipChannelIds = [uiRoomRuleKey("2")]
         controller.refresh(state: makeState(settings: settings, roomRuleOptions: rooms))
 
         let buttons = descendants(of: NSButton.self, in: page)
@@ -265,7 +265,7 @@ final class SettingsNavigationUITests: XCTestCase {
 
     func testRecentRoomCannotBeHiddenAgainWhileItsIDIsMuted() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let rooms = [RoomRuleOption(key: "8", title: "이름이 바뀐 회의")]
+        let rooms = [RoomRuleOption(key: uiRoomRuleKey("8"), title: "이름이 바뀐 회의")]
         let controller = makeController(state: makeState(settings: SettingsSnapshot(), roomRuleOptions: rooms, now: now))
         defer { controller.close() }
         controller.selectTabForTesting(index: 2)
@@ -277,10 +277,10 @@ final class SettingsNavigationUITests: XCTestCase {
 
         XCTAssertEqual(hideButtonCount(), 1)
         let cases: [(SettingsSnapshot, Int)] = [
-            (SettingsSnapshot(hiddenChannelIds: ["8"]), 0),
-            (SettingsSnapshot(mutedUntilByChannelId: ["8": now.addingTimeInterval(60)]), 0),
-            (SettingsSnapshot(mutedUntilByChannelId: ["8": now]), 1),
-            (SettingsSnapshot(hiddenChannelIds: ["9"]), 1),
+            (SettingsSnapshot(hiddenChannelIds: [uiRoomRuleKey("8")]), 0),
+            (SettingsSnapshot(mutedUntilByChannelId: [uiRoomRuleKey("8"): now.addingTimeInterval(60)]), 0),
+            (SettingsSnapshot(mutedUntilByChannelId: [uiRoomRuleKey("8"): now]), 1),
+            (SettingsSnapshot(hiddenChannelIds: [uiRoomRuleKey("9")]), 1),
         ]
         for (settings, expected) in cases {
             controller.refresh(state: makeState(settings: settings, roomRuleOptions: rooms, now: now))
@@ -374,8 +374,8 @@ final class SettingsNavigationUITests: XCTestCase {
     ) -> SettingsWindowController {
         SettingsWindowController(
             state: state ?? makeState(
-                settings: SettingsSnapshot(hiddenChannelIds: ["1", "2"]),
-                roomRuleOptions: [.init(key: "1", title: "주간 회의"), .init(key: "2", title: "일일 회의")]
+                settings: SettingsSnapshot(hiddenChannelIds: [uiRoomRuleKey("1"), uiRoomRuleKey("2")]),
+                roomRuleOptions: [.init(key: uiRoomRuleKey("1"), title: "주간 회의"), .init(key: uiRoomRuleKey("2"), title: "일일 회의")]
             ),
             callbacks: SettingsWindowCallbacks()
         )

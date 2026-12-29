@@ -329,11 +329,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         if let refusal = inPlaceInstallRefusal {
             return .failure(refusal)
         }
-        guard let dmgURL = release.dmgDownloadURL,
-              let sumsURL = release.sha256SumsURL,
-              let dmgFilename = release.dmgFilename,
-              AppUpdatePolicy.isTrustedGitHubURL(dmgURL, allowedHosts: allowedHosts),
-              AppUpdatePolicy.isTrustedGitHubURL(sumsURL, allowedHosts: allowedHosts) else {
+        guard let (dmgURL, dmgFilename, sumsURL) = AppUpdatePolicy.automaticInstallAssets(for: release, allowedHosts: allowedHosts) else {
             return .failure(.missingAsset)
         }
 

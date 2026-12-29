@@ -745,7 +745,7 @@ struct CLIAndLockIntegrationTests {
         }
     }
 
-    @Test("SingleInstanceLock reports contention, reopens after release, and rejects unsafe paths without modifying their targets")
+    @Test("SingleInstanceLock keeps one persistent home lock, excludes peer processes, and rejects unsafe paths")
     func posixSingleInstanceLockInvariants() throws {
         try withTempDirectory { dir in
             let main = dir.appendingPathComponent("main.swift")
@@ -762,23 +762,9 @@ struct CLIAndLockIntegrationTests {
                 }
 
                 let lockPath = CommandLine.arguments[1]
-                let persistentPath = CommandLine.arguments[2]
-                let makeCurrent = {
-                    SingleInstanceLock(lockPath: lockPath, persistentLockPath: persistentPath)
-                }
-                if CommandLine.arguments.count == 4 {
-                    let result: LockAcquireResult
-                    switch CommandLine.arguments[3] {
-                    case "legacy":
-                        result = SingleInstanceLock(lockPath: lockPath).acquire()
-                    case "independent":
-                        result = SingleInstanceLock(
-                            lockPath: lockPath + ".other", persistentLockPath: persistentPath + ".other"
-                        ).acquire()
-                    default:
-                        result = makeCurrent().acquire()
-                    }
-                    switch result {
+                if CommandLine.arguments.count == 3 {
+                    let lock = SingleInstanceLock(lockPath: lockPath)
+                    switch lock.acquire() {
                     case .acquired: exit(0)
                     case .alreadyRunning: exit(2)
                     case .failed(let error):
@@ -787,31 +773,51 @@ struct CLIAndLockIntegrationTests {
                     }
                 }
 
-                func childStatus(_ mode: String) throws -> Int32 {
+                func childStatus(for path: String) throws -> Int32 {
                     let child = Process()
                     child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-                    child.arguments = [lockPath, persistentPath, mode]
+                    child.arguments = [path, "child"]
                     try child.run()
                     child.waitUntilExit()
                     check(child.terminationReason == .exit, "child exited normally")
                     return child.terminationStatus
                 }
 
+                // Inspect the default without acquiring a lock in the real home.
+                check(
+                    SingleInstanceLock.defaultLockFilePath == NSHomeDirectory() + "/.io.github.ddangjin.dooray-board.lock",
+                    "default lock must use only the persistent home path"
+                )
                 let first = SingleInstanceLock(lockPath: lockPath)
                 let second = SingleInstanceLock(lockPath: lockPath)
                 check(first.acquire() == .acquired, "first acquisition")
+                check(first.acquire() == .acquired, "repeat acquisition with the same holder")
                 try check(
                     FileManager.default.attributesOfItem(atPath: lockPath)[.posixPermissions] as? Int == 0o600,
                     "lock permissions"
                 )
                 check(second.acquire() == .alreadyRunning, "contending acquisition")
+                try check(childStatus(for: lockPath) == 2, "separate process contends")
+                try check(childStatus(for: lockPath + ".other") == 0, "unrelated lock remains available")
                 first.release()
+                check(access(lockPath, F_OK) == 0, "release leaves the lock path in place")
+                check(chmod(lockPath, 0o640) == 0, "existing lock permissions fixture")
                 check(second.acquire() == .acquired, "acquisition after release")
+                try check(
+                    FileManager.default.attributesOfItem(atPath: lockPath)[.posixPermissions] as? Int == 0o600,
+                    "existing lock permissions tightened"
+                )
+                try check(childStatus(for: lockPath) == 2, "separate process contends with new holder")
+                second.release()
+                try check(childStatus(for: lockPath) == 0, "separate process acquires after release")
 
                 let symlinkPath = lockPath + ".symlink"
                 check(symlink(lockPath, symlinkPath) == 0, "symlink fixture")
                 check(SingleInstanceLock(lockPath: symlinkPath).acquire() == .failed(ELOOP), "symlink rejection")
                 check(SingleInstanceLock(lockPath: lockPath + "/child").acquire() == .failed(ENOTDIR), "invalid path")
+                let fifoPath = lockPath + ".pipe"
+                check(mkfifo(fifoPath, 0o600) == 0, "named pipe fixture")
+                check(SingleInstanceLock(lockPath: fifoPath).acquire() == .failed(EPERM), "named pipe rejection")
 
                 let originalFile = URL(fileURLWithPath: lockPath + ".unrelated")
                 let originalContents = Data("unrelated fixture contents".utf8)
@@ -827,21 +833,6 @@ struct CLIAndLockIntegrationTests {
                     "hard link target permissions changed"
                 )
                 check(linkedLockResult == .failed(EPERM), "hard link rejection")
-
-                try check(childStatus("current") == 2, "new process contends with legacy holder")
-                second.release()
-
-                let current = makeCurrent()
-                check(current.acquire() == .acquired, "new process after legacy release")
-                try check(childStatus("legacy") == 2, "legacy process contends with new holder")
-                try check(childStatus("current") == 2, "new process contends before cleanup")
-                try check(childStatus("independent") == 0, "unrelated lock remains available")
-                check(unlink(lockPath) == 0, "temporary cleanup fixture")
-                try check(childStatus("current") == 2, "new process contends after temporary path deletion")
-                check(access(lockPath, F_OK) != 0 && errno == ENOENT, "contender does not recreate temporary path")
-                current.release()
-                try check(childStatus("current") == 0, "new process acquires after release despite cleanup")
-                try check(childStatus("legacy") == 0, "legacy process acquires after release")
                 """.write(to: main, atomically: true, encoding: .utf8)
 
             let compile = Process()
@@ -857,10 +848,7 @@ struct CLIAndLockIntegrationTests {
 
             let run = Process()
             run.executableURL = executable
-            run.arguments = [
-                dir.appendingPathComponent("dooray-board-test.lock").path,
-                dir.appendingPathComponent("dooray-board-persistent-test.lock").path,
-            ]
+            run.arguments = [dir.appendingPathComponent("dooray-board-test.lock").path]
             try run.run()
             run.waitUntilExit()
             #expect(run.terminationStatus == 0)

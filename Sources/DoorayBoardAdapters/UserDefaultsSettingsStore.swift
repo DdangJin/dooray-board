@@ -1,12 +1,7 @@
 import DoorayBoardCore
 import Foundation
 
-/// Stores supported settings without rewriting retired room-title rules (ADR-0005).
 public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStorePort {
-    // Earlier versions guessed rooms from these saved titles. Nothing reads them, and they name the user's rooms.
-    private static let obsoleteTitleKeys = [
-        "cachedTitleToChannelId", "cachedAmbiguousTitles", "cachedServerOnlyTitles", "cachedTitleMappingScope",
-    ]
     private static let knownThreadsKey = "knownThreads"
     private let defaults: UserDefaults
     private let lock = NSRecursiveLock()
@@ -18,7 +13,6 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        for key in Self.obsoleteTitleKeys where defaults.object(forKey: key) != nil { defaults.removeObject(forKey: key) }
         self.changeObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
             object: defaults,
@@ -106,7 +100,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             }
         }
         if previous?.vipChannelIds != snapshot.vipChannelIds {
-            snapshot.vipChannelIds = snapshot.vipChannelIds.filter(RoomRuleTarget.isValidVIPKey)
+            snapshot.vipChannelIds = snapshot.vipChannelIds.filter(RoomRuleTarget.isValidConversationKey)
         }
     }
 
@@ -121,7 +115,8 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
     }
 
     private func loadLocked() -> SettingsSnapshot {
-        let displayMode = DisplayMode.fromStoredRawValue(defaults.string(forKey: SettingsKey.displayStyle.rawValue))
+        let displayMode = defaults.string(forKey: SettingsKey.displayStyle.rawValue)
+            .flatMap(DisplayMode.init(rawValue:)) ?? .dedicatedBoard
         let filterMode = defaults.string(forKey: SettingsKey.filterMode.rawValue)
             .flatMap(FilterMode.init(rawValue:)) ?? .priorityAll
         let includeChannelMention = defaults.bool(forKey: SettingsKey.includeChannelMention.rawValue)
@@ -170,13 +165,8 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         let focusSyncOverrideUntil = readOptionalDate(forKey: SettingsKey.focusSyncOverrideUntil.rawValue)
         let syncWithMacOSFocus = defaults.bool(forKey: SettingsKey.syncWithMacOSFocus.rawValue)
 
-        let fontScalePercent: Int = {
-            if let stored = defaults.object(forKey: SettingsKey.fontScalePercent.rawValue) as? NSNumber {
-                return FontScale.normalized(stored.doubleValue)
-            }
-            return defaults.string(forKey: FontScale.legacyStorageKey)
-                .flatMap(FontScale.migratedPercent(fromLegacyRawValue:)) ?? FontScale.defaultPercent
-        }()
+        let fontScalePercent = (defaults.object(forKey: SettingsKey.fontScalePercent.rawValue) as? NSNumber)
+            .map { FontScale.normalized($0.doubleValue) } ?? FontScale.defaultPercent
         let backdropOpacity = defaults.string(forKey: SettingsKey.backdropOpacity.rawValue)
             .flatMap(BackdropOpacityOption.init(rawValue:)) ?? .normal
         let autoExpireOption: AutoExpireOption = {
@@ -192,7 +182,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         let useDeepLinkOnCardClick = readBool(forKey: SettingsKey.useDeepLinkOnCardClick.rawValue, defaultValue: true)
         let enableOnDeviceSummary = readBool(forKey: SettingsKey.enableOnDeviceSummary.rawValue, defaultValue: true)
         let vipChannelIds = Set((defaults.stringArray(forKey: SettingsKey.vipChannelIds.rawValue) ?? [])
-            .filter(RoomRuleTarget.isValidVIPKey))
+            .filter(RoomRuleTarget.isValidConversationKey))
         let privacyModeEnabled = defaults.bool(forKey: SettingsKey.privacyModeEnabled.rawValue)
         let mutedKeywords = (defaults.stringArray(forKey: SettingsKey.mutedKeywords.rawValue) ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

@@ -6,7 +6,8 @@ import Testing
 struct Wave4CoreTests {
     private func makeHarness(
         settings: SettingsSnapshot = SettingsSnapshot(),
-        initialDate: Date = Date(timeIntervalSince1970: 1_796_173_200)
+        initialDate: Date = Date(timeIntervalSince1970: 1_796_173_200),
+        roomDirectory: (any RoomDirectoryPort)? = nil
     ) -> (
         engine: BoardEngine,
         clock: FakeClock,
@@ -21,7 +22,8 @@ struct Wave4CoreTests {
             clock: clock,
             calendar: cal,
             settingsStore: store,
-            scheduler: scheduler
+            scheduler: scheduler,
+            roomDirectory: roomDirectory
         )
         return (engine, clock, scheduler, store)
     }
@@ -319,16 +321,16 @@ struct Wave4CoreTests {
         var settings = SettingsSnapshot(displayMode: .dedicatedBoard)
         settings.enableOnDeviceSummary = true
         if scenario == .hiddenParent {
-            settings.hiddenChannelIds = ["49"]
+            settings.hiddenChannelIds = [RoomRuleFixture.key("49")]
         }
         let h = makeHarness(settings: settings)
         let text = String(repeating: "Confirm the release checklist before deployment. ", count: 3)
         let body = scenario == .plainText ? text : #"{"type":0,"text":"\#(text)"}"#
-        let message = DoorayNotification(
+        let message = RoomRuleFixture.scoped(DoorayNotification(
             title: "개발팀 | 배포", subtitle: nil,
             body: body, sender: "참여자 A", priority: .group, deliveredDate: h.clock.now(),
             isTest: false, channelId: identity.channelId, channelSeq: 1
-        )
+        ))
         func requests(_ effects: [BoardEffect]) -> [String] {
             effects.compactMap { if case .requestCardSummary(_, let fingerprint) = $0 { fingerprint } else { nil } }
         }
@@ -519,11 +521,12 @@ struct Wave4CoreTests {
         settings.filterMode = .dmAndMentionOnly
         settings.autoExpireOption = .minutes30
         settings.keepHighPriorityOnAutoExpire = true
-        let h = makeHarness(settings: settings)
+        let h = makeHarness(settings: settings,
+                            roomDirectory: RoomRuleFixture.Directory(channelId: "500", title: "장애 대응방"))
 
-        h.engine.toggleVIPChannel(RoomRuleTarget(key: "500")!)
+        h.engine.toggleVIPChannel(RoomRuleFixture.target("500"))
 
-        let vipMsg = DoorayNotification(
+        let vipMsg = RoomRuleFixture.scoped(DoorayNotification(
             title: "장애 대응방",
             subtitle: nil,
             body: "DB 복구 진행 중",
@@ -533,7 +536,7 @@ struct Wave4CoreTests {
             isTest: false,
             channelId: "500",
             channelSeq: 1
-        )
+        ))
         let normalGroup = DoorayNotification(
             title: "잡담방",
             subtitle: nil,

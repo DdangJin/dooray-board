@@ -183,7 +183,7 @@ flowchart LR
 ### ④ `NotificationClassifier`, `FocusModeWatcher`, `GlobalHotKeyManager` & `BoardEngine`
 숨김·일시 알림 끄기·VIP는 조직과 멤버를 구분하는 계정 식별값에 대화방 ID를 붙여 저장합니다. 일시 알림 끄기는 만료 시각도 저장합니다.
 설정 목록은 서버 목록과 최근 대화방을 ID로 합칩니다. 이름이 바뀌거나 같은 이름의 방이 생겨도 선택한 ID를 바꾸지 않습니다.
-계정이나 대상이 바뀐 메뉴 동작은 취소합니다. 이전 버전의 이름 규칙은 방을 확인할 수 없어 자동으로 옮기지 않습니다.
+계정이나 대상이 바뀐 메뉴 동작은 취소합니다. 계정 식별값이 빠진 규칙은 읽거나 저장하지 않습니다.
 
 | 우선순위 | 조건 | 보드/배너 표현 |
 |---|---|---|
@@ -241,11 +241,7 @@ flowchart LR
 업데이트 선택 화면을 표시할 때와 설치 파일을 내려받기 전에 각각 확인합니다.
 설치 폴더에 쓰고 접근할 수 있어도, 앱을 교체할 때 잠금을 얻으려면 해당 폴더를 읽기 모드로 열 수 있어야 합니다.
 
-`AppUpdatePolicy`는 릴리스와 버전이 다른 DMG와 현재 아키텍처용이 아닌 DMG를 파일명으로 제외합니다. 파일명에 버전이나 아키텍처가 없는 기존 DMG도 선택할 수 있지만, 설치 전에 새 앱 번들의 버전과 실행 파일을 확인합니다.
-앱 내 설치에는 공용 `SHA256SUMS.txt`가 필요합니다.
-호환되는 Universal DMG를 우선 선택합니다. 현재 CPU용 DMG를 선택하면 파일명에 버전이 없어도 해당 CPU의 체크섬 파일이 있을 때 그 파일을 사용합니다.
-파일명에 적힌 버전 앞의 `v` 또는 `V`는 버전 일치 여부에 영향을 주지 않습니다.
-CPU별 체크섬 파일이 없는 기존 릴리스는 공용 파일을 사용합니다.
+앱 내 설치는 릴리스 버전에 해당하는 `DoorayBoard-X.Y.Z-universal.dmg`와 `SHA256SUMS.txt` 조합만 허용합니다.
 설치 전에 선택한 DMG의 정확한 파일명이 해당 체크섬 파일에 있는지 확인합니다.
 `GitHubReleaseUpdater`는 교체 전에 새 앱의 번들에 선언된 최소 macOS 버전과 현재 아키텍처용 실행 파일의 최소 버전을 확인합니다. 호환 여부를 확인할 수 없거나 현재 macOS에서 실행할 수 없으면 기존 앱을 교체하지 않습니다.
 다운로드 전에 설치 경로의 항목을 확인하고, 교체 직전에 같은 항목인지 다시 확인합니다. 처음부터 비어 있던 경로에는 여전히 비어 있을 때만 새 앱을 넣습니다.
@@ -266,7 +262,7 @@ LaunchAgent 조회가 끝나면 재시작 요청 이후 다른 설치가 시작�
 - **중요 알림 바로 이동**: 배너와 보관 중인 보드 카드가 같은 조직·계정의 같은 대화방일 때만 한 항목으로 표시합니다.
 - **제로 티어다운 렌더링 & 일관된 컨트롤 표면**: `BoardCardView`(동적 제목 조회·우선순위/시간대 포함 `MessageTextCacheKey`), `BannerPanel`(`subtitle != nil` 시에도 `글타래` 배지 유지, GPU 2pt 진행률 바), `QuickControlPanel`(영속 글래스 표면, 20건 최근 서랍, `wasPressed` 타일 가드, 스크롤 높이 재측정), `SettingsWindowController`(`.preference` 4탭, 탭 1 프라이버시·탭 2 `bell.slash.fill`·VIP 멱등 추가)가 [`AppSessionCoordinator+ControlSurfaces.swift`](../Sources/DoorayBoardUI/AppSessionCoordinator+ControlSurfaces.swift) 단일 팩토리로 배선됩니다.
 - **손쉬운 사용, 화면 공유 보호 & 프로세스 수명**: `Reduce Motion`, `Increase Contrast`, `Reduce Transparency`, `Differentiate Without Color`, `VoiceOver`(장식 아이콘 제외·8종 카드 액션·`SegmentItemView.accessibilityHelp`)를 실시간 준수합니다. 화면 잠금 시 즉시 숨기고 화면 공유 보호 시 창 공유 제한과 프라이버시 모드의 내용 가림을 함께 적용하며, `-psn_*` 인자를 무시합니다.
-  - 단일 실행을 위해 홈 디렉터리의 `~/.io.github.ddangjin.dooray-board.lock`과 이전 버전이 쓰는 `/tmp/dooray-board-<uid>.lock`을 함께 잠급니다. 임시 경로의 파일이 사라져도 홈 디렉터리의 잠금이 새 버전의 중복 시작을 막습니다. 이전 버전과의 중복 실행 방지는 이전 버전이 쓰는 임시 경로가 유지되는 동안에만 적용됩니다.
+  - 단일 실행은 `~/.io.github.ddangjin.dooray-board.lock` 하나로 보장합니다. 잠금은 종료할 때 풀되 파일은 삭제하지 않습니다.
 
 ---
 

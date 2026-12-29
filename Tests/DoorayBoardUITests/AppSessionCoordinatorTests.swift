@@ -1040,7 +1040,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
     private final class FakeLoginItemManager: @unchecked Sendable, LoginItemPort {
         var status: LoginItemStatus = .notRegistered
         var locationState: LoginItemLocationState = .eligible
-        var legacyLaunchAgentPath: String?
+        var launchAgentConfigured = false
         var registerNextStatus: LoginItemStatus = .enabled
         var registerError: Error?
         var registerCount = 0
@@ -1565,12 +1565,12 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 let first = DoorayNotification(
                     title: oldTitle, subtitle: nil, body: "첫 번째 질문",
                     deliveredDate: h.clock.now().addingTimeInterval(-2), isTest: false, channelId: "2201", channelSeq: 911
-                )
+                ).withUIRoomRuleAccount()
                 let second = DoorayNotification(
                     title: currentTitle, subtitle: nil, body: "두 번째 질문",
                     deliveredDate: h.clock.now().addingTimeInterval(-1), isTest: false, channelId: "2201", channelSeq: 912
-                )
-                let unrelated = bannerNote(913, "다른 대화", room: "2202")
+                ).withUIRoomRuleAccount()
+                let unrelated = bannerNote(913, "다른 대화", room: "2202").withUIRoomRuleAccount()
                 h.roomFeed.deliver([first, second, unrelated])
                 let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == second.id })
                 XCTAssertEqual(panel.groupedNotifications.map(\.channelSeq), [911, 912])
@@ -1579,11 +1579,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
                     let submenu = try XCTUnwrap(menu.items.first { $0.title == "이 대화방 일시 알림 끄기" }?.submenu)
                     let index = try XCTUnwrap(submenu.items.firstIndex { $0.title == "1시간 동안 알림 끄기" })
                     submenu.dispatchEnabledItem(at: index)
-                    XCTAssertNotNil(h.settings.load().mutedUntilByChannelId["2201"])
+                    XCTAssertNotNil(h.settings.load().mutedUntilByChannelId[uiRoomRuleKey("2201")])
                 } else {
                     let index = try XCTUnwrap(menu.items.firstIndex { $0.title == "이 대화방 숨기기" })
                     menu.dispatchEnabledItem(at: index)
-                    XCTAssertEqual(h.settings.load().hiddenChannelIds, ["2201"])
+                    XCTAssertEqual(h.settings.load().hiddenChannelIds, [uiRoomRuleKey("2201")])
                 }
                 let visible = h.overlay.activeBannerPanelsForTesting
                     .flatMap(\.groupedNotifications).compactMap(\.channelSeq).sorted()
@@ -1606,7 +1606,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                             title: title, subtitle: nil, body: "Message \(index)",
                             deliveredDate: h.clock.now().addingTimeInterval(Double(index - 10)),
                             isTest: false, channelId: channel, channelSeq: Int64(index)
-                        )
+                        ).withUIRoomRuleAccount()
                     }
                     let notes = [note(1, "Room", "2201"), note(2, "Room", "2201"),
                                  note(3, duplicateTitle ? "Room" : "Other", "2202")]
@@ -1778,7 +1778,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             let canHide = origin == "current"
             XCTAssertEqual(button.isAccessibilityEnabled(), canHide, origin)
             XCTAssertEqual(button.accessibilityPerformPress(), canHide, origin)
-            XCTAssertEqual(h.settings.load().hiddenChannelIds, canHide ? ["a/\(scope)/106"] : [], origin)
+            XCTAssertEqual(h.settings.load().hiddenChannelIds, canHide ? [RoomRuleTarget.accountKey("106", accountDiscriminator: scope)] : [], origin)
         }
     }
 
@@ -1921,7 +1921,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             sync.flushForTesting()
             await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
             sync.flushForTesting()
-            XCTAssertEqual(directory.ruleRooms.map(\.key), ["a/\(scope)/\(id)"])
+            XCTAssertEqual(directory.ruleRooms.map(\.key), [RoomRuleTarget.accountKey(id, accountDiscriminator: scope)])
             XCTAssertTrue(directory.isCurrentRoutingAccount(tenantHost: host, accountGeneration: owner))
         }
 
@@ -1953,7 +1953,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let original = note(1, "106", title)
         let witness = note(2, "103", "Unchanged")
         h.roomFeed.deliver([original, witness])
-        let key = "a/\(scope)/106"
+        let key = RoomRuleTarget.accountKey("106", accountDiscriminator: scope)
         XCTAssertEqual(h.engine.roomRuleTarget(for: original), RoomRuleTarget(key: key)!)
 
         let activate: () -> Void
@@ -2034,7 +2034,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 priority: bot ? .bot : .group,
                 deliveredDate: h.clock.now().addingTimeInterval(Double(record) - 20),
                 isTest: false, channelId: room, channelSeq: record
-            )
+            ).withUIRoomRuleAccount()
             item.roomReadAccountGeneration = 0
             return item
         }
@@ -2054,7 +2054,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let target = note(7, title: title, room: "2201", bot: botTicker)
         let witness = note(8, title: "Other", room: "2203")
         h.roomFeed.deliver([target, witness])
-        XCTAssertEqual(h.engine.roomRuleTarget(for: target), RoomRuleTarget(key: "2201")!)
+        XCTAssertEqual(h.engine.roomRuleTarget(for: target), uiRoomRuleTarget("2201"))
         let subject = "이 대화방"
 
         func menuAction(_ menu: NSMenu) throws -> () -> Void {
@@ -2108,28 +2108,28 @@ final class AppSessionCoordinatorTests: XCTestCase {
             h.roomFeed.deliver([sibling])
             let current = try XCTUnwrap(h.engine.snapshot.recentNotifications.first { $0.id == target.id })
             XCTAssertEqual(current.channelId, "2201")
-            XCTAssertEqual(h.engine.roomRuleTarget(for: current), RoomRuleTarget(key: "2201")!)
+            XCTAssertEqual(h.engine.roomRuleTarget(for: current), uiRoomRuleTarget("2201"))
             XCTAssertEqual(visible(), [7, 8, 9], context)
             activate()
 
             let settings = h.settings.load()
             XCTAssertEqual(visible(), [8, 9], context)
-            XCTAssertEqual(settings.hiddenChannelIds, duration == nil ? ["2201"] : [], context)
-            XCTAssertEqual(Set(settings.mutedUntilByChannelId.keys), duration == nil ? [] : ["2201"], context)
+            XCTAssertEqual(settings.hiddenChannelIds, duration == nil ? [uiRoomRuleKey("2201")] : [], context)
+            XCTAssertEqual(Set(settings.mutedUntilByChannelId.keys), duration == nil ? [] : [uiRoomRuleKey("2201")], context)
             return
         }
 
         h.coordinator.handleMemoryPressure(critical: true)
         XCTAssertEqual(h.engine.snapshot.dismissedHistory.count, 5)
         XCTAssertFalse(h.engine.snapshot.recentNotifications.contains { $0.id == sibling.id })
-        XCTAssertEqual(h.engine.roomRuleTarget(for: target), RoomRuleTarget(key: "2201")!)
+        XCTAssertEqual(h.engine.roomRuleTarget(for: target), uiRoomRuleTarget("2201"))
         activate()
         let settings = h.settings.load()
         if let duration {
-            XCTAssertEqual(settings.mutedUntilByChannelId, ["2201": h.clock.now().addingTimeInterval(duration)], context)
+            XCTAssertEqual(settings.mutedUntilByChannelId, [uiRoomRuleKey("2201"): h.clock.now().addingTimeInterval(duration)], context)
             XCTAssertTrue(settings.hiddenChannelIds.isEmpty, context)
         } else {
-            XCTAssertEqual(settings.hiddenChannelIds, ["2201"], context)
+            XCTAssertEqual(settings.hiddenChannelIds, [uiRoomRuleKey("2201")], context)
             XCTAssertTrue(settings.mutedUntilByChannelId.isEmpty, context)
         }
         h.roomFeed.deliver([
@@ -2148,8 +2148,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         let alphaScope = String(repeating: "a", count: 64)
         let betaScope = String(repeating: "b", count: 64)
-        let first = "a/\(alphaScope)/901"
-        let second = "a/\(betaScope)/901"
+        let first = RoomRuleTarget.accountKey("901", accountDiscriminator: alphaScope)
+        let second = RoomRuleTarget.accountKey("901", accountDiscriminator: betaScope)
         h.roomDirectory.ruleRooms = [.init(key: first, title: "Shared Room")]
         h.settings.update { $0.hiddenChannelIds = [first, second] }
         let controller = SettingsWindowController(
@@ -2169,8 +2169,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
             return result + view.subviews.flatMap(rows)
         }
         let roomRows = rows(page)
-        XCTAssertEqual(roomRows.count, 2)
-        try XCTUnwrap(roomRows.first { $0.0.contains("Shared Room") }?.1).performClick(nil)
+        XCTAssertEqual(Set(roomRows.map(\.0)), ["Shared Room (ID 901 · 1)", "대화방 (ID 901 · 2)"])
+        try XCTUnwrap(roomRows.first { $0.0.hasPrefix("Shared Room") }?.1).performClick(nil)
         XCTAssertEqual(h.settings.load().hiddenChannelIds, [second])
         var delivery = bannerNote(3, "Shared Room", room: "901")
         delivery.accountDiscriminator = betaScope
@@ -2196,7 +2196,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                     title: offset == 2 ? "Other" : "Room", subtitle: nil,
                     body: "Message \(index)", deliveredDate: h.clock.now().addingTimeInterval(Double(index - 20)),
                     isTest: false, channelId: channel, channelSeq: index
-                )
+                ).withUIRoomRuleAccount()
             }
         }
         func mute(_ channel: String, preset: String) throws {
@@ -2216,7 +2216,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         // The first room is now gone from the UI. Its verified sibling must still be targeted.
         try mute("2202", preset: "오늘 하루 알림 끄기 (8시간)")
         XCTAssertEqual(visibleIDs(), [3])
-        XCTAssertEqual(Set(h.settings.load().mutedUntilByChannelId.keys), ["2201", "2202"])
+        XCTAssertEqual(Set(h.settings.load().mutedUntilByChannelId.keys), [uiRoomRuleKey("2201"), uiRoomRuleKey("2202")])
 
         let controller = SettingsWindowController(
             state: h.coordinator.buildQuickControlState(displays: []),
@@ -2234,7 +2234,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 && ($0.arrangedSubviews.last as? NSButton)?.title == "일시 해제"
         })
         try XCTUnwrap(firstRow.arrangedSubviews.last as? NSButton).performClick(nil)
-        XCTAssertEqual(h.settings.load().mutedUntilByChannelId, ["2202": h.clock.now().addingTimeInterval(8 * 3600)])
+        XCTAssertEqual(h.settings.load().mutedUntilByChannelId, [uiRoomRuleKey("2202"): h.clock.now().addingTimeInterval(8 * 3600)])
         h.roomFeed.deliver(Array(deliveries(4).prefix(2)))
         XCTAssertEqual(visibleIDs(), [3, 4])
 
@@ -2253,15 +2253,15 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.roomFeed.deliver(Array(deliveries(7).prefix(2)))
         XCTAssertEqual(visibleIDs(), [3, 7])
 
-        h.coordinator.buildSettingsWindowCallbacks().onMuteRoom(RoomRuleTarget(key: "2201")!)
+        h.coordinator.buildSettingsWindowCallbacks().onMuteRoom(uiRoomRuleTarget("2201"))
         XCTAssertEqual(visibleIDs(), [3])
-        XCTAssertEqual(h.settings.load().hiddenChannelIds, ["2201"])
+        XCTAssertEqual(h.settings.load().hiddenChannelIds, [uiRoomRuleKey("2201")])
         h.roomFeed.deliver(Array(deliveries(10).prefix(2)))
         XCTAssertEqual(visibleIDs(), [3])
         h.clock.current = h.clock.now().addingTimeInterval(8 * 3600)
         h.coordinator.handleAutoExpireTick()
         XCTAssertTrue(h.settings.load().mutedUntilByChannelId.isEmpty)
-        XCTAssertEqual(h.settings.load().hiddenChannelIds, ["2201"])
+        XCTAssertEqual(h.settings.load().hiddenChannelIds, [uiRoomRuleKey("2201")])
     }
 
     func testRoomMenuMuteInheritsOnlyToThreadsOfTheTargetRoom() throws {
@@ -2273,14 +2273,14 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func room(_ seq: Int64, _ channel: String) -> DoorayNotification {
             DoorayNotification(title: "Room", subtitle: nil, body: "Room \(seq)",
                                deliveredDate: h.clock.now().addingTimeInterval(Double(seq - 7)),
-                               isTest: false, channelId: channel, channelSeq: seq)
+                               isTest: false, channelId: channel, channelSeq: seq).withUIRoomRuleAccount()
         }
         func thread(_ seq: Int64, _ id: String, parent: String?) -> DoorayNotification {
             DoorayNotification(title: "Room | Topic", subtitle: nil, body: "Thread \(seq)",
                                deliveredDate: h.clock.now().addingTimeInterval(Double(seq - 7)),
                                isTest: false, channelId: id,
                                thread: ThreadIdentity(channelId: id, parentChannelId: parent, parentRoom: "Room", topic: "Topic"),
-                               channelSeq: seq)
+                               channelSeq: seq).withUIRoomRuleAccount()
         }
         h.roomFeed.deliver([
             room(1, "2201"), room(2, "2202"),
@@ -2301,12 +2301,12 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 displayMode: mode, toastDuration: 0, enableOnDeviceSummary: false
             ))
             defer { h.overlay.stop() }
-            h.settings.update { $0.mutedUntilByChannelId["2201"] = h.clock.now().addingTimeInterval(3_600) }
+            h.settings.update { $0.mutedUntilByChannelId[uiRoomRuleKey("2201")] = h.clock.now().addingTimeInterval(3_600) }
             let notes = ["2201", "2202", "2203"].enumerated().map { offset, channel in
                 DoorayNotification(
                     title: offset == 2 ? "Other" : "Room", subtitle: nil, body: "Message \(offset)",
                     deliveredDate: h.clock.now(), isTest: false, channelId: channel, channelSeq: Int64(offset + 1)
-                )
+                ).withUIRoomRuleAccount()
             }
             h.roomFeed.deliver(notes)
             if mode == .dedicatedBoard {
@@ -2328,20 +2328,20 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let displayName = "ConfidentialDisplay"
         let soundName = "ConfidentialSound"
         let command = "ConfidentialCommand"
-        let path = "/tmp/ConfidentialLaunchAgent.plist"
         let detail = "https://example.invalid/ConfidentialUpdate"
 
         h.coordinator.handleTestNotification(title: title, body: body, subtitle: nil, channelId: channelId, attachment: nil)
         h.coordinator.handleSimulateRead(all: false, channelId: channelId)
-        h.coordinator.toggleVIPRoom(RoomRuleTarget(key: "2201")!)
+        h.roomDirectory.ruleRooms = [.init(key: uiRoomRuleKey("2201"), title: title)]
+        h.coordinator.toggleVIPRoom(uiRoomRuleTarget("2201"))
         h.coordinator.applyDisplaySelection(displayName, displayId: 1)
         h.coordinator.selectAlertSound(soundName)
         h.coordinator.handleRemoteCommand(command)
         h.coordinator.handleRemoteCommand("privacy:on")
         h.coordinator.selectDuration(7.5)
 
-        h.loginItem.legacyLaunchAgentPath = path
-        XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .legacyLaunchAgentConfigured(plistPath: path))
+        h.loginItem.launchAgentConfigured = true
+        XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .managedByLaunchAgent)
 
         let checked = expectation(description: "update check finishes")
         let error = AppUpdateError.network(detail)
@@ -2353,7 +2353,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         wait(for: [checked], timeout: 30)
 
         let messages = logger.messages
-        for secret in [title, body, channelId, displayName, soundName, command, path, detail] {
+        for secret in [title, body, channelId, displayName, soundName, command, detail] {
             XCTAssertFalse(messages.contains { $0.contains(secret) })
         }
         XCTAssertTrue(messages.contains { $0.contains("event=testNotificationReceived") && $0.contains("priority=") })
@@ -2362,7 +2362,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertTrue(messages.contains("[remote] level=info event=privacyModeChanged enabled=true"))
         XCTAssertTrue(messages.contains("[app] level=info event=targetDisplayChanged displayId=1"))
         XCTAssertTrue(messages.contains("[app] level=info event=bannerDurationChanged milliseconds=7500"))
-        XCTAssertTrue(messages.contains("[app] level=warning event=launchAtLoginBlocked reason=legacyLaunchAgent"))
+        XCTAssertTrue(messages.contains("[app] level=warning event=launchAtLoginBlocked reason=launchAgentConfigured"))
         XCTAssertTrue(messages.contains("[updater] level=warning event=checkFailed reason=network"))
     }
 
@@ -5454,15 +5454,19 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .blockedByLocation(.mountedVolume))
         XCTAssertEqual(h.loginItem.registerCount, 2)
 
-        // 4. A configured legacy plist blocks new registration without assuming a running job.
+        // A stale settings action must not change the login item when LaunchAgent manages startup.
         h.loginItem.locationState = .eligible
-        let legacyPath = "/Users/tester/Library/LaunchAgents/io.github.ddangjin.dooray-board.plist"
-        h.loginItem.legacyLaunchAgentPath = legacyPath
-        XCTAssertEqual(h.coordinator.loginItemMenuState()?.isChecked, true)
-        XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .legacyLaunchAgentConfigured(plistPath: legacyPath))
-        XCTAssertEqual(h.loginItem.status, .notRegistered)
+        h.loginItem.launchAgentConfigured = true
+        for status: LoginItemStatus in [.notRegistered, .notFound, .enabled, .requiresApproval] {
+            h.loginItem.status = status
+            XCTAssertEqual(h.coordinator.loginItemMenuState()?.isChecked, true)
+            XCTAssertEqual(h.coordinator.loginItemMenuState()?.isEnabled, false)
+            XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .managedByLaunchAgent)
+            XCTAssertEqual(h.loginItem.status, status)
+        }
         XCTAssertEqual(h.loginItem.registerCount, 2)
         XCTAssertEqual(h.loginItem.unregisterCount, 1)
+        XCTAssertEqual(h.loginItem.openSettingsCount, 2)
     }
 
     func testAppUpdaterHybridModeAAndModeBWiring() {
@@ -6332,7 +6336,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             let context = "\(firstEvent)"
             let logger = RecordingLogger()
             let h = makeHarness(now: midnight.addingTimeInterval(-60), initialSettings: SettingsSnapshot(
-                displayMode: .dedicatedBoard, hiddenChannelIds: ["99"], autoExpireOption: .off
+                displayMode: .dedicatedBoard, hiddenChannelIds: [uiRoomRuleKey("99")], autoExpireOption: .off
             ), logger: logger)
             defer { h.overlay.stop() }
 
@@ -6340,7 +6344,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 let note = DoorayNotification(
                     title: "Room \(room)", subtitle: nil, body: "Synthetic message \(id)",
                     deliveredDate: h.clock.now(), isTest: false, channelId: room, channelSeq: id
-                )
+                ).withUIRoomRuleAccount()
                 h.roomFeed.deliver([note])
             }
             func boardRenders() -> Int {
@@ -6414,11 +6418,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let title = "Temporary mute rollover room"
         let h = makeHarness(now: before, initialSettings: SettingsSnapshot(
             displayMode: .banner,
-            mutedUntilByChannelId: ["101": expiry],
+            mutedUntilByChannelId: [uiRoomRuleKey("101"): expiry],
             autoExpireOption: .off
         ))
         defer { h.overlay.stop() }
-        h.roomDirectory.ruleRooms = [.init(key: "101", title: title)]
+        h.roomDirectory.ruleRooms = [.init(key: uiRoomRuleKey("101"), title: title)]
         let controller = SettingsWindowController(
             state: h.coordinator.buildQuickControlState(displays: []),
             callbacks: SettingsWindowCallbacks()
@@ -6443,7 +6447,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.clock.current = before.addingTimeInterval(delay)
         h.coordinator.handleAutoExpireTick()
 
-        XCTAssertEqual(h.settings.load().mutedUntilByChannelId, ["101": expiry])
+        XCTAssertEqual(h.settings.load().mutedUntilByChannelId, [uiRoomRuleKey("101"): expiry])
         XCTAssertEqual(muteLabel(in: page), "\(title) (ID 101) (01:00까지)")
 
         let expiryDelay = h.coordinator.nextMaintenanceWakeDelay()
@@ -6462,11 +6466,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let expiry = now.addingTimeInterval(60)
         let laterExpiry = expiry.addingTimeInterval(60)
         let h = makeHarness(now: now, initialSettings: SettingsSnapshot(
-            mutedUntilByChannelId: ["101": expiry, "102": laterExpiry],
+            mutedUntilByChannelId: [uiRoomRuleKey("101"): expiry, uiRoomRuleKey("102"): laterExpiry],
             autoExpireOption: .off
         ))
         defer { h.overlay.stop() }
-        h.roomDirectory.ruleRooms = [.init(key: "101", title: title), .init(key: "102", title: otherTitle)]
+        h.roomDirectory.ruleRooms = [.init(key: uiRoomRuleKey("101"), title: title), .init(key: uiRoomRuleKey("102"), title: otherTitle)]
         func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: []) }
         let controller = SettingsWindowController(state: state(), callbacks: SettingsWindowCallbacks())
         defer { controller.close() }
@@ -6487,7 +6491,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.clock.current = expiry
         h.coordinator.handleAutoExpireTick()
 
-        XCTAssertEqual(h.settings.load().mutedUntilByChannelId, ["102": laterExpiry])
+        XCTAssertEqual(h.settings.load().mutedUntilByChannelId, [uiRoomRuleKey("102"): laterExpiry])
         XCTAssertFalse(hasMuteRow(title, in: page), "The existing Rooms tab must drop the expired mute without manual refresh")
         XCTAssertTrue(hasMuteRow(otherTitle, in: page))
         XCTAssertEqual(h.coordinator.nextMaintenanceWakeDelay(), 60)
@@ -6610,7 +6614,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let host = "simulated-read.example.invalid"
         let channel = "201"
         let config = directory.appendingPathComponent("config.json")
-        try #"{"tenantDomains":[{"id":"1","default":true,"domain":"\#(host)"}]}"#
+        try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"\#(host)"}]}"#
             .write(to: config, atomically: true, encoding: .utf8)
         let resolver = DoorayDeepLinkResolver(configPath: config.path)
         let enricher = DoorayAttachmentEnricher(
@@ -7019,7 +7023,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             isTest: false,
             channelId: "800",
             rule: MentionRule(), explicitSender: "이디자인", channelSeq: 800
-        )
+        ).withUIRoomRuleAccount()
         h.roomFeed.deliver([pausedMsg])
         XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
 
@@ -7029,9 +7033,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.showPausedArrivals()
         XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 0)
         XCTAssertEqual(h.engine.snapshot.cards.count, 1)
-        h.coordinator.muteRoomTemporarily(RoomRuleTarget(key: "800")!, duration: 3600)
+        h.coordinator.muteRoomTemporarily(uiRoomRuleTarget("800"), duration: 3600)
         XCTAssertEqual(h.engine.snapshot.cards.count, 0)
-        XCTAssertNotNil(h.settings.load().mutedUntilByChannelId["800"])
+        XCTAssertNotNil(h.settings.load().mutedUntilByChannelId[uiRoomRuleKey("800")])
     }
 
     func testCatchUpToastPressDuringFadeNeverRestoresUnrelatedHistory() throws {
@@ -7096,7 +7100,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             isTest: false,
             channelId: "901",
             rule: MentionRule(), explicitSender: "김개발", channelSeq: 901
-        )
+        ).withUIRoomRuleAccount()
         let card = ChannelCard(id: UUID(), channelId: "901", title: "리뷰방", messages: [msg], isPinned: false)
         let snapshot = BoardSnapshot(cards: [card], connectionStatus: .connected, displayMode: .dedicatedBoard)
         let panel = DedicatedBoardPanel(
@@ -7123,13 +7127,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         // Mute -> undo invokes onChannelUnmute
         panel.triggerCardActionForTesting(.mute, cardId: card.id)
         panel.triggerUndoToastTapForTesting()
-        XCTAssertEqual(unmutedRooms, ["901"])
+        XCTAssertEqual(unmutedRooms, [uiRoomRuleKey("901")])
         XCTAssertEqual(undoDismissCalls, 0)
 
         // Temporary mute -> undo invokes onChannelUnmuteTemporary
         panel.triggerCardActionForTesting(.muteTemporarily(3600), cardId: card.id)
         panel.triggerUndoToastTapForTesting()
-        XCTAssertEqual(untempMutedRooms, ["901"])
+        XCTAssertEqual(untempMutedRooms, [uiRoomRuleKey("901")])
         XCTAssertEqual(undoDismissCalls, 0)
     }
 
@@ -7217,7 +7221,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let h = makeHarness(
             initialSettings: SettingsSnapshot(
                 displayMode: .dedicatedBoard,
-                hiddenChannelIds: ["2201"],
+                hiddenChannelIds: [uiRoomRuleKey("2201")],
                 targetDisplayName: "Offscreen Display",
                 targetDisplayId: 1
             )
@@ -7928,16 +7932,17 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 targetDisplayName: "Offscreen Display",
                 targetDisplayId: 1,
                 toastDuration: 0,
-                vipChannelIds: ["101"]
+                vipChannelIds: [uiRoomRuleKey("101")]
             )
             let h = makeHarness(initialSettings: settings)
             defer { h.overlay.stop() }
+            h.roomDirectory.ruleRooms = [.init(key: uiRoomRuleKey("101"), title: parent)]
 
             let reply = NotificationClassifier.makeNotification(
                 title: title, subtitle: nil, body: "배포를 확인했습니다",
                 deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId,
                 rule: settings.mentionRule, thread: thread, channelSeq: 201
-            )
+            ).withUIRoomRuleAccount()
             h.roomFeed.deliver([reply])
 
             func actions() throws -> (NSMenu, [String]) {
@@ -7957,12 +7962,12 @@ final class AppSessionCoordinatorTests: XCTestCase {
             }
 
             try performVIPAction("글타래 VIP 별도 지정 (부모방 VIP 적용 중)")
-            XCTAssertEqual(h.settings.load().vipChannelIds, ["101", "201"])
+            XCTAssertEqual(h.settings.load().vipChannelIds, [uiRoomRuleKey("101"), uiRoomRuleKey("201")])
             try performVIPAction("글타래 VIP 해제 (부모방 VIP 유지)")
-            XCTAssertEqual(h.settings.load().vipChannelIds, ["101"])
+            XCTAssertEqual(h.settings.load().vipChannelIds, [uiRoomRuleKey("101")])
             XCTAssertTrue(h.settings.load().isVIPChannel(reply))
 
-            h.coordinator.toggleVIPRoom(RoomRuleTarget(key: "101")!)
+            h.coordinator.toggleVIPRoom(uiRoomRuleTarget("101"))
             XCTAssertFalse(h.settings.load().isVIPChannel(reply))
         }
     }
@@ -7984,7 +7989,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             isTest: false,
             channelId: "2201",
             rule: settings.mentionRule, channelSeq: 201
-        )
+        ).withUIRoomRuleAccount()
         h.roomFeed.deliver([notif1])
         let banner1 = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
         let menu1 = banner1.contextMenuForTesting()
@@ -8008,13 +8013,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
             isTest: false,
             channelId: "2202",
             rule: settings.mentionRule, channelSeq: 202
-        )
+        ).withUIRoomRuleAccount()
         h.roomFeed.deliver([notif2])
         let banner2 = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
         let menu2 = banner2.contextMenuForTesting()
         let muteIdx = try XCTUnwrap(menu2.items.firstIndex(where: { $0.title == "이 대화방 숨기기" }))
         menu2.dispatchEnabledItem(at: muteIdx)
-        XCTAssertEqual(h.settings.load().hiddenChannelIds, ["2202"])
+        XCTAssertEqual(h.settings.load().hiddenChannelIds, [uiRoomRuleKey("2202")])
         XCTAssertEqual(h.overlay.activeBannerCount, 0)
     }
 
@@ -8082,7 +8087,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let h = makeHarness(
             initialSettings: SettingsSnapshot(
                 displayMode: .banner,
-                mutedUntilByChannelId: ["2202": Date(timeIntervalSince1970: 1_796_176_800)]
+                mutedUntilByChannelId: [uiRoomRuleKey("2202"): Date(timeIntervalSince1970: 1_796_176_800)]
             )
         )
         defer { h.overlay.stop() }
@@ -8096,7 +8101,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(maintenanceUpdates, 1)
 
         // Empty undo buffer with temporarily: true still reschedules maintenance wake.
-        h.overlay.onChannelUnmuteTemporary?(RoomRuleTarget(key: "2203")!)
+        h.overlay.onChannelUnmuteTemporary?(uiRoomRuleTarget("2203"))
         XCTAssertEqual(maintenanceUpdates, 2)
     }
 }

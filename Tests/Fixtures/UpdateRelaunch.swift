@@ -40,8 +40,6 @@ struct UpdateRelaunchFixture {
         let suite = "UpdateRelaunchFixture-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let loginItemManager = ServiceManagementLoginItemManager(homeDirectory: directory.path)
-        precondition(loginItemManager.legacyLaunchAgentPath == nil, "an empty stale plist is not a configured job")
 
         struct HelperStartFailed: Error {}
         let bundleURL = directory.appendingPathComponent("Applications With Spaces/DoorayBoard.app")
@@ -101,8 +99,8 @@ struct UpdateRelaunchFixture {
         let releasePage = URL(string: "https://github.com/example/repo/releases")!
         let release = AppReleaseInfo(
             tagName: "v\(version)", version: version, releasePageURL: releasePage,
-            dmgDownloadURL: releasePage.appendingPathComponent("DoorayBoard.dmg"),
-            dmgFilename: "DoorayBoard.dmg",
+            dmgDownloadURL: releasePage.appendingPathComponent("DoorayBoard-\(version)-universal.dmg"),
+            dmgFilename: "DoorayBoard-\(version)-universal.dmg",
             sha256SumsURL: releasePage.appendingPathComponent("SHA256SUMS.txt")
         )
         func prompt(refusal: AppUpdateError?) -> (allowsInPlaceInstall: Bool, informativeText: String) {

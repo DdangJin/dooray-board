@@ -49,7 +49,7 @@ mkdir -p "$sandbox/bin" "$applications" "$HOME/Library/LaunchAgents" "$TMPDIR"
 cd "$sandbox"
 for script in install-launchagent.sh uninstall.sh launchagent-common.sh lifecycle-paths.sh; do
     [[ -f $ROOT/$script ]] || continue
-    sed -e 's|/Applications/|$applications/|g' -e 's|/tmp/dooray-board|$sandbox/dooray-board|g' \
+    sed -e 's|/Applications/|$applications/|g' \
         -e 's|$(pgrep |$("$sandbox/bin/pgrep" |g' -e 's|$(ps |$("$sandbox/bin/ps" |g' \
         -e 's|$(lsof |$("$sandbox/bin/lsof" |g' -e 's|/usr/bin/ruby|ruby|' "$ROOT/$script" > "$script"
 done
@@ -380,8 +380,9 @@ SH
 label=io.github.ddangjin.dooray-board
 plist="$HOME/Library/LaunchAgents/$label.plist"
 app="$applications/DoorayBoard.app"
-lock="$sandbox/dooray-board-$(id -u).lock"
-touch "$lock" "$sandbox/.DoorayBoard.app.old.other"
+lock="$HOME/.$label.lock"
+printf 'persistent lock\n' > "$lock"
+touch "$sandbox/.DoorayBoard.app.old.other"
 }
 seed_launch_case() {
     # A prior fault injection must neither suppress this exchange nor supply its recovery copy.
@@ -614,7 +615,8 @@ assert_launch_case() {
         if [[ $SCENARIO == uninstall-unwritable ]]; then chmod u+w "$applications"; fi
     fi
     if [[ $result != "$expected" ]]; then echo "$command $2: expected $expected, got $result"; cat output events; exit 1; fi
-    [[ -f $lock && -f $sandbox/.DoorayBoard.app.old.other && $(<other-agent) == unrelated ]] ||
+    [[ -f $lock && $(<"$lock") == 'persistent lock' &&
+        -f $sandbox/.DoorayBoard.app.old.other && $(<other-agent) == unrelated ]] ||
         { echo "$command $2: unrelated state changed" >&2; exit 1; }
     if [[ $result != 0 ]]; then
         ! grep -Eq 'Installed and (started|registered)|Removed LaunchAgent' output || exit 1

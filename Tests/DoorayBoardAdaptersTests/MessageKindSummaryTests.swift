@@ -17,7 +17,7 @@ import Testing
         let message = ServerMessageFactory.notification(
             for: row, title: "Team", thread: nil, isDirect: false, viewerId: "9", sender: row.senderName,
             mentionRule: MentionRule(), scope: .init(tenantHost: nil, accountGeneration: nil,
-                                                     tenantDiscriminator: nil, accountDiscriminator: nil),
+                                                     accountDiscriminator: nil),
             visibility: hidden ? .senderOnly : .everything
         )
         engine.show(message)

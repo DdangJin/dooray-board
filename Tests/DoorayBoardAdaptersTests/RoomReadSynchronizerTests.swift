@@ -1414,10 +1414,11 @@ struct RoomReadSynchronizerTests {
     }
 
     private func readSyncStatus(_ logger: StubLogger, at file: URL) throws -> ReadSyncSource {
-        let lines = logger.messages.map { "[2026-01-01T00:00:00.000Z] \($0)\n" }.joined()
+        let boot = UUID()
+        let launch = ConsoleLogger.LaunchContext(bootSession: boot, pid: 123, startTicks: 1)
+        let lines = logger.messages.map { "[2026-01-01T00:00:00.000Z] \($0) |run=\(boot.uuidString).123.1\n" }.joined()
         try Data(lines.utf8).write(to: file)
-        let run = ConsoleLogger.currentRun(at: file.path, runningPIDs: [123], launchedAt: Date(timeIntervalSince1970: 0))
-        return run.readSyncSource(isRunning: true)
+        return ConsoleLogger.currentRun(at: file.path, launches: [launch]).readSyncSource(isRunning: true)
     }
 
     enum DiagnosticsGrowth: CaseIterable, Sendable {
@@ -1432,16 +1433,17 @@ struct RoomReadSynchronizerTests {
     func statusAfterDiagnosticsGrowth(growth: DiagnosticsGrowth) throws {
         try withTempDirectory { dir in
             let file = dir.appendingPathComponent("history.log")
+            let boot = UUID()
+            let launch = ConsoleLogger.LaunchContext(bootSession: boot, pid: 123, startTicks: 1)
             let logger = switch growth {
-            case .rotation: ConsoleLogger(filePath: file.path, maxBytes: 1_024, keepBytes: 128)
-            case .longLog: ConsoleLogger(filePath: file.path)
+            case .rotation: ConsoleLogger(filePath: file.path, maxBytes: 1_024, keepBytes: 256,
+                                          launchContext: launch, retryClock: { .now() })
+            case .longLog: ConsoleLogger(filePath: file.path, launchContext: launch)
             }
-            let launch = Date()
-            let pid: Int32 = 123
 
             func run() -> ConsoleLogger.RunRecords {
                 logger.flush()
-                return ConsoleLogger.currentRun(at: file.path, runningPIDs: [pid], launchedAt: launch)
+                return ConsoleLogger.currentRun(at: file.path, launches: [launch])
             }
             func source() -> ReadSyncSource {
                 run().readSyncSource(isRunning: true)
@@ -1453,7 +1455,7 @@ struct RoomReadSynchronizerTests {
                 }
             }
 
-            logger.log("app", "started", fields: ["pid": .number(Int(pid))])
+            logger.log("app", "started")
             logger.log("thread-socket", "pong")
             #expect(run().latestEvents["thread-socket"]?.hasSuffix("event=pong") == true)
             #expect(source() == .stopped)
@@ -1463,8 +1465,8 @@ struct RoomReadSynchronizerTests {
             #expect(run().latestEvents["thread-socket"] == nil)
             #expect(source() == .server)
             #expect(run().readSyncSource(isRunning: false) == .notRunning)
-            let next = Date().addingTimeInterval(1)
-            let other = ConsoleLogger.currentRun(at: file.path, runningPIDs: [pid + 1], launchedAt: next)
+            let next = ConsoleLogger.LaunchContext(bootSession: boot, pid: 123, startTicks: 2)
+            let other = ConsoleLogger.currentRun(at: file.path, launches: [next])
             #expect(other.readSyncSource(isRunning: true) == .stopped)
 
             logger.log(ReadSyncReadiness.record(false))
@@ -1479,12 +1481,14 @@ struct RoomReadSynchronizerTests {
     func statusKeepsDirectoryResult() throws {
         try withTempDirectory { dir in
             let file = dir.appendingPathComponent("history.log")
-            let logger = ConsoleLogger(filePath: file.path)
+            let launch = ConsoleLogger.LaunchContext(bootSession: UUID(), pid: 123, startTicks: 1)
+            let logger = ConsoleLogger(filePath: file.path, launchContext: launch)
             logger.log("read-sync", "directoryFailed", level: .warning)
             logger.log("read-sync", "roomRead", fields: ["channelId": .id("101")])
             for index in 0..<1500 { logger.log("board", "renderRequested", fields: ["cardCount": .number(index)]) }
             logger.flush()
-            #expect(ConsoleLogger.latestEvents(at: file.path)["read-sync"]?.hasSuffix("event=directoryFailed") == true)
+            #expect(ConsoleLogger.currentRun(at: file.path, launches: [launch]).latestEvents["read-sync"]?
+                .hasSuffix("event=directoryFailed") == true)
         }
     }
 }

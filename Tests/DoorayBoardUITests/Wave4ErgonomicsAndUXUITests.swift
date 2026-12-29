@@ -186,7 +186,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
                 titleLink: "https://docs.example.dooray.com/1",
                 colorHex: "#ff0000"
             ), channelSeq: 10
-        )
+        ).withUIRoomRuleAccount()
         let card = ChannelCard(
             channelId: "191",
             title: "기밀프로젝트방",
@@ -211,7 +211,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
             onDismiss: {},
             onMute: { _ in },
             onTogglePin: {},
-            onToggleVIP: { vipToggled = $0 == RoomRuleTarget(key: "191")! },
+            onToggleVIP: { vipToggled = $0 == uiRoomRuleTarget("191") },
             onOpenAttachmentLink: { _ in }
         )
         let cardText = collectSubviews(ofType: NSTextField.self, in: cardView).map(\.stringValue).joined(separator: " ")
@@ -325,8 +325,8 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
 
         let state = QuickControlState(
             settings: SettingsSnapshot(
-                hiddenChannelIds: ["2"],
-                vipChannelIds: ["3"]
+                hiddenChannelIds: [uiRoomRuleKey("2")],
+                vipChannelIds: [uiRoomRuleKey("3")]
             ),
             connectionStatus: .connected,
             displays: [display],
@@ -337,7 +337,9 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
             dismissedHistory: [],
             snoozedCards: [],
             roomRuleOptions: [
-                .init(key: "1", title: "최근방"), .init(key: "2", title: "숨김방"), .init(key: "3", title: "중요VIP방")
+                .init(key: uiRoomRuleKey("1"), title: "최근방"),
+                .init(key: uiRoomRuleKey("2"), title: "숨김방"),
+                .init(key: uiRoomRuleKey("3"), title: "중요VIP방")
             ],
             visibleCount: 0,
             hasPinnedCards: false,
@@ -371,7 +373,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
         let tab2Buttons = collectSubviews(ofType: NSButton.self, in: tab2)
         let vipRemoveBtn = try XCTUnwrap(tab2Buttons.first(where: { $0.title == "VIP 해제" }))
         vipRemoveBtn.performClick(nil)
-        XCTAssertEqual(removedVIP, [RoomRuleTarget(key: "3")!])
+        XCTAssertEqual(removedVIP, [uiRoomRuleTarget("3")])
 
         // Accessibility: Reduce Transparency = true produces 1.0 alpha on backdrop & ticker
         let opaqueBackdrop = BoardColors.backdrop(opacity: .translucent, reduceTransparency: true)

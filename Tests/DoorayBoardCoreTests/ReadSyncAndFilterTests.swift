@@ -29,11 +29,14 @@ struct ReadSyncAndFilterTests {
         let (engine, store) = makeEngine(SettingsSnapshot(
             displayMode: .dedicatedBoard, filterMode: .priorityAll, mentionKeywords: initialKeywords
         ))
-        let item = NotificationClassifier.makeNotification(
+        var item = NotificationClassifier.makeNotification(
             title: "Release room", subtitle: nil, body: "Review \(keyword)",
             deliveredDate: now, isTest: false, channelId: "101",
             rule: MentionRule(keywords: initialKeywords), explicitSender: "Sender", channelSeq: 1
         )
+        item.tenantHost = Self.host
+        item.roomReadAccountGeneration = 1
+        item.accountDiscriminator = Self.account
         engine.show(item)
         try #require(engine.snapshot.cards.first?.highestPriority == (removeKeyword ? .mention : .group))
         let target = try #require(engine.roomRuleTarget(for: item))

@@ -32,9 +32,6 @@ private enum AppConstants {
 private final class InstallFixture {
     let home: URL
     let artifact: URL
-    var filename = "DoorayBoard-universal.dmg"
-    var sharedChecksumFilename: String?
-    var nativeChecksum: String?
     var hostArchitecture = "x86_64"
     let dmg = Data("synthetic DMG bytes".utf8)
     let allowedHosts: Set<String> = ["fixture.example.invalid"]
@@ -85,12 +82,13 @@ private final class InstallFixture {
 
     private func transferSync(url: URL, timeout: TimeInterval, maxBytes: Int, destination: URL?) -> Result<Data, AppUpdateError> {
         precondition(url.host == "fixture.example.invalid")
+        let tag = url.deletingLastPathComponent().lastPathComponent
+        let filename = "DoorayBoard-\(tag.dropFirst())-universal.dmg"
         switch (url.lastPathComponent, destination) {
-        case (let manifest, nil) where manifest == "SHA256SUMS.txt" || manifest == nativeChecksum:
+        case ("SHA256SUMS.txt", nil):
             do { try duringManifestDownload?() } catch { return .failure(.installFailed(error.localizedDescription)) }
             let hash = SHA256.hash(data: dmg).map { String(format: "%02x", $0) }.joined()
-            let listedFilename = manifest == "SHA256SUMS.txt" ? sharedChecksumFilename ?? filename : filename
-            return .success(Data("\(hash)  \(listedFilename)\n".utf8))
+            return .success(Data("\(hash)  \(filename)\n".utf8))
         case (filename, let target?):
             precondition(isFixturePath(target.path))
             do { try dmg.write(to: target) } catch { return .failure(.installFailed(error.localizedDescription)) }
@@ -230,14 +228,18 @@ private func bundleField(_ app: URL, _ key: String = "CFBundleShortVersionString
 private let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true).resolvingSymlinksInPath()
 private let fixture = InstallFixture(root: root)
 private let target = URL(fileURLWithPath: fixture.bundlePath)
-private let releasePage = URL(string: "https://fixture.example.invalid/release")!
+private let releases = URL(string: "https://fixture.example.invalid/releases")!
 private let payloadVersion = "1.16.0"
 private let advertisedVersion = "1.17.0"
 
-@MainActor private func release(_ version: String) -> AppReleaseInfo {
-    AppReleaseInfo(tagName: "v\(version)", version: version, releasePageURL: releasePage,
-                   dmgDownloadURL: releasePage.appendingPathComponent(fixture.filename), dmgFilename: fixture.filename,
-                   sha256SumsURL: releasePage.appendingPathComponent("SHA256SUMS.txt"))
+private func release(_ version: String, filename: String? = nil, image: String? = nil,
+                     manifest: String = "SHA256SUMS.txt") -> AppReleaseInfo {
+    let tag = "v\(version)"
+    let download = releases.appendingPathComponent("download").appendingPathComponent(tag)
+    let name = filename ?? "DoorayBoard-\(version)-universal.dmg"
+    return AppReleaseInfo(tagName: tag, version: version, releasePageURL: releases.appendingPathComponent("tag").appendingPathComponent(tag),
+                          dmgDownloadURL: download.appendingPathComponent(image ?? name), dmgFilename: name,
+                          sha256SumsURL: download.appendingPathComponent(manifest))
 }
 
 try writeBundle(fixture.artifact, version: payloadVersion)
@@ -545,104 +547,19 @@ for (name, version, buildVersion, identifier) in [
 }
 print("Publication ownership and failed-detach recovery verified")
 
-let armDMG = "DoorayBoard-\(advertisedVersion)-arm64.dmg"
-fixture.filename = armDMG
-let fallbackAsset = releasePage.appendingPathComponent(armDMG)
-let prefixedArmDMG = "DoorayBoard-v\(advertisedVersion)-arm64.dmg"
-let prefixedIntelDMG = "DoorayBoard-V\(advertisedVersion)-x86_64.dmg"
-let prefixedOldArmDMG = "DoorayBoard-v\(payloadVersion)-arm64.dmg"
-let intelDMG = "DoorayBoard-\(advertisedVersion)-x86_64.dmg"
-let legacyArmDMG = "DoorayBoard-arm64.dmg"
-let legacyIntelDMG = "DoorayBoard-x86_64.dmg"
-let universalDMG = "DoorayBoard-\(advertisedVersion)-universal.dmg"
-let oldUniversalDMG = "DoorayBoard-\(payloadVersion)-universal.dmg"
-let oldArmDMG = "DoorayBoard-\(payloadVersion)-arm64.dmg"
-let legacyUniversalDMG = "DoorayBoard-universal.dmg"
-let legacyDMG = "DoorayBoard.dmg"
-let checksum = "SHA256SUMS.txt"
-let armChecksum = "SHA256SUMS-arm64.txt"
-let intelChecksum = "SHA256SUMS-x86_64.txt"
-
-@MainActor private func metadataFor(_ filenames: [String]) throws -> Data {
-    try JSONSerialization.data(withJSONObject: [
-        "tag_name": "v\(advertisedVersion)",
-        "html_url": releasePage.absoluteString,
-        "assets": filenames.map { name in
-            ["name": name, "browser_download_url": releasePage.appendingPathComponent(name).absoluteString]
-        },
-    ])
-}
-
-#if arch(arm64)
-let incompatibleNativeDMG = intelDMG
-#elseif arch(x86_64)
-let incompatibleNativeDMG = fixture.filename
-#endif
-let metadataCases: [(String?, [String], String?, String?)] = [
-    (nil, [incompatibleNativeDMG, checksum], nil, checksum),
-    ("x86_64", [fixture.filename, checksum], nil, checksum),
-    ("x86_64", [fixture.filename, intelDMG, checksum], intelDMG, checksum),
-    ("x86_64", [fixture.filename, legacyUniversalDMG, universalDMG, checksum], universalDMG, checksum),
-    ("x86_64", [fixture.filename, legacyUniversalDMG, checksum], legacyUniversalDMG, checksum),
-    ("x86_64", [fixture.filename, legacyDMG, checksum], legacyDMG, checksum),
-    ("arm64", [oldUniversalDMG, fixture.filename, checksum], fixture.filename, checksum),
-    ("arm64", [fixture.filename, oldUniversalDMG, checksum], fixture.filename, checksum),
-    ("arm64", [oldUniversalDMG, oldArmDMG, fixture.filename, universalDMG, checksum], universalDMG, checksum),
-    ("arm64", [oldArmDMG, fixture.filename, checksum], fixture.filename, checksum),
-    ("arm64", [oldUniversalDMG, oldArmDMG, intelDMG, checksum], nil, checksum),
-    ("x86_64", [oldUniversalDMG, fixture.filename, intelDMG, checksum], intelDMG, checksum),
-    ("x86_64", [oldUniversalDMG, legacyUniversalDMG, checksum], legacyUniversalDMG, checksum),
-    ("arm64", [fixture.filename, checksum], fixture.filename, checksum),
-    ("arm64", [fixture.filename, armChecksum], fixture.filename, nil),
-    ("arm64", [oldUniversalDMG, fixture.filename, armChecksum], fixture.filename, nil),
-    ("x86_64", [oldUniversalDMG, intelDMG, intelChecksum], intelDMG, nil),
-    ("arm64", [oldUniversalDMG, fixture.filename, intelChecksum], fixture.filename, nil),
-    ("arm64", [oldUniversalDMG, oldArmDMG, intelDMG, checksum, armChecksum, intelChecksum], nil, checksum),
-    ("arm64", [oldUniversalDMG, fixture.filename, checksum, intelChecksum], fixture.filename, checksum),
-    ("arm64", [oldUniversalDMG, fixture.filename, checksum, armChecksum], fixture.filename, armChecksum),
-    ("x86_64", [intelChecksum, intelDMG, checksum, oldUniversalDMG, armChecksum], intelDMG, intelChecksum),
-    ("arm64", [oldUniversalDMG, legacyDMG, fixture.filename, checksum, armChecksum], fixture.filename, armChecksum),
-    ("arm64", [fixture.filename, armChecksum, universalDMG, checksum], universalDMG, checksum),
-    ("arm64", [oldUniversalDMG, legacyDMG, prefixedArmDMG, checksum, armChecksum], prefixedArmDMG, armChecksum),
-    ("x86_64", [prefixedArmDMG, prefixedIntelDMG, checksum, armChecksum, intelChecksum], prefixedIntelDMG, intelChecksum),
-    ("x86_64", [prefixedArmDMG, checksum, armChecksum, intelChecksum], nil, checksum),
-    ("arm64", [prefixedOldArmDMG, checksum, armChecksum], nil, checksum),
-    ("arm64", [prefixedArmDMG, armChecksum], prefixedArmDMG, nil),
-    ("arm64", [prefixedArmDMG, checksum, intelChecksum], prefixedArmDMG, checksum),
-    ("arm64", [oldUniversalDMG, legacyArmDMG, checksum, armChecksum], legacyArmDMG, armChecksum),
-    ("x86_64", [legacyArmDMG, legacyIntelDMG, checksum, armChecksum, intelChecksum], legacyIntelDMG, intelChecksum),
-    ("x86_64", [legacyArmDMG, checksum, armChecksum, intelChecksum], nil, checksum),
-    ("arm64", [legacyArmDMG, armChecksum], legacyArmDMG, nil),
-    ("arm64", [legacyArmDMG, checksum], legacyArmDMG, checksum),
-    ("arm64", [legacyArmDMG, checksum, intelChecksum], legacyArmDMG, checksum),
-    ("arm64", [legacyDMG, legacyArmDMG, checksum, armChecksum], legacyDMG, checksum),
-    ("arm64", [legacyArmDMG, armDMG, checksum, armChecksum], armDMG, armChecksum),
-    ("arm64", [legacyArmDMG, universalDMG, checksum, armChecksum], universalDMG, checksum),
-]
-for (architecture, filenames, expectedDMG, expectedChecksum) in metadataCases {
-    let host = architecture ?? "running architecture"
-    guard case .updateAvailable(let selected) = AppUpdatePolicy.parseLatestReleaseResult(
-        try metadataFor(filenames), currentVersion: fixture.currentVersion, allowedHosts: fixture.allowedHosts,
-        hostArchitecture: architecture
-    ) else {
-        expect(false, "\(host) with \(filenames): release and manual page must stay available")
-        continue
-    }
-    expect(selected.releasePageURL == releasePage, "\(host) with \(filenames): manual page was lost")
-    expect(selected.dmgFilename == expectedDMG && selected.dmgDownloadURL == expectedDMG.map {
-        releasePage.appendingPathComponent($0)
-    }, "\(host) with \(filenames): expected \(expectedDMG ?? "no DMG"), got \(selected.dmgFilename ?? "none")")
-    expect(selected.sha256SumsURL == expectedChecksum.map {
-        releasePage.appendingPathComponent($0)
-    }, "\(host) with \(filenames): unexpected in-app checksum selection")
-}
-print("Checked \(metadataCases.count) release metadata combinations for Intel and Apple Silicon")
-let metadata = try metadataFor([oldUniversalDMG, fixture.filename, checksum])
-guard case .updateAvailable(let fallback) = AppUpdatePolicy.parseLatestReleaseResult(
-    metadata, currentVersion: fixture.currentVersion, allowedHosts: fixture.allowedHosts, hostArchitecture: "arm64"
-), fallback.dmgDownloadURL == fallbackAsset, fallback.releasePageURL == releasePage else {
-    print("Could not prepare the matching native release for staged executable checks")
-    exit(2)
+let canonical = release(advertisedVersion)
+for manualOnly in [
+    release(advertisedVersion, filename: "DoorayBoard.dmg"),
+    release(advertisedVersion, filename: "DoorayBoard-v\(advertisedVersion)-universal.dmg"),
+    release(advertisedVersion, filename: "DoorayBoard-\(advertisedVersion)-arm64.dmg"),
+    release(advertisedVersion, image: "DoorayBoard.dmg"),
+    release(advertisedVersion, manifest: "SHA256SUMS-arm64.txt"),
+] {
+    fixture.duringManifestDownload = { preconditionFailure("A manual-only release must not download assets") }
+    let outcome = fixture.install(release: manualOnly)
+    fixture.duringManifestDownload = nil
+    expect(outcome == .failure(.missingAsset), "noncanonical assets must be rejected before installation: \(outcome)")
+    expect(try bundleField(target) == fixture.currentVersion, "manual-only release must preserve the installed app")
 }
 
 try writeBundle(fixture.artifact, version: advertisedVersion)
@@ -669,7 +586,7 @@ for (name, configure) in [
     if fm.fileExists(atPath: incoming.path) { try fm.removeItem(at: incoming) }
     try configure()
     try writeBundle(target, version: fixture.currentVersion)
-    let outcome = fixture.install(release: fallback)
+    let outcome = fixture.install(release: canonical)
     let installed = try bundleField(target)
     if case .failure(.installFailed) = outcome, installed == fixture.currentVersion {
         print("Rejected \(name); original bundle preserved")
@@ -677,40 +594,6 @@ for (name, configure) in [
         expect(false, "\(name): expected rejection and original bundle; got \(outcome), installed \(installed)")
     }
 }
-
-fixture.hostArchitecture = "arm64"
-try writeBundle(target, version: fixture.currentVersion)
-let native = fixture.install(release: fallback)
-let nativeVersion = try bundleField(target)
-if case .success = native, nativeVersion == advertisedVersion {
-    print("Matching arm64 fallback installed with a legacy shared checksum")
-} else {
-    expect(false, "matching arm64 fallback should install; got \(native), installed \(nativeVersion)")
-}
-
-fixture.sharedChecksumFilename = oldUniversalDMG
-fixture.nativeChecksum = armChecksum
-for filename in [armDMG, prefixedArmDMG, legacyArmDMG] {
-    fixture.filename = filename
-    guard case .updateAvailable(let mixed) = AppUpdatePolicy.parseLatestReleaseResult(
-        try metadataFor([oldUniversalDMG, filename, checksum, armChecksum]),
-        currentVersion: fixture.currentVersion, allowedHosts: fixture.allowedHosts, hostArchitecture: "arm64"
-    ) else {
-        print("Could not prepare the mixed Universal/native release")
-        exit(2)
-    }
-    try writeBundle(target, version: fixture.currentVersion)
-    let mixedInstall = fixture.install(release: mixed)
-    let mixedVersion = try bundleField(target)
-    if case .success = mixedInstall, mixedVersion == advertisedVersion {
-        print("Mixed release \(filename) installed using the native checksum")
-    } else {
-        expect(false, "\(filename) should install using the native checksum; got \(mixedInstall), installed \(mixedVersion)")
-    }
-}
-fixture.filename = armDMG
-fixture.sharedChecksumFilename = nil
-fixture.nativeChecksum = nil
 
 let hostOS = ProcessInfo.processInfo.operatingSystemVersion
 let exactMinimum = "\(hostOS.majorVersion).\(hostOS.minorVersion).\(hostOS.patchVersion)"
@@ -730,7 +613,7 @@ for (name, architecture, binary, minimumOS, minimums, compatible) in [
     try fm.removeItem(at: incoming)
     try fm.copyItem(at: root.appendingPathComponent(binary), to: incoming)
     try writeBundle(target, version: fixture.currentVersion)
-    let outcome = fixture.install(release: fallback)
+    let outcome = fixture.install(release: canonical)
     let installed = try bundleField(target)
     switch (compatible, outcome) {
     case (true, .success):

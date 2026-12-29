@@ -385,7 +385,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             settings: SettingsSnapshot(
                 displayMode: .dedicatedBoard,
                 mentionKeywords: ["@김개발"],
-                hiddenChannelIds: ["2"],
+                hiddenChannelIds: [uiRoomRuleKey("2")],
                 enableOnDeviceSummary: true
             ),
             connectionStatus: .connected,
@@ -396,7 +396,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             recentItems: [],
             dismissedHistory: [],
             snoozedCards: [],
-            roomRuleOptions: [.init(key: "1", title: "최근방"), .init(key: "2", title: "숨겨진방")],
+            roomRuleOptions: [.init(key: uiRoomRuleKey("1"), title: "최근방"), .init(key: uiRoomRuleKey("2"), title: "숨겨진방")],
             visibleCount: 0,
             hasPinnedCards: false,
             hasUnpinnedCards: false,
@@ -439,10 +439,10 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         let tab2Buttons = collectSubviews(ofType: NSButton.self, in: tab2Root)
         let unmuteBtn = try XCTUnwrap(tab2Buttons.first(where: { $0.title == "해제" }))
         unmuteBtn.performClick(nil)
-        XCTAssertEqual(unmuted, ["2"])
+        XCTAssertEqual(unmuted, [uiRoomRuleKey("2")])
         let muteBtn = try XCTUnwrap(tab2Buttons.first(where: { $0.title == "숨기기" }))
         muteBtn.performClick(nil)
-        XCTAssertEqual(muted, ["1"])
+        XCTAssertEqual(muted, [uiRoomRuleKey("1")])
 
         // Tab 3: Hotkeys, DeepLink, Update check, Test toast
         let tab3Root = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 3).view)
@@ -530,8 +530,8 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         // Settings enhancements: unified durations, disabled unavailable AI summary & banner backdropOpacity,
         // sorted + searchable hidden rooms, keyword saved badge
         var bannerHiddenState = disconnectedBannerState
-        bannerHiddenState.settings.hiddenChannelIds = ["1", "2"]
-        bannerHiddenState.roomRuleOptions = [.init(key: "1", title: "나방"), .init(key: "2", title: "가방")]
+        bannerHiddenState.settings.hiddenChannelIds = [uiRoomRuleKey("1"), uiRoomRuleKey("2")]
+        bannerHiddenState.roomRuleOptions = [.init(key: uiRoomRuleKey("1"), title: "나방"), .init(key: uiRoomRuleKey("2"), title: "가방")]
 
         let controller = SettingsWindowController(state: bannerHiddenState, callbacks: SettingsWindowCallbacks())
         defer { controller.close() }
@@ -722,13 +722,13 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         callbacks.onOpenLogFile = { openedLog += 1 }
 
         // The last of these options is only displayed after narrowing the search.
-        let rooms = (1...35).map { RoomRuleOption(key: String($0), title: "최근대화방 \(String(format: "%02d", $0))") }
+        let rooms = (1...35).map { RoomRuleOption(key: uiRoomRuleKey(String($0)), title: "최근대화방 \(String(format: "%02d", $0))") }
         var state = QuickControlState(
             settings: SettingsSnapshot(
                 displayMode: .dedicatedBoard,
                 mentionKeywords: ["@김개발"],
-                hiddenChannelIds: ["100"],
-                mutedUntilByChannelId: ["101": now.addingTimeInterval(3600)],
+                hiddenChannelIds: [uiRoomRuleKey("100")],
+                mutedUntilByChannelId: [uiRoomRuleKey("101"): now.addingTimeInterval(3600)],
                 syncWithMacOSFocus: true
             ),
             connectionStatus: .connected,
@@ -782,12 +782,12 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertEqual(unmutedAll, 1)
 
         try XCTUnwrap(tab2Buttons.first(where: { $0.title == "일시 해제" })).performClick(nil)
-        XCTAssertEqual(unmutedTemp, ["101"])
+        XCTAssertEqual(unmutedTemp, [uiRoomRuleKey("101")])
 
         controller.setRoomsSearchQueryForTesting("35")
         let filteredButtons = collectSubviews(ofType: NSButton.self, in: tab2Root)
         try XCTUnwrap(filteredButtons.first { $0.title == "숨기기" }).performClick(nil)
-        XCTAssertEqual(muted, ["35"])
+        XCTAssertEqual(muted, [uiRoomRuleKey("35")])
 
         // Tab 0: Open FDA beside Focus sync, the only feature that needs it. Tab 3: Open Log
         let tab0Root = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 0).view)

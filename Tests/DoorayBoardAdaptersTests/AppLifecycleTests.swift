@@ -9,10 +9,6 @@ import Testing
 @Suite(.serialized)
 #endif
 struct AppLifecycleTests {
-    @Test func legacyLoginMigrationRequiresLoadedJobIdentity() async throws {
-        try await runFixture(.legacyLoginMigration)
-    }
-
     @Test func staleLaunchAgentPlistDoesNotSuppressRelaunch() async throws {
         try await runFixture(.updateRelaunch)
     }
@@ -127,7 +123,6 @@ private actor LifecycleFixtureCache {
 #endif
 
 private enum LifecycleFixture: String, Sendable {
-    case legacyLoginMigration = "LegacyLoginMigration"
     case updateRelaunch = "UpdateRelaunch"
     case screenLock = "ScreenLock"
     case accessibilityStatusIcon = "AccessibilityStatusIcon"

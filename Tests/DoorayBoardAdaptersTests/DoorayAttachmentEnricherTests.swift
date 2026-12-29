@@ -2035,7 +2035,7 @@ struct DoorayAttachmentEnricherTests {
                 execSQLite(db, "INSERT INTO cookies VALUES ('\(currentHost)', 'SESSION', 'fixture-b', 100, 100);")
             }
             func selectTenant(_ host: String) throws {
-                try #"{"tenantDomains":[{"domain":"\#(host)"}]}"#
+                try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"\#(host)"}]}"#
                     .write(to: statusFile, atomically: true, encoding: .utf8)
             }
 
@@ -2118,7 +2118,7 @@ struct DoorayAttachmentEnricherTests {
             let media = try #require(await pending.next())
             try #require(media.transport.request.url?.path == "/messenger/v1/api/stickers/16/01")
 
-            try #"{"tenantDomains":[]}"#.write(to: statusFile, atomically: true, encoding: .utf8)
+            try #"{"currentTenantId":1,"tenantDomains":[]}"#.write(to: statusFile, atomically: true, encoding: .utf8)
             try #require(resolver.apiHost == nil)
             oldDetail.send(#"{"result":{"content":{"type":"thread","channelId":"31","parentChannelId":"90"}}}"#)
             oldPage.send(#"{"result":{"content":{"logs":[{"seq":1,"sentAt":1800000000000,"text":"Previous"}]}}}"#)
@@ -2569,7 +2569,7 @@ struct DoorayAttachmentEnricherTests {
                 }
             }
             func select(_ host: String) throws {
-                try #"{"tenantDomains":[{"domain":"\#(host)"}]}"#.write(to: config, atomically: true, encoding: .utf8)
+                try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"\#(host)"}]}"#.write(to: config, atomically: true, encoding: .utf8)
             }
             try select(formerHost)
             let configuration = URLSessionConfiguration.ephemeral
@@ -2633,7 +2633,7 @@ struct DoorayAttachmentEnricherTests {
                 }
             }
             func selectHost(_ host: String) throws {
-                try #"{"tenantDomains":[{"domain":"\#(host)"}]}"#
+                try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"\#(host)"}]}"#
                     .write(to: configFile, atomically: true, encoding: .utf8)
             }
             let requests = LockedArray<String>()
@@ -2719,7 +2719,7 @@ struct DoorayAttachmentEnricherTests {
             #expect(requests.elements == ["Alpha ids=901", "Alpha 901", "Beta ids=901", "Beta 901",
                                           "Beta ids=902", "Beta 902"])
 
-            try #"{"tenantDomains":[]}"#.write(to: configFile, atomically: true, encoding: .utf8)
+            try #"{"currentTenantId":1,"tenantDomains":[]}"#.write(to: configFile, atomically: true, encoding: .utf8)
             try #require(resolver.apiHost == nil)
             #expect(await member("901") == nil)
             #expect(await message("901") == nil)
@@ -2744,7 +2744,7 @@ struct DoorayAttachmentEnricherTests {
             let channel = "903"
             let requests = LockedArray<String>()
             func select(_ host: String) throws {
-                try #"{"tenantDomains":[{"domain":"\#(host)"}]}"#.write(to: status, atomically: true, encoding: .utf8)
+                try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"\#(host)"}]}"#.write(to: status, atomically: true, encoding: .utf8)
                 try #require(resolver.apiHost == host)
             }
             withTempSQLiteDB(at: cookieDB) { db in
@@ -3014,7 +3014,7 @@ struct DoorayAttachmentEnricherTests {
             let host = "room-read-session-\(UUID().uuidString.lowercased()).example.invalid"
             let configFile = dir.appendingPathComponent("config.json")
             func select(_ host: String) throws {
-                try #"{"tenantDomains":[{"id":"1","default":true,"domain":"\#(host)"}]}"#
+                try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"\#(host)"}]}"#
                     .write(to: configFile, atomically: true, encoding: .utf8)
             }
             try select(host)
@@ -3313,7 +3313,7 @@ struct DoorayAttachmentEnricherTests {
             let replacement = dir.appendingPathComponent("Replacement")
             let resolver = DoorayDeepLinkResolver(configPath: configFile.path)
             @Sendable func setHost(_ host: String) throws {
-                try #"{"tenantDomains":[{"id":"1","domain":"\#(host)"}]}"#
+                try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"\#(host)"}]}"#
                     .write(to: configFile, atomically: true, encoding: .utf8)
             }
             @Sendable func rotate() throws {
@@ -3409,7 +3409,7 @@ struct DoorayAttachmentEnricherTests {
         try await withTempDirectoryAsync { dir in
             let host = "room-session-\(UUID().uuidString.lowercased()).example.invalid"
             let configFile = dir.appendingPathComponent("config.json")
-            try #"{"tenantDomains":[{"id":"1","default":true,"domain":"\#(host)"}]}"#
+            try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"\#(host)"}]}"#
                 .write(to: configFile, atomically: true, encoding: .utf8)
             let resolver = DoorayDeepLinkResolver(configPath: configFile.path)
             let db = dir.appendingPathComponent("Cookies")
@@ -3872,7 +3872,7 @@ struct DoorayAttachmentEnricherTests {
                 execSQLite(db, "INSERT INTO cookies VALUES ('\(hostB)', 'SESSION', 'fixture-b', 100, 100);")
             }
             func selectTenant(_ host: String) throws {
-                try #"{"tenantDomains":[{"domain":"\#(host)"}]}"#
+                try #"{"currentTenantId":1,"tenantDomains":[{"id":1,"accessDomainName":"\#(host)"}]}"#
                     .write(to: statusFile, atomically: true, encoding: .utf8)
             }
 
