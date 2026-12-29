@@ -147,7 +147,17 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var socketStarted = false
     private var socketConnected = false
     private var socketReadGeneration: UInt64 = 0
-    private var currentViewerId: String?
+    private var accountDiscriminator: String?
+    // Only the verified socket or validated thread details set this, never the configured link member.
+    private var currentViewerId: String? {
+        didSet {
+            guard oldValue != currentViewerId else { return }
+            accountDiscriminator = nil
+            if let tenantHost, let currentViewerId, DoorayDeepLinkResolver.isStrictAsciiDigits(currentViewerId) {
+                accountDiscriminator = DoorayDeepLinkResolver.accountDiscriminator(host: tenantHost, memberId: currentViewerId)
+            }
+        }
+    }
     private var pendingDetails: Set<String> = []
     private var fetchingDetails: Set<String> = []
     private var unfollowedDuringFetch: Set<String> = []
@@ -1365,7 +1375,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         return ServerMessageFactory.notification(
             for: entry, title: Self.title(for: identity), thread: identity, isDirect: false,
             viewerId: viewerId(for: thread), sender: sender, mentionRule: mentionRule,
-            scope: .init(tenantHost: tenantHost, accountGeneration: accountGeneration, tenantDiscriminator: tenantDiscriminator),
+            scope: .init(tenantHost: tenantHost, accountGeneration: accountGeneration,
+                         tenantDiscriminator: tenantDiscriminator, accountDiscriminator: accountDiscriminator),
             visibility: contentVisibility
         )
     }

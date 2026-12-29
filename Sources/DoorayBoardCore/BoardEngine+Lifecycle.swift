@@ -527,7 +527,7 @@ extension BoardEngine {
             if settings.isChannelMuted(item, at: now) {
                 return nil
             }
-            let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
+            let isVIP = settings.isVIPChannel(item)
             if shouldRemoveMessageLocked(item, settings: settings, isVIP: isVIP, category: "app") {
                 return nil
             }
@@ -668,8 +668,8 @@ extension BoardEngine {
             }
             countedHandledMessageOrder.removeFirst(excess)
         }
-        if critical && recentRoomTitles.count > 5 {
-            recentRoomTitles.removeLast(recentRoomTitles.count - 5)
+        if critical && recentRoomRules.count > 5 {
+            recentRoomRules.removeLast(recentRoomRules.count - 5)
         }
         let maxSummaries = critical ? 40 : 100
         if summaryCacheOrder.count > maxSummaries {

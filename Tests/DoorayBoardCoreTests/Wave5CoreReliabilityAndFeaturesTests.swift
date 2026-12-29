@@ -358,7 +358,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         let h = makeTestEngine(
             initialSettings: SettingsSnapshot(
                 autoExpireOption: .minutes30,
-                vipChannelTitles: ["VIP룸"]
+                vipChannelIds: ["8888"]
             )
         )
         let now = h.clock.now()
@@ -427,7 +427,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         let h = makeTestEngine(
             initialSettings: SettingsSnapshot(
                 mentionKeywords: ["@김개발"],
-                vipChannelTitles: ["중요VIP방"],
+                vipChannelIds: ["902"],
                 mutedKeywords: ["dependabot", "[staging]"]
             )
         )

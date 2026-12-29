@@ -8,6 +8,7 @@ final class RoomMessageFeed {
     /// `enqueue` returns to the owner's queue, and drops the work once this connection is no longer current.
     struct Connection {
         let scope: RoomRequestScope
+        let accountDiscriminator: String?
         let enqueue: @Sendable (_ work: @escaping @Sendable (RoomMessageFeed) -> Void) -> Void
     }
 
@@ -268,10 +269,12 @@ final class RoomMessageFeed {
     private func notifications(
         for entries: [DoorayChannelLogEntry], in room: DoorayRoomSummary, names: [String: String]
     ) -> [DoorayNotification] {
-        guard let scope = connection?.scope else { return [] }
+        guard let connection else { return [] }
+        let scope = connection.scope
         let messageScope = ServerMessageFactory.Scope(
             tenantHost: scope.host, accountGeneration: scope.accountGeneration,
-            tenantDiscriminator: DoorayDeepLinkResolver.tenantDiscriminator(for: scope.host)
+            tenantDiscriminator: DoorayDeepLinkResolver.tenantDiscriminator(for: scope.host),
+            accountDiscriminator: connection.accountDiscriminator
         )
         // The engine classifies the message again if the user's rule differs from this default.
         let rule = MentionRule()

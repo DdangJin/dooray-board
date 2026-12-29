@@ -44,7 +44,7 @@ public final class BannerCardView: AccessibleCardContainerView {
     public var attachmentBoxes: [NSView] = []
 
     var onToggleExpansion: (() -> Void)?
-    var makeVIPAccessibilityAction: (() -> NSAccessibilityCustomAction?)?
+    var makeRoomRuleAccessibilityActions: (() -> [NSAccessibilityCustomAction])?
     var onHideBannerStack: (() -> Void)? {
         didSet { if onHideBannerStack == nil { cancelGestures() } }
     }
@@ -212,8 +212,8 @@ public final class BannerCardView: AccessibleCardContainerView {
                 return true
             })
         }
-        if let vipAction = makeVIPAccessibilityAction?() {
-            actions.append(vipAction)
+        if let makeRoomRuleAccessibilityActions {
+            actions.append(contentsOf: makeRoomRuleAccessibilityActions())
         }
         if onHideBannerStack != nil {
             actions.append(NSAccessibilityCustomAction(name: "새 알림까지 모두 가리기") { [weak self] in

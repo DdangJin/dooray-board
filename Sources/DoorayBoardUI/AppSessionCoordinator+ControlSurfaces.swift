@@ -53,7 +53,6 @@ extension AppSessionCoordinator {
         let summarizerAvailability = summarizer?.availability ?? .unsupportedOS
 
         let recent = recentHistoryForControls()
-        let recentRooms = engine.recentTitleRuleState(settings: settings)
         let highPriority = engine.highPriorityNavigation
         var state = QuickControlState(
             settings: settings,
@@ -66,7 +65,7 @@ extension AppSessionCoordinator {
             recentItems: recent.items,
             dismissedHistory: snapshot.dismissedHistory,
             snoozedCards: snapshot.snoozedCards.sorted { $0.wakeAt < $1.wakeAt },
-            recentTitles: recentRooms.titles,
+            roomRuleOptions: roomRuleOptions(),
             visibleCount: engine.visibleStatusCount,
             pausedArrivalCount: snapshot.pausedArrivalCount,
             pausedCatchUpSummary: snapshot.pausedCatchUpSummary,
@@ -83,12 +82,26 @@ extension AppSessionCoordinator {
         state.restartableInstalledUpdate = restartableInstalledUpdate
         state.isFocusAccessDenied = settings.syncWithMacOSFocus && focusWatcher.isAccessDenied
         state.bannerReplayAllCount = recent.bannerReplayAllCount
-        state.recentTitleRuleSources = recentRooms.sources
-        state.settingsThreadParents = engine.settingsThreadParents
-        if !settings.masksNotificationContent && (!settings.hiddenChannelIds.isEmpty || !settings.mutedUntilByChannelId.isEmpty) {
-            state.mutedConversationTitles = engine.mutedConversationTitles
-        }
         return state
+    }
+
+    private func roomRuleOptions() -> [RoomRuleOption] {
+        var options = engine.recentRuleRooms
+        let recentIndices = Dictionary(uniqueKeysWithValues: options.enumerated().map { ($0.element.key, $0.offset) })
+        for room in roomDirectory.ruleRooms {
+            if let index = recentIndices[room.key] {
+                // Prefer the directory's current display name to older notifications.
+                options[index] = room
+            } else {
+                options.append(room)
+            }
+        }
+        return options
+    }
+
+    private func offersRoomRuleTarget(_ target: RoomMuteTarget) -> Bool {
+        roomDirectory.ruleRooms.contains { $0.key == target.key }
+            || engine.recentRuleRooms.contains { $0.key == target.key }
     }
 
     /// Builds canonical `QuickControlCallbacks` directly wired to this coordinator so production and E2E tests execute the same graph.
@@ -286,14 +299,11 @@ extension AppSessionCoordinator {
         callbacks.onTogglePrivacyMode = { [weak self] in
             performAction { self?.togglePrivacyMode() }
         }
-        callbacks.onMuteRoom = { [weak self] title in
-            performAction { self?.muteRoom(title: title) }
-        }
-        callbacks.onUnmuteRoom = { [weak self] title in
-            performAction { self?.unmuteRoom(title: title) }
-        }
-        callbacks.onUnmuteTemporaryRoom = { [weak self] title in
-            performAction { self?.unmuteTemporaryRoom(title: title) }
+        callbacks.onMuteRoom = { [weak self] target in
+            performAction {
+                guard let self, self.offersRoomRuleTarget(target) else { return }
+                self.muteRoom(target)
+            }
         }
         callbacks.onUnmuteConversation = { [weak self] id, temporarily in
             performAction { self?.unmuteConversation(id, temporarily: temporarily) }
@@ -301,24 +311,14 @@ extension AppSessionCoordinator {
         callbacks.onUnmuteAllRooms = { [weak self] in
             performAction { self?.unmuteAllRooms() }
         }
-        callbacks.onAddVIPRoom = { [weak self] title in
-            performAction { self?.addVIPRoom(title: title) }
-        }
-        callbacks.onSetRecentTitleRule = { [weak self] source, vip in
+        callbacks.onAddVIPRoom = { [weak self] target in
             performAction {
-                guard let self else { return }
-                self.withObservedFocus {
-                    guard let effects = self.engine.applyRecentTitleRule(source, vip: vip) else { return }
-                    if vip {
-                        self.finishAddingVIPRoom(effects)
-                    } else {
-                        self.finishApplyingRoomMute(effects)
-                    }
-                }
+                guard let self, self.offersRoomRuleTarget(target) else { return }
+                self.addVIPRoom(target)
             }
         }
-        callbacks.onToggleVIPRoom = { [weak self] title in
-            performAction { self?.removeVIPRule(title: title) }
+        callbacks.onRemoveVIPRoom = { [weak self] target in
+            performAction { self?.removeVIPRule(target) }
         }
         callbacks.onToggleGlobalHotKeys = { [weak self] in
             performAction { self?.toggleEnableGlobalHotKeys() }

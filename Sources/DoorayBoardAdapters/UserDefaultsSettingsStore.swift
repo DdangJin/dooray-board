@@ -1,7 +1,7 @@
 import DoorayBoardCore
 import Foundation
 
-/// Preserves 100% round-trip compatibility with the legacy 27 UserDefaults keys (ADR-0005).
+/// Stores supported settings without rewriting retired room-title rules (ADR-0005).
 public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStorePort {
     // Earlier versions guessed rooms from these saved titles. Nothing reads them, and they name the user's rooms.
     private static let obsoleteTitleKeys = [
@@ -113,17 +113,16 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         let mentionKeywords = (defaults.stringArray(forKey: SettingsKey.mentionKeywords.rawValue) ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        let hiddenChannelTitles = Set(defaults.stringArray(forKey: SettingsKey.mutedTitles.rawValue) ?? [])
-        func loadTemporaryMutes(_ key: SettingsKey) -> [String: Date] {
-            guard let rawDict = defaults.dictionary(forKey: key.rawValue) else {
+        func loadTemporaryMutes() -> [String: Date] {
+            guard let rawDict = defaults.dictionary(forKey: SettingsKey.mutedUntilByChannelId.rawValue) else {
                 return [:]
             }
             var parsed: [String: Date] = [:]
-            for (title, rawVal) in rawDict {
+            for (key, rawVal) in rawDict where RoomMuteTarget.isValidConversationKey(key) {
                 if let num = rawVal as? NSNumber {
                     let ts = num.doubleValue
-                    if ts > 0 {
-                        parsed[title] = Date(timeIntervalSince1970: ts)
+                    if ts.isFinite, ts > 0 {
+                        parsed[key] = Date(timeIntervalSince1970: ts)
                     }
                 }
             }
@@ -177,7 +176,8 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         let enableGlobalHotKeys = readBool(forKey: SettingsKey.enableGlobalHotKeys.rawValue, defaultValue: true)
         let useDeepLinkOnCardClick = readBool(forKey: SettingsKey.useDeepLinkOnCardClick.rawValue, defaultValue: true)
         let enableOnDeviceSummary = readBool(forKey: SettingsKey.enableOnDeviceSummary.rawValue, defaultValue: true)
-        let vipChannelTitles = Set(defaults.stringArray(forKey: SettingsKey.vipChannelTitles.rawValue) ?? [])
+        let vipChannelIds = Set((defaults.stringArray(forKey: SettingsKey.vipChannelIds.rawValue) ?? [])
+            .filter(RoomMuteTarget.isValidConversationKey))
         let privacyModeEnabled = defaults.bool(forKey: SettingsKey.privacyModeEnabled.rawValue)
         let mutedKeywords = (defaults.stringArray(forKey: SettingsKey.mutedKeywords.rawValue) ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -196,12 +196,9 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             filterMode: filterMode,
             includeChannelMention: includeChannelMention,
             mentionKeywords: mentionKeywords,
-            hiddenChannelTitles: hiddenChannelTitles,
-            mutedUntilByTitle: loadTemporaryMutes(.mutedUntilByTitle),
             hiddenChannelIds: Set((defaults.stringArray(forKey: SettingsKey.mutedChannelIds.rawValue) ?? [])
                 .filter(RoomMuteTarget.isValidConversationKey)),
-            mutedUntilByChannelId: loadTemporaryMutes(.mutedUntilByChannelId)
-                .filter { RoomMuteTarget.isValidConversationKey($0.key) },
+            mutedUntilByChannelId: loadTemporaryMutes(),
             doorayMemberId: doorayMemberId,
             targetDisplayName: targetDisplayName,
             targetDisplayId: targetDisplayId,
@@ -225,7 +222,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             enableGlobalHotKeys: enableGlobalHotKeys,
             useDeepLinkOnCardClick: useDeepLinkOnCardClick,
             enableOnDeviceSummary: enableOnDeviceSummary,
-            vipChannelTitles: vipChannelTitles,
+            vipChannelIds: vipChannelIds,
             privacyModeEnabled: privacyModeEnabled,
             mutedKeywords: mutedKeywords,
             alertSoundName: alertSoundName,
@@ -268,13 +265,6 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             .filter { !$0.isEmpty }
         if previous == nil || previous?.mentionKeywords != cleanedKeywords {
             defaults.set(cleanedKeywords, forKey: SettingsKey.mentionKeywords.rawValue)
-        }
-        if previous == nil || previous?.hiddenChannelTitles != snapshot.hiddenChannelTitles {
-            defaults.set(Array(snapshot.hiddenChannelTitles).sorted(), forKey: SettingsKey.mutedTitles.rawValue)
-        }
-        if previous == nil || previous?.mutedUntilByTitle != snapshot.mutedUntilByTitle {
-            let encoded = snapshot.mutedUntilByTitle.mapValues { $0.timeIntervalSince1970 }
-            defaults.set(encoded, forKey: SettingsKey.mutedUntilByTitle.rawValue)
         }
         if previous == nil || previous?.hiddenChannelIds != snapshot.hiddenChannelIds {
             defaults.set(snapshot.hiddenChannelIds.filter(RoomMuteTarget.isValidConversationKey).sorted(),
@@ -366,8 +356,9 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         if previous == nil || previous?.enableOnDeviceSummary != snapshot.enableOnDeviceSummary {
             defaults.set(snapshot.enableOnDeviceSummary, forKey: SettingsKey.enableOnDeviceSummary.rawValue)
         }
-        if previous == nil || previous?.vipChannelTitles != snapshot.vipChannelTitles {
-            defaults.set(Array(snapshot.vipChannelTitles).sorted(), forKey: SettingsKey.vipChannelTitles.rawValue)
+        if previous == nil || previous?.vipChannelIds != snapshot.vipChannelIds {
+            defaults.set(snapshot.vipChannelIds.filter(RoomMuteTarget.isValidConversationKey).sorted(),
+                         forKey: SettingsKey.vipChannelIds.rawValue)
         }
         if previous == nil || previous?.privacyModeEnabled != snapshot.privacyModeEnabled {
             defaults.set(snapshot.privacyModeEnabled, forKey: SettingsKey.privacyModeEnabled.rawValue)

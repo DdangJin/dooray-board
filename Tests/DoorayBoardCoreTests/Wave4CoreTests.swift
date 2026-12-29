@@ -313,11 +313,11 @@ struct Wave4CoreTests {
     @Test("Late thread confirmation keeps the prior summary for a still-eligible visible card",
           arguments: ConfirmationSummaryCase.allCases)
     func lateThreadConfirmationSummary(scenario: ConfirmationSummaryCase) throws {
-        let identity = ThreadIdentity(channelId: "50", parentRoom: "개발팀", topic: "배포")
+        let identity = ThreadIdentity(channelId: "50", parentChannelId: "49", parentRoom: "개발팀", topic: "배포")
         var settings = SettingsSnapshot(displayMode: .dedicatedBoard)
         settings.enableOnDeviceSummary = true
         if scenario == .hiddenParent {
-            settings.hiddenChannelTitles = [identity.parentRoom]
+            settings.hiddenChannelIds = ["49"]
         }
         let h = makeHarness(settings: settings)
         let text = String(repeating: "Confirm the release checklist before deployment. ", count: 3)
@@ -519,8 +519,7 @@ struct Wave4CoreTests {
         settings.keepHighPriorityOnAutoExpire = true
         let h = makeHarness(settings: settings)
 
-        h.engine.toggleVIPChannel(title: "장애 대응방")
-        #expect(h.store.load().vipChannelTitles.contains("장애 대응방"))
+        h.engine.toggleVIPChannel(.conversation("500"))
 
         let vipMsg = DoorayNotification(
             title: "장애 대응방",

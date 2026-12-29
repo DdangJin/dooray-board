@@ -57,13 +57,18 @@ struct ThreadAndAdapterResilienceTests {
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner], LateVIPFilter.allCases)
     func vipParentAdmitsUnreadServerReply(mode: DisplayMode, filter: LateVIPFilter) throws {
         let stream = Events()
+        let host = "thread-rules.example.invalid"
+        let account = DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: "42")
+        let parentKey = RoomMuteTarget.accountKey("9100", accountDiscriminator: account)
         let settings = MemSettings(SettingsSnapshot(
             displayMode: mode, filterMode: .dmAndMentionOnly,
-            hiddenChannelTitles: filter == .hiddenParent ? ["개발팀"] : [],
-            vipChannelTitles: filter == .notVIP ? [] : ["개발팀"],
+            hiddenChannelIds: filter == .hiddenParent ? [parentKey] : [],
+            doorayMemberId: "99",
+            vipChannelIds: filter == .notVIP ? [] : [parentKey],
             mutedKeywords: filter == .priority ? [] : ["배포"]
         ))
-        let h = WatcherHarness(stream: stream, settings: settings)
+        let h = WatcherHarness(stream: stream, settings: settings, apiHostProvider: { host },
+                               accountGenerationProvider: { 1 }, memberIdProvider: { "99" })
         defer { h.watcher.stop() }
         let engine = BoardEngine(
             clock: h.clock, calendar: StubCal(), settingsStore: settings, scheduler: h.scheduler
@@ -95,15 +100,18 @@ struct ThreadAndAdapterResilienceTests {
         h.clock.advance(by: 1)
         let now = h.clock.now()
         if filter == .read {
-            engine.markThreadRead(channelId: "9101", through: 1)
+            engine.markThreadRead(channelId: "9101", through: 1, tenantHost: host, accountGeneration: 1)
         }
         let reply = h.entry(1, body: "배포 결과를 공유합니다.", at: now.addingTimeInterval(-0.1))
-        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: 1, readSeq: 0, at: now, topic: "운영", entries: [reply]))
+        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: 1, readSeq: 0, at: now, topic: "운영",
+                                                         entries: [reply], parentChannelId: "9100"))
         stream.send(.changed(channelId: "9101"))
         h.watcher.flushForTesting()
 
         try #require(events.elements == ["confirmed"])
         let server = try #require(emitted.elements.first)
+        #expect(server.roomRuleKey == RoomMuteTarget.accountKey("9101", accountDiscriminator: account))
+        #expect(server.parentRoomRuleKey == parentKey)
         #expect(emitted.elements.count == 1)
         let admitted = filter == .priority || filter == .keyword
         let expectedIDs = admitted ? [server.id] : []
@@ -362,13 +370,14 @@ struct ThreadAndAdapterResilienceTests {
             accountGenerationProvider: (@Sendable () -> UInt64)? = nil,
             callbackQueue: DispatchQueue? = nil,
             clockNotifications: NotificationCenter = NotificationCenter(),
-            schedulerClock: FakeClock? = nil, minPollCooldown: TimeInterval = 0
+            schedulerClock: FakeClock? = nil, minPollCooldown: TimeInterval = 0,
+            memberIdProvider: @escaping @Sendable () -> String? = { nil }
         ) {
             scheduler = FakeScheduler(clock: schedulerClock ?? clock)
             safetyTimer = SafetyTimer(base: scheduler)
             let readClock = ReadClock(clock: clock, notificationCenter: clockNotifications, elapsed: clock.elapsed)
             watcher = DoorayThreadReplyWatcher(
-                logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil },
+                logsFetcher: fetcher, settingsStore: settings, memberIdProvider: memberIdProvider,
                 clock: clock, monotonicClock: clock, readClock: readClock,
                 calendar: StubCal(), scheduler: safetyTimer,
                 logger: logger, callbackQueue: callbackQueue, minPollCooldown: minPollCooldown,
@@ -1424,7 +1433,8 @@ struct ThreadAndAdapterResilienceTests {
     @Test("A late candidate seeds old history without notifying and delivers the first live reply")
     func lateCandidate() {
         let stream = Events()
-        let h = WatcherHarness(stream: stream)
+        let host = "thread-history.example.invalid"
+        let h = WatcherHarness(stream: stream, apiHostProvider: { host }, accountGenerationProvider: { 1 })
         defer { h.watcher.stop() }
         let old = h.clock.now().addingTimeInterval(-3)
         h.fetcher.setThreadSnapshot(.init(threads: []))
@@ -1432,10 +1442,12 @@ struct ThreadAndAdapterResilienceTests {
         stream.send(.connected(memberId: "42"))
         h.watcher.flushForTesting()
         h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: 7, readSeq: 0, at: old, entries: [h.entry(7, at: old)]))
-        h.watcher.seedThreadCandidates(["9101"])
+        h.watcher.seedThreadCandidates(["9101"], tenantHost: host)
         h.watcher.flushForTesting()
         #expect(h.emitted.elements.isEmpty)
         #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == [7])
+        let account = DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: "42")
+        #expect(h.watcher.recentNotifications.first?.roomRuleKey == RoomMuteTarget.accountKey("9101", accountDiscriminator: account))
         h.setFeed(8, read: 0, entries: [h.entry(8)])
         stream.send(.changed(channelId: "9101", seq: 8))
         h.watcher.flushForTesting()

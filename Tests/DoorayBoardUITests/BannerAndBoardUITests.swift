@@ -526,7 +526,7 @@ final class BannerAndBoardUITests: XCTestCase {
         ]
         let settings = SettingsSnapshot(
             filterMode: .dmAndMentionOnly,
-            hiddenChannelTitles: ["숨김1", "숨김2"],
+            hiddenChannelIds: ["11", "12"],
             isPaused: true
         )
         let snapshot = BoardSnapshot(
@@ -752,7 +752,7 @@ final class BannerAndBoardUITests: XCTestCase {
     func testBoardCardViewActionButtonsBlockOnActivateAndSnoozeProviderWorks() throws {
         var activatedOption: Bool?
         var dismissed = false
-        var muted = false
+        var muted: RoomMuteTarget?
         var toggledPin = false
         var openedURL: URL?
 
@@ -769,7 +769,7 @@ final class BannerAndBoardUITests: XCTestCase {
                     cleanBody: "배포 확인 요청",
                     priority: .mention,
                     deliveredDate: Date(),
-                    isTest: true,
+                    isTest: false,
                     channelId: "501",
                     attachment: NotificationAttachment(title: "이슈 #99", text: "상세 내용", titleLink: link.absoluteString, colorHex: "#0a84ff")
                 ),
@@ -787,7 +787,7 @@ final class BannerAndBoardUITests: XCTestCase {
             snoozeOptionsProvider: { [("오늘 오후 2시 (14:00)", Date(timeIntervalSince1970: 3600))] },
             onActivate: { activatedOption = $0 },
             onDismiss: { dismissed = true },
-            onMute: { _ in muted = true },
+            onMute: { muted = $0 },
             onTogglePin: { toggledPin = true },
             onSnooze: { _ in },
             onOpenAttachmentLink: { openedURL = $0 }
@@ -824,7 +824,7 @@ final class BannerAndBoardUITests: XCTestCase {
         }
         XCTAssertEqual(copied, link.absoluteString)
         XCTAssertTrue(dismissed)
-        XCTAssertTrue(muted)
+        XCTAssertEqual(muted, .conversation("501"))
         XCTAssertTrue(toggledPin)
     }
 
@@ -881,8 +881,8 @@ final class BannerAndBoardUITests: XCTestCase {
             motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
         )
         defer { board.close() }
-        var restoredTitles: [String] = []
-        board.onChannelUnmute = { if case .title(let title) = $0 { restoredTitles.append(title) } }
+        var restored: [RoomMuteTarget] = []
+        board.onChannelUnmute = { restored.append($0) }
         let applySettings: [(SettingsSnapshot) -> Void] = [
             { board.update(snapshot: snapshot, settings: $0) },
             { board.refreshAppearance(settings: $0) },
@@ -901,7 +901,7 @@ final class BannerAndBoardUITests: XCTestCase {
             board.triggerUndoToastTapForTesting()
             XCTAssertEqual(board.undoToastMessageForTesting, "")
         }
-        XCTAssertEqual(restoredTitles, [title, title, title])
+        XCTAssertEqual(restored, Array(repeating: .conversation("874"), count: 3))
 
         board.update(snapshot: snapshot, settings: masked)
         board.triggerCardActionForTesting(.mute, cardId: card.id)
@@ -1006,8 +1006,8 @@ final class BannerAndBoardUITests: XCTestCase {
     func testHeldUndoToastPressDoesNotActivateCatchUpReplacement() throws {
         let title = "Review room"
         let note = DoorayNotification(title: title, subtitle: nil, body: "Review requested",
-                                      deliveredDate: Date(timeIntervalSince1970: 1_800_000_000), isTest: true)
-        let card = ChannelCard(channelId: nil, title: title, messages: [note])
+                                      deliveredDate: Date(timeIntervalSince1970: 1_800_000_000), isTest: false, channelId: "875")
+        let card = ChannelCard(channelId: "875", title: title, messages: [note])
         let settings = SettingsSnapshot(displayMode: .dedicatedBoard)
         let board = DedicatedBoardPanel(
             frame: NSRect(x: -5000, y: -5000, width: 1000, height: 600), settings: settings,
@@ -1018,7 +1018,7 @@ final class BannerAndBoardUITests: XCTestCase {
         board.update(snapshot: BoardSnapshot(cards: [card]), settings: settings)
         let content = try XCTUnwrap(board.contentView)
         var actions: [String] = []
-        board.onChannelUnmute = { if case .title(let title) = $0 { actions.append("undo \(title)") } }
+        board.onChannelUnmute = { actions.append("undo \($0.key)") }
 
         func showUndo() {
             board.triggerCardActionForTesting(.mute, cardId: card.id)
@@ -1047,7 +1047,7 @@ final class BannerAndBoardUITests: XCTestCase {
         showCatchUp()
         let catchUp = try button("보기")
         try performClick(on: catchUp, in: board, at: center(catchUp))
-        XCTAssertEqual(actions, ["undo \(title)", "catch up"])
+        XCTAssertEqual(actions, ["undo 875", "catch up"])
         actions.removeAll()
 
         showUndo()
@@ -2033,7 +2033,7 @@ final class BannerAndBoardUITests: XCTestCase {
                 priority: idx == 0 ? .mention : .group,
                 deliveredDate: now.addingTimeInterval(Double(idx)),
                 isTest: false,
-                channelId: "ch-\(idx)", channelSeq: Int64(idx * 10 + 1)
+                channelId: "\(900 + idx)", channelSeq: Int64(idx * 10 + 1)
             )
             let msg2 = DoorayNotification(
                 title: "방 \(idx)",
@@ -2044,7 +2044,7 @@ final class BannerAndBoardUITests: XCTestCase {
                 priority: .group,
                 deliveredDate: now.addingTimeInterval(Double(idx) + 0.5),
                 isTest: false,
-                channelId: "ch-\(idx)", channelSeq: Int64(idx * 10 + 2)
+                channelId: "\(900 + idx)", channelSeq: Int64(idx * 10 + 2)
             )
             let older = (0..<overflow).map { offset -> DoorayNotification in
                 let recordID = Int64(idx * 10 + 3 + offset)
@@ -2633,15 +2633,15 @@ final class BannerAndBoardUITests: XCTestCase {
             body: "김개발: 배너 컨텍스트 메뉴 확인",
             priority: .dm,
             deliveredDate: now,
-            isTest: true,
-            channelId: "ch-77",
+            isTest: false,
+            channelId: "77",
             attachment: NotificationAttachment(
                 title: "이슈 #77",
                 text: "상세",
                 titleLink: link.absoluteString,
                 colorHex: "#0a84ff"
             ),
-            thread: ThreadIdentity(channelId: "ch-77", parentRoom: "플랫폼개발팀", topic: "배포 스레드")
+            thread: ThreadIdentity(channelId: "77", parentRoom: "플랫폼개발팀", topic: "배포 스레드")
         )
         let wakeAt = now.addingTimeInterval(7200)
         let banner = BannerPanel(
@@ -2667,7 +2667,7 @@ final class BannerAndBoardUITests: XCTestCase {
         banner.onSnoozeScheduleRequested = { _, schedule in snoozedSchedules.append(schedule) }
         banner.onMuteChannelRequested = { _, _ in mutedCount += 1 }
         banner.onMuteChannelTemporarilyRequested = { _, _, dur in tempMutedDurations.append(dur) }
-        banner.onToggleVIPRequested = { _ in toggledVIPCount += 1 }
+        banner.onToggleVIPRequested = { _, _ in toggledVIPCount += 1 }
         banner.onDismissRequested = { _ in dismissedCount += 1 }
 
         let menu = banner.contextMenuForTesting()
@@ -2721,10 +2721,10 @@ final class BannerAndBoardUITests: XCTestCase {
             body: "메시지",
             priority: .group,
             deliveredDate: now,
-            isTest: true,
-            channelId: "ch-78"
+            isTest: false,
+            channelId: "78"
         )
-        banner.update(with: roomNotif, settings: SettingsSnapshot(displayMode: .banner, vipChannelTitles: ["일반방"]))
+        banner.update(with: roomNotif, settings: SettingsSnapshot(displayMode: .banner, vipChannelIds: ["78"]))
         let roomTitles = banner.contextMenuForTesting().items.map(\.title)
         XCTAssertTrue(roomTitles.contains("VIP 해제"))
         XCTAssertTrue(roomTitles.contains("이 대화방 숨기기"))
@@ -3199,7 +3199,7 @@ final class BannerAndBoardUITests: XCTestCase {
         let ticker = BotTickerBarView(frame: NSRect(x: 0, y: 0, width: 640, height: 38), botCards: [botCard], onActivate: { _ in }, onDismissAll: {})
         XCTAssertFalse(ticker.summaryTextForTesting.contains("\n"))
 
-        // Board panel: bot ticker menu and mute toast show one line; mute still stores the raw title.
+        // Board panel: bot ticker menu and mute toast show one line; mute uses the thread ID.
         let display = DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: DisplayRect(x: 0, y: 0, width: 1280, height: 800), visibleFrame: DisplayRect(x: 0, y: 0, width: 1280, height: 775), isPrimary: true)
         let boardPanel = DedicatedBoardPanel(
             frame: NSRect(x: -5000, y: -5000, width: 1280, height: 800),
@@ -3209,8 +3209,8 @@ final class BannerAndBoardUITests: XCTestCase {
             displaysProvider: { [display] },
             nowProvider: { now }
         )
-        var mutedTitles: [String] = []
-        boardPanel.onChannelMute = { if case .title(let title) = $0 { mutedTitles.append(title) } }
+        var muted: [RoomMuteTarget] = []
+        boardPanel.onChannelMute = { muted.append($0) }
         boardPanel.update(
             snapshot: BoardSnapshot(cards: [card], snoozedCards: [], dismissedHistory: [], connectionStatus: .connected, displayMode: .dedicatedBoard),
             settings: SettingsSnapshot()
@@ -3218,7 +3218,7 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertFalse(boardPanel.botTickerMenuForTesting(for: [botCard]).items.contains { $0.title.contains("\n") })
         boardPanel.triggerCardActionForTesting(.mute, cardId: card.id)
         XCTAssertFalse(boardPanel.undoToastMessageForTesting.contains("\n"))
-        XCTAssertEqual(mutedTitles, [multiLineTitle])
+        XCTAssertEqual(muted, [.conversation("300300")])
 
         // Quick Control high-priority and recent rows
         let quickState = QuickControlState(
@@ -3231,7 +3231,7 @@ final class BannerAndBoardUITests: XCTestCase {
             recentItems: [RecentNotificationMenuItem(id: card.messages[0].id, title: multiLineTitle, sender: "김개발", snippet: "확인했습니다", priority: .mention, deliveredDate: now, isCurrentlyVisible: true)],
             dismissedHistory: [],
             snoozedCards: [],
-            recentTitles: [],
+            roomRuleOptions: [],
             visibleCount: 1,
             pausedArrivalCount: 0,
             pausedCatchUpSummary: nil,
@@ -3274,6 +3274,40 @@ final class BannerAndBoardUITests: XCTestCase {
         quickPanel.update(state: maskedState)
         XCTAssertEqual(quickPanel.highPriorityRowLabelsListForTesting, [parent])
         XCTAssertEqual(quickPanel.recentDrawerRowLabelsListForTesting, [parent])
+    }
+
+    func testRetainedBannerRoomActionsAcceptRenameButRejectDifferentRoomWithSameName() throws {
+        let id = UUID()
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let settings = SettingsSnapshot(displayMode: .banner)
+        func note(title: String, room: String) -> DoorayNotification {
+            DoorayNotification(
+                id: id, title: title, subtitle: nil, body: "Review requested", deliveredDate: date,
+                isTest: false, channelId: room, channelSeq: 1
+            )
+        }
+        let panel = BannerPanel(notification: note(title: "Shared room", room: "2201"), settings: settings)
+        defer { panel.close() }
+        var muted: [RoomMuteTarget] = []
+        var promoted: [RoomMuteTarget] = []
+        panel.onMuteChannelRequested = { _, target in muted.append(target) }
+        panel.onToggleVIPRequested = { _, target in promoted.append(target) }
+        let menu = panel.contextMenuForTesting()
+        let hide = try XCTUnwrap(menu.items.firstIndex { $0.title == "이 대화방 숨기기" })
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+        let vip = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name == "VIP 지정" })
+
+        panel.update(with: note(title: "Renamed room", room: "2201"), settings: settings)
+        menu.dispatchEnabledItem(at: hide)
+        XCTAssertTrue(vip.handler?() == true)
+        XCTAssertEqual(muted, [.conversation("2201")])
+        XCTAssertEqual(promoted, [.conversation("2201")])
+
+        panel.update(with: note(title: "Shared room", room: "2202"), settings: settings)
+        menu.dispatchEnabledItem(at: hide)
+        XCTAssertFalse(vip.handler?() == true)
+        XCTAssertEqual(muted, [.conversation("2201")])
+        XCTAssertEqual(promoted, [.conversation("2201")])
     }
 
     func testCoalescedBannerContextMenuCopiesAllMergedMessages() throws {

@@ -10,7 +10,7 @@ final class DedicatedBoardHeaderLayoutUITests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let settings = SettingsSnapshot(
             filterMode: .dmAndMentionOnly,
-            hiddenChannelTitles: ["숨긴 대화방"],
+            hiddenChannelIds: ["1"],
             isPaused: true,
             privacyModeEnabled: true
         )

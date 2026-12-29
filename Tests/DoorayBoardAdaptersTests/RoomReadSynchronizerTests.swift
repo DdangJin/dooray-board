@@ -254,7 +254,7 @@ struct RoomReadSynchronizerTests {
 
         h.send(.connected)
         #expect(h.fetcher.requests.elements == ["all"])
-        #expect(h.completeLists.elements == [false])
+        #expect(h.completeLists.elements == [true])
         #expect(h.applied.elements.map(\.receipt) == [
             RoomReadReceipt(channelId: "101", through: 9),
             RoomReadReceipt(channelId: "102", through: 3),
@@ -263,7 +263,7 @@ struct RoomReadSynchronizerTests {
         h.fetcher.names.withLock { $0 = ["901": "홍길동"] }
         h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
         #expect(h.fetcher.requests.elements == ["all", "all"])
-        #expect(h.completeLists.elements == [false, true])
+        #expect(h.completeLists.elements == [true, true])
         #expect(h.applied.elements.suffix(2).map(\.title) == ["배포 알림", "홍길동"])
     }
 
@@ -492,16 +492,17 @@ struct RoomReadSynchronizerTests {
         case retry, reconnect, distinctActivity
     }
 
-    @Test("A live message from an unlisted room leaves every title unproven until the room list names the room",
+    @Test("Unlisted room traffic refreshes the list without hiding existing rule options",
           arguments: DirectoryRecovery.allCases, [false, true])
-    func liveUnlistedRoomLeavesTitlesUnproven(recovery: DirectoryRecovery, beforeAccountAdoption: Bool) throws {
+    func liveUnlistedRoomRefreshesDirectory(recovery: DirectoryRecovery, beforeAccountAdoption: Bool) throws {
         let clock = FakeClock()
         let scheduler = FakeScheduler(clock: clock)
         let at = clock.now()
         let generation = LockedBox(UInt64(0))
+        let account = DoorayDeepLinkResolver.accountDiscriminator(host: Self.host, memberId: "42")
         let directory = RoomDirectory(
-            clock: clock, callbackQueue: nil,
-            hostProvider: { Self.host }, accountProvider: { _ in .init(generation: generation.value) }
+            clock: clock, callbackQueue: nil, hostProvider: { Self.host },
+            accountProvider: { _ in .init(generation: generation.value, session: .confirmed(generation.value), discriminator: account) }
         )
         let fetcher = StubFetcher()
         func room(_ id: String) -> DoorayRoomSummary {
@@ -516,8 +517,8 @@ struct RoomReadSynchronizerTests {
             directory.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner, update: update,
                                       isCurrent: isCurrent, published: published)
         }
-        // Whether the title "Ops" could belong to a room other than 101.
-        func isShared() -> Bool { directory.isRoomTitleShared("Ops", besides: "101") }
+        func listedOptions() -> [String] { directory.ruleRooms.map(\.key).sorted() }
+        func key(_ id: String) -> String { RoomMuteTarget.accountKey(id, accountDiscriminator: account) }
         func flush() { sync.flushForTesting() }
         func receive(_ id: String, from accountGeneration: UInt64? = nil) throws {
             let frame = #"{"type":"channelLogCreate","content":{"channelId":"\#(id)","seq":5}}"#
@@ -538,7 +539,7 @@ struct RoomReadSynchronizerTests {
         try receive("101")
         flush()
         #expect(fetcher.requests.elements == ["all"])
-        #expect(!isShared())
+        #expect(listedOptions() == [key("101")])
 
         if beforeAccountAdoption {
             generation.value += 1
@@ -554,16 +555,14 @@ struct RoomReadSynchronizerTests {
             flush()
         }
 
-        // The first refresh still sees the old list. Repeated traffic must neither prove the
-        // old title nor trigger more requests while the directory is catching up.
+        // The first refresh still sees the old list. Repeated traffic does not trigger parallel requests.
         if !beforeAccountAdoption {
             try receive("202")
-            #expect(isShared())
             flush()
             try receive("202")
             flush()
         }
-        #expect(isShared())
+        #expect(listedOptions() == [key("101")])
         #expect(fetcher.requests.elements == ["all", "all"])
 
         if recovery == .retry { fetcher.directory.value = [room("101"), room("202")] }
@@ -574,7 +573,7 @@ struct RoomReadSynchronizerTests {
             try receive("202")
             scheduler.advance(by: 60) { flush() }
             #expect(fetcher.requests.elements == ["all", "all", "all"])
-            #expect(isShared())
+            #expect(listedOptions() == [key("101")])
             let recovered = [room("101"), room("202")]
             if recovery == .distinctActivity {
                 let another = DoorayRoomSummary(
@@ -591,18 +590,16 @@ struct RoomReadSynchronizerTests {
         }
         scheduler.advance(by: 120) { flush() }
         #expect(fetcher.requests.elements.count == (recovery == .retry ? 3 : 4))
-        // Two rooms now share the title, so it still names neither of them.
-        #expect(isShared())
-        #expect(directory.isRoomTitleShared("Ops", besides: "202"))
+        #expect(listedOptions() == (recovery == .distinctActivity ? ["101", "202", "404"] : ["101", "202"]).map(key))
     }
 
     enum DirectoryRecoveryDemand: CaseIterable {
-        case membershipOnly, failedImmediateRefresh, failedRead, missingName, newRoomDuringRecheck
+        case unlistedRoomOnly, failedImmediateRefresh, failedRead, missingName, newRoomDuringRecheck
     }
 
-    @Test("A failed membership recheck stops unless the directory has another reason to recover",
+    @Test("A failed unlisted-room recheck stops unless the directory has another reason to recover",
           arguments: DirectoryRecoveryDemand.allCases)
-    func failedMembershipRecheck(demand: DirectoryRecoveryDemand) throws {
+    func failedUnlistedRoomRecheck(demand: DirectoryRecoveryDemand) throws {
         let clock = FakeClock()
         let scheduler = FakeScheduler(clock: clock)
         let directory = RoomDirectory(clock: clock, callbackQueue: nil, hostProvider: { Self.host },
@@ -615,20 +612,18 @@ struct RoomReadSynchronizerTests {
         h.fetcher.directory.value = [original]
         h.send(.connected)
         flush()
-        try #require(!directory.isRoomTitleShared("Ops", besides: "101"))
 
         let direct = h.room("404", opponent: "44", seq: 1, read: 0)
         let incomplete = [original, direct]
         let keepsRecovering = demand == .missingName
         switch demand {
-        case .membershipOnly, .failedRead, .newRoomDuringRecheck: h.fetcher.directory.value = [original]
+        case .unlistedRoomOnly, .failedRead, .newRoomDuringRecheck: h.fetcher.directory.value = [original]
         case .failedImmediateRefresh: h.fetcher.directory.value = nil
         case .missingName: h.fetcher.directory.value = incomplete
         }
         h.send(.message(channelId: "202", seq: 5))
         flush()
         try #require(h.fetcher.requests.elements == ["all", "all"])
-        try #require(directory.isRoomTitleShared("Ops", besides: "101"))
         var expected = ["all", "all"]
         if demand == .failedRead {
             h.send(.read(channelId: "101", through: 5))
@@ -667,11 +662,10 @@ struct RoomReadSynchronizerTests {
         h.send(.message(channelId: "505", seq: 1))
         flush()
         #expect(h.fetcher.requests.elements == expected + ["all"])
-        #expect(!directory.isRoomTitleShared("Ops", besides: "101"))
     }
 
-    @Test("New room observations coalesce with an outstanding membership retry", arguments: [false, true])
-    func membershipRetryCoalescesNewRoomObservations(overflow: Bool) throws {
+    @Test("New room observations coalesce with an outstanding unlisted-room retry", arguments: [false, true])
+    func unlistedRoomRetryCoalescesObservations(overflow: Bool) throws {
         let clock = FakeClock()
         let scheduler = FakeScheduler(clock: clock)
         let directory = RoomDirectory(clock: clock, callbackQueue: nil, hostProvider: { Self.host },
@@ -685,7 +679,6 @@ struct RoomReadSynchronizerTests {
         fetcher.directory.value = [original]
         harness.send(.connected)
         flush()
-        #expect(!directory.isRoomTitleShared("Ops", besides: "101"))
         harness.send(.message(channelId: "202", seq: 5))
         flush()
         #expect(fetcher.requests.elements.count == 2)
@@ -706,7 +699,6 @@ struct RoomReadSynchronizerTests {
         release()
         flush()
         #expect(fetcher.requests.elements.count == 3)
-        #expect(directory.isRoomTitleShared("Ops", besides: "101"))
 
         if overflow {
             // The next list accounts for every retained ID, but not the overflow.
@@ -715,7 +707,6 @@ struct RoomReadSynchronizerTests {
         }
         scheduler.advance(by: 60) { flush() }
         #expect(fetcher.requests.elements.count == (overflow ? 4 : 3))
-        #expect(directory.isRoomTitleShared("Ops", besides: "101"))
         scheduler.advance(by: 120) { flush() }
         #expect(fetcher.requests.elements.count == (overflow ? 4 : 3))
     }
@@ -958,8 +949,12 @@ struct RoomReadSynchronizerTests {
         // Results wait behind a delivery in progress, as they do behind the main queue in the app.
         let deliveries = DispatchQueue(label: "test.queued-room-result")
         let directory = RoomDirectory(
-            clock: clock, callbackQueue: deliveries,
-            hostProvider: { Self.host }, accountProvider: { _ in .init(generation: generation.value) }
+            clock: clock, callbackQueue: deliveries, hostProvider: { Self.host },
+            accountProvider: { _ in
+                let owner = generation.value
+                return .init(generation: owner, session: .confirmed(owner),
+                             discriminator: DoorayDeepLinkResolver.accountDiscriminator(host: Self.host, memberId: "\(owner + 1)"))
+            }
         )
         struct Delivery: Equatable {
             let receipts: [RoomReadReceipt]
@@ -1009,9 +1004,8 @@ struct RoomReadSynchronizerTests {
         enqueueDirectory("103", "Current B")
         deliveries.sync {}
         // The current list names room 103 only.
-        #expect(!directory.isRoomTitleShared("Queued A", besides: nil))
-        #expect(directory.isRoomTitleShared("Current B", besides: nil))
-        #expect(!directory.isRoomTitleShared("Current B", besides: "103"))
+        let account = DoorayDeepLinkResolver.accountDiscriminator(host: Self.host, memberId: "2")
+        #expect(directory.ruleRooms == [.init(key: RoomMuteTarget.accountKey("103", accountDiscriminator: account), title: "Current B")])
         #expect(events.elements == [
             Delivery(receipts: [first.receipt], accountGeneration: 0, replacesDirectory: false),
             Delivery(receipts: [current.receipt], accountGeneration: 1, replacesDirectory: true),

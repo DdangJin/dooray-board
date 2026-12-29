@@ -97,7 +97,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "mentionKeywordsCount": settings.mentionKeywords.count,
             "mutedKeywordsCount": settings.mutedKeywords.count,
             "mutedRoomsCount": settings.hiddenRoomRuleCount,
-            "vipRoomsCount": settings.vipChannelTitles.count,
+            "vipRoomsCount": settings.vipChannelIds.count,
             "privacyMode": settings.privacyModeEnabled,
             "temporaryMutedRooms": activeTempMuteCount,
             "pauseState": pauseLabel,
@@ -163,7 +163,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("mentionKeywordsCount: \(settings.mentionKeywords.count)")
     print("mutedKeywordsCount: \(settings.mutedKeywords.count)")
     print("mutedRoomsCount: \(settings.hiddenRoomRuleCount)")
-    print("vipRoomsCount: \(settings.vipChannelTitles.count)")
+    print("vipRoomsCount: \(settings.vipChannelIds.count)")
     print("privacyMode: \(settings.privacyModeEnabled)")
     print("temporaryMutedRooms: \(activeTempMuteCount)")
     print("pauseState: \(pauseLabel)")

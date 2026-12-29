@@ -6,12 +6,12 @@ import Testing
 func threadWatcherSnapshot(
     _ channelId: String, seq: Int64, readSeq: Int64, at date: Date,
     parent: String? = "개발팀", topic: String? = "첫 댓글", entries: [DoorayChannelLogEntry] = [],
-    following: Bool = true, viewerId: String? = nil
+    following: Bool = true, viewerId: String? = nil, parentChannelId: String? = nil
 ) -> DoorayThreadChannelsSnapshot {
     DoorayThreadChannelsSnapshot(threads: [
         DoorayThreadChannelSummary(
             isFollowing: following, viewerId: viewerId,
-            channelId: channelId, parentChannelId: nil, parentChannelTitle: parent,
+            channelId: channelId, parentChannelId: parentChannelId, parentChannelTitle: parent,
             parentChannelOpponentId: nil, parentChannelLogId: nil, rootMessageText: nil,
             title: topic, seq: seq, readSeq: readSeq, unreadCount: Int(max(0, seq - readSeq)),
             updatedAt: date, recentEntries: entries

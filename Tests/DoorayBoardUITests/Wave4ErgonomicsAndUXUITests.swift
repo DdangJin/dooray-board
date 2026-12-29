@@ -179,7 +179,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
             priority: .mention,
             deliveredDate: now,
             isTest: false,
-            channelId: "sec-1",
+            channelId: "191",
             attachment: NotificationAttachment(
                 title: "비밀 문서",
                 text: "본문",
@@ -188,7 +188,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
             ), channelSeq: 10
         )
         let card = ChannelCard(
-            channelId: "sec-1",
+            channelId: "191",
             title: "기밀프로젝트방",
             messages: [msg],
             isPinned: false,
@@ -211,7 +211,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
             onDismiss: {},
             onMute: { _ in },
             onTogglePin: {},
-            onToggleVIP: { vipToggled = true },
+            onToggleVIP: { vipToggled = $0 == .conversation("191") },
             onOpenAttachmentLink: { _ in }
         )
         let cardText = collectSubviews(ofType: NSTextField.self, in: cardView).map(\.stringValue).joined(separator: " ")
@@ -318,15 +318,15 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
         XCTAssertLessThanOrEqual(clamped.maxY, 800)
 
         var unmuteAllCount = 0
-        var vipToggles: [String] = []
+        var removedVIP: [RoomMuteTarget] = []
         var callbacks = SettingsWindowCallbacks()
         callbacks.onUnmuteAllRooms = { unmuteAllCount += 1 }
-        callbacks.onToggleVIPRoom = { vipToggles.append($0) }
+        callbacks.onRemoveVIPRoom = { removedVIP.append($0) }
 
         let state = QuickControlState(
             settings: SettingsSnapshot(
-                hiddenChannelTitles: ["숨김방"],
-                vipChannelTitles: ["중요VIP방"]
+                hiddenChannelIds: ["2"],
+                vipChannelIds: ["3"]
             ),
             connectionStatus: .connected,
             displays: [display],
@@ -336,7 +336,9 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
             recentItems: [],
             dismissedHistory: [],
             snoozedCards: [],
-            recentTitles: ["최근방", "숨김방", "중요VIP방"],
+            roomRuleOptions: [
+                .init(key: "1", title: "최근방"), .init(key: "2", title: "숨김방"), .init(key: "3", title: "중요VIP방")
+            ],
             visibleCount: 0,
             hasPinnedCards: false,
             hasUnpinnedCards: false,
@@ -369,7 +371,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
         let tab2Buttons = collectSubviews(ofType: NSButton.self, in: tab2)
         let vipRemoveBtn = try XCTUnwrap(tab2Buttons.first(where: { $0.title == "VIP 해제" }))
         vipRemoveBtn.performClick(nil)
-        XCTAssertEqual(vipToggles, ["중요VIP방"])
+        XCTAssertEqual(removedVIP, [.conversation("3")])
 
         // Accessibility: Reduce Transparency = true produces 1.0 alpha on backdrop & ticker
         let opaqueBackdrop = BoardColors.backdrop(opacity: .translucent, reduceTransparency: true)

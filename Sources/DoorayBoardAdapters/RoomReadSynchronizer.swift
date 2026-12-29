@@ -170,6 +170,9 @@ public struct RoomRequestScope: Sendable {
 }
 
 public protocol RoomDirectoryFetching: AnyObject, Sendable {
+    /// The confirmed owner of this scope, without requesting an account profile.
+    func confirmedRoomAccountDiscriminator(for scope: RoomRequestScope) -> String?
+
     /// Fetches every joined room, or one room when `channelId` is set. Threads are omitted.
     /// An empty detail result confirms a matching thread; `nil` means the request failed.
     func fetchRooms(
@@ -197,6 +200,8 @@ public protocol RoomDirectoryFetching: AnyObject, Sendable {
 }
 
 public extension RoomDirectoryFetching {
+    func confirmedRoomAccountDiscriminator(for scope: RoomRequestScope) -> String? { nil }
+
     func fetchHasUnreadThreads(roomScope: RoomRequestScope, completion: @escaping @Sendable (Bool) -> Void) {
         completion(false)
     }
@@ -244,8 +249,6 @@ public struct ServerRoom: Equatable, Sendable {
 
 public enum RoomDirectoryUpdate: Sendable {
     case complete
-    /// Room membership is known, but a missing member name could equal any title.
-    case incompleteNames
     case read
 }
 
@@ -322,12 +325,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
     private var needsChangeCheck = false
     private var isLoadingDirectory = false
     private var hasDirectory = false
-    private var hasCompleteTitles = false
-    private var membershipRetriedThrough: UInt64 = 0
+    private var unlistedRetriedThrough: UInt64 = 0
     private var waitingReads: [(id: String, through: Int64)] = []
     private var isLookingUp = false
     private enum DirectoryReloadReason {
-        case membership, recovery
+        case unlistedRoom, recovery
     }
     private var directoryReloadDue = false
     private var directoryRecoveryPending = false
@@ -415,7 +417,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
                 guard let self, self.connection == connection, self.tenantHost == tenantHost,
                       self.directory == nil || self.accountGeneration == connectedAccountGeneration else { return }
                 if needsDirectoryRefresh, self.isCurrentConnection, !self.isLoadingDirectory, self.retry == nil,
-                   self.directory?.unlistedRoomRevision(after: self.membershipRetriedThrough) != nil {
+                   self.directory?.unlistedRoomRevision(after: self.unlistedRetriedThrough) != nil {
                     self.directoryReloadDue = true
                     self.lookUpNextRead()
                 }
@@ -493,8 +495,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         needsChangeCheck = accountGeneration != nil
         isLoadingDirectory = false
         hasDirectory = false
-        hasCompleteTitles = false
-        membershipRetriedThrough = 0
+        unlistedRetriedThrough = 0
         waitingReads.removeAll()
         isLookingUp = false
         directoryReloadDue = false
@@ -511,7 +512,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
             feed.changeAccount(isFirst: isFirstAccount)
         }
         if accountGeneration != nil, let roomScope = roomRequestScope {
-            feed.connect(.init(scope: roomScope) { [weak self] work in
+            let account = fetcher.confirmedRoomAccountDiscriminator(for: roomScope)
+            feed.connect(.init(scope: roomScope, accountDiscriminator: account) { [weak self] work in
                 self?.onQueue(for: connection) { work($0.feed) }
             })
         }
@@ -540,11 +542,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         }
     }
 
-    private func scheduleMembershipRecheck() {
-        guard let revision = directory?.unlistedRoomRevision(after: membershipRetriedThrough) else { return }
+    private func scheduleUnlistedRoomRecheck() {
+        guard let revision = directory?.unlistedRoomRevision(after: unlistedRetriedThrough) else { return }
         // Only observations not already covered by a scheduled recheck can request another.
-        membershipRetriedThrough = revision
-        scheduleDirectoryReload(for: .membership)
+        unlistedRetriedThrough = revision
+        scheduleDirectoryReload(for: .unlistedRoom)
     }
 
     private func setDirectoryReady(_ ready: Bool) {
@@ -568,7 +570,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
                 sync.isLoadingDirectory = false
                 sync.logger?.log("read-sync", "directoryFailed", level: .warning)
                 if retryOnFailure { sync.scheduleDirectoryReload(for: .recovery) }
-                if sync.hasDirectory { sync.scheduleMembershipRecheck() }
+                if sync.hasDirectory { sync.scheduleUnlistedRoomRecheck() }
                 sync.lookUpNextRead()
                 return
             }
@@ -592,13 +594,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
                 "roomCount": .number(rooms.count), "untitledRooms": .number(untitledRooms),
                 "unnamedDirect": .number(unnamedDirect),
             ]
-            let update: RoomDirectoryUpdate = hasMissingNames ? .incompleteNames : .complete
-            if hasMissingNames { sync.hasCompleteTitles = false }
-            sync.publish(served, update: update) { sync, accepted in
+            let retryMissingNames = hasMissingNames
+            sync.publish(served, update: .complete) { sync, accepted in
                 sync.isLoadingDirectory = false
                 guard accepted else {
                     sync.setDirectoryReady(false)
-                    sync.hasCompleteTitles = false
                     sync.scheduleDirectoryReload(for: .recovery)
                     return
                 }
@@ -607,14 +607,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
                     if let through = room.receipt.through { sync.readPositions.record(through, for: room.receipt.channelId) }
                 }
                 sync.setDirectoryReady(true)
-                sync.hasCompleteTitles = update == .complete
-                sync.scheduleMembershipRecheck()
-                if sync.hasCompleteTitles {
-                    sync.titledRooms = served.reduce(into: [:]) { $0[$1.receipt.channelId] = $1.trimmedTitle }
-                } else {
-                    sync.titledRooms.removeAll()
-                    sync.scheduleDirectoryReload(for: .recovery)
-                }
+                sync.scheduleUnlistedRoomRecheck()
+                sync.titledRooms = served.reduce(into: [:]) { $0[$1.receipt.channelId] = $1.trimmedTitle }
+                if retryMissingNames { sync.scheduleDirectoryReload(for: .recovery) }
                 sync.updateNotificationSettings(from: rooms)
                 sync.logger?.log("read-sync", "directoryLoaded", fields: titleCounts)
                 sync.lookUpNextRead()
@@ -717,7 +712,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
             sync.publish([served], update: .read) { sync, accepted in
                 if accepted {
                     if let through = served.receipt.through { sync.readPositions.record(through, for: id) }
-                    if sync.hasCompleteTitles { sync.titledRooms[id] = served.trimmedTitle }
                 }
                 sync.isLookingUp = false
                 sync.lookUpNextRead()

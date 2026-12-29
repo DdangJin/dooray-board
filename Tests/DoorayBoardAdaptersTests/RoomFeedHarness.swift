@@ -17,6 +17,11 @@ final class RoomFeedFetcher: RoomDirectoryFetching, @unchecked Sendable {
     let nameRequests = LockedArray<Set<String>>()
     let hasUnreadThreads = LockedBox(false)
 
+    func confirmedRoomAccountDiscriminator(for scope: RoomRequestScope) -> String? {
+        guard scope.host == RoomFeedHarness.host else { return nil }
+        return RoomFeedHarness.account(for: scope.accountGeneration)
+    }
+
     func fetchRooms(
         channelId: String?, expectedHost: String?, expectedAccountGeneration: UInt64?,
         completion: @escaping @Sendable ([DoorayRoomSummary]?) -> Void
@@ -60,6 +65,10 @@ final class RoomFeedFetcher: RoomDirectoryFetching, @unchecked Sendable {
 struct RoomFeedHarness {
     static let host = "example.invalid"
     static let viewer = "42"
+
+    static func account(for generation: UInt64) -> String {
+        DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: generation == 1 ? viewer : "43")
+    }
 
     let clock = FakeClock()
     let scheduler: FakeScheduler

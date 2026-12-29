@@ -227,29 +227,6 @@ struct ParsingAndClassificationTests {
         #expect(sunOpts.first?.title == "월요일 오전 9시 (내일 09:00)")
     }
 
-    // MARK: - §1.5 ChannelTitleMatcher (Thread & Truncated Title Resolution)
-
-    @Test("ChannelTitleMatcher matches normalized, multi-tenant, and truncated thread titles safely")
-    func channelTitleMatcherBehavior() {
-        let fullThread = "서버 배포 도구 (DEPLOY/CI) | [릴리즈 작업 TASK-412](https://example.dooray.com/task/412)에서 배포 전 검증이 정상적으로 완료되었는지 담당자 확인 요청드립니다. 추가 확인 사항 포함 긴 글타래 본문 요약입니다."
-        #expect(fullThread.utf16.count > 128)
-        let truncated128 = String(fullThread.prefix(128))
-        let parentRoom = "서버 배포 도구 (DEPLOY/CI)"
-
-        #expect(ChannelTitleMatcher.titlesMatch(fullThread, fullThread))
-        #expect(ChannelTitleMatcher.titlesMatch("방 | 첫줄\n둘째줄", "방 | 첫줄   둘째줄"))
-        #expect(ChannelTitleMatcher.titlesMatch("[DEMO] 방 | 내용", "방 | 내용"))
-        #expect(ChannelTitleMatcher.titlesMatch(truncated128, fullThread))
-        #expect(ChannelTitleMatcher.titlesMatch("[DEMO] " + truncated128, fullThread))
-
-        // Safety guards: parent room must never match thread, and two short distinct threads must not match
-        #expect(!ChannelTitleMatcher.titlesMatch(parentRoom, fullThread))
-        #expect(!ChannelTitleMatcher.titlesMatch("방 | 메시지A", "방 | 메시지B"))
-
-        #expect(ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: fullThread) == parentRoom)
-        #expect(ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: parentRoom) == nil)
-    }
-
     @Test("MessageParser allows internal slash in sender names while rejecting paths, URLs, and dates; classifier avoids false DM")
     func slashSendersGroupSystemMessagesAndDoorayBotTitles() {
         // Internal '/' in sender prefix -> group chat, NOT DM
@@ -366,20 +343,8 @@ struct ParsingAndClassificationTests {
         #expect(parsed.cleanBody == "message\n` on the next line")
     }
 
-    @Test("Step 1 audit: multi-tenant cross-tenant collision prevented, tenant bot titles recognized, inline backticks preserved")
-    func multiTenantCollisionTenantBotsAndInlineBackticks() {
-        // Cross-tenant titles with different prefixes must NOT match
-        #expect(!ChannelTitleMatcher.titlesMatch("[CORP-A] 공지", "[CORP-B] 공지"))
-
-        // Single-side tenant prefix with truncation (> 120 raw UTF-16) still matches unprefixed full title
-        let bodyLong = String(repeating: "가", count: 118)
-        let prefixedTruncated = "[VERYLONGTENANT] " + String(bodyLong.prefix(111))
-        #expect(prefixedTruncated.utf16.count > 120)
-        #expect(ChannelTitleMatcher.titlesMatch(prefixedTruncated, bodyLong))
-
-        // Cross-tenant truncated thread mismatch must NOT match
-        #expect(!ChannelTitleMatcher.titlesMatch("[CORP-A] 방 | " + bodyLong, "[CORP-B] 방 | " + bodyLong))
-
+    @Test("Tenant bot titles are recognized and inline backticks are preserved")
+    func tenantBotsAndInlineBackticks() {
         // Multi-tenant bot title classifies as .bot (not .dm)
         #expect(
             NotificationClassifier.classify(
@@ -676,15 +641,9 @@ struct ParsingAndClassificationTests {
         ) == expected)
     }
 
-    @Test("Splits thread titles cleanly and preserves explicitSender with colons or brackets in body")
-    func splitsThreadTitlesAndPreservesExplicitSender() {
+    @Test("Conversation IDs separate rooms and the parser preserves explicit senders")
+    func conversationIdentityAndExplicitSender() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-
-        let split = ChannelTitleMatcher.splitThreadTitle("[팀] 서비스 배포 | repo 서버 반영 확인")
-        #expect(split?.parentRoom == "[팀] 서비스 배포")
-        #expect(split?.threadTopic == "repo 서버 반영 확인")
-        #expect(ChannelTitleMatcher.splitThreadTitle("방제목 | ")?.threadTopic == "글타래")
-        #expect(ChannelTitleMatcher.splitThreadTitle("일반 대화방") == nil)
 
         let threadA = DoorayNotification(
             title: "질문방 | 같은 주제", subtitle: nil, body: "a", deliveredDate: now,
@@ -707,10 +666,9 @@ struct ParsingAndClassificationTests {
         // The room ID decides, whatever the title says.
         #expect(parent.isSameConversation(as: renamedParent))
         #expect(!parent.isSameConversation(as: sameTitleRoom))
-        // Test notifications have no room, so their titles are compared.
+        // Two test deliveries without room IDs remain separate even with the same title.
         let test = DoorayNotification(title: "질문방", subtitle: nil, body: "f", deliveredDate: now, isTest: true)
-        #expect(test.isSameConversation(as: DoorayNotification(title: "질문방", subtitle: nil, body: "g", deliveredDate: now, isTest: true)))
-        #expect(!test.isSameConversation(as: DoorayNotification(title: "질문방 새이름", subtitle: nil, body: "g", deliveredDate: now, isTest: true)))
+        #expect(!test.isSameConversation(as: DoorayNotification(title: "질문방", subtitle: nil, body: "g", deliveredDate: now, isTest: true)))
         #expect(!test.isSameConversation(as: parent))
 
         // Explicit sender with [외부] tag and body starting with "참고: " or "14:00: "
@@ -738,26 +696,4 @@ struct ParsingAndClassificationTests {
         #expect(card.threadComponents?.parentRoom == "[팀] 플랫폼개발")
     }
 
-    @Test("Truncated 128 UTF-16 normal-room titles match full titles symmetrically without loosening sibling threads")
-    func truncatedNormalRoomTitlesMatchSymmetrically() {
-        let roomFull = String(repeating: "가", count: 140)
-        let room128 = String(roomFull.prefix(128))
-        #expect(room128.utf16.count == 128)
-
-        #expect(ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: roomFull, targetTitle: room128))
-        #expect(ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: room128, targetTitle: roomFull))
-        #expect(ChannelTitleMatcher.matchesRoomOrParent(
-            candidateTitle: "\(roomFull) | 스레드 주제",
-            targetTitle: room128,
-            thread: ThreadIdentity(channelId: "301", parentRoom: roomFull, topic: "스레드 주제")
-        ))
-
-        // Regression guard: sibling threads with short (< 10 char) topic must stay distinct.
-        let siblingThread = ThreadIdentity(channelId: "302", parentRoom: roomFull, topic: "짧은주제")
-        #expect(!ChannelTitleMatcher.matchesRoomOrParent(
-            candidateTitle: "\(roomFull) | 짧은주제",
-            targetTitle: "\(roomFull) | 짧은주제 2",
-            thread: siblingThread
-        ))
-    }
 }

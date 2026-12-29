@@ -105,6 +105,16 @@ public struct SimulatedChannelRead: Sendable {
     }
 }
 
+public struct RoomRuleOption: Equatable, Sendable {
+    public let key: String
+    public let title: String
+
+    public init(key: String, title: String) {
+        self.key = key
+        self.title = title
+    }
+}
+
 /// Answers questions about the rooms the server last listed.
 public protocol RoomDirectoryPort: AnyObject {
     /// Receives read positions the server confirmed. A full list replaces what earlier lists said.
@@ -114,15 +124,15 @@ public protocol RoomDirectoryPort: AnyObject {
 
     /// A passive check of the account that owns the routing data.
     func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool
-    /// Whether another listed room uses this title, or the room list cannot rule it out.
-    func isRoomTitleShared(_ title: String, besides channelId: String?) -> Bool
+    /// The current account's rooms, keyed by verified identity.
+    var ruleRooms: [RoomRuleOption] { get }
     /// A read of a room by the current account at this moment, if that account is confirmed.
     func simulateRead() -> SimulatedChannelRead?
 }
 
 public extension RoomDirectoryPort {
     func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool { accountGeneration == nil }
-    func isRoomTitleShared(_ title: String, besides channelId: String?) -> Bool { false }
+    var ruleRooms: [RoomRuleOption] { [] }
 }
 
 /// Supplies the messages of ordinary rooms.

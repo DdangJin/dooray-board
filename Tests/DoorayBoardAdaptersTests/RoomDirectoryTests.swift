@@ -6,6 +6,11 @@ import Testing
 @Suite("Room directory")
 struct RoomDirectoryTests {
     private static let host = "directory.example.invalid"
+    private static let discriminator = DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: "42")
+
+    private static func option(_ id: String, _ title: String) -> RoomRuleOption {
+        .init(key: RoomMuteTarget.accountKey(id, accountDiscriminator: discriminator), title: title)
+    }
 
     private struct Delivery: Equatable {
         let receipts: [RoomReadReceipt]
@@ -63,35 +68,33 @@ struct RoomDirectoryTests {
     @Test("A different account is never answered from the previous account's rooms", arguments: AccountChange.allCases)
     func accountChangeDiscardsListing(change: AccountChange) throws {
         let f = Fixture()
-        f.account.value = .init(generation: 3, session: .confirmed(1))
+        f.account.value = .init(generation: 3, session: .confirmed(1), discriminator: Self.discriminator)
         f.record([f.room("101", "Ops")])
-        try #require(!f.directory.isRoomTitleShared("Ops", besides: "101"))
+        try #require(f.directory.ruleRooms == [Self.option("101", "Ops")])
         try #require(f.directory.isCurrentRoutingAccount(tenantHost: Self.host, accountGeneration: 3))
         try #require(f.observe("303"))
 
         let previous = f.account.value
         switch change {
         case .host: f.host.value = "other.example.invalid"
-        case .generation: f.account.value = .init(generation: 4, session: .confirmed(2))
-        case .session: f.account.value = .init(generation: 3, session: .confirmed(2))
+        case .generation: f.account.value = .init(generation: 4, session: .confirmed(2), discriminator: Self.discriminator)
+        case .session: f.account.value = .init(generation: 3, session: .confirmed(2), discriminator: Self.discriminator)
         }
-        #expect(f.directory.isRoomTitleShared("Ops", besides: "101"))
+        #expect(f.directory.ruleRooms.isEmpty)
         if change != .session {
             #expect(!f.directory.isCurrentRoutingAccount(tenantHost: Self.host, accountGeneration: 3))
         }
         #expect(f.directory.isCurrentRoutingAccount(tenantHost: f.host.value, accountGeneration: f.account.value.generation))
 
-        // The previous account's unlisted room does not leave the new account's titles unproven.
+        // The previous account's unresolved IDs do not trigger a refresh for the new owner.
         f.record([f.room("202", "Dev")])
-        #expect(!f.directory.isRoomTitleShared("Dev", besides: "202"))
-        #expect(!f.directory.isRoomTitleShared("Ops", besides: nil))
+        #expect(f.directory.ruleRooms == [Self.option("202", "Dev")])
         #expect(f.directory.unlistedRoomRevision(after: 0) == nil)
 
         // Nor does the previous account get its rooms back without a list of its own.
         f.host.value = Self.host
         f.account.value = previous
-        #expect(f.directory.isRoomTitleShared("Ops", besides: "101"))
-        #expect(f.directory.isRoomTitleShared("Dev", besides: "202"))
+        #expect(f.directory.ruleRooms.isEmpty)
     }
 
     enum UnknownOwner: CaseIterable, Sendable {
@@ -101,10 +104,10 @@ struct RoomDirectoryTests {
     @Test("While the account is unknown, nothing is answered or accepted", arguments: UnknownOwner.allCases)
     func unknownAccount(reason: UnknownOwner) throws {
         let f = Fixture()
-        let confirmed = RoomDirectory.AccountScope(generation: 3, session: .confirmed(1))
+        let confirmed = RoomDirectory.AccountScope(generation: 3, session: .confirmed(1), discriminator: Self.discriminator)
         f.account.value = confirmed
         f.record([f.room("101", "Ops")])
-        try #require(!f.directory.isRoomTitleShared("Ops", besides: "101"))
+        try #require(f.directory.ruleRooms == [Self.option("101", "Ops")])
         try #require(f.directory.simulateRead() != nil)
         try #require(f.published.elements == [true])
         try #require(f.delivered.count == 1)
@@ -119,7 +122,7 @@ struct RoomDirectoryTests {
             f.directory.recordServerRooms([f.room("202", "Dev")], tenantHost: tenantHost, accountGeneration: 3, update: .complete,
                                           published: { [published = f.published] in published.append($0) })
         }
-        #expect(f.directory.isRoomTitleShared("Ops", besides: "101"))
+        #expect(f.directory.ruleRooms.isEmpty)
         #expect(f.directory.simulateRead() == nil)
         #expect(f.published.elements == [true, false, false])
         #expect(f.delivered.count == 1)
@@ -128,56 +131,37 @@ struct RoomDirectoryTests {
         // Nothing was recorded meanwhile: the same account still has the list it had.
         f.host.value = Self.host
         f.account.value = confirmed
-        #expect(!f.directory.isRoomTitleShared("Ops", besides: "101"))
-        #expect(!f.directory.isRoomTitleShared("Dev", besides: nil))
+        #expect(f.directory.ruleRooms == [Self.option("101", "Ops")])
         #expect(f.directory.unlistedRoomRevision(after: 0) == nil)
     }
 
-    @Test("A title names one room only when the list rules every other room out")
-    func titleIsSharedUnlessTheListRulesItOut() {
+    @Test("Verified room options distinguish identical titles and keep their keys when renamed")
+    func ruleRoomsUseIds() {
         let f = Fixture()
-        func isShared(_ title: String, besides id: String?) -> Bool { f.directory.isRoomTitleShared(title, besides: id) }
-        #expect(isShared("Ops", besides: "101"))
+        let rooms = [f.room("201", "Dev"), f.room("202", "Dev"), f.room("301", nil), f.room("302", "  ")]
+        f.record(rooms)
+        #expect(f.directory.ruleRooms.isEmpty) // An unprofiled session cannot own rules.
 
-        f.record([f.room("101", "Ops"), f.room("201", "Dev"), f.room("202", "Dev"), f.room("301", nil), f.room("302", "  ")])
-        #expect(!isShared("Ops", besides: "101"))
-        #expect(isShared("Ops", besides: "999"))
-        #expect(isShared("Ops", besides: nil))
-        #expect(isShared("Dev", besides: "201") && isShared("Dev", besides: "202"))
-        #expect(!isShared("Unlisted title", besides: nil))
+        f.account.value = .init(generation: 1, session: .confirmed(1), discriminator: Self.discriminator)
+        f.record(rooms)
+        let expected = [Self.option("201", "Dev"), Self.option("202", "Dev"),
+                        Self.option("301", "301"), Self.option("302", "302")]
+        #expect(f.directory.ruleRooms == expected)
 
-        // A member whose name is unknown could give a room any title.
-        f.record([f.room("101", "Ops"), f.room("401", nil)], update: .incompleteNames)
-        #expect(isShared("Ops", besides: "101"))
-        #expect(isShared("Unlisted title", besides: nil))
-
-        f.record([f.room("101", "Ops")])
-        #expect(!isShared("Ops", besides: "101"))
-        // A read position says nothing about which rooms exist.
-        f.record([f.room("909", "Ops")], update: .read)
-        #expect(!isShared("Ops", besides: "101"))
-
-        // So could a room the list does not have.
+        // Unlisted traffic and single-room reads do not change the room options.
         #expect(f.observe("909"))
-        #expect(isShared("Ops", besides: "101"))
-        #expect(isShared("Unlisted title", besides: nil))
-        f.record([f.room("909", "Ops")], update: .read)
-        #expect(isShared("Ops", besides: "101"))
-        f.record([f.room("101", "Ops"), f.room("909", "Late")])
-        #expect(!isShared("Ops", besides: "101"))
-        #expect(!isShared("Late", besides: "909"))
-    }
+        f.record([f.room("201", "Stale name"), f.room("909", "Dev")], update: .read)
+        #expect(f.directory.ruleRooms == expected)
 
-    @Test("Titles are compared without the organization prefix Messenger adds")
-    func titleComparisonIgnoresTenantPrefix() {
-        let f = Fixture()
-        f.record([f.room("101", "Ops"), f.room("201", "[NHN] Dev"), f.room("202", "Dev"), f.room("301", "[NHN] Infra")])
-        #expect(!f.directory.isRoomTitleShared("[NHN] Ops", besides: "101"))
-        #expect(f.directory.isRoomTitleShared("[NHN] Ops", besides: "999"))
-        #expect(f.directory.isRoomTitleShared("Dev", besides: "202"))
-        #expect(f.directory.isRoomTitleShared("[NHN] Dev", besides: "201"))
-        #expect(!f.directory.isRoomTitleShared("Infra", besides: "301"))
-        #expect(f.directory.isRoomTitleShared("Infra", besides: nil))
+        f.record([f.room("201", "Renamed"), f.room("202", "Dev"), f.room("909", "Dev")])
+        #expect(f.directory.ruleRooms == [Self.option("201", "Renamed"), Self.option("202", "Dev"), Self.option("909", "Dev")])
+
+        // An identical room ID is selectable independently in another account.
+        let other = DoorayDeepLinkResolver.accountDiscriminator(host: Self.host, memberId: "43")
+        f.account.value = .init(generation: 2, session: .confirmed(2), discriminator: other)
+        #expect(f.directory.ruleRooms.isEmpty)
+        f.record([f.room("201", "Renamed")])
+        #expect(f.directory.ruleRooms == [.init(key: RoomMuteTarget.accountKey("201", accountDiscriminator: other), title: "Renamed")])
     }
 
     @Test("Unlisted rooms are remembered up to a limit, and each asks for the list once")
@@ -203,7 +187,6 @@ struct RoomDirectoryTests {
 
         // The list can settle the rooms that were kept, but not the ones that were dropped.
         f.record([listed] + retained.map { f.room($0, "Room \($0)") })
-        #expect(f.directory.isRoomTitleShared("Ops", besides: "101"))
         #expect(f.directory.unlistedRoomRevision(after: 256) == 257)
         #expect(!retained.contains(where: f.observe))
     }
@@ -217,7 +200,6 @@ struct RoomDirectoryTests {
         #expect(f.directory.unlistedRoomRevision(after: 0) == 2)
 
         f.record([f.room("101", "Ops")] + (isListed ? [f.room("202", "Dev")] : []))
-        #expect(f.directory.isRoomTitleShared("Ops", besides: "101") == !isListed)
         #expect(f.directory.unlistedRoomRevision(after: 0) == (isListed ? nil : 2))
         // Listed, or already counted by the earlier observation.
         #expect(!f.observe("202"))
@@ -232,7 +214,7 @@ struct RoomDirectoryTests {
     func staleResultIsRejected(reason: StaleReason, isQueuedForDelivery: Bool) {
         let callbacks = DispatchQueue(label: "Room directory deliveries")
         let f = Fixture(callbackQueue: callbacks)
-        f.account.value = .init(generation: 3, session: .confirmed(1))
+        f.account.value = .init(generation: 3, session: .confirmed(1), discriminator: Self.discriminator)
         let isConnected = LockedBox(true)
         let room = f.room("101", "Ops")
         func record() {
@@ -245,7 +227,7 @@ struct RoomDirectoryTests {
             case .none: break
             case .host: f.host.value = "other.example.invalid"
             case .account: f.account.value = .init(generation: 4, session: .confirmed(2))
-            case .session: f.account.value = .init(generation: 3, session: .confirmed(2))
+            case .session: f.account.value = .init(generation: 3, session: .confirmed(2), discriminator: Self.discriminator)
             case .awaitingProfile: f.account.value = .init(generation: 3, session: .awaitingProfile)
             case .connection: isConnected.value = false
             }
@@ -269,7 +251,7 @@ struct RoomDirectoryTests {
         #expect(f.delivered.elements == (accepted ? [
             Delivery(receipts: [room.receipt], tenantHost: Self.host, accountGeneration: 3, replacesDirectory: true),
         ] : []))
-        #expect(f.directory.isRoomTitleShared("Ops", besides: "101") == !accepted)
+        #expect(f.directory.ruleRooms == (accepted ? [Self.option("101", "Ops")] : []))
     }
 
     @Test("Reads are delivered with their owner, and only a list replaces the directory")
@@ -279,7 +261,7 @@ struct RoomDirectoryTests {
         f.account.value = .init(generation: 3)
         let listed = f.room("101", "Ops", through: 4)
         let read = f.room("101", nil, through: 5)
-        f.directory.recordServerRooms([listed], tenantHost: Self.host, accountGeneration: 3, update: .incompleteNames)
+        f.directory.recordServerRooms([listed], tenantHost: Self.host, accountGeneration: 3, update: .complete)
         f.directory.recordServerRooms([read], tenantHost: Self.host, accountGeneration: 3)
         #expect(f.delivered.elements == [
             Delivery(receipts: [listed.receipt], tenantHost: Self.host, accountGeneration: 3, replacesDirectory: true),

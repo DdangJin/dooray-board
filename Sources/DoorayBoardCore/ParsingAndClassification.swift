@@ -920,7 +920,7 @@ public enum ContextualSnoozeHelper {
     }
 }
 
-// MARK: - Channel & Thread Title Matching
+// MARK: - Channel & Thread Title Formatting
 
 public enum ChannelTitleMatcher {
     public static func normalize(_ title: String) -> String {
@@ -940,24 +940,6 @@ public enum ChannelTitleMatcher {
         }
         if result.last == " " {
             result.removeLast()
-        }
-        return result
-    }
-
-    /// Matching-only form of a title (never for display or prompts): `normalize` plus every run of `$`
-    /// collapsed to one, because Dooray's `노티 ::` log line records an OS banner title `a$$b` as `a$b`.
-    public static func comparisonKey(_ title: String) -> String {
-        let norm = normalize(title)
-        guard norm.contains("$$") else { return norm }
-        var result = ""
-        result.reserveCapacity(norm.utf8.count)
-        var previousWasDollar = false
-        for scalar in norm.unicodeScalars {
-            let isDollar = scalar == "$"
-            if !(isDollar && previousWasDollar) {
-                result.unicodeScalars.append(scalar)
-            }
-            previousWasDollar = isDollar
         }
         return result
     }
@@ -984,8 +966,7 @@ public enum ChannelTitleMatcher {
         return (String(title[closeBracket.upperBound...]), true)
     }
 
-    /// The topic is whitespace-collapsed to one line (a thread title may carry the whole multi-line root
-    /// message); the parent stays as written because it is also used to match stored room titles.
+    /// The topic may contain the whole multi-line root message.
     public static func splitThreadTitle(_ title: String) -> (parentRoom: String, threadTopic: String)? {
         guard let pipeRange = title.range(of: " | ") else { return nil }
         let parent = String(title[..<pipeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1009,165 +990,13 @@ public enum ChannelTitleMatcher {
         return collapseWhitespace(title)
     }
 
-    public static func matchesRoomOrParent(
-        candidateTitle: String, targetTitle: String, thread: ThreadIdentity? = nil
-    ) -> Bool {
-        guard let thread else { return titlesMatch(candidateTitle, targetTitle) }
-        return completeTitlesMatch(candidateTitle, targetTitle)
-            || titlesMatch(thread.parentRoom, targetTitle)
-            || matchesThreadTitleVariant(candidateTitle: candidateTitle, targetTitle: targetTitle, thread: thread)
-    }
-
-    /// Match a stored rule for the conversation itself, not one inherited from its parent.
-    static func matchesTitleSettingKey(_ key: String, title: String, thread: ThreadIdentity?) -> Bool {
-        guard let thread else { return titlesMatch(title, key) }
-        if completeTitlesMatch(title, key) { return true }
-        return matchesThreadTitleVariant(candidateTitle: title, targetTitle: key, thread: thread)
-    }
-
-    /// Compare title variants only when the caller knows they describe threads. For titles backed
-    /// by an identity, `matchesThreadTitleVariant` also handles separators inside the verified parent name.
-    public static func threadTitlesMatch(_ lhs: String, _ rhs: String) -> Bool {
-        if completeTitlesMatch(lhs, rhs) { return true }
-        guard let threadA = splitThreadTitle(lhs),
-              let threadB = splitThreadTitle(rhs),
-              completeTitlesMatch(threadA.parentRoom, threadB.parentRoom) else { return false }
-        return threadTopicsMatch(threadA.threadTopic, in: lhs, threadB.threadTopic, in: rhs)
-    }
-
-    static func matchesThreadTitleVariant(candidateTitle: String, targetTitle: String, thread: ThreadIdentity) -> Bool {
-        guard let targetTopic = threadTopic(in: targetTitle, parent: thread.parentRoom) else { return false }
-        let sourceTopic = threadTopic(in: candidateTitle, parent: thread.parentRoom)
-        return threadTopicsMatch(
-            sourceTopic ?? thread.topic, in: sourceTopic == nil ? "" : candidateTitle, targetTopic, in: targetTitle
-        )
-    }
-
-    private static func threadTopic(in title: String, parent: String) -> String? {
-        var start = title.startIndex
-        while let separator = title.range(of: " | ", range: start..<title.endIndex) {
-            if completeTitlesMatch(String(title[..<separator.lowerBound]), parent) {
-                let topic = collapseWhitespace(String(title[separator.upperBound...]))
-                return topic.isEmpty ? "글타래" : topic
-            }
-            start = separator.upperBound
-        }
-        return nil
-    }
-
-    private static func threadTopicsMatch(_ lhs: String, in lhsTitle: String, _ rhs: String, in rhsTitle: String) -> Bool {
-        let feedA = feedSnippetPrefix(lhs)
-        let feedB = feedSnippetPrefix(rhs)
-        let topicA = comparisonKey(feedA ?? lhs)
-        let topicB = comparisonKey(feedB ?? rhs)
-        if topicA == topicB { return true }
-        let aIsShorter = topicA.count <= topicB.count
-        let (shortTopic, longTopic) = aIsShorter ? (topicA, topicB) : (topicB, topicA)
-        let shortRawTitle = aIsShorter ? lhsTitle : rhsTitle
-        // A complete topic that prefixes a sibling is distinct; require evidence of truncation.
-        let isFeedSnippet = (aIsShorter ? feedA : feedB) != nil
-        let isOSCut = shortTopic.count >= minOSTruncatedTopicLength && isOSTruncatedTitle(shortRawTitle)
-        return !shortTopic.isEmpty && (isFeedSnippet || isOSCut) && longTopic.hasPrefix(shortTopic)
-    }
-
-    static func completeTitlesMatch(_ lhs: String, _ rhs: String) -> Bool {
-        if lhs == rhs { return true }
-        let normA = comparisonKey(lhs)
-        guard !normA.isEmpty else { return false }
-        return isExactNormalizedMatch(normA: normA, infoA: stripTenantInfo(from: normA), rhs: rhs)
-    }
-
     /// Topic snippet length of thread titles built from the thread feed.
     public static let threadFeedTopicSnippetLength = 60
     /// Appended to a cut feed snippet so a complete topic of the same length is never mistaken for a cut one.
     public static let threadFeedTruncationMarker = "…"
 
-    private static func feedSnippetPrefix(_ topic: String) -> String? {
-        guard topic.hasSuffix(threadFeedTruncationMarker) else { return nil }
-        let prefix = topic.dropLast(threadFeedTruncationMarker.count).trimmingCharacters(in: .whitespaces)
-        // The feed collapses whitespace before cutting and may trim one space from the end of the cut.
-        guard (threadFeedTopicSnippetLength - 1...threadFeedTopicSnippetLength).contains(prefix.count) else { return nil }
-        return prefix
-    }
-
     public static func collapseWhitespace(_ text: String) -> String {
         text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
     }
 
-    private static let osTruncatedTitleUTF16Length = 128
-    private static let minOSTruncatedTopicLength = 10
-
-    /// A title at the OS truncation boundary may be either complete or cut.
-    public static func isOSTruncatedTitle(_ title: String) -> Bool {
-        title.utf16.count == osTruncatedTitleUTF16Length
-            || stripTenantInfo(from: title).stripped.utf16.count == osTruncatedTitleUTF16Length
-    }
-
-    public static func titlesMatch(_ lhs: String, _ rhs: String) -> Bool {
-        if lhs == rhs { return true }
-        let normA = comparisonKey(lhs)
-        guard !normA.isEmpty else { return false }
-        let normB = comparisonKey(rhs)
-        guard !normB.isEmpty else { return false }
-        let infoA = stripTenantInfo(from: normA)
-        let infoB = stripTenantInfo(from: normB)
-        if isExactNormalizedMatch(normA: normA, infoA: infoA, normB: normB, infoB: infoB) {
-            return true
-        }
-        return isTruncatedPrefixMatch(rawA: lhs, normA: normA, infoA: infoA, rawB: rhs, normB: normB, infoB: infoB)
-    }
-
-    private static func isExactNormalizedMatch(
-        normA: String,
-        infoA: (stripped: String, hadPrefix: Bool),
-        rhs: String
-    ) -> Bool {
-        let normB = comparisonKey(rhs)
-        guard !normB.isEmpty else { return false }
-        return isExactNormalizedMatch(
-            normA: normA,
-            infoA: infoA,
-            normB: normB,
-            infoB: stripTenantInfo(from: normB)
-        )
-    }
-
-    private static func isExactNormalizedMatch(
-        normA: String,
-        infoA: (stripped: String, hadPrefix: Bool),
-        normB: String,
-        infoB: (stripped: String, hadPrefix: Bool)
-    ) -> Bool {
-        if normA == normB { return true }
-        // Prevent cross-tenant collisions when both sides carry distinct [TENANT] prefixes.
-        guard !(infoA.hadPrefix && infoB.hadPrefix) else { return false }
-        return !infoA.stripped.isEmpty && infoA.stripped == infoB.stripped
-    }
-
-    private static func isTruncatedPrefixMatch(
-        rawA: String,
-        normA: String,
-        infoA: (stripped: String, hadPrefix: Bool),
-        rawB: String,
-        normB: String,
-        infoB: (stripped: String, hadPrefix: Bool)
-    ) -> Bool {
-        guard max(rawA.utf16.count, rawB.utf16.count) >= osTruncatedTitleUTF16Length else { return false }
-        if isPairTruncatedPrefix(rawA: rawA, normA: normA, rawB: rawB, normB: normB) {
-            return true
-        }
-        guard !(infoA.hadPrefix && infoB.hadPrefix), infoA.hadPrefix || infoB.hadPrefix else { return false }
-        return isPairTruncatedPrefix(rawA: rawA, normA: infoA.stripped, rawB: rawB, normB: infoB.stripped)
-    }
-
-    private static func isPairTruncatedPrefix(rawA: String, normA: String, rawB: String, normB: String) -> Bool {
-        guard !normA.isEmpty, !normB.isEmpty else { return false }
-        // Never match a parent room name against a thread title ("room | body").
-        guard normA.contains(" | ") == normB.contains(" | ") else { return false }
-        let (shortRaw, shortNorm, longNorm) = normA.utf16.count <= normB.utf16.count
-            ? (rawA, normA, normB)
-            : (rawB, normB, normA)
-        // A long title alone is not evidence that its shorter prefix was cut.
-        return isOSTruncatedTitle(shortRaw) && longNorm.hasPrefix(shortNorm)
-    }
 }

@@ -1,5 +1,5 @@
 import Darwin
-import DoorayBoardAdapters
+@testable import DoorayBoardAdapters
 import DoorayBoardCore
 import Foundation
 import Testing
@@ -14,9 +14,12 @@ struct AdaptersEndToEndTests {
           arguments: BroadcastSummaryCase.allCases)
     func broadcastLearningSummary(scenario: BroadcastSummaryCase) throws {
         let hiddenRoom = "Room B"
+        let host = "tenant.example"
+        let account = DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: "42")
+        let hiddenKey = RoomMuteTarget.accountKey("9200", accountDiscriminator: account)
         let store = InMemorySettingsStore(initial: SettingsSnapshot(
             displayMode: .dedicatedBoard, filterMode: scenario == .filtered ? .humanOnly : .priorityAll,
-            hiddenChannelTitles: scenario == .hiddenSource ? [hiddenRoom] : [],
+            hiddenChannelIds: scenario == .hiddenSource ? [hiddenKey] : [],
             enableOnDeviceSummary: true
         ))
         let clock = FakeClock()
@@ -33,7 +36,8 @@ struct AdaptersEndToEndTests {
                 deliveredDate: clock.now(), isTest: false, channelId: thread.channelId, rule: store.load().mentionRule,
                 inferSenderFromBody: false, thread: thread, channelSeq: sequence
             )
-            item.tenantHost = "tenant.example"
+            item.tenantHost = host
+            item.accountDiscriminator = account
             item.attachment = attachment
             return item
         }
@@ -50,6 +54,7 @@ struct AdaptersEndToEndTests {
                 inferSenderFromBody: false, thread: thread, channelSeq: 4
             )
             message.tenantHost = first.tenantHost
+            message.accountDiscriminator = account
             message.sender = "Reviewer"
             survivor = message
             initialEffects = engine.show(message)

@@ -435,10 +435,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     var cardRoomOpening: ((UUID) -> CardRoomOpening)?
     public var onSnoozeRequested: ((BannerPanel) -> Void)?
     public var onSnoozeScheduleRequested: ((BannerPanel, SnoozeSchedule) -> Void)?
-    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = { .title($0.title) }
+    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = RoomRuleSelection.target
     public var onMuteChannelRequested: ((BannerPanel, RoomMuteTarget) -> Void)?
     public var onMuteChannelTemporarilyRequested: ((BannerPanel, RoomMuteTarget, TimeInterval) -> Void)?
-    public var onToggleVIPRequested: ((BannerPanel) -> Void)?
+    public var onToggleVIPRequested: ((BannerPanel, RoomMuteTarget) -> Void)?
 
     public static let cardWidth: CGFloat = 360
     public static var alwaysOnTopLevel: NSWindow.Level {
@@ -894,7 +894,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 guard let self, !self.isClosing else { return }
                 self.onDismissRequested?(self)
             }
-            created.makeVIPAccessibilityAction = { [weak self] in self?.makeVIPAccessibilityAction() }
+            created.makeRoomRuleAccessibilityActions = { [weak self] in self?.makeRoomRuleAccessibilityActions() ?? [] }
             created.onHoverChanged = { [weak self] hovered in
                 self?.handleHoverChanged(hovered)
             }
@@ -1769,10 +1769,12 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         return min(max(contentHeight, Self.minCardHeight), limit) + stackInset
     }
 
-    private var canCopyContent: Bool {
+    private var hasPresentedContent: Bool {
         !isClosing && !isOrderedOut && !isSpaceHidden && !awaitingPresentation && !groupedNotifications.isEmpty
-            && persistentCardView?.window === self && !settings.masksNotificationContent
+            && persistentCardView?.window === self
     }
+
+    private var canCopyContent: Bool { hasPresentedContent && !settings.masksNotificationContent }
 
     @discardableResult
     private func copyNotificationPayload(preferAttachmentLink: Bool = true) -> Bool {
@@ -1908,18 +1910,24 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     private var vipActionTitle: String {
-        VIPActionLabel.title(title: notification.title, thread: notification.thread, settings: settings)
+        VIPActionLabel.title(for: notification, settings: settings)
     }
 
-    private func makeVIPAccessibilityAction() -> NSAccessibilityCustomAction? {
-        guard !isClosing, onToggleVIPRequested != nil,
-              let selection = RoomMuteAction(for: notification, using: resolveRoomMuteTarget),
-              selection.isTitleRule else { return nil }
-        let actionTitle = vipActionTitle
-        return NSAccessibilityCustomAction(name: actionTitle) { [weak self] in
-            guard let self else { return false }
-            return self.toggleContextualVIP(selection, label: actionTitle)
+    private func makeRoomRuleAccessibilityActions() -> [NSAccessibilityCustomAction] {
+        guard hasPresentedContent, let selection = RoomRuleSelection(for: notification, using: resolveRoomMuteTarget) else { return [] }
+        var actions: [NSAccessibilityCustomAction] = []
+        if onToggleVIPRequested != nil {
+            let actionTitle = vipActionTitle
+            actions.append(NSAccessibilityCustomAction(name: actionTitle) { [weak self] in
+                self?.toggleContextualVIP(selection, label: actionTitle) == true
+            })
         }
+        if onMuteChannelRequested != nil {
+            actions.append(NSAccessibilityCustomAction(name: RoomRuleSelection.muteTitle(isThread: notification.isThread)) { [weak self] in
+                self?.performRoomMute(selection) == true
+            })
+        }
+        return actions
     }
 
     private func buildContextMenu() -> NSMenu {
@@ -1949,15 +1957,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             addCopyItem("첨부 링크 복사", action: #selector(contextCopyAttachmentLink))
         }
 
-        let mute = RoomMuteAction(for: notification, using: resolveRoomMuteTarget)
-        if onToggleVIPRequested != nil, let mute, mute.isTitleRule {
+        let selection = RoomRuleSelection(for: notification, using: resolveRoomMuteTarget)
+        if onToggleVIPRequested != nil, let selection {
             let vipItem = NSMenuItem(
                 title: vipActionTitle,
                 action: #selector(contextToggleVIP(_:)),
                 keyEquivalent: ""
             )
             vipItem.target = self
-            vipItem.representedObject = mute
+            vipItem.representedObject = selection
             menu.addItem(vipItem)
         }
 
@@ -1990,32 +1998,32 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             menu.addItem(snoozeRoot)
         }
 
-        if let mute, onMuteChannelRequested != nil {
+        if let selection, onMuteChannelRequested != nil {
             let muteItem = NSMenuItem(
-                title: mute.target.actionTitle(isThread: notification.isThread),
+                title: RoomRuleSelection.muteTitle(isThread: notification.isThread),
                 action: #selector(contextMuteChannel(_:)),
                 keyEquivalent: ""
             )
             muteItem.target = self
-            muteItem.representedObject = mute
+            muteItem.representedObject = selection
             menu.addItem(muteItem)
         }
 
-        if let mute, onMuteChannelTemporarilyRequested != nil {
+        if let selection, onMuteChannelTemporarilyRequested != nil {
             let muteRoot = NSMenuItem(
-                title: mute.target.actionTitle(isThread: notification.isThread, temporarily: true),
+                title: RoomRuleSelection.muteTitle(isThread: notification.isThread, temporarily: true),
                 action: nil,
                 keyEquivalent: ""
             )
             let muteSub = NSMenu()
             let mute1h = NSMenuItem(title: "1시간 동안 알림 끄기", action: #selector(contextMute1Hour(_:)), keyEquivalent: "")
             mute1h.target = self
-            mute1h.representedObject = mute
+            mute1h.representedObject = selection
             muteSub.addItem(mute1h)
 
             let mute8h = NSMenuItem(title: "오늘 하루 알림 끄기 (8시간)", action: #selector(contextMuteToday(_:)), keyEquivalent: "")
             mute8h.target = self
-            mute8h.representedObject = mute
+            mute8h.representedObject = selection
             muteSub.addItem(mute8h)
 
             muteRoot.submenu = muteSub
@@ -2077,15 +2085,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     @discardableResult
-    private func toggleContextualVIP(_ selection: RoomMuteAction, label: String) -> Bool {
-        guard !isClosing, vipActionTitle == label, let toggle = onToggleVIPRequested,
-              selection.validatesTitleRule(for: notification, using: resolveRoomMuteTarget) else { return false }
-        toggle(self)
+    private func toggleContextualVIP(_ selection: RoomRuleSelection, label: String) -> Bool {
+        guard let target = validatedRoomRuleTarget(selection), vipActionTitle == label,
+              let toggle = onToggleVIPRequested else { return false }
+        toggle(self, target)
         return true
     }
 
     @objc private func contextToggleVIP(_ sender: NSMenuItem) {
-        guard let selection = sender.representedObject as? RoomMuteAction else { return }
+        guard let selection = sender.representedObject as? RoomRuleSelection else { return }
         toggleContextualVIP(selection, label: sender.title)
     }
 
@@ -2099,23 +2107,29 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
     }
 
-    private func validatedRoomMuteTarget(_ sender: NSMenuItem) -> RoomMuteTarget? {
-        guard !isClosing else { return nil }
-        return (sender.representedObject as? RoomMuteAction)?.validatedTarget(using: resolveRoomMuteTarget)
+    private func validatedRoomRuleTarget(_ selection: RoomRuleSelection?) -> RoomMuteTarget? {
+        guard hasPresentedContent else { return nil }
+        return selection?.validatedTarget(for: notification, using: resolveRoomMuteTarget)
+    }
+
+    @discardableResult
+    private func performRoomMute(_ selection: RoomRuleSelection?) -> Bool {
+        guard let target = validatedRoomRuleTarget(selection), let mute = onMuteChannelRequested else { return false }
+        mute(self, target)
+        return true
     }
 
     @objc private func contextMuteChannel(_ sender: NSMenuItem) {
-        guard let target = validatedRoomMuteTarget(sender) else { return }
-        onMuteChannelRequested?(self, target)
+        performRoomMute(sender.representedObject as? RoomRuleSelection)
     }
 
     @objc private func contextMute1Hour(_ sender: NSMenuItem) {
-        guard let target = validatedRoomMuteTarget(sender) else { return }
+        guard let target = validatedRoomRuleTarget(sender.representedObject as? RoomRuleSelection) else { return }
         onMuteChannelTemporarilyRequested?(self, target, 3600)
     }
 
     @objc private func contextMuteToday(_ sender: NSMenuItem) {
-        guard let target = validatedRoomMuteTarget(sender) else { return }
+        guard let target = validatedRoomRuleTarget(sender.representedObject as? RoomRuleSelection) else { return }
         onMuteChannelTemporarilyRequested?(self, target, 8 * 3600)
     }
 

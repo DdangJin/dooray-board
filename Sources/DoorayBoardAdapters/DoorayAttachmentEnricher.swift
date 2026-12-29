@@ -936,7 +936,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         tenantLock.withLock {
             if let host, let member = authenticatedMember, member.owner.host == host, member.owner == observedTenant,
                isObservedSessionCurrentLocked() {
-                return .init(generation: accountGeneration, session: .confirmed(member.owner.generation))
+                return .init(generation: accountGeneration, session: .confirmed(member.owner.generation),
+                             discriminator: member.discriminator)
             }
             if let host {
                 let provisionalFilesChanged = authenticatedMember == nil && provisionalScope == .trackingThreads
@@ -947,6 +948,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             }
             return .init(generation: accountGeneration)
         }
+    }
+
+    public func confirmedRoomAccountDiscriminator(for scope: RoomRequestScope) -> String? {
+        let account = observedAccount(forHost: scope.host)
+        return account.generation == scope.accountGeneration ? account.discriminator : nil
     }
 
     public func matchesObservedThreadViewer(host: String, memberId: String) -> Bool {

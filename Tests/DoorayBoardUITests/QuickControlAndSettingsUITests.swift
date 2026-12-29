@@ -3,19 +3,6 @@ import DoorayBoardCore
 @testable import DoorayBoardUI
 import XCTest
 
-extension QuickControlState {
-    func withSyntheticRecentRoomRules() -> Self {
-        var state = self
-        for (index, title) in recentTitles.enumerated() {
-            state.recentTitleRuleSources[title] = BoardEngine.RoomMuteSource(DoorayNotification(
-                title: title, subtitle: nil, body: "Test message",
-                deliveredDate: now, isTest: false, channelId: "\(index + 1)", channelSeq: Int64(index + 1)
-            ))
-        }
-        return state
-    }
-}
-
 @MainActor
 final class QuickControlAndSettingsUITests: XCTestCase {
     override func setUp() async throws {
@@ -185,7 +172,6 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             recentItems: [recent1, recent2],
             dismissedHistory: [],
             snoozedCards: [],
-            recentTitles: ["방 A", "방 B"],
             visibleCount: 1,
             hasPinnedCards: false,
             hasUnpinnedCards: true,
@@ -383,11 +369,11 @@ final class QuickControlAndSettingsUITests: XCTestCase {
 
         var callbacks = SettingsWindowCallbacks()
         callbacks.onUpdateMentionKeywords = { savedKeywords.append($0) }
-        callbacks.onSetRecentTitleRule = { source, vip in
-            XCTAssertFalse(vip)
-            muted.append(source.title)
+        callbacks.onMuteRoom = { muted.append($0.key) }
+        callbacks.onUnmuteConversation = { key, temporary in
+            XCTAssertFalse(temporary)
+            unmuted.append(key)
         }
-        callbacks.onUnmuteRoom = { unmuted.append($0) }
         callbacks.onToggleGlobalHotKeys = { toggledHotkeys += 1 }
         callbacks.onToggleDeepLinkOnCardClick = { toggledDeepLink += 1 }
         callbacks.onSendTestToast = { sentTestToast += 1 }
@@ -399,7 +385,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             settings: SettingsSnapshot(
                 displayMode: .dedicatedBoard,
                 mentionKeywords: ["@김개발"],
-                hiddenChannelTitles: ["숨겨진방"],
+                hiddenChannelIds: ["2"],
                 enableOnDeviceSummary: true
             ),
             connectionStatus: .connected,
@@ -410,7 +396,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             recentItems: [],
             dismissedHistory: [],
             snoozedCards: [],
-            recentTitles: ["최근방", "숨겨진방"],
+            roomRuleOptions: [.init(key: "1", title: "최근방"), .init(key: "2", title: "숨겨진방")],
             visibleCount: 0,
             hasPinnedCards: false,
             hasUnpinnedCards: false,
@@ -426,7 +412,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             appVersion: "1.11.0",
             now: now,
             calendar: cal
-        ).withSyntheticRecentRoomRules()
+        )
 
         let controller = SettingsWindowController(state: state, callbacks: callbacks)
         defer { controller.close() }
@@ -453,10 +439,10 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         let tab2Buttons = collectSubviews(ofType: NSButton.self, in: tab2Root)
         let unmuteBtn = try XCTUnwrap(tab2Buttons.first(where: { $0.title == "해제" }))
         unmuteBtn.performClick(nil)
-        XCTAssertEqual(unmuted, ["숨겨진방"])
+        XCTAssertEqual(unmuted, ["2"])
         let muteBtn = try XCTUnwrap(tab2Buttons.first(where: { $0.title == "숨기기" }))
         muteBtn.performClick(nil)
-        XCTAssertEqual(muted, ["최근방"])
+        XCTAssertEqual(muted, ["1"])
 
         // Tab 3: Hotkeys, DeepLink, Update check, Test toast
         let tab3Root = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 3).view)
@@ -506,7 +492,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             recentItems: [],
             dismissedHistory: [],
             snoozedCards: [],
-            recentTitles: [],
+            roomRuleOptions: [],
             visibleCount: 3,
             hasPinnedCards: false,
             hasUnpinnedCards: false,
@@ -544,8 +530,8 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         // Settings enhancements: unified durations, disabled unavailable AI summary & banner backdropOpacity,
         // sorted + searchable hidden rooms, keyword saved badge
         var bannerHiddenState = disconnectedBannerState
-        bannerHiddenState.settings.hiddenChannelTitles = ["나방", "가방"]
-        bannerHiddenState.recentTitles = ["다최근", "가최근", "가방"]
+        bannerHiddenState.settings.hiddenChannelIds = ["1", "2"]
+        bannerHiddenState.roomRuleOptions = [.init(key: "1", title: "나방"), .init(key: "2", title: "가방")]
 
         let controller = SettingsWindowController(state: bannerHiddenState, callbacks: SettingsWindowCallbacks())
         defer { controller.close() }
@@ -556,7 +542,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertTrue(controller.isBackdropOpacityEnabledForTesting)
         XCTAssertTrue(controller.isDurationPopupEnabledForTesting)
         XCTAssertTrue(controller.isBannerPositionPopupEnabledForTesting)
-        XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["가방", "나방"])
+        XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["가방 (ID 2)", "나방 (ID 1)"])
 
         let tab0Texts = collectSubviews(ofType: NSTextField.self, in: controller.tabViewForTesting.tabViewItem(at: 0).view!).map(\.stringValue)
         let tab0Buttons = collectSubviews(ofType: NSButton.self, in: controller.tabViewForTesting.tabViewItem(at: 0).view!).map(\.title)
@@ -570,7 +556,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertTrue(tab1Buttons.contains("화면 공유 보호 (내 화면에서도 알림 내용 가리기)"))
 
         controller.setRoomsSearchQueryForTesting("나")
-        XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["나방"])
+        XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["나방 (ID 1)"])
 
         controller.setMentionKeywordsTextAndSaveForTesting("@테스트")
         XCTAssertTrue(controller.isMentionSavedBadgeVisibleForTesting)
@@ -598,7 +584,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             recentItems: [],
             dismissedHistory: [],
             snoozedCards: [],
-            recentTitles: [],
+            roomRuleOptions: [],
             visibleCount: 2,
             hasPinnedCards: false,
             hasUnpinnedCards: true,
@@ -659,7 +645,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             recentItems: [],
             dismissedHistory: [dummyCard],
             snoozedCards: [],
-            recentTitles: [],
+            roomRuleOptions: [],
             visibleCount: 0,
             hasPinnedCards: false,
             hasUnpinnedCards: false,
@@ -725,21 +711,24 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         var openedLog = 0
 
         var callbacks = SettingsWindowCallbacks()
-        callbacks.onMuteRoom = { muted.append($0) }
-        callbacks.onUnmuteTemporaryRoom = { unmutedTemp.append($0) }
+        callbacks.onMuteRoom = { muted.append($0.key) }
+        callbacks.onUnmuteConversation = { key, temporary in
+            XCTAssertTrue(temporary)
+            unmutedTemp.append(key)
+        }
         callbacks.onUnmuteAllRooms = { unmutedAll += 1 }
         callbacks.onUpdateMentionKeywords = { savedKeywords.append($0) }
         callbacks.onOpenFullDiskAccess = { openedFDA += 1 }
         callbacks.onOpenLogFile = { openedLog += 1 }
 
-        // Include > 12 recent rooms + both permanent and temporary muted rooms
-        let recentRooms = (1...15).map { idx in "최근대화방 \(String(format: "%02d", idx))" }
+        // The last of these options is only displayed after narrowing the search.
+        let rooms = (1...35).map { RoomRuleOption(key: String($0), title: "최근대화방 \(String(format: "%02d", $0))") }
         var state = QuickControlState(
             settings: SettingsSnapshot(
                 displayMode: .dedicatedBoard,
                 mentionKeywords: ["@김개발"],
-                hiddenChannelTitles: ["고정숨김방"],
-                mutedUntilByTitle: ["일시음소거방": now.addingTimeInterval(3600)],
+                hiddenChannelIds: ["100"],
+                mutedUntilByChannelId: ["101": now.addingTimeInterval(3600)],
                 syncWithMacOSFocus: true
             ),
             connectionStatus: .connected,
@@ -750,7 +739,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             recentItems: [],
             dismissedHistory: [],
             snoozedCards: [],
-            recentTitles: recentRooms,
+            roomRuleOptions: rooms,
             visibleCount: 0,
             hasPinnedCards: false,
             hasUnpinnedCards: false,
@@ -786,21 +775,19 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         controller.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: field))
         XCTAssertEqual(savedKeywords.count, 0)
 
-        // Tab 2: Direct add, Unmute all, Temporary mute section, and unlimited (>12) search
+        // Tab 2: Unmute all, remove an unlisted temporary mute, and find a room beyond the initial results.
         let tab2Root = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 2).view)
-        controller.addDirectMutedRoomForTesting("새숨김방")
-        XCTAssertEqual(muted, ["새숨김방"])
-
         let tab2Buttons = collectSubviews(ofType: NSButton.self, in: tab2Root)
         try XCTUnwrap(tab2Buttons.first(where: { $0.title == "모두 해제" })).performClick(nil)
         XCTAssertEqual(unmutedAll, 1)
 
         try XCTUnwrap(tab2Buttons.first(where: { $0.title == "일시 해제" })).performClick(nil)
-        XCTAssertEqual(unmutedTemp, ["일시음소거방"])
+        XCTAssertEqual(unmutedTemp, ["101"])
 
-        controller.setRoomsSearchQueryForTesting("최근대화방 15")
-        let tab2Texts = collectSubviews(ofType: NSTextField.self, in: tab2Root).map(\.stringValue)
-        XCTAssertTrue(tab2Texts.contains(where: { $0.contains("최근대화방 15") }))
+        controller.setRoomsSearchQueryForTesting("35")
+        let filteredButtons = collectSubviews(ofType: NSButton.self, in: tab2Root)
+        try XCTUnwrap(filteredButtons.first { $0.title == "숨기기" }).performClick(nil)
+        XCTAssertEqual(muted, ["35"])
 
         // Tab 0: Open FDA beside Focus sync, the only feature that needs it. Tab 3: Open Log
         let tab0Root = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 0).view)
@@ -830,9 +817,9 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         let state = QuickControlState(
             settings: SettingsSnapshot(
                 displayMode: .dedicatedBoard,
-                mutedUntilByTitle: [
-                    "알파방": now.addingTimeInterval(3600),
-                    "베타방": now.addingTimeInterval(7200),
+                mutedUntilByChannelId: [
+                    "1": now.addingTimeInterval(3600),
+                    "2": now.addingTimeInterval(7200),
                 ]
             ),
             connectionStatus: .connected,
@@ -843,7 +830,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             recentItems: [],
             dismissedHistory: [],
             snoozedCards: [],
-            recentTitles: [],
+            roomRuleOptions: [],
             visibleCount: 0,
             hasPinnedCards: false,
             hasUnpinnedCards: false,
@@ -876,7 +863,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertEqual(tab2Height, tab1Height, accuracy: 1.0)
 
         // Filtered query still shows total active temporary mute count (2개) in section header
-        controller.setRoomsSearchQueryForTesting("알파")
+        controller.setRoomsSearchQueryForTesting("ID 1")
         let tab2Root = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 2).view)
         let tab2Texts = collectSubviews(ofType: NSTextField.self, in: tab2Root).map(\.stringValue)
         XCTAssertTrue(tab2Texts.contains("일시 알림 끄기 (2개)"))
@@ -940,7 +927,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             ],
             dismissedHistory: [],
             snoozedCards: [],
-            recentTitles: [],
+            roomRuleOptions: [],
             visibleCount: 1,
             hasPinnedCards: false,
             hasUnpinnedCards: true,
@@ -1060,7 +1047,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             recentItems: [],
             dismissedHistory: [],
             snoozedCards: [],
-            recentTitles: [],
+            roomRuleOptions: [],
             visibleCount: 0,
             hasPinnedCards: false,
             hasUnpinnedCards: false,

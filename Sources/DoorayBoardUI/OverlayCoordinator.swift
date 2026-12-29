@@ -88,7 +88,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     // Board interaction hooks for AppDelegate / Engine wiring
     public var onCardActivate: ((UUID, Bool) -> Void)?
     public var onCardDismiss: ((UUID) -> Void)?
-    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = { .title($0.title) }
+    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = RoomRuleSelection.target
     var onChannelMute: ((RoomMuteTarget) -> Void)?
     var onChannelMuteTemporarily: ((RoomMuteTarget, TimeInterval) -> Void)?
     var onChannelUnmute: ((RoomMuteTarget) -> Void)?
@@ -108,7 +108,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onTogglePause: (() -> Void)?
     public var onPauseDuration: ((Int) -> Void)?
     public var onTogglePrivacyMode: (() -> Void)?
-    public var onToggleVIPChannel: ((String) -> Void)?
+    public var onToggleVIPChannel: ((RoomMuteTarget) -> Void)?
     public var onResetFilterToAll: (() -> Void)?
     public var onCycleFilterMode: (() -> Void)?
     public var onPauseStateTransition: (() -> Void)?
@@ -638,10 +638,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.cardRoomOpening = cardRoomOpening
         panel.onCardDismiss = { [weak self] id in self?.onCardDismiss?(id) }
         panel.resolveRoomMuteTarget = resolveRoomMuteTarget
-        panel.onChannelMute = { [weak self] title in self?.onChannelMute?(title) }
-        panel.onChannelMuteTemporarily = { [weak self] title, dur in self?.onChannelMuteTemporarily?(title, dur) }
-        panel.onChannelUnmute = { [weak self] title in self?.onChannelUnmute?(title) }
-        panel.onChannelUnmuteTemporary = { [weak self] title in self?.onChannelUnmuteTemporary?(title) }
+        panel.onChannelMute = { [weak self] target in self?.onChannelMute?(target) }
+        panel.onChannelMuteTemporarily = { [weak self] target, dur in self?.onChannelMuteTemporarily?(target, dur) }
+        panel.onChannelUnmute = { [weak self] target in self?.onChannelUnmute?(target) }
+        panel.onChannelUnmuteTemporary = { [weak self] target in self?.onChannelUnmuteTemporary?(target) }
         panel.onCardTogglePin = { [weak self] id in self?.onCardTogglePin?(id) }
         panel.onCardSnooze = { [weak self] id, schedule in self?.onCardSnooze?(id, schedule) }
         panel.onWakeSnoozedCard = { [weak self] id in self?.onWakeSnoozedCard?(id) }
@@ -658,7 +658,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onTogglePause = { [weak self] in self?.onTogglePause?() }
         panel.onPauseDuration = { [weak self] mins in self?.onPauseDuration?(mins) }
         panel.onTogglePrivacyMode = { [weak self] in self?.onTogglePrivacyMode?() }
-        panel.onToggleVIPChannel = { [weak self] title in self?.onToggleVIPChannel?(title) }
+        panel.onToggleVIPChannel = { [weak self] target in self?.onToggleVIPChannel?(target) }
         panel.onResetFilterToAll = { [weak self] in self?.onResetFilterToAll?() }
         panel.onCycleFilterMode = { [weak self] in self?.onCycleFilterMode?() }
         panel.onPauseStateTransition = { [weak self] in self?.onPauseStateTransition?() }
@@ -1002,9 +1002,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             if p.navigating { self.endBannerNavigation() }
             self.onChannelMuteTemporarily?(target, duration)
         } : nil
-        panel.onToggleVIPRequested = onToggleVIPChannel != nil ? { [weak self] p in
+        panel.onToggleVIPRequested = onToggleVIPChannel != nil ? { [weak self] p, target in
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
-            self.onToggleVIPChannel?(p.notification.title)
+            self.onToggleVIPChannel?(target)
         } : nil
         panel.onOpenAttachmentLinkRequested = { [weak self] p, url in
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }

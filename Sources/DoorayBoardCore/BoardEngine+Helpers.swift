@@ -324,12 +324,13 @@ extension BoardEngine {
         }
     }
 
-    func recordRecentTitleLocked(_ item: DoorayNotification) {
-        recentRoomTitles.removeAll { $0.source.title == item.title }
-        recentRoomTitles.insert(RecentRoomTitle(deliveryID: item.id, source: RoomMuteSource(item)), at: 0)
-        if recentRoomTitles.count > maxRecentTitles {
-            recentRoomTitles.removeLast()
-        }
+    func recordRecentRoomRuleLocked(_ item: DoorayNotification) {
+        guard isCurrentRoutingAccount(for: item), let key = item.roomRuleKey else { return }
+        let option = RoomRuleOption(key: key, title: item.title)
+        recentRoomRules.removeAll { $0.option.key == key }
+        recentRoomRules.insert(RecentRoomRule(option: option, tenantHost: item.tenantHost,
+                                             accountGeneration: item.roomReadAccountGeneration), at: 0)
+        if recentRoomRules.count > maxRecentRuleRooms { recentRoomRules.removeLast() }
     }
 
     @discardableResult
@@ -390,19 +391,24 @@ extension BoardEngine {
         }
         let settings = settingsStore.load()
         let p1OrVIP = pausedArrivals.filter {
-            $0.priority.isHighPriority || settings.isVIPChannel(title: $0.title, thread: $0.thread)
+            $0.priority.isHighPriority || settings.isVIPChannel($0)
         }.count
-        var roomCounts: [String: Int] = [:]
-        var roomOrder: [String] = []
+        var rooms: [ConversationIdentityKey: (title: String, count: Int)] = [:]
+        var roomOrder: [ConversationIdentityKey] = []
         for item in pausedArrivals {
-            if roomCounts[item.title] == nil {
-                roomOrder.append(item.title)
+            let key = ConversationIdentityKey(anchor: item, channelId: item.conversationChannelId)
+            if let existing = rooms[key] {
+                rooms[key] = (item.title, existing.count + 1)
+            } else {
+                roomOrder.append(key)
+                rooms[key] = (item.title, 1)
             }
-            roomCounts[item.title, default: 0] += 1
         }
         let topRooms = roomOrder
-            .sorted { (roomCounts[$0] ?? 0) > (roomCounts[$1] ?? 0) }
+            .compactMap { rooms[$0] }
+            .sorted { $0.count > $1.count }
             .prefix(2)
+            .map(\.title)
             .joined(separator: ", ")
         var parts = ["일시정지 중 알림 \(pausedArrivals.count)건"]
         if p1OrVIP > 0 {
@@ -441,7 +447,7 @@ extension BoardEngine {
         let count = card.retainedMessages.count
         card.retainedMessages.removeAll { message in
             shouldRemoveMessageLocked(message, settings: settings,
-                                      isVIP: settings.isVIPChannel(title: message.title, thread: message.thread),
+                                      isVIP: settings.isVIPChannel(message),
                                       category: "board")
         }
         if card.retainedMessages.count != count { clearCardSummary(&card) }
@@ -469,6 +475,7 @@ extension BoardEngine {
                 remaining.append(MutedCardRecovery(card: card, undoRequested: !requested && entry.undoRequested))
                 continue
             }
+            guard isCurrentRoutingAccount(for: item) else { continue }
             filterCardForUndoLocked(&card, settings: settings)
             guard !card.retainedMessages.isEmpty else { continue }
             guard let id = admitBoardRecoveryLocked(card, preserving: recovered, to: &effects) else {
@@ -854,7 +861,7 @@ extension BoardEngine {
 
     private func prepareRecoveryLocked(_ card: ChannelCard, existing: Int?) -> ChannelCard {
         var updated = card
-        updated.isVIP = settingsStore.load().isVIPChannel(title: card.title, thread: card.thread)
+        updated.isVIP = card.conversationAnchor.map(settingsStore.load().isVIPChannel) ?? false
         if existing == nil { sortAndCapMessagesLocked(in: &updated) }
         return updated
     }
@@ -932,7 +939,7 @@ extension BoardEngine {
         var destinations: [UUID: UUID] = [:]
         for banner in bannerNotifications {
             if matchedOnly && findCardIndexLocked(banner) == nil { continue }
-            let isVIP = settings.isVIPChannel(title: banner.title, thread: banner.thread)
+            let isVIP = settings.isVIPChannel(banner)
             destinations[banner.id] = upsertBoardNotificationLocked(
                 banner, rule: settings.mentionRule, isVIP: isVIP, replayRowsByCard: replayRowsByCard, effects: &effects
             ).cardId
@@ -985,32 +992,17 @@ extension BoardEngine {
         return applyLearnedNonDMClassificationLocked(updated)
     }
 
-    private func markKnownNonDMLocked(_ key: LearnedRoomKey, normalizedTitle: String) {
-        if case .channel = key.room, !knownNonDMChannelIds.contains(key) {
-            if knownNonDMChannelIds.count >= 500 {
-                let trimCount = min(100, knownNonDMChannelIdOrder.count)
-                for oldKey in knownNonDMChannelIdOrder.prefix(trimCount) {
-                    knownNonDMChannelIds.remove(oldKey)
-                }
-                knownNonDMChannelIdOrder.removeFirst(trimCount)
+    private func markKnownNonDMLocked(_ key: LearnedRoomKey) {
+        guard !knownNonDMChannelIds.contains(key) else { return }
+        if knownNonDMChannelIds.count >= 500 {
+            let trimCount = min(100, knownNonDMChannelIdOrder.count)
+            for oldKey in knownNonDMChannelIdOrder.prefix(trimCount) {
+                knownNonDMChannelIds.remove(oldKey)
             }
-            knownNonDMChannelIds.insert(key)
-            knownNonDMChannelIdOrder.append(key)
+            knownNonDMChannelIdOrder.removeFirst(trimCount)
         }
-        guard !normalizedTitle.isEmpty else { return }
-        let titleKey = LearnedRoomKey(tenantHost: key.tenantHost, accountGeneration: key.accountGeneration,
-                                      channelId: nil, normalizedTitle: normalizedTitle)
-        if !knownNonDMChannelTitles.contains(titleKey) {
-            if knownNonDMChannelTitles.count >= 500 {
-                let trimCount = min(100, knownNonDMChannelTitleOrder.count)
-                for oldKey in knownNonDMChannelTitleOrder.prefix(trimCount) {
-                    knownNonDMChannelTitles.remove(oldKey)
-                }
-                knownNonDMChannelTitleOrder.removeFirst(trimCount)
-            }
-            knownNonDMChannelTitles.insert(titleKey)
-            knownNonDMChannelTitleOrder.append(titleKey)
-        }
+        knownNonDMChannelIds.insert(key)
+        knownNonDMChannelIdOrder.append(key)
     }
 
     private func canUseNonDMRoomLearning(for item: DoorayNotification) -> Bool {
@@ -1018,18 +1010,15 @@ extension BoardEngine {
     }
 
     func recordChannelTypeObservationLocked(_ item: DoorayNotification) {
-        guard canUseNonDMRoomLearning(for: item) else { return }
-        let normTitle = ChannelTitleMatcher.normalize(item.title)
-        let key = LearnedRoomKey(tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration,
-                                 channelId: item.channelId, normalizedTitle: normTitle)
+        guard canUseNonDMRoomLearning(for: item), let key = LearnedRoomKey(item) else { return }
 
         if item.priority == .bot || NotificationClassifier.isGroupSystemMessage(item.cleanBody) {
-            markKnownNonDMLocked(key, normalizedTitle: normTitle)
+            markKnownNonDMLocked(key)
             return
         }
 
         if let sender = item.sender?.trimmingCharacters(in: .whitespacesAndNewlines), !sender.isEmpty {
-            if isKnownNonDMLocked(key) { return }
+            if knownNonDMChannelIds.contains(key) { return }
             if observedSendersByChannelKey[key] == nil {
                 if observedSendersByChannelKey.count >= 500 {
                     let trimCount = min(100, observedSendersChannelKeyOrder.count)
@@ -1042,7 +1031,7 @@ extension BoardEngine {
             }
             observedSendersByChannelKey[key, default: []].insert(sender)
             if (observedSendersByChannelKey[key]?.count ?? 0) >= 2 {
-                markKnownNonDMLocked(key, normalizedTitle: normTitle)
+                markKnownNonDMLocked(key)
                 observedSendersByChannelKey.removeValue(forKey: key)
                 observedSendersChannelKeyOrder.removeAll { $0 == key }
             }
@@ -1059,29 +1048,26 @@ extension BoardEngine {
         // Replaying a historical receipt must neither match nor refresh broadcast evidence.
         guard origin != .replay, !item.isTest,
               item.sender == nil,
+              let channelKey = LearnedRoomKey(item),
               NotificationClassifier.isStandaloneWebhookBroadcastCandidate(item.cleanBody) else {
             return
         }
         let body = item.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normTitle = ChannelTitleMatcher.normalize(item.title)
-        let channelKey = LearnedRoomKey(tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration,
-                                        channelId: item.channelId, normalizedTitle: normTitle)
 
         let now = elapsedTime()
         let cutoff = now - .seconds(300)
         recentStandaloneBodies.removeAll { $0.observedAt < cutoff }
 
         let matchingPrior = recentStandaloneBodies.filter { obs in
-            obs.channelKey.tenantHost == channelKey.tenantHost && obs.channelKey.accountGeneration == channelKey.accountGeneration
-                && obs.channelKey != channelKey && obs.body == body
+            obs.channelKey.sharesAccount(with: channelKey) && obs.channelKey != channelKey && obs.body == body
         }
         if !matchingPrior.isEmpty {
             item.learnStandaloneBroadcast(matching: body)
-            markKnownNonDMLocked(channelKey, normalizedTitle: normTitle)
+            markKnownNonDMLocked(channelKey)
 
             let priorIds = Set(matchingPrior.map(\.notificationId))
             for obs in matchingPrior {
-                markKnownNonDMLocked(obs.channelKey, normalizedTitle: ChannelTitleMatcher.normalize(obs.title))
+                markKnownNonDMLocked(obs.channelKey)
             }
             downgradeBroadcastNotificationsLocked(
                 matchingIds: priorIds,
@@ -1100,7 +1086,6 @@ extension BoardEngine {
                 StandaloneBodyObservation(
                     body: body,
                     channelKey: channelKey,
-                    title: item.title,
                     observedAt: now,
                     notificationId: item.id
                 )
@@ -1159,18 +1144,9 @@ extension BoardEngine {
 
     }
 
-    private func isKnownNonDMLocked(_ key: LearnedRoomKey) -> Bool {
-        switch key.room {
-        case .channel: return knownNonDMChannelIds.contains(key)
-        case .title: return knownNonDMChannelTitles.contains(key)
-        }
-    }
-
     func applyLearnedNonDMClassificationLocked(_ item: DoorayNotification) -> DoorayNotification {
-        guard item.priority == .dm, canUseNonDMRoomLearning(for: item) else { return item }
-        let key = LearnedRoomKey(tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration,
-                                 channelId: item.channelId, normalizedTitle: ChannelTitleMatcher.normalize(item.title))
-        guard isKnownNonDMLocked(key) else { return item }
+        guard item.priority == .dm, canUseNonDMRoomLearning(for: item),
+              let key = LearnedRoomKey(item), knownNonDMChannelIds.contains(key) else { return item }
         var copy = item
         copy.priority = .group
         return copy

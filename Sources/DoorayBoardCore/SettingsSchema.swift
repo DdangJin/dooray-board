@@ -337,8 +337,6 @@ public enum SettingsKey: String, CaseIterable, Sendable {
     case filterMode
     case includeChannelMention
     case mentionKeywords
-    case mutedTitles
-    case mutedUntilByTitle
     case mutedChannelIds
     case mutedUntilByChannelId
     case doorayMemberId
@@ -364,7 +362,7 @@ public enum SettingsKey: String, CaseIterable, Sendable {
     case enableGlobalHotKeys
     case useDeepLinkOnCardClick
     case enableOnDeviceSummary
-    case vipChannelTitles
+    case vipChannelIds
     case privacyModeEnabled
     case mutedKeywords
     case alertSoundName
@@ -403,9 +401,6 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var filterMode: FilterMode
     public var includeChannelMention: Bool
     public var mentionKeywords: [String]
-    /// Canonical domain name for the legacy `"mutedTitles"` UserDefaults key.
-    public var hiddenChannelTitles: Set<String>
-    public var mutedUntilByTitle: [String: Date]
     public var hiddenChannelIds: Set<String>
     public var mutedUntilByChannelId: [String: Date]
     package var knownThreads: KnownThreads?
@@ -435,7 +430,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var enableGlobalHotKeys: Bool
     public var useDeepLinkOnCardClick: Bool
     public var enableOnDeviceSummary: Bool
-    public var vipChannelTitles: Set<String>
+    public var vipChannelIds: Set<String>
     public var privacyModeEnabled: Bool
     public var mutedKeywords: [String]
     public var alertSoundName: String
@@ -459,8 +454,6 @@ public struct SettingsSnapshot: Equatable, Sendable {
         filterMode: FilterMode = .priorityAll,
         includeChannelMention: Bool = false,
         mentionKeywords: [String] = [],
-        hiddenChannelTitles: Set<String> = [],
-        mutedUntilByTitle: [String: Date] = [:],
         hiddenChannelIds: Set<String> = [],
         mutedUntilByChannelId: [String: Date] = [:],
         doorayMemberId: String? = nil,
@@ -486,7 +479,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
         enableGlobalHotKeys: Bool = true,
         useDeepLinkOnCardClick: Bool = true,
         enableOnDeviceSummary: Bool = true,
-        vipChannelTitles: Set<String> = [],
+        vipChannelIds: Set<String> = [],
         privacyModeEnabled: Bool = false,
         mutedKeywords: [String] = [],
         alertSoundName: String = "Glass",
@@ -503,8 +496,6 @@ public struct SettingsSnapshot: Equatable, Sendable {
         self.filterMode = filterMode
         self.includeChannelMention = includeChannelMention
         self.mentionKeywords = mentionKeywords
-        self.hiddenChannelTitles = hiddenChannelTitles
-        self.mutedUntilByTitle = mutedUntilByTitle
         self.hiddenChannelIds = hiddenChannelIds
         self.mutedUntilByChannelId = mutedUntilByChannelId
         self.doorayMemberId = doorayMemberId
@@ -530,7 +521,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
         self.enableGlobalHotKeys = enableGlobalHotKeys
         self.useDeepLinkOnCardClick = useDeepLinkOnCardClick
         self.enableOnDeviceSummary = enableOnDeviceSummary
-        self.vipChannelTitles = vipChannelTitles
+        self.vipChannelIds = vipChannelIds
         self.privacyModeEnabled = privacyModeEnabled
         self.mutedKeywords = mutedKeywords
         self.alertSoundName = alertSoundName
@@ -637,48 +628,19 @@ public struct SettingsSnapshot: Equatable, Sendable {
             : nil
     }
 
-    public func isChannelMuted(_ title: String, at now: Date, thread: ThreadIdentity? = nil) -> Bool {
-        if hiddenChannelTitles.contains(title)
-            || hiddenChannelTitles.contains(where: {
-                ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: $0, thread: thread)
-            }) {
-            return true
-        }
-        if let until = mutedUntilByTitle[title], until > now {
-            return true
-        }
-        return mutedUntilByTitle.contains {
-            $0.value > now && ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: $0.key, thread: thread)
+    package func isChannelMuted(_ item: DoorayNotification, at now: Date) -> Bool {
+        guard !hiddenChannelIds.isEmpty || !mutedUntilByChannelId.isEmpty else { return false }
+        return item.containsRoomRule {
+            hiddenChannelIds.contains($0) || (mutedUntilByChannelId[$0].map { $0 > now } ?? false)
         }
     }
 
-    func isChannelMuted(_ item: DoorayNotification, at now: Date) -> Bool {
-        if !hiddenChannelIds.isEmpty || !mutedUntilByChannelId.isEmpty {
-            func muted(_ id: String) -> Bool {
-                func isActive(_ key: String) -> Bool {
-                    hiddenChannelIds.contains(key) || (mutedUntilByChannelId[key].map { $0 > now } ?? false)
-                }
-                if isActive(id) { return true }
-                guard let discriminator = item.tenantDiscriminator else { return false }
-                return isActive(RoomMuteTarget.conversationKey(id, tenantDiscriminator: discriminator))
-            }
-            if let id = item.verifiedMuteChannelId, muted(id) { return true }
-            if let parent = item.verifiedMuteParentId, muted(parent) { return true }
-        }
-        return isChannelMuted(item.title, at: now, thread: item.thread)
-    }
+    public var hiddenRoomRuleCount: Int { hiddenChannelIds.count }
 
-    public var hiddenRoomRuleCount: Int { hiddenChannelTitles.count + hiddenChannelIds.count }
-
-    package var nextTemporaryMuteExpiry: Date? {
-        switch (mutedUntilByTitle.values.min(), mutedUntilByChannelId.values.min()) {
-        case let (lhs?, rhs?): min(lhs, rhs)
-        case let (lhs, rhs): lhs ?? rhs
-        }
-    }
+    package var nextTemporaryMuteExpiry: Date? { mutedUntilByChannelId.values.min() }
 
     public func activeTemporaryMuteCount(at now: Date) -> Int {
-        mutedUntilByTitle.values.count(where: { $0 > now }) + mutedUntilByChannelId.values.count(where: { $0 > now })
+        mutedUntilByChannelId.values.count(where: { $0 > now })
     }
 
     public func matchesMutedKeyword(text: String) -> Bool {
@@ -708,35 +670,21 @@ public struct SettingsSnapshot: Equatable, Sendable {
         _ item: DoorayNotification, at now: Date, applyPriorityFilter: Bool = false
     ) -> Bool {
         if isChannelMuted(item, at: now) { return true }
-        let isVIP = isVIPChannel(title: item.title, thread: item.thread)
+        let isVIP = isVIPChannel(item)
         return isNotificationMutedByKeyword(item, isVIP: isVIP)
             || (applyPriorityFilter && !isVIP && !filterMode.allows(item.priority))
     }
 
-    public func activeTemporaryMutes(at now: Date) -> [(title: String, until: Date)] {
-        mutedUntilByTitle
-            .filter { $0.value > now }
-            .map { (title: $0.key, until: $0.value) }
-            .sorted {
-                if $0.until != $1.until { return $0.until < $1.until }
-                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
-            }
-    }
-
     public mutating func pruneExpiredTemporaryMutes(at now: Date) {
-        mutedUntilByTitle = mutedUntilByTitle.filter { $0.value > now }
         mutedUntilByChannelId = mutedUntilByChannelId.filter { $0.value > now }
     }
 
-    public func isVIPChannel(title: String, thread: ThreadIdentity? = nil) -> Bool {
-        if vipChannelTitles.contains(title) { return true }
-        return vipChannelTitles.contains {
-            ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: $0, thread: thread)
-        }
+    package func isVIPChannel(_ item: DoorayNotification) -> Bool {
+        !vipChannelIds.isEmpty && item.containsRoomRule(where: vipChannelIds.contains)
     }
 
-    package func hasExplicitVIPRule(title: String, thread: ThreadIdentity?) -> Bool {
-        vipChannelTitles.contains { ChannelTitleMatcher.matchesTitleSettingKey($0, title: title, thread: thread) }
+    package func hasExplicitVIPRule(_ item: DoorayNotification) -> Bool {
+        !vipChannelIds.isEmpty && item.containsRoomRule(includingParent: false, where: vipChannelIds.contains)
     }
 
     private static func formatHourMinute(_ date: Date, calendar: Calendar) -> String {

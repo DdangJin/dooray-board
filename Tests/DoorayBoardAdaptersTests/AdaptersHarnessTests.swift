@@ -6,6 +6,27 @@ import Testing
 
 @Suite("DoorayBoardAdapters Harness")
 struct AdaptersHarnessTests {
+    @Test("Saving room rules leaves unsupported title settings on disk for recovery")
+    func leavesLegacyTitleRulesUntouched() {
+        let (suiteName, defaults) = makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let expires = 1_800_010_800.0
+        defaults.set(["same title"], forKey: "mutedTitles")
+        defaults.set(["same title": expires], forKey: "mutedUntilByTitle")
+        defaults.set(["same title"], forKey: "vipChannelTitles")
+
+        let store = UserDefaultsSettingsStore(defaults: defaults)
+        let loaded = store.load()
+        #expect(loaded.hiddenChannelIds.isEmpty)
+        #expect(loaded.mutedUntilByChannelId.isEmpty)
+        #expect(loaded.vipChannelIds.isEmpty)
+        store.save(SettingsSnapshot())
+
+        #expect(defaults.stringArray(forKey: "mutedTitles") == ["same title"])
+        #expect(defaults.dictionary(forKey: "mutedUntilByTitle") as? [String: Double] == ["same title": expires])
+        #expect(defaults.stringArray(forKey: "vipChannelTitles") == ["same title"])
+    }
+
     @Test("UserDefaultsSettingsStore round-trips settings without touching UserDefaults.standard")
     func settingsKeysRoundTrip() {
         let (suiteName, defaults) = makeIsolatedUserDefaults()
@@ -19,16 +40,16 @@ struct AdaptersHarnessTests {
         let mutedUntilDate = Date(timeIntervalSince1970: 1_800_010_800)
         let scopedHidden = "\(DoorayDeepLinkResolver.tenantDiscriminator(for: "alpha.example"))/55502"
         let scopedTemporary = "\(DoorayDeepLinkResolver.tenantDiscriminator(for: "beta.example"))/55503"
+        let account = DoorayDeepLinkResolver.accountDiscriminator(host: "alpha.example", memberId: "42")
+        let accountRoom = RoomMuteTarget.accountKey("55502", accountDiscriminator: account)
 
         var input = SettingsSnapshot(
             displayMode: .banner,
             filterMode: .humanOnly,
             includeChannelMention: true,
             mentionKeywords: ["@김개발", "긴급"],
-            hiddenChannelTitles: ["잡담방", "알림방"],
-            mutedUntilByTitle: ["임시뮤트방": mutedUntilDate],
-            hiddenChannelIds: ["55502", scopedHidden],
-            mutedUntilByChannelId: ["55503": mutedUntilDate, scopedTemporary: mutedUntilDate],
+            hiddenChannelIds: ["55502", scopedHidden, accountRoom],
+            mutedUntilByChannelId: ["55503": mutedUntilDate, scopedTemporary: mutedUntilDate, accountRoom: mutedUntilDate],
             doorayMemberId: "998877",
             targetDisplayName: "DELL U2723QE",
             targetDisplayId: 4242,
@@ -52,7 +73,7 @@ struct AdaptersHarnessTests {
             enableGlobalHotKeys: false,
             useDeepLinkOnCardClick: false,
             enableOnDeviceSummary: true,
-            vipChannelTitles: ["장애 대응방"],
+            vipChannelIds: [accountRoom],
             privacyModeEnabled: true,
             mutedKeywords: ["[staging]"],
             alertSoundName: "Ping",
@@ -70,10 +91,10 @@ struct AdaptersHarnessTests {
         for key in SettingsKey.allCases {
             #expect(defaults.object(forKey: key.rawValue) != nil, "Expected raw key \(key.rawValue) to be written")
         }
-        #expect(defaults.stringArray(forKey: "mutedTitles") == ["알림방", "잡담방"])
-        #expect(Set(defaults.stringArray(forKey: SettingsKey.mutedChannelIds.rawValue) ?? []) == ["55502", scopedHidden])
+        #expect(Set(defaults.stringArray(forKey: SettingsKey.mutedChannelIds.rawValue) ?? []) == ["55502", scopedHidden, accountRoom])
         #expect(Set(defaults.dictionary(forKey: SettingsKey.mutedUntilByChannelId.rawValue)?.keys.map { $0 } ?? [])
-                == ["55503", scopedTemporary])
+                == ["55503", scopedTemporary, accountRoom])
+        #expect(defaults.stringArray(forKey: SettingsKey.vipChannelIds.rawValue) == [accountRoom])
 
         let loaded = store.load()
         #expect(loaded == input)
@@ -81,10 +102,12 @@ struct AdaptersHarnessTests {
         store.update {
             $0.hiddenChannelIds.insert("alpha.example/55502")
             $0.mutedUntilByChannelId["beta.example/55503"] = mutedUntilDate
+            $0.vipChannelIds.insert("Room that has no ID")
         }
         let reloaded = UserDefaultsSettingsStore(defaults: defaults).load()
         #expect(reloaded.hiddenChannelIds == input.hiddenChannelIds)
         #expect(reloaded.mutedUntilByChannelId == input.mutedUntilByChannelId)
+        #expect(reloaded.vipChannelIds == input.vipChannelIds)
         #expect(reloaded.boardWindowReferenceVisibleFrame == input.boardWindowReferenceVisibleFrame)
 
         store.update { $0.enableOnDeviceSummary = false }

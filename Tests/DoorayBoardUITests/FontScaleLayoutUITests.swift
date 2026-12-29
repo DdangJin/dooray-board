@@ -402,7 +402,7 @@ final class FontScaleLayoutUITests: XCTestCase {
                 recentItems: [],
                 dismissedHistory: [],
                 snoozedCards: [],
-                recentTitles: [],
+                roomRuleOptions: [],
                 visibleCount: 0,
                 hasPinnedCards: false,
                 hasUnpinnedCards: false,

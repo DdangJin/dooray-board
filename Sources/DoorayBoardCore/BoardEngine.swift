@@ -62,7 +62,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     let maxRecentNotifications = 20
     let maxPausedArrivals = 50
     let maxHandledOrder = 2000
-    let maxRecentTitles = 15
+    let maxRecentRuleRooms = 15
     let maxSummaryCache = 200
 
     let lock = NSRecursiveLock()
@@ -108,48 +108,48 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var undoRequested = false
     }
     var mutedCardRestoreBuffer: [MutedCardRecovery] = []
-    var mutedTitleAliases: [(title: String, channelId: String?, tenantHost: String?, tenantDiscriminator: String?, thread: ThreadIdentity?)] = []
     struct LearnedRoomKey: Hashable {
-        enum Room: Hashable {
-            case channel(String)
-            case title(String)
-        }
-
         let tenantHost: String?
         let accountGeneration: UInt64?
-        let room: Room
+        let accountDiscriminator: String?
+        let channelId: String
 
-        init(tenantHost: String?, accountGeneration: UInt64?, channelId: String?, normalizedTitle: @autoclosure () -> String) {
-            self.tenantHost = tenantHost
-            self.accountGeneration = accountGeneration
-            if let channelId, !channelId.isEmpty {
-                room = .channel(channelId)
-            } else {
-                room = .title(normalizedTitle())
-            }
+        init?(_ item: DoorayNotification) {
+            // Learning requires two actual room identities, not two labels for the same delivery.
+            guard let id = item.verifiedMuteChannelId,
+                  item.accountDiscriminator != nil || (item.tenantHost == nil && item.tenantDiscriminator == nil)
+            else { return nil }
+            tenantHost = item.tenantHost
+            accountGeneration = item.roomReadAccountGeneration
+            accountDiscriminator = item.accountDiscriminator
+            channelId = id
+        }
+
+        func sharesAccount(with other: Self) -> Bool {
+            tenantHost == other.tenantHost
+                && accountGeneration == other.accountGeneration
+                && accountDiscriminator == other.accountDiscriminator
         }
     }
 
     struct StandaloneBodyObservation {
         let body: String
         let channelKey: LearnedRoomKey
-        let title: String
         let observedAt: Duration
         let notificationId: UUID
     }
 
     var knownNonDMChannelIds: Set<LearnedRoomKey> = []
     var knownNonDMChannelIdOrder: [LearnedRoomKey] = []
-    var knownNonDMChannelTitles: Set<LearnedRoomKey> = []
-    var knownNonDMChannelTitleOrder: [LearnedRoomKey] = []
     var observedSendersByChannelKey: [LearnedRoomKey: Set<String>] = [:]
     var observedSendersChannelKeyOrder: [LearnedRoomKey] = []
     var recentStandaloneBodies: [StandaloneBodyObservation] = []
-    struct RecentRoomTitle {
-        let deliveryID: UUID
-        let source: RoomMuteSource
+    struct RecentRoomRule {
+        let option: RoomRuleOption
+        let tenantHost: String?
+        let accountGeneration: UInt64?
     }
-    var recentRoomTitles: [RecentRoomTitle] = []
+    var recentRoomRules: [RecentRoomRule] = []
     var bannerReplayCursor: Int = 0
     var readRecentIDs: Set<UUID> = []
     struct TenantChannelKey: Hashable {
@@ -212,12 +212,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         return _snapshot
     }
 
-    public var recentTitles: [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        return recentRoomTitles.map(\.source.title)
-    }
-
     public var visibleCount: Int {
         lock.lock()
         defer { lock.unlock() }
@@ -252,42 +246,40 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         return !_snapshot.recentNotifications.isEmpty
     }
 
-    private struct HighPriorityRoomKey: Hashable {
+    struct ConversationIdentityKey: Hashable {
         enum Room: Hashable {
             case channel(String)
-            case title(String)
+            case delivery(UUID)
         }
 
         let tenantHost: String?
         let accountGeneration: UInt64?
+        let accountDiscriminator: String?
         let isTest: Bool
         let room: Room
 
-        init?(anchor: DoorayNotification, channelId: String?, title: String) {
+        init(anchor: DoorayNotification, channelId: String?) {
             tenantHost = anchor.tenantHost
             accountGeneration = anchor.roomReadAccountGeneration
+            accountDiscriminator = anchor.accountDiscriminator
             isTest = anchor.isTest
-            if let channelId {
-                room = .channel(channelId)
-            } else {
-                room = .title(ChannelTitleMatcher.normalize(title))
-            }
+            room = channelId.map(Room.channel) ?? .delivery(anchor.id)
         }
 
         init?(card: ChannelCard) {
             guard let anchor = card.conversationAnchor else { return nil }
-            self.init(anchor: anchor, channelId: card.channelId ?? anchor.conversationChannelId, title: card.title)
+            self.init(anchor: anchor, channelId: card.channelId ?? anchor.conversationChannelId)
         }
     }
 
     private struct HighPriorityBannerDestination {
         let notification: DoorayNotification
         let priority: PriorityTier
-        let room: HighPriorityRoomKey?
+        let room: ConversationIdentityKey
     }
 
     private func highPriorityBannerDestinationsLocked(
-        seenRooms: inout Set<HighPriorityRoomKey>
+        seenRooms: inout Set<ConversationIdentityKey>
     ) -> [HighPriorityBannerDestination] {
         var destinations = bannerGroupsLocked.reversed().compactMap { group -> HighPriorityBannerDestination? in
             let priority = Self.bannerGroupPriority(group)
@@ -296,19 +288,18 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             let channelId = latest.conversationChannelId ?? group.lazy.compactMap(\.conversationChannelId).first
             return HighPriorityBannerDestination(
                 notification: latest, priority: priority,
-                room: HighPriorityRoomKey(anchor: latest, channelId: channelId, title: latest.title)
+                room: ConversationIdentityKey(anchor: latest, channelId: channelId)
             )
         }
         destinations.sort { $0.notification.deliveredDate > $1.notification.deliveredDate }
         destinations.removeAll { destination in
-            guard let room = destination.room else { return false }
-            return !seenRooms.insert(room).inserted
+            !seenRooms.insert(destination.room).inserted
         }
         return destinations
     }
 
-    private func highPriorityBoardRoomKeysLocked() -> Set<HighPriorityRoomKey> {
-        Set(_snapshot.cards.lazy.filter { $0.highestPriority.isHighPriority }.compactMap(HighPriorityRoomKey.init(card:)))
+    private func highPriorityBoardRoomKeysLocked() -> Set<ConversationIdentityKey> {
+        Set(_snapshot.cards.lazy.filter { $0.highestPriority.isHighPriority }.compactMap(ConversationIdentityKey.init(card:)))
     }
 
     func topWaitingHighPriorityBannerIDLocked(outranking card: ChannelCard?) -> UUID? {
@@ -351,7 +342,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         let isBannerMode = _snapshot.displayMode == .banner
         // Prefer the resident card when the same room is present in both sources in board mode.
-        var seenRooms: Set<HighPriorityRoomKey> = !isBannerMode && !bannerNotifications.isEmpty
+        var seenRooms: Set<ConversationIdentityKey> = !isBannerMode && !bannerNotifications.isEmpty
             ? highPriorityBoardRoomKeysLocked() : []
         for destination in highPriorityBannerDestinationsLocked(seenRooms: &seenRooms) {
             let notif = destination.notification
@@ -364,7 +355,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             )) { return (items, totalCount) }
         }
         for card in _snapshot.cards where card.highestPriority.isHighPriority {
-            if isBannerMode, let key = HighPriorityRoomKey(card: card), !seenRooms.insert(key).inserted { continue }
+            if isBannerMode, let key = ConversationIdentityKey(card: card), !seenRooms.insert(key).inserted { continue }
             if record(HighPriorityMenuItem(
                 id: card.id,
                 title: card.title,
@@ -471,7 +462,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             for raw in notifications {
                 guard let accepted = raw.acceptingQueuedMentionClassification(rule: mentionRule) else { continue }
                 var item = applyingConfirmedThreadLocked(accepted, settings: settings)
-                recordRecentTitleLocked(item)
+                recordRecentRoomRuleLocked(item)
                 if origin != .replay, isRepeatedDeliveryLocked(item, settings: settings) { continue }
                 recordChannelTypeObservationLocked(item)
                 item = applyLearnedNonDMClassificationLocked(item)
@@ -486,7 +477,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     logDecisionLocked("app", "filtered", item: item, reason: "mutedChannel")
                     continue
                 }
-                let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
+                let isVIP = settings.isVIPChannel(item)
                 if settings.isNotificationMutedByKeyword(item, isVIP: isVIP) {
                     logDecisionLocked("app", "filtered", item: item, reason: "mutedKeyword")
                     continue
@@ -564,7 +555,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for raw in notifications {
             guard let accepted = raw.acceptingQueuedMentionClassification(rule: mentionRule) else { continue }
             var item = applyingConfirmedThreadLocked(accepted, settings: settings)
-            recordRecentTitleLocked(item)
+            recordRecentRoomRuleLocked(item)
             if origin != .replay, isRepeatedDeliveryLocked(item, settings: settings) { continue }
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
@@ -577,7 +568,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             )
 
 
-            let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
+            let isVIP = settings.isVIPChannel(item)
             if !bypassFilter {
                 if settings.isChannelMuted(item, at: now) {
                     logDecisionLocked("board", "filtered", item: item, reason: "mutedChannel")
@@ -744,7 +735,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for raw in notifications {
             guard let accepted = raw.acceptingQueuedMentionClassification(rule: mentionRule) else { continue }
             var item = keepReplayBatch ? accepted : applyingConfirmedThreadLocked(accepted, settings: settings)
-            recordRecentTitleLocked(item)
+            recordRecentRoomRuleLocked(item)
             if origin != .replay, isRepeatedDeliveryLocked(item, settings: settings) { continue }
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
@@ -757,7 +748,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             )
 
 
-            let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
+            let isVIP = settings.isVIPChannel(item)
             if !bypassFilter {
                 if settings.isChannelMuted(item, at: now) {
                     logDecisionLocked("toast", "filtered", item: item, reason: "mutedChannel")

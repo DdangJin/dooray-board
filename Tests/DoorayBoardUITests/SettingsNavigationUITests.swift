@@ -24,7 +24,7 @@ final class SettingsNavigationUITests: XCTestCase {
         XCTAssertTrue(window.performKeyEquivalent(with: try commandKey("1", in: window)))
         XCTAssertTrue(window.performKeyEquivalent(with: try commandKey("3", in: window)))
         XCTAssertEqual(window.frame.size, initialSize)
-        XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["주간 회의"])
+        XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["주간 회의 (ID 1)"])
     }
 
     func testDisplayPopupDistinguishesIdenticalMonitorsAndKeepsCustomInput() throws {
@@ -160,23 +160,29 @@ final class SettingsNavigationUITests: XCTestCase {
     func testRoomSearchRefreshUpdatesSectionTotalsForNonmatchingRooms() throws {
         let expiry = Date(timeIntervalSince1970: 1_800_003_600)
         var settings = SettingsSnapshot(
-            hiddenChannelTitles: ["주간 회의", "일일 회의"],
-            mutedUntilByTitle: ["주간 업무": expiry],
-            vipChannelTitles: ["주간 알림"]
+            hiddenChannelIds: ["1", "2"],
+            mutedUntilByChannelId: ["3": expiry],
+            vipChannelIds: ["4"]
         )
-        let controller = makeController(state: makeState(settings: settings))
+        let rooms: [RoomRuleOption] = [
+            .init(key: "1", title: "주간 회의"), .init(key: "2", title: "일일 회의"),
+            .init(key: "3", title: "주간 업무"), .init(key: "4", title: "주간 알림"),
+            .init(key: "5", title: "월간 회의"), .init(key: "6", title: "월간 알림"),
+            .init(key: "7", title: "월간 업무"),
+        ]
+        let controller = makeController(state: makeState(settings: settings, roomRuleOptions: rooms))
         defer { controller.close() }
         controller.selectTabForTesting(index: 2)
         controller.setRoomsSearchQueryForTesting("주간")
         let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
 
-        settings.hiddenChannelTitles.insert("월간 회의")
-        settings.vipChannelTitles.insert("월간 알림")
-        settings.mutedUntilByTitle["월간 업무"] = expiry
-        controller.refresh(state: makeState(settings: settings))
+        settings.hiddenChannelIds.insert("5")
+        settings.vipChannelIds.insert("6")
+        settings.mutedUntilByChannelId["7"] = expiry
+        controller.refresh(state: makeState(settings: settings, roomRuleOptions: rooms))
 
         XCTAssertEqual(controller.roomsSearchFieldForTesting.stringValue, "주간")
-        XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["주간 회의"])
+        XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["주간 회의 (ID 1)"])
         let labels = descendants(of: NSTextField.self, in: page).map(\.stringValue)
         XCTAssertTrue(labels.contains("숨긴 대화방 (3개)"), "\(labels)")
         XCTAssertTrue(labels.contains("VIP 대화방 (2개)"), "\(labels)")
@@ -190,8 +196,8 @@ final class SettingsNavigationUITests: XCTestCase {
         let before = midnight.addingTimeInterval(-60)
         let after = midnight.addingTimeInterval(60)
         let expiry = midnight.addingTimeInterval(3_600)
-        let title = "주간 업무"
-        let settings = SettingsSnapshot(mutedUntilByTitle: [title: expiry])
+        let title = "대화방 (ID 3)"
+        let settings = SettingsSnapshot(mutedUntilByChannelId: ["3": expiry])
         let controller = makeController(state: makeState(settings: settings, now: before, calendar: calendar))
         defer { controller.close() }
         controller.selectTabForTesting(index: 2)
@@ -212,29 +218,55 @@ final class SettingsNavigationUITests: XCTestCase {
         XCTAssertFalse(labels.contains(label(relativeTo: before)), "\(labels)")
     }
 
-    func testRoomSearchRefreshUpdatesRecentVIPActionForMatchingRoom() throws {
-        var settings = SettingsSnapshot(vipChannelTitles: ["일일 회의"])
-        let recentTitles = ["[TEST] 주간 회의"]
-        let controller = makeController(state: makeState(settings: settings, recentTitles: recentTitles))
+    func testSameNamedRoomsOfferSeparateHideActions() throws {
+        let first = RoomRuleOption(key: "11", title: "공용 회의")
+        let second = RoomRuleOption(key: "12", title: "공용 회의")
+        var muted: [RoomMuteTarget] = []
+        var callbacks = SettingsWindowCallbacks()
+        callbacks.onMuteRoom = { muted.append($0) }
+        let controller = SettingsWindowController(
+            state: makeState(settings: SettingsSnapshot(), roomRuleOptions: [first, second]), callbacks: callbacks
+        )
         defer { controller.close() }
         controller.selectTabForTesting(index: 2)
-        controller.setRoomsSearchQueryForTesting("TEST")
+        controller.setRoomsSearchQueryForTesting("공용 회의")
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+        let buttons = descendants(of: NSButton.self, in: page).filter { $0.title == "숨기기" }
+        XCTAssertEqual(Set(buttons.compactMap { $0.accessibilityLabel() }).count, 2)
+
+        let firstButton = try XCTUnwrap(buttons.first { $0.accessibilityLabel()?.contains("ID 11") == true })
+        let secondButton = try XCTUnwrap(buttons.first { $0.accessibilityLabel()?.contains("ID 12") == true })
+        firstButton.performClick(nil)
+        secondButton.performClick(nil)
+        XCTAssertEqual(muted, [.conversation("11"), .conversation("12")])
+
+        controller.refresh(state: makeState(settings: SettingsSnapshot(), roomRuleOptions: [second]))
+        firstButton.performClick(nil)
+        XCTAssertEqual(muted, [.conversation("11"), .conversation("12")], "A removed row must not apply another room's rule")
+    }
+
+    func testRoomSearchRefreshUpdatesRecentVIPActionForMatchingRoom() throws {
+        var settings = SettingsSnapshot(vipChannelIds: ["1"])
+        let rooms = [RoomRuleOption(key: "2", title: "주간 회의")]
+        let controller = makeController(state: makeState(settings: settings, roomRuleOptions: rooms))
+        defer { controller.close() }
+        controller.selectTabForTesting(index: 2)
+        controller.setRoomsSearchQueryForTesting("주간")
         let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
         XCTAssertTrue(descendants(of: NSButton.self, in: page).contains { $0.title == "VIP 지정" })
 
-        settings.vipChannelTitles = ["주간 회의"]
-        controller.refresh(state: makeState(settings: settings, recentTitles: recentTitles))
+        settings.vipChannelIds = ["2"]
+        controller.refresh(state: makeState(settings: settings, roomRuleOptions: rooms))
 
         let buttons = descendants(of: NSButton.self, in: page)
         XCTAssertTrue(buttons.contains { $0.title == "숨기기" })
         XCTAssertFalse(buttons.contains { $0.title == "VIP 지정" })
     }
 
-    func testRecentRoomCannotBeHiddenAgainWhileItsAliasIsMuted() throws {
-        let title = "주간 회의"
-        let alias = "[TEST] \(title)"
+    func testRecentRoomCannotBeHiddenAgainWhileItsIDIsMuted() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let controller = makeController(state: makeState(settings: SettingsSnapshot(), recentTitles: [alias], now: now))
+        let rooms = [RoomRuleOption(key: "8", title: "이름이 바뀐 회의")]
+        let controller = makeController(state: makeState(settings: SettingsSnapshot(), roomRuleOptions: rooms, now: now))
         defer { controller.close() }
         controller.selectTabForTesting(index: 2)
         let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
@@ -243,17 +275,16 @@ final class SettingsNavigationUITests: XCTestCase {
             descendants(of: NSButton.self, in: page).filter { $0.title == "숨기기" }.count
         }
 
-        XCTAssertEqual(hideButtonCount(), 1, "unmuted alias")
-        let cases: [(String, SettingsSnapshot, String, Int)] = [
-            ("literal hidden", SettingsSnapshot(hiddenChannelTitles: [title]), title, 0),
-            ("literal muted", SettingsSnapshot(mutedUntilByTitle: [title: now.addingTimeInterval(60)]), title, 0),
-            ("alias hidden", SettingsSnapshot(hiddenChannelTitles: [title]), alias, 0),
-            ("alias muted", SettingsSnapshot(mutedUntilByTitle: [title: now.addingTimeInterval(60)]), alias, 0),
-            ("expired alias mute", SettingsSnapshot(mutedUntilByTitle: [title: now]), alias, 1),
+        XCTAssertEqual(hideButtonCount(), 1)
+        let cases: [(SettingsSnapshot, Int)] = [
+            (SettingsSnapshot(hiddenChannelIds: ["8"]), 0),
+            (SettingsSnapshot(mutedUntilByChannelId: ["8": now.addingTimeInterval(60)]), 0),
+            (SettingsSnapshot(mutedUntilByChannelId: ["8": now]), 1),
+            (SettingsSnapshot(hiddenChannelIds: ["9"]), 1),
         ]
-        for (name, settings, recentTitle, expected) in cases {
-            controller.refresh(state: makeState(settings: settings, recentTitles: [recentTitle], now: now))
-            XCTAssertEqual(hideButtonCount(), expected, name)
+        for (settings, expected) in cases {
+            controller.refresh(state: makeState(settings: settings, roomRuleOptions: rooms, now: now))
+            XCTAssertEqual(hideButtonCount(), expected)
         }
     }
 
@@ -342,14 +373,17 @@ final class SettingsNavigationUITests: XCTestCase {
         state: QuickControlState? = nil
     ) -> SettingsWindowController {
         SettingsWindowController(
-            state: state ?? makeState(settings: SettingsSnapshot(hiddenChannelTitles: ["주간 회의", "일일 회의"])),
+            state: state ?? makeState(
+                settings: SettingsSnapshot(hiddenChannelIds: ["1", "2"]),
+                roomRuleOptions: [.init(key: "1", title: "주간 회의"), .init(key: "2", title: "일일 회의")]
+            ),
             callbacks: SettingsWindowCallbacks()
         )
     }
 
     private func makeState(
         settings: SettingsSnapshot,
-        recentTitles: [String] = [],
+        roomRuleOptions: [RoomRuleOption] = [],
         now: Date = Date(timeIntervalSince1970: 1_800_000_000),
         calendar: Calendar = Calendar(identifier: .gregorian)
     ) -> QuickControlState {
@@ -358,9 +392,9 @@ final class SettingsNavigationUITests: XCTestCase {
             connectionStatus: .connecting,
             displays: [], resolvedDisplay: nil, targetDisplayName: "테스트 모니터",
             highPriorityItems: [], recentItems: [], dismissedHistory: [], snoozedCards: [],
-            recentTitles: recentTitles, visibleCount: 0, hasPinnedCards: false, hasUnpinnedCards: false,
+            roomRuleOptions: roomRuleOptions, visibleCount: 0, hasPinnedCards: false, hasUnpinnedCards: false,
             isSummarizerAvailable: false, updateStatus: .idle, loginItemState: nil,
             appVersion: "1.0.0", now: now, calendar: calendar
-        ).withSyntheticRecentRoomRules()
+        )
     }
 }

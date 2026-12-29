@@ -31,7 +31,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             priority: .dm,
             deliveredDate: now.addingTimeInterval(-3600),
             isTest: false,
-            channelId: "dm-1", channelSeq: 10
+            channelId: "180", channelSeq: 10
         )
         let dm2 = DoorayNotification(
             title: "홍길동",
@@ -41,9 +41,9 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             priority: .dm,
             deliveredDate: now.addingTimeInterval(-1900),
             isTest: false,
-            channelId: "dm-1", channelSeq: 11
+            channelId: "180", channelSeq: 11
         )
-        let card = ChannelCard(channelId: "dm-1", title: "홍길동", messages: [dm, dm2], isVIP: false)
+        let card = ChannelCard(channelId: "180", title: "홍길동", messages: [dm, dm2], isVIP: false)
 
         @MainActor
         final class MotionBox {
@@ -70,7 +70,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             onDismiss: {},
             onMute: { _ in },
             onTogglePin: {},
-            onToggleVIP: {},
+            onToggleVIP: { _ in },
             onSnooze: { _ in },
             onOpenAttachmentLink: { _ in }
         )
@@ -245,7 +245,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             recentItems: [recent],
             dismissedHistory: [],
             snoozedCards: [],
-            recentTitles: [],
+            roomRuleOptions: [],
             visibleCount: 1,
             hasPinnedCards: false,
             hasUnpinnedCards: true,
@@ -290,10 +290,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         callbacks.onUpdateMutedKeywords = { savedMutedKeywords.append($0) }
         callbacks.onSelectAlertSound = { selectedSounds.append($0) }
         callbacks.onUpdateCustomQuietHours = { updatedCustomQuiet.append(($0, $1, $2)) }
-        callbacks.onSetRecentTitleRule = { source, vip in
-            XCTAssertTrue(vip)
-            addedVIP.append(source.title)
-        }
+        callbacks.onAddVIPRoom = { addedVIP.append($0.key) }
 
         let state = QuickControlState(
             settings: SettingsSnapshot(
@@ -312,7 +309,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             recentItems: [],
             dismissedHistory: [],
             snoozedCards: [],
-            recentTitles: ["최근일반방"],
+            roomRuleOptions: [.init(key: "19", title: "최근일반방")],
             visibleCount: 0,
             hasPinnedCards: false,
             hasUnpinnedCards: false,
@@ -322,7 +319,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             appVersion: "1.11.0",
             now: now,
             calendar: .autoupdatingCurrent
-        ).withSyntheticRecentRoomRules()
+        )
 
         let controller = SettingsWindowController(state: state, callbacks: callbacks)
         defer { controller.close() }
@@ -381,7 +378,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         let tab2Buttons = collectSubviews(ofType: NSButton.self, in: tab2)
         let vipBtn = try XCTUnwrap(tab2Buttons.first(where: { $0.title == "VIP 지정" }))
         vipBtn.performClick(nil)
-        XCTAssertEqual(addedVIP, ["최근일반방"])
+        XCTAssertEqual(addedVIP, ["19"])
     }
 
     func testThreadCardAndBannerRenderThreadBadgeParentRoomTopicSenderAndVoiceOver() {
@@ -537,7 +534,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             recentItems: [],
             dismissedHistory: [],
             snoozedCards: [],
-            recentTitles: [],
+            roomRuleOptions: [],
             visibleCount: 0,
             hasPinnedCards: false,
             hasUnpinnedCards: false,

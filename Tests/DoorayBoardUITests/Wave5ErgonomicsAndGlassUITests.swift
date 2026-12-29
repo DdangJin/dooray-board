@@ -146,7 +146,7 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
             recentItems: [recent],
             dismissedHistory: [],
             snoozedCards: [],
-            recentTitles: [],
+            roomRuleOptions: [],
             visibleCount: 0,
             pausedArrivalCount: 4,
             pausedCatchUpSummary: "긴급대응방 2건 외 2개 대화방",

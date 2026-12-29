@@ -160,7 +160,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onCardActivate: ((UUID, Bool) -> Void)?
     var cardRoomOpening: ((UUID) -> CardRoomOpening)?
     public var onCardDismiss: ((UUID) -> Void)?
-    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = { .title($0.title) }
+    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = RoomRuleSelection.target
     package var onChannelMute: ((RoomMuteTarget) -> Void)?
     package var onChannelMuteTemporarily: ((RoomMuteTarget, TimeInterval) -> Void)?
     package var onChannelUnmute: ((RoomMuteTarget) -> Void)?
@@ -181,7 +181,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onTogglePause: (() -> Void)?
     public var onPauseDuration: ((Int) -> Void)?
     public var onTogglePrivacyMode: (() -> Void)?
-    public var onToggleVIPChannel: ((String) -> Void)?
+    public var onToggleVIPChannel: ((RoomMuteTarget) -> Void)?
     public var onResetFilterToAll: (() -> Void)?
     public var onCycleFilterMode: (() -> Void)?
     public var onPauseStateTransition: (() -> Void)?
@@ -1903,11 +1903,6 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     privacyModeEnabled: settings.masksNotificationContent,
                     mentionMatcher: mentionMatcher,
                     mentionRule: mentionRule,
-                    onToggleVIP: { [weak self] in
-                        guard let self else { return }
-                        let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? card.title
-                        self.onToggleVIPChannel?(currentTitle)
-                    },
                     onToggleExpand: toggleExpandHandler
                 )
                 if shouldAnimateOriginMove {
@@ -1933,9 +1928,6 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             }
 
             cardView.resolveRoomMuteTarget = resolveRoomMuteTarget
-            cardView.vipThreadActionTitle = card.thread.map {
-                VIPActionLabel.title(title: card.title, thread: $0, settings: settings)
-            }
             orderedViews.append(cardView)
             if isTarget && !animationsPaused {
                 animateCardEntrance(cardView)
@@ -1972,9 +1964,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
     }
 
-    private struct BotTickerMuteSelection {
+    private struct BotTickerRuleSelection {
         let cardId: UUID
-        let action: RoomMuteAction
+        let rule: RoomRuleSelection
     }
 
     private nonisolated static func belongsInBotTicker(_ card: ChannelCard) -> Bool {
@@ -2056,15 +2048,23 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 sub.addItem(linkSub)
             }
 
-            if let item = card.messages.first, let mute = RoomMuteAction(for: item, using: resolveRoomMuteTarget) {
-                let muteSub = NSMenuItem(title: mute.target.actionTitle(isThread: card.isThread),
-                                         action: #selector(botTickerMuteChannel(_:)), keyEquivalent: "")
-                muteSub.target = self
-                muteSub.representedObject = BotTickerMuteSelection(cardId: card.id, action: mute)
-                if let img = NSImage(systemSymbolName: "bell.slash.fill", accessibilityDescription: nil) {
-                    muteSub.image = img
+            if let item = card.messages.first, let rule = RoomRuleSelection(for: item, using: resolveRoomMuteTarget) {
+                let selection = BotTickerRuleSelection(cardId: card.id, rule: rule)
+                if onChannelMute != nil {
+                    let mute = NSMenuItem(title: RoomRuleSelection.muteTitle(isThread: card.isThread),
+                                          action: #selector(botTickerMuteChannel(_:)), keyEquivalent: "")
+                    mute.target = self
+                    mute.representedObject = selection
+                    mute.image = NSImage(systemSymbolName: "bell.slash.fill", accessibilityDescription: nil)
+                    sub.addItem(mute)
                 }
-                sub.addItem(muteSub)
+                if onToggleVIPChannel != nil {
+                    let vip = NSMenuItem(title: VIPActionLabel.title(for: item, settings: settings),
+                                         action: #selector(botTickerToggleVIP(_:)), keyEquivalent: "")
+                    vip.target = self
+                    vip.representedObject = selection
+                    sub.addItem(vip)
+                }
             }
 
             let dismissSub = NSMenuItem(title: "이 알림 닫기", action: #selector(botTickerDismissCard(_:)), keyEquivalent: "")
@@ -2121,11 +2121,22 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         onCardOpenLink?(link.cardId, link.url)
     }
 
+    private func botTickerRoomRule(_ sender: NSMenuItem) -> (RoomMuteTarget, DoorayNotification)? {
+        guard let selection = sender.representedObject as? BotTickerRuleSelection,
+              let item = activeBotTickerCard(id: selection.cardId)?.messages.first,
+              let target = selection.rule.validatedTarget(for: item, using: resolveRoomMuteTarget) else { return nil }
+        return (target, item)
+    }
+
     @objc private func botTickerMuteChannel(_ sender: NSMenuItem) {
-        guard let selection = sender.representedObject as? BotTickerMuteSelection,
-              activeBotTickerCard(id: selection.cardId) != nil,
-              let target = selection.action.validatedTarget(using: resolveRoomMuteTarget) else { return }
+        guard let (target, _) = botTickerRoomRule(sender) else { return }
         onChannelMute?(target)
+    }
+
+    @objc private func botTickerToggleVIP(_ sender: NSMenuItem) {
+        guard let (target, item) = botTickerRoomRule(sender),
+              VIPActionLabel.title(for: item, settings: settings) == sender.title else { return }
+        onToggleVIPChannel?(target)
     }
 
     @objc private func botTickerDismissCard(_ sender: NSMenuItem) {
@@ -2358,10 +2369,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             onTogglePin: { [weak self] in
                 self?.onCardTogglePin?(cardId)
             },
-            onToggleVIP: { [weak self] in
-                guard let self else { return }
-                let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
-                self.onToggleVIPChannel?(currentTitle)
+            onToggleVIP: onToggleVIPChannel == nil ? nil : { [weak self] target in
+                self?.onToggleVIPChannel?(target)
             },
             onSnooze: { [weak self] schedule in
                 guard let self else { return }
@@ -2386,6 +2395,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             },
             onToggleExpand: onToggleExpand
         )
+        view.roomRuleSettings = { [weak self] in self?.settings ?? SettingsSnapshot() }
+        view.currentRoomRuleItem = { [weak self, weak view] in
+            guard let self, let view, view.window === self,
+                  self.cardViewsById[cardId] === view else { return nil }
+            return self.snapshot.cards.first(where: { $0.id == cardId })?.messages.first
+        }
         view.isCopyPresentationActive = { [weak self, weak view] in
             // Menu tracking can retain a view after reconciliation has removed it.
             guard let self, let view else { return false }

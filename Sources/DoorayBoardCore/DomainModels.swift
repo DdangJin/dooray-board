@@ -186,35 +186,38 @@ public struct ThreadIdentity: Equatable, Sendable {
 }
 
 public enum RoomMuteTarget: Hashable, Sendable {
-    case title(String)
-    // Unqualified numeric keys are retained for existing rules without a recorded tenant.
     case conversation(String)
 
-    static func conversationKey(_ id: String, tenantDiscriminator: String?) -> String {
+    package var key: String {
+        switch self { case .conversation(let key): key }
+    }
+
+    package init?(key: String) {
+        guard Self.isValidConversationKey(key) else { return nil }
+        self = .conversation(key)
+    }
+
+    package static func accountKey(_ id: String, accountDiscriminator: String) -> String {
+        "a/\(accountDiscriminator)/\(id)"
+    }
+
+    package static func conversationKey(_ id: String, tenantDiscriminator: String?) -> String {
         tenantDiscriminator.map { "\($0)/\(id)" } ?? id
     }
 
     package static func isValidConversationKey(_ key: String) -> Bool {
-        guard let separator = key.firstIndex(of: "/") else {
+        let scoped = key.hasPrefix("a/") ? key.dropFirst(2) : key[...]
+        guard let separator = scoped.firstIndex(of: "/") else {
             return DeepLinkValidator.isStrictAsciiDigits(key)
         }
-        let discriminator = key[..<separator].utf8
+        let discriminator = scoped[..<separator].utf8
         return discriminator.count == 64
             && discriminator.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
             && DeepLinkValidator.isStrictAsciiDigits(String(key[key.index(after: separator)...]))
     }
 
     func matches(_ item: DoorayNotification) -> Bool {
-        switch self {
-        case .title(let title):
-            return ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: item.title, targetTitle: title, thread: item.thread)
-        case .conversation(let key):
-            func matchesID(_ id: String?) -> Bool {
-                guard let id else { return false }
-                return key == id || key == Self.conversationKey(id, tenantDiscriminator: item.tenantDiscriminator)
-            }
-            return matchesID(item.verifiedMuteChannelId) || matchesID(item.verifiedMuteParentId)
-        }
+        item.matchesRoomRule(key)
     }
 }
 
@@ -274,6 +277,7 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     @ReplayReadRevision var replayReadRevision: UInt64?
     // Stable adapter-provided scope for durable preferences; never displayed.
     package var tenantDiscriminator: String?
+    package var accountDiscriminator: String?
 
     package var isCaptionedPhoto = false
     package var hasMediaPlaceholder: Bool { !isCaptionedPhoto && MediaKind(body: cleanBody) != nil }
@@ -331,6 +335,7 @@ extension DoorayNotification {
     func hasSameConversationScope(as other: Self) -> Bool {
         isTest == other.isTest && tenantHost == other.tenantHost
             && roomReadAccountGeneration == other.roomReadAccountGeneration
+            && accountDiscriminator == other.accountDiscriminator
     }
 
     @discardableResult
@@ -500,14 +505,39 @@ extension DoorayNotification {
         verifiedMuteChannelId == nil ? nil : thread?.parentChannelId
     }
 
-    /// Whether both belong to one conversation. The room ID decides; only test notifications, which have none, compare titles.
+    private func ruleKey(for id: String?) -> String? {
+        guard !isTest, let id, DeepLinkValidator.isStrictAsciiDigits(id) else { return nil }
+        if let accountDiscriminator {
+            return RoomMuteTarget.accountKey(id, accountDiscriminator: accountDiscriminator)
+        }
+        guard tenantHost == nil, tenantDiscriminator == nil else { return nil }
+        return id
+    }
+
+    package var roomRuleKey: String? { ruleKey(for: verifiedMuteChannelId) }
+    package var parentRoomRuleKey: String? { ruleKey(for: verifiedMuteParentId) }
+
+    package func containsRoomRule(includingParent: Bool = true, where matches: (String) -> Bool) -> Bool {
+        guard let key = roomRuleKey else { return false }
+        if matches(key) { return true }
+        if includingParent, let parentRoomRuleKey, matches(parentRoomRuleKey) { return true }
+        // Older ID mutes were scoped to a tenant rather than a member.
+        guard let tenantDiscriminator, let id = verifiedMuteChannelId else { return false }
+        if matches(RoomMuteTarget.conversationKey(id, tenantDiscriminator: tenantDiscriminator)) { return true }
+        guard includingParent, let parent = verifiedMuteParentId, DeepLinkValidator.isStrictAsciiDigits(parent) else { return false }
+        return matches(RoomMuteTarget.conversationKey(parent, tenantDiscriminator: tenantDiscriminator))
+    }
+
+    package func matchesRoomRule(_ key: String, includingParent: Bool = true) -> Bool {
+        containsRoomRule(includingParent: includingParent) { $0 == key }
+    }
+
+    /// Without a room ID only the same local delivery can be grouped.
     public func isSameConversation(as other: DoorayNotification) -> Bool {
         guard hasSameConversationScope(as: other) else { return false }
         if hasSameLocalDelivery(as: other) { return true }
-        guard conversationChannelId == nil, other.conversationChannelId == nil else {
-            return conversationChannelId == other.conversationChannelId
-        }
-        return title == other.title
+        guard let channel = conversationChannelId else { return false }
+        return channel == other.conversationChannelId
     }
 
     package func hasSameLocalDelivery(as other: DoorayNotification) -> Bool {
@@ -533,6 +563,7 @@ struct NotificationReceipt: Equatable, Sendable {
     let count: Int
     let tenantHost: String?
     let roomReadAccountGeneration: UInt64?
+    let accountDiscriminator: String?
     @ReplayReadRevision private(set) var replayReadRevision: UInt64?
     let channelSeq: Int64?
 
@@ -542,6 +573,7 @@ struct NotificationReceipt: Equatable, Sendable {
         count = message.repeatCount
         tenantHost = message.tenantHost
         roomReadAccountGeneration = message.roomReadAccountGeneration
+        accountDiscriminator = message.accountDiscriminator
         replayReadRevision = message.replayReadRevision
         channelSeq = message.channelSeq
     }
@@ -553,7 +585,7 @@ struct NotificationReceipt: Equatable, Sendable {
 
     func sameDelivery(as other: Self) -> Bool {
         id == other.id || (tenantHost == other.tenantHost && roomReadAccountGeneration == other.roomReadAccountGeneration
-            && channelSeq != nil && channelSeq == other.channelSeq)
+            && accountDiscriminator == other.accountDiscriminator && channelSeq != nil && channelSeq == other.channelSeq)
     }
 }
 

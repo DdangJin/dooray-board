@@ -50,6 +50,9 @@ _Avoid_: 중복 알림
 **Priority Tier (우선순위 등급)**:
 대화방 카드와 알림의 긴급도 순위로 `P1(Mention, Direct Message) > P2(Group) > P3(Bot)` 체계를 따른다.
 
+**Room Rule (대화방 규칙)**:
+숨김·일시 알림 끄기·VIP를 계정과 대화방 또는 글타래 ID로 지정한 설정. 부모방 규칙은 부모방 ID로 상속하며, 방 이름은 검색과 표시에만 쓴다.
+
 **VIP Channel (VIP 대화방)**:
 사용자가 우선 보호 대상으로 등록한 대화방으로, 필터 모드(`humanOnly`/`dmAndMentionOnly`)와 `mutedKeywords` 제외 규칙을 우회해 항상 표시되며 부모 대화방 지정 시 하위 글타래에도 상속된다.
 

@@ -154,10 +154,10 @@ public final class AppSessionCoordinator {
             self?.engine.roomMuteTarget(for: item)
         }
         overlayCoordinator.onChannelMute = { [weak self] target in
-            self?.applyRoomMute(target)
+            self?.muteRoom(target)
         }
         overlayCoordinator.onChannelMuteTemporarily = { [weak self] target, duration in
-            self?.applyRoomMute(target, duration: duration)
+            self?.muteRoomTemporarily(target, duration: duration)
         }
         overlayCoordinator.onChannelUnmute = { [weak self] target in
             self?.undoRoomMute(target, temporarily: false)
@@ -223,8 +223,8 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onTogglePrivacyMode = { [weak self] in
             self?.togglePrivacyMode()
         }
-        overlayCoordinator.onToggleVIPChannel = { [weak self] title in
-            self?.toggleVIPRoom(title: title)
+        overlayCoordinator.onToggleVIPChannel = { [weak self] target in
+            self?.toggleVIPRoom(target)
         }
         overlayCoordinator.onResetFilterToAll = { [weak self] in
             self?.resetFilterToAll()
@@ -892,28 +892,24 @@ public final class AppSessionCoordinator {
         logger?.log(logCategory, "privacyModeChanged", fields: ["enabled": .bool(updated.privacyModeEnabled)])
     }
 
-    func addVIPRoom(title: String) {
-        withObservedFocus { finishAddingVIPRoom(engine.addVIPChannel(title: title)) }
+    func addVIPRoom(_ target: RoomMuteTarget) {
+        withObservedFocus { finishVIPRoomChange(engine.addVIPChannel(target)) }
     }
 
-    func finishAddingVIPRoom(_ effects: [BoardEffect]) {
+    func removeVIPRule(_ target: RoomMuteTarget) {
+        withObservedFocus { finishVIPRoomChange(engine.removeVIPRule(target)) }
+    }
+
+    public func toggleVIPRoom(_ target: RoomMuteTarget) {
+        withObservedFocus { finishVIPRoomChange(engine.toggleVIPChannel(target)) }
+        logger?.log("app", "vipRoomToggled")
+    }
+
+    private func finishVIPRoomChange(_ effects: [BoardEffect]) {
         guard !effects.isEmpty else { return }
         applyEffects(effects)
         overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
-    }
-
-    func removeVIPRule(title: String) {
-        applyAdmissionEffects(engine.removeVIPRule(title: title))
-        overlayCoordinator.refreshAppearance()
-        onStatusIconNeedsUpdate?()
-    }
-
-    public func toggleVIPRoom(title: String) {
-        applyAdmissionEffects(engine.toggleVIPChannel(title: title))
-        overlayCoordinator.refreshAppearance()
-        onStatusIconNeedsUpdate?()
-        logger?.log("app", "vipRoomToggled")
     }
 
     public func toggleDimStandbyMode() {
@@ -1330,28 +1326,21 @@ public final class AppSessionCoordinator {
         logger?.log("app", "alertSoundChanged", fields: ["usesDefault": .bool(resolved == "Glass")])
     }
 
-    public func muteRoom(title: String) {
-        applyRoomMute(.title(title))
+    public func muteRoom(_ target: RoomMuteTarget) {
+        applyRoomMute(target)
     }
 
-    public func muteRoomTemporarily(title: String, duration: TimeInterval) {
-        applyRoomMute(.title(title), duration: duration)
+    public func muteRoomTemporarily(_ target: RoomMuteTarget, duration: TimeInterval) {
+        applyRoomMute(target, duration: duration)
     }
 
     private func applyRoomMute(_ target: RoomMuteTarget, duration: TimeInterval? = nil) {
-        withObservedFocus { finishApplyingRoomMute(engine.muteRoom(target, duration: duration)) }
-    }
-
-    func finishApplyingRoomMute(_ effects: [BoardEffect]) {
-        applyEffects(effects)
-        overlayCoordinator.relayoutIfNeeded()
-    }
-
-    public func unmuteTemporaryRoom(title: String) {
-        settingsStore.update { $0.mutedUntilByTitle.removeValue(forKey: title) }
-        overlayCoordinator.refreshAppearance()
-        onStatusIconNeedsUpdate?()
-        rescheduleMaintenanceIfAwake()
+        withObservedFocus {
+            let effects = engine.muteRoom(target, duration: duration)
+            guard !effects.isEmpty else { return }
+            applyEffects(effects)
+            overlayCoordinator.relayoutIfNeeded()
+        }
     }
 
     public func unmuteAllRooms() {
@@ -1361,14 +1350,7 @@ public final class AppSessionCoordinator {
         rescheduleMaintenanceIfAwake()
     }
 
-    public func unmuteRoom(title: String) {
-        settingsStore.update { _ = $0.hiddenChannelTitles.remove(title) }
-        overlayCoordinator.relayoutIfNeeded()
-        onStatusIconNeedsUpdate?()
-        logger?.log("app", "roomUnmuted")
-    }
-
-    func unmuteConversation(_ id: String, temporarily: Bool) {
+    public func unmuteConversation(_ id: String, temporarily: Bool) {
         settingsStore.update {
             if temporarily { $0.mutedUntilByChannelId.removeValue(forKey: id) }
             else { $0.hiddenChannelIds.remove(id) }

@@ -36,11 +36,8 @@ struct ReadSyncAndFilterTests {
         )
         engine.show(item)
         try #require(engine.snapshot.cards.first?.highestPriority == (removeKeyword ? .mention : .group))
-        if temporaryMute {
-            engine.muteChannelTemporarily(title: item.title, duration: 600)
-        } else {
-            engine.hideChannel(title: item.title)
-        }
+        let target = try #require(engine.roomMuteTarget(for: item))
+        engine.muteRoom(target, duration: temporaryMute ? 600 : nil)
         try #require(engine.snapshot.cards.isEmpty)
 
         store.update {
@@ -48,13 +45,9 @@ struct ReadSyncAndFilterTests {
             $0.filterMode = .dmAndMentionOnly
         }
         engine.reclassifyAll()
-        if temporaryMute {
-            engine.undoTemporaryMuteChannel(title: item.title)
-        } else {
-            engine.undoMuteChannel(title: item.title)
-        }
+        engine.undoRoomMute(target, temporarily: temporaryMute)
 
-        #expect(store.load().hiddenChannelTitles.isEmpty && store.load().mutedUntilByTitle.isEmpty)
+        #expect(store.load().hiddenChannelIds.isEmpty && store.load().mutedUntilByChannelId.isEmpty)
         #expect(engine.snapshot.cards.flatMap(\.messages).map(\.priority) == (removeKeyword ? [] : [.mention]))
     }
 
@@ -72,11 +65,12 @@ struct ReadSyncAndFilterTests {
         let card = try #require(engine.snapshot.cards.first)
         try #require(Set(card.messages.map(\.id)) == [candidate.id, sibling.id])
 
+        let target = try #require(engine.roomMuteTarget(for: candidate))
         switch path {
         case .active: break
         case .dismissed: engine.dismissCard(cardId: card.id)
-        case .hidden: engine.hideChannel(title: room)
-        case .temporarilyMuted: engine.muteChannelTemporarily(title: room, duration: 600)
+        case .hidden: engine.muteRoom(target)
+        case .temporarilyMuted: engine.muteRoom(target, duration: 600)
         }
         if path != .active {
             try #require(engine.snapshot.cards.isEmpty)
@@ -91,10 +85,10 @@ struct ReadSyncAndFilterTests {
         switch path {
         case .active: break
         case .dismissed: #expect(engine.restoreLastDismissed().restoredTitle == room)
-        case .hidden: engine.undoMuteChannel(title: room)
-        case .temporarilyMuted: engine.undoTemporaryMuteChannel(title: room)
+        case .hidden: engine.undoRoomMute(target, temporarily: false)
+        case .temporarilyMuted: engine.undoRoomMute(target, temporarily: true)
         }
-        #expect(store.load().hiddenChannelTitles.isEmpty && store.load().mutedUntilByTitle.isEmpty)
+        #expect(store.load().hiddenChannelIds.isEmpty && store.load().mutedUntilByChannelId.isEmpty)
         #expect(engine.snapshot.cards.map(\.id) == [card.id])
         let rows = engine.snapshot.cards.flatMap(\.messages)
         #expect(rows.map(\.id) == [sibling.id, candidate.id])
@@ -105,7 +99,7 @@ struct ReadSyncAndFilterTests {
           arguments: [DisplayMode.dedicatedBoard, .banner])
     func lateConfirmationAppliesParentHiding(mode: DisplayMode) {
         let parent = "개발팀"
-        let (engine, _) = makeEngine(SettingsSnapshot(displayMode: mode, hiddenChannelTitles: [parent]))
+        let (engine, _) = makeEngine(SettingsSnapshot(displayMode: mode, hiddenChannelIds: [ruleKey("100")]))
         let reply = message(1, body: "배포 완료")
         let first = engine.show(reply)
         if mode == .dedicatedBoard {
@@ -139,32 +133,51 @@ struct ReadSyncAndFilterTests {
         engine.showBatch([older, newer], bypassFilter: false)
         #expect(Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) == [older.id, newer.id])
 
-        if temporary {
-            engine.muteChannelTemporarily(title: title, duration: 600)
-        } else {
-            engine.hideChannel(title: title)
-        }
+        let target = RoomMuteTarget.conversation(ruleKey("101"))
+        engine.muteRoom(target, duration: temporary ? 600 : nil)
         #expect(engine.snapshot.cards.isEmpty)
         readThread(engine, through: 5)
 
-        if temporary {
-            engine.undoTemporaryMuteChannel(title: title)
-        } else {
-            engine.undoMuteChannel(title: title)
-        }
-        #expect(store.load().hiddenChannelTitles.isEmpty && store.load().mutedUntilByTitle.isEmpty)
+        engine.undoRoomMute(target, temporarily: temporary)
+        #expect(store.load().hiddenChannelIds.isEmpty && store.load().mutedUntilByChannelId.isEmpty)
         #expect(engine.snapshot.cards.flatMap(\.messages).map(\.cleanBody) == ["Newer reply"])
         #expect(engine.snapshot.dailyHandledCount == 1)
     }
 
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let room = "개발팀 | 운영"
+    private static let account = String(repeating: "a", count: 64)
+
+    private func ruleKey(_ id: String) -> String {
+        RoomMuteTarget.accountKey(id, accountDiscriminator: Self.account)
+    }
+
+    private struct FixtureResolver: DeepLinkResolverPort {
+        let apiHost: String? = ReadSyncAndFilterTests.host
+        func buildChannelURL(channelId: String?, memberId: String?) -> URL? { nil }
+    }
+
+    private final class FixtureDirectory: RoomDirectoryPort {
+        var onRoomsRead: (@Sendable ([RoomReadReceipt], String?, UInt64, Bool) -> Void)?
+        let ruleRooms: [RoomRuleOption]
+
+        init(parentKey: String) {
+            ruleRooms = [RoomRuleOption(key: parentKey, title: "개발팀")]
+        }
+
+        func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool {
+            tenantHost == ReadSyncAndFilterTests.host && accountGeneration == 1
+        }
+
+        func simulateRead() -> SimulatedChannelRead? { nil }
+    }
 
     private func makeEngine(_ settings: SettingsSnapshot = SettingsSnapshot()) -> (BoardEngine, InMemorySettingsStore) {
         let clock = FakeClock(initialDate: now)
         let store = InMemorySettingsStore(initial: settings)
         return (
-            BoardEngine(clock: clock, calendar: FakeCalendar(), settingsStore: store, scheduler: FakeScheduler(clock: clock)),
+            BoardEngine(clock: clock, calendar: FakeCalendar(), settingsStore: store, scheduler: FakeScheduler(clock: clock),
+                        deepLinkResolver: FixtureResolver(), roomDirectory: FixtureDirectory(parentKey: ruleKey("100"))),
             store
         )
     }
@@ -189,6 +202,7 @@ struct ReadSyncAndFilterTests {
         )
         item.tenantHost = Self.host
         item.roomReadAccountGeneration = 1
+        item.accountDiscriminator = Self.account
         return item
     }
 
@@ -415,7 +429,7 @@ struct ReadSyncAndFilterTests {
         switch transition {
         case .active: break
         case .snoozed: engine.snoozeCard(cardId: card.id, duration: 600)
-        case .muted: engine.muteChannelTemporarily(title: room, duration: 600)
+        case .muted: engine.muteRoom(.conversation(ruleKey("101")), duration: 600)
         case .dismissed: engine.dismissCard(cardId: card.id)
         }
         store.update { $0.mutedKeywords = ["[broadcast]"] }
@@ -423,7 +437,7 @@ struct ReadSyncAndFilterTests {
         switch transition {
         case .active: break
         case .snoozed: engine.wakeSnoozedCard(cardId: card.id)
-        case .muted: engine.undoTemporaryMuteChannel(title: room)
+        case .muted: engine.undoRoomMute(.conversation(ruleKey("101")), temporarily: true)
         case .dismissed: _ = engine.restoreLastDismissed()
         }
         let restored = try #require(engine.snapshot.cards.first)
@@ -523,59 +537,45 @@ struct ReadSyncAndFilterTests {
         #expect(engine.snapshot.cards.first?.messages.map(\.id) == [new.id])
     }
 
-    @Test func titleWithSeparatorDoesNotInheritVIPOrHideUntilConfirmed() {
+    @Test func parentRulesOnlyApplyAfterThreadIdentityIsConfirmed() {
         let (engine, store) = makeEngine()
         let raw = message(1)
-        let parent = "개발팀"
+        let parent = RoomMuteTarget.conversation(ruleKey("100"))
         engine.show(raw)
-        engine.toggleVIPChannel(title: parent)
+        engine.toggleVIPChannel(parent)
         #expect(engine.snapshot.cards.first?.isVIP == false)
-        engine.hideChannel(title: parent)
+        engine.muteRoom(parent)
         #expect(engine.snapshot.cards.first?.messages.map(\.id) == [raw.id])
-        engine.undoMuteChannel(title: parent)
+        engine.undoRoomMute(parent, temporarily: false)
 
-        let identity = ThreadIdentity(channelId: "101", parentChannelId: "100", parentRoom: parent, topic: "운영")
+        let identity = ThreadIdentity(channelId: "101", parentChannelId: "100", parentRoom: "개발팀", topic: "운영")
         engine.confirmThreads([identity], tenantHost: Self.host, accountGeneration: 1)
         #expect(engine.snapshot.cards.first?.isVIP == true)
-        engine.hideChannel(title: parent)
+        engine.muteRoom(parent)
         #expect(engine.snapshot.cards.isEmpty)
-        engine.undoMuteChannel(title: parent)
+        engine.undoRoomMute(parent, temporarily: false)
         #expect(engine.snapshot.cards.first?.messages.map(\.id) == [raw.id])
         #expect(engine.snapshot.cards.first?.messages.first?.thread == identity)
 
         store.update { $0.filterMode = .dmAndMentionOnly }
         engine.applyFilterChanges()
         #expect(engine.snapshot.cards.first?.isVIP == true)
-        engine.toggleVIPChannel(title: parent)
+        engine.toggleVIPChannel(parent)
         #expect(engine.snapshot.cards.isEmpty)
-    }
-
-    @Test func titleActionsDoNotTreatUnconfirmedTopicSnippetsAsAliases() {
-        let snippet = room + "…"
-        let longTitle = room + " 진행"
-        let (engine, store) = makeEngine(SettingsSnapshot(
-            hiddenChannelTitles: [snippet], mutedUntilByTitle: [snippet: now.addingTimeInterval(600)], vipChannelTitles: [snippet]
-        ))
-        engine.show(message(1, title: longTitle))
-        engine.unmuteTemporaryChannel(title: longTitle)
-        engine.undoMuteChannel(title: longTitle)
-        engine.toggleVIPChannel(title: longTitle)
-        #expect(store.load().mutedUntilByTitle[snippet] != nil)
-        #expect(store.load().hiddenChannelTitles == [snippet])
-        #expect(store.load().vipChannelTitles == [snippet, longTitle])
     }
 
     @Test func roomReadDuringTemporaryMutePreventsUndoFromRestoringTheCard() {
         let (engine, store) = makeEngine()
         let item = message(1)
         engine.show(item)
-        engine.muteChannelTemporarily(title: room, duration: 600)
+        let target = RoomMuteTarget.conversation(ruleKey("101"))
+        engine.muteRoom(target, duration: 600)
         #expect(engine.snapshot.cards.isEmpty)
 
         readRoom(engine, through: 1)
-        engine.undoTemporaryMuteChannel(title: room)
+        engine.undoRoomMute(target, temporarily: true)
 
-        #expect(store.load().mutedUntilByTitle[room] == nil)
+        #expect(store.load().mutedUntilByChannelId[target.key] == nil)
         #expect(engine.snapshot.cards.isEmpty)
     }
 
@@ -587,12 +587,13 @@ struct ReadSyncAndFilterTests {
         let later = message(3, seq: 7, thread: thread)
         engine.showBatch([old, new, later], bypassFilter: false)
         let original = try #require(engine.snapshot.cards.first)
-        engine.hideChannel(title: room)
+        let target = RoomMuteTarget.conversation(ruleKey("101"))
+        engine.muteRoom(target)
 
         readThread(engine, through: 5)
-        engine.undoMuteChannel(title: room)
+        engine.undoRoomMute(target, temporarily: false)
 
-        #expect(store.load().hiddenChannelTitles.isEmpty)
+        #expect(store.load().hiddenChannelIds.isEmpty)
         #expect(engine.snapshot.cards.first?.id == original.id)
         #expect(engine.snapshot.cards.first?.messages.map(\.id) == [later.id, new.id])
     }
@@ -621,66 +622,24 @@ struct ReadSyncAndFilterTests {
         #expect(engine.snapshot.cards.first?.messages.first?.priority == .mention)
     }
 
-    @Test func undoTemporaryMuteUsesConfirmedTitleInUndoBufferWithoutTouchingParentVIP() {
-        let (engine, store) = makeEngine(SettingsSnapshot(vipChannelTitles: [room]))
-        let prefix = String(repeating: "배포", count: 30)
-        let snippet = room + " | " + prefix + "…"
-        let full = room + " | " + prefix + " 보고서"
-        let identity = ThreadIdentity(channelId: "101", parentRoom: room, topic: prefix + " 보고서")
-        let item = message(1, title: full, thread: identity)
+    @Test func undoThreadMuteAndRemoveExplicitVIPPreserveInheritedVIP() throws {
+        let parentKey = ruleKey("100")
+        let (engine, store) = makeEngine(SettingsSnapshot(vipChannelIds: [parentKey]))
+        let identity = ThreadIdentity(channelId: "101", parentChannelId: "100", parentRoom: room, topic: "Report")
+        let item = message(1, title: "Old display title", thread: identity)
         engine.show(item)
+        let target = try #require(engine.roomMuteTarget(for: item))
 
-        engine.muteChannelTemporarily(title: snippet, duration: 600)
+        engine.muteRoom(target, duration: 600)
         #expect(engine.snapshot.cards.isEmpty)
-        #expect(engine.snapshot.recentNotifications.isEmpty)
-        engine.undoTemporaryMuteChannel(title: full)
-        #expect(store.load().mutedUntilByTitle[snippet] == nil)
+        engine.undoRoomMute(target, temporarily: true)
         #expect(engine.snapshot.cards.first?.messages.map(\.id) == [item.id])
-
-        engine.toggleVIPChannel(title: full)
-        #expect(store.load().vipChannelTitles == [room, full])
-        engine.toggleVIPChannel(title: full)
-        #expect(store.load().vipChannelTitles == [room])
         #expect(engine.snapshot.cards.first?.isVIP == true)
-    }
 
-    @Test func truncatedNormalRoomRulesApplyAndUndoAgainstFullTitle() {
-        let roomFull = String(repeating: "가", count: 140)
-        let room128 = String(roomFull.prefix(128))
-        let (engine, store) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
-
-        let truncatedMsg = message(1, title: room128, body: "처음 메시지")
-        engine.show(truncatedMsg)
-        #expect(engine.snapshot.cards.count == 1)
-
-        // Hide using a title stored cut at 128 UTF-16, then deliver the full-title room & child thread.
-        engine.hideChannel(title: room128)
-        #expect(engine.snapshot.cards.isEmpty)
-
-        let fullMsg = message(2, title: roomFull, body: "전체 제목 메시지")
-        let childThread = ThreadIdentity(channelId: "901", parentRoom: roomFull, topic: "하위 글타래")
-        let threadMsg = message(3, title: "\(roomFull) | 하위 글타래", thread: childThread, body: "글타래 답글")
-        engine.showBatch([fullMsg, threadMsg], bypassFilter: false)
-        #expect(engine.snapshot.cards.isEmpty)
-
-        // Undo with full room title should remove the truncated hidden key.
-        engine.undoMuteChannel(title: roomFull)
-        #expect(store.load().hiddenChannelTitles.isEmpty)
-
-        // Temporary mute with truncated title -> full title blocked -> undo with full title clears key.
-        engine.show(truncatedMsg)
-        engine.muteChannelTemporarily(title: room128, duration: 600)
-        #expect(engine.snapshot.cards.isEmpty)
-        engine.show(fullMsg)
-        #expect(engine.snapshot.cards.isEmpty)
-        engine.undoTemporaryMuteChannel(title: roomFull)
-        #expect(store.load().mutedUntilByTitle.isEmpty)
-
-        // VIP with truncated title -> applies to full room & child thread -> toggle off with full title.
-        engine.toggleVIPChannel(title: room128)
-        #expect(store.load().isVIPChannel(title: roomFull))
-        #expect(store.load().isVIPChannel(title: threadMsg.title, thread: childThread))
-        engine.toggleVIPChannel(title: roomFull)
-        #expect(store.load().vipChannelTitles.isEmpty)
+        engine.toggleVIPChannel(target)
+        #expect(store.load().hasExplicitVIPRule(item))
+        engine.toggleVIPChannel(target)
+        #expect(!store.load().hasExplicitVIPRule(item))
+        #expect(engine.snapshot.cards.first?.isVIP == true)
     }
 }

@@ -2,45 +2,30 @@ import AppKit
 import DoorayBoardCore
 import Foundation
 
-extension RoomMuteTarget {
-    func actionTitle(isThread: Bool, temporarily: Bool = false) -> String {
+/// A menu or VoiceOver action captures the displayed ID and must resolve it again when invoked.
+struct RoomRuleSelection {
+    let target: RoomMuteTarget
+
+    static func target(for item: DoorayNotification) -> RoomMuteTarget? {
+        item.roomRuleKey.map(RoomMuteTarget.conversation)
+    }
+
+    static func muteTitle(isThread: Bool, temporarily: Bool = false) -> String {
         let subject = isThread ? "이 글타래" : "이 대화방"
         let action = temporarily ? "일시 알림 끄기" : "숨기기"
-        switch self {
-        case .title: return "\(subject) \(action)"
-        case .conversation: return "\(subject)만 \(action)"
-        }
+        return "\(subject) \(action)"
     }
-}
-
-/// A contextual mute keeps its advertised scope, but a title must still be unambiguous when selected.
-struct RoomMuteAction {
-    let target: RoomMuteTarget
-    private let titleSource: DoorayNotification?
 
     init?(for item: DoorayNotification, using resolve: (DoorayNotification) -> RoomMuteTarget?) {
         guard let target = resolve(item) else { return nil }
         self.target = target
-        if case .title = target { titleSource = item }
-        else { titleSource = nil }
     }
 
-    func validatedTarget(using resolve: (DoorayNotification) -> RoomMuteTarget?) -> RoomMuteTarget? {
-        // A verified room selection stays scoped even if the competing room is pruned.
-        if let titleSource, resolve(titleSource) != target { return nil }
+    func validatedTarget(
+        for current: DoorayNotification?, using resolve: (DoorayNotification) -> RoomMuteTarget?
+    ) -> RoomMuteTarget? {
+        guard let current, resolve(current) == target else { return nil }
         return target
-    }
-
-    var isTitleRule: Bool { titleSource != nil }
-
-    // VIP only has name rules. Don't turn a stale or room-scoped selection into a name rule.
-    func validatesTitleRule(for current: DoorayNotification?, using resolve: (DoorayNotification) -> RoomMuteTarget?) -> Bool {
-        guard let source = titleSource, let current,
-              current.title == source.title, current.thread == source.thread,
-              current.tenantHost == source.tenantHost,
-              current.roomReadAccountGeneration == source.roomReadAccountGeneration,
-              current.channelId == source.channelId else { return false }
-        return resolve(current) == target
     }
 }
 
@@ -82,20 +67,25 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     private let onActivate: (Bool) -> Void
     private let onDismiss: () -> Void
-    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = { .title($0.title) } {
-        didSet { muteButton?.isEnabled = roomMuteTarget != nil }
+    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = RoomRuleSelection.target {
+        didSet { muteButton?.isEnabled = roomRuleSelection != nil }
     }
-    private var roomMuteTarget: RoomMuteTarget? { card.messages.first.flatMap(resolveRoomMuteTarget) }
-    private var roomMuteAction: RoomMuteAction? {
-        card.messages.first.flatMap { RoomMuteAction(for: $0, using: resolveRoomMuteTarget) }
+    var currentRoomRuleItem: (() -> DoorayNotification?)?
+    var roomRuleSettings: () -> SettingsSnapshot = { SettingsSnapshot() }
+
+    private var roomRuleItem: DoorayNotification? {
+        if let currentRoomRuleItem { return currentRoomRuleItem() }
+        return card.messages.first
+    }
+
+    private var roomRuleSelection: RoomRuleSelection? {
+        card.messages.first.flatMap { RoomRuleSelection(for: $0, using: resolveRoomMuteTarget) }
     }
 
     private let onMute: (RoomMuteTarget) -> Void
     private let onMuteTemporarily: ((RoomMuteTarget, TimeInterval) -> Void)?
     private let onTogglePin: () -> Void
-    private var onToggleVIP: (() -> Void)?
-    var vipThreadActionTitle: String?
-    private var vipActionTitle: String { vipThreadActionTitle ?? (card.isVIP ? "VIP 해제" : "VIP 지정") }
+    private let onToggleVIP: ((RoomMuteTarget) -> Void)?
     private let onSnooze: ((SnoozeSchedule) -> Void)?
     private let onOpenAttachmentLink: (URL) -> Void
     private var onToggleExpand: (() -> Void)?
@@ -297,7 +287,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         onMute: @escaping (RoomMuteTarget) -> Void,
         onMuteTemporarily: ((RoomMuteTarget, TimeInterval) -> Void)? = nil,
         onTogglePin: @escaping () -> Void,
-        onToggleVIP: (() -> Void)? = nil,
+        onToggleVIP: ((RoomMuteTarget) -> Void)? = nil,
         onSnooze: ((SnoozeSchedule) -> Void)? = nil,
         onOpenAttachmentLink: @escaping (URL) -> Void,
         onToggleExpand: (() -> Void)? = nil
@@ -405,7 +395,6 @@ public final class BoardCardView: AccessibleCardContainerView {
         privacyModeEnabled: Bool = false,
         mentionMatcher: any MentionRangeMatching,
         mentionRule: MentionRule,
-        onToggleVIP: (() -> Void)? = nil,
         onToggleExpand: (() -> Void)? = nil
     ) {
         if privacyModeEnabled {
@@ -418,6 +407,8 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
         let isNowNarrow = (frame.width < 360)
         let sameLayout = self.scale == scale
+            && self.card.messages.first?.channelId == card.messages.first?.channelId
+            && self.card.messages.first?.accountDiscriminator == card.messages.first?.accountDiscriminator
             && self.isDense == isDense
             && self.isExpanded == isExpanded
             && abs(self.fontMultiplier - fontMultiplier) < 0.001
@@ -427,9 +418,6 @@ public final class BoardCardView: AccessibleCardContainerView {
             && wasNarrow == isNowNarrow
             && (topRowSingleLineWidth > frame.width - 2 * scale.padding) == isTopRowStacked
 
-        if let onToggleVIP {
-            self.onToggleVIP = onToggleVIP
-        }
         if let onToggleExpand {
             self.onToggleExpand = onToggleExpand
         }
@@ -845,6 +833,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
         messageFields.removeAll(keepingCapacity: true)
         countLabel = nil
+        muteButton?.isEnabled = false
         // A detached link can still receive a press from an accessibility client that retained it.
         for box in clickableAttachmentBoxes { box.onTap = nil }
         clickableAttachmentBoxes.removeAll()
@@ -1372,12 +1361,18 @@ public final class BoardCardView: AccessibleCardContainerView {
             borderAlpha: 0.28,
             toolTip: card.isThread ? "이 글타래 알림 숨기기" : "이 대화방 알림 숨기기"
         )
-        muteButton.isEnabled = roomMuteTarget != nil
-        muteButton.canPerformAction = { [weak self] in self?.roomMuteTarget != nil }
+        muteButton.isEnabled = roomRuleSelection != nil
+        muteButton.canPerformAction = { [weak self] in
+            guard let self else { return false }
+            return self.validatedRoomRuleTarget(self.roomRuleSelection) != nil
+        }
         muteButton.performValidatedTap = { [weak self] in
-            guard let self, let target = self.roomMuteTarget else { return false }
-            self.onMute(target)
-            return true
+            guard let self else { return false }
+            return self.performRoomMute(self.roomRuleSelection)
+        }
+        muteButton.makePointerTap = { [weak self] in
+            let selection = self?.roomRuleSelection
+            return { [weak self] _ in _ = self?.performRoomMute(selection) }
         }
 
         closeButton = PillActionButton(
@@ -2058,13 +2053,13 @@ public final class BoardCardView: AccessibleCardContainerView {
                 }
             )
         }
-        let mute = roomMuteAction
-        if onToggleVIP != nil, let mute, mute.isTitleRule {
-            let actionTitle = vipActionTitle
+        let selection = roomRuleSelection
+        if onToggleVIP != nil, let selection, let item = card.messages.first {
+            let actionTitle = VIPActionLabel.title(for: item, settings: roomRuleSettings())
             actions.append(
                 NSAccessibilityCustomAction(name: actionTitle) { [weak self] in
                     guard let self else { return false }
-                    return self.toggleContextualVIP(mute, label: actionTitle)
+                    return self.toggleContextualVIP(selection, label: actionTitle)
                 }
             )
         }
@@ -2077,12 +2072,10 @@ public final class BoardCardView: AccessibleCardContainerView {
                 }
             )
         }
-        if let mute {
+        if let selection {
             actions.append(
-                NSAccessibilityCustomAction(name: mute.target.actionTitle(isThread: card.isThread)) { [weak self] in
-                    guard let self, let target = mute.validatedTarget(using: self.resolveRoomMuteTarget) else { return false }
-                    self.onMute(target)
-                    return true
+                NSAccessibilityCustomAction(name: RoomRuleSelection.muteTitle(isThread: card.isThread)) { [weak self] in
+                    self?.performRoomMute(selection) == true
                 }
             )
         }
@@ -2321,15 +2314,15 @@ public final class BoardCardView: AccessibleCardContainerView {
             addCopyItem("AI 요약 복사", action: #selector(contextCopySummary))
         }
 
-        let mute = roomMuteAction
-        if onToggleVIP != nil, let mute, mute.isTitleRule {
+        let selection = roomRuleSelection
+        if onToggleVIP != nil, let selection, let item = card.messages.first {
             let vipItem = NSMenuItem(
-                title: vipActionTitle,
+                title: VIPActionLabel.title(for: item, settings: roomRuleSettings()),
                 action: #selector(contextToggleVIP(_:)),
                 keyEquivalent: ""
             )
             vipItem.target = self
-            vipItem.representedObject = mute
+            vipItem.representedObject = selection
             menu.addItem(vipItem)
         }
 
@@ -2357,32 +2350,32 @@ public final class BoardCardView: AccessibleCardContainerView {
             menu.addItem(snoozeRoot)
         }
 
-        if let mute {
+        if let selection {
             let muteItem = NSMenuItem(
-                title: mute.target.actionTitle(isThread: card.isThread),
+                title: RoomRuleSelection.muteTitle(isThread: card.isThread),
                 action: #selector(contextMuteChannel(_:)),
                 keyEquivalent: ""
             )
             muteItem.target = self
-            muteItem.representedObject = mute
+            muteItem.representedObject = selection
             menu.addItem(muteItem)
         }
 
-        if let mute, onMuteTemporarily != nil {
+        if let selection, onMuteTemporarily != nil {
             let muteRoot = NSMenuItem(
-                title: mute.target.actionTitle(isThread: card.isThread, temporarily: true),
+                title: RoomRuleSelection.muteTitle(isThread: card.isThread, temporarily: true),
                 action: nil,
                 keyEquivalent: ""
             )
             let muteSub = NSMenu()
             let mute1h = NSMenuItem(title: "1시간 동안 알림 끄기", action: #selector(contextMute1Hour(_:)), keyEquivalent: "")
             mute1h.target = self
-            mute1h.representedObject = mute
+            mute1h.representedObject = selection
             muteSub.addItem(mute1h)
 
             let mute8h = NSMenuItem(title: "오늘 하루 알림 끄기 (8시간)", action: #selector(contextMuteToday(_:)), keyEquivalent: "")
             mute8h.target = self
-            mute8h.representedObject = mute
+            mute8h.representedObject = selection
             muteSub.addItem(mute8h)
 
             muteRoot.submenu = muteSub
@@ -2431,15 +2424,16 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     @discardableResult
-    private func toggleContextualVIP(_ selection: RoomMuteAction, label: String) -> Bool {
-        guard vipActionTitle == label, let toggle = onToggleVIP,
-              selection.validatesTitleRule(for: card.messages.first, using: resolveRoomMuteTarget) else { return false }
-        toggle()
+    private func toggleContextualVIP(_ selection: RoomRuleSelection, label: String) -> Bool {
+        guard let toggle = onToggleVIP, let current = roomRuleItem,
+              let target = selection.validatedTarget(for: current, using: resolveRoomMuteTarget),
+              VIPActionLabel.title(for: current, settings: roomRuleSettings()) == label else { return false }
+        toggle(target)
         return true
     }
 
     @objc private func contextToggleVIP(_ sender: NSMenuItem) {
-        guard let selection = sender.representedObject as? RoomMuteAction else { return }
+        guard let selection = sender.representedObject as? RoomRuleSelection else { return }
         toggleContextualVIP(selection, label: sender.title)
     }
 
@@ -2452,22 +2446,28 @@ public final class BoardCardView: AccessibleCardContainerView {
         onTogglePin()
     }
 
-    private func validatedRoomMuteTarget(_ sender: NSMenuItem) -> RoomMuteTarget? {
-        (sender.representedObject as? RoomMuteAction)?.validatedTarget(using: resolveRoomMuteTarget)
+    private func validatedRoomRuleTarget(_ selection: RoomRuleSelection?) -> RoomMuteTarget? {
+        selection?.validatedTarget(for: roomRuleItem, using: resolveRoomMuteTarget)
+    }
+
+    @discardableResult
+    private func performRoomMute(_ selection: RoomRuleSelection?) -> Bool {
+        guard let target = validatedRoomRuleTarget(selection) else { return false }
+        onMute(target)
+        return true
     }
 
     @objc private func contextMuteChannel(_ sender: NSMenuItem) {
-        guard let target = validatedRoomMuteTarget(sender) else { return }
-        onMute(target)
+        performRoomMute(sender.representedObject as? RoomRuleSelection)
     }
 
     @objc private func contextMute1Hour(_ sender: NSMenuItem) {
-        guard let target = validatedRoomMuteTarget(sender) else { return }
+        guard let target = validatedRoomRuleTarget(sender.representedObject as? RoomRuleSelection) else { return }
         onMuteTemporarily?(target, 3600)
     }
 
     @objc private func contextMuteToday(_ sender: NSMenuItem) {
-        guard let target = validatedRoomMuteTarget(sender) else { return }
+        guard let target = validatedRoomRuleTarget(sender.representedObject as? RoomRuleSelection) else { return }
         onMuteTemporarily?(target, 8 * 3600)
     }
 
@@ -2497,7 +2497,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     public func performMuteTemporarilyForTesting(_ duration: TimeInterval) {
-        guard let target = roomMuteTarget else { return }
+        guard let target = validatedRoomRuleTarget(roomRuleSelection) else { return }
         onMuteTemporarily?(target, duration)
     }
 

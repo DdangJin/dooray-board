@@ -19,7 +19,7 @@ struct CoreBaselineTests {
         #expect(SettingsKey.fontScalePercent.rawValue == "fontScalePercent")
         #expect(SettingsKey(rawValue: "fontScale") == nil)
         let defaults = SettingsSnapshot()
-        #expect(defaults.vipChannelTitles.isEmpty)
+        #expect(defaults.vipChannelIds.isEmpty)
         #expect(defaults.privacyModeEnabled == false)
         #expect(defaults.mutedKeywords.isEmpty)
         #expect(defaults.alertSoundName == "Glass")
@@ -77,7 +77,7 @@ struct CoreBaselineTests {
         #expect(SettingsSnapshot(fontScalePercent: 200).fontScalePercent == 160)
     }
 
-    @Test("FilterMode.allows and temporary mutedUntilByTitle behave accurately")
+    @Test("Room mute expiry is independent of the room's title")
     func filterModeAndTemporaryMutes() {
         #expect(FilterMode.priorityAll.allows(.bot))
         #expect(FilterMode.humanOnly.allows(.group))
@@ -86,21 +86,54 @@ struct CoreBaselineTests {
         #expect(!FilterMode.dmAndMentionOnly.allows(.group))
 
         let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func message(_ id: String) -> DoorayNotification {
+            DoorayNotification(title: "Same room label", subtitle: nil, body: "A message",
+                               deliveredDate: now, isTest: false, channelId: id)
+        }
         var settings = SettingsSnapshot(
-            hiddenChannelTitles: ["영구숨김방"],
-            mutedUntilByTitle: [
-                "임시뮤트방": now.addingTimeInterval(600),
-                "만료뮤트방": now.addingTimeInterval(-10),
-            ]
+            hiddenChannelIds: ["1"],
+            mutedUntilByChannelId: ["2": now.addingTimeInterval(600), "3": now]
         )
-        #expect(settings.isChannelMuted("영구숨김방", at: now))
-        #expect(settings.isChannelMuted("임시뮤트방", at: now))
-        #expect(!settings.isChannelMuted("만료뮤트방", at: now))
-        #expect(settings.activeTemporaryMutes(at: now).map(\.title) == ["임시뮤트방"])
+        #expect(settings.isChannelMuted(message("1"), at: now))
+        #expect(settings.isChannelMuted(message("2"), at: now))
+        #expect(!settings.isChannelMuted(message("3"), at: now))
+        #expect(settings.activeTemporaryMuteCount(at: now) == 1)
 
         settings.pruneExpiredTemporaryMutes(at: now)
-        #expect(settings.mutedUntilByTitle.count == 1)
-        #expect(settings.mutedUntilByTitle["만료뮤트방"] == nil)
+        #expect(settings.mutedUntilByChannelId == ["2": now.addingTimeInterval(600)])
+    }
+
+    @Test("Room rules do not cross accounts even when the room number and title coincide")
+    func roomRulesSeparateSameTenantAccounts() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let firstAccount = String(repeating: "a", count: 64)
+        let secondAccount = String(repeating: "b", count: 64)
+        let tenant = String(repeating: "c", count: 64)
+        let firstKey = RoomMuteTarget.accountKey("42", accountDiscriminator: firstAccount)
+
+        var first = DoorayNotification(title: "Same room label", subtitle: nil, body: "Message",
+                                       deliveredDate: now, isTest: false, channelId: "42")
+        first.tenantHost = "rooms.example.invalid"
+        first.tenantDiscriminator = tenant
+        first.accountDiscriminator = firstAccount
+        var second = first
+        second.accountDiscriminator = secondAccount
+
+        var settings = SettingsSnapshot(hiddenChannelIds: ["42"], vipChannelIds: [firstKey, "42"])
+        #expect(!settings.isChannelMuted(first, at: now))
+        #expect(!settings.isChannelMuted(second, at: now))
+        #expect(settings.isVIPChannel(first))
+        #expect(!settings.isVIPChannel(second))
+
+        settings.hiddenChannelIds = [firstKey]
+        #expect(settings.isChannelMuted(first, at: now))
+        #expect(!settings.isChannelMuted(second, at: now))
+
+        settings.hiddenChannelIds = [RoomMuteTarget.conversationKey("42", tenantDiscriminator: tenant)]
+        #expect(settings.isChannelMuted(first, at: now))
+        #expect(settings.isChannelMuted(second, at: now))
+        second.tenantDiscriminator = String(repeating: "d", count: 64)
+        #expect(!settings.isChannelMuted(second, at: now))
     }
 
     @Test("Only confirmed threads inherit room settings and group by the verified channel")
@@ -109,12 +142,8 @@ struct CoreBaselineTests {
         let parent = "개발팀 | 운영"
         let topic = "재시작 일정"
         let title = "\(parent) | \(topic)"
-        let identity = ThreadIdentity(channelId: "42", parentRoom: parent, topic: topic)
-        let settings = SettingsSnapshot(
-            hiddenChannelTitles: [parent],
-            mutedUntilByTitle: ["개발팀": now.addingTimeInterval(60)],
-            vipChannelTitles: [parent]
-        )
+        let identity = ThreadIdentity(channelId: "42", parentChannelId: "40", parentRoom: parent, topic: topic)
+        let settings = SettingsSnapshot(hiddenChannelIds: ["40"], vipChannelIds: ["40"])
         let room = NotificationClassifier.makeNotification(
             title: title, subtitle: nil, body: "확인", deliveredDate: now,
             isTest: false, channelId: "41", rule: MentionRule(), channelSeq: 1
@@ -125,16 +154,16 @@ struct CoreBaselineTests {
         )
         #expect(!room.isThread)
         #expect(room.priority == .group)
-        #expect(!settings.isChannelMuted(room.title, at: now, thread: room.thread))
-        #expect(!settings.isVIPChannel(title: room.title, thread: room.thread))
+        #expect(!settings.isChannelMuted(room, at: now))
+        #expect(!settings.isVIPChannel(room))
         #expect(ChannelTitleMatcher.displayTitle(room.title) == title)
         #expect(ChannelTitleMatcher.displayTitle(room.title, hidingThreadTopic: true) == "개발팀")
         #expect(thread.threadComponents?.parentRoom == parent)
         #expect(thread.threadComponents?.threadTopic == topic)
-        #expect(settings.isChannelMuted(thread.title, at: now, thread: thread.thread))
-        #expect(settings.isVIPChannel(title: thread.title, thread: thread.thread))
+        #expect(settings.isChannelMuted(thread, at: now))
+        #expect(settings.isVIPChannel(thread))
+        #expect(!settings.hasExplicitVIPRule(thread))
         #expect(ChannelTitleMatcher.displayTitle(thread.title, hidingThreadTopic: true, thread: identity) == parent)
-        #expect(!ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: "개발팀", thread: identity))
 
         let sameThreadNewTitle = DoorayNotification(
             title: "변경된 제목", subtitle: nil, body: "다음 답글",
@@ -152,16 +181,8 @@ struct CoreBaselineTests {
         #expect(!snapshot.isRoomVisible(for: otherThread))
         #expect(!snapshot.isRoomVisible(for: room))
 
-        let shortened = String(repeating: "가", count: 60) + "…"
-        let full = String(repeating: "가", count: 70)
-        let shortenedIdentity = ThreadIdentity(channelId: "43", parentRoom: parent, topic: shortened)
-        #expect(ChannelTitleMatcher.matchesRoomOrParent(
-            candidateTitle: "\(parent) | \(shortened)", targetTitle: "\(parent) | \(full)", thread: shortenedIdentity
-        ))
-        #expect(!ChannelTitleMatcher.matchesRoomOrParent(
-            candidateTitle: "\(parent) | \(shortened)", targetTitle: "\(parent) | \(full)"
-        ))
-        #expect(!ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: "개발 | 공지…", targetTitle: "개발 | 공지"))
+        #expect(!settings.isChannelMuted(otherThread, at: now))
+        #expect(!settings.isVIPChannel(otherThread))
     }
 
     @Test("The same message is the same room and sequence for the same account, whatever its text")

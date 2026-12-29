@@ -52,7 +52,7 @@ extension BoardEngine {
             }
             guard updated, let latest = card.retainedMessages.first else { return false }
             boundCardRetentionLocked(&card)
-            card.isVIP = settings.isVIPChannel(title: card.title, thread: latest.thread)
+            card.isVIP = settings.isVIPChannel(latest)
             return true
         }
         func clearIneligibleSummary(_ card: inout ChannelCard) {

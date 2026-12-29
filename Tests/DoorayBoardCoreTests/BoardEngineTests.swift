@@ -37,14 +37,10 @@ private final class StubWorkspace: @unchecked Sendable, WorkspacePort {
 private final class StubRoomDirectory: RoomDirectoryPort {
     var onRoomsRead: (@Sendable ([RoomReadReceipt], String?, UInt64, Bool) -> Void)?
     var accountGeneration: UInt64?
-    /// Titles that another listed room also uses.
-    var sharedTitles: Set<String> = []
+    var ruleRooms: [RoomRuleOption] = []
 
     func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool {
         tenantHost == nil || accountGeneration == self.accountGeneration
-    }
-    func isRoomTitleShared(_ title: String, besides channelId: String?) -> Bool {
-        sharedTitles.contains(title)
     }
     func simulateRead() -> SimulatedChannelRead? { nil }
 }
@@ -59,7 +55,7 @@ private enum FixtureRoom {
         var sequence: Int64 = 0
     }
 
-    /// One room per title, as the server has.
+    /// Default fixture ID for tests that only exercise one room per label.
     static func id(titled title: String) -> String {
         state.lock.withLock {
             if let id = state.rooms[title] { return id }
@@ -590,49 +586,73 @@ struct BoardEngineTests {
         #expect(h.engine.bannerNotifications.map(\.id) == (sameOrigin ? [] : [second.id]))
     }
 
-    @Test("Muting uses the title while it names one room, and the room itself once another room shares it",
+    @Test("A room without a verified ID cannot be muted", arguments: DisplayMode.allCases)
+    func unverifiedRoomCannotBeMuted(mode: DisplayMode) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+        let item = DoorayNotification(title: "Shared Room", subtitle: nil, body: "Current",
+                                      deliveredDate: h.clock.now(), isTest: false)
+        h.engine.show(item)
+        #expect(h.engine.roomMuteTarget(for: item) == nil)
+    }
+
+    @Test("Recent room rules keep same-title rooms separate and reject stale account actions",
           arguments: DisplayMode.allCases)
-    func muteTargetFollowsWhetherTheTitleIsShared(mode: DisplayMode) {
-        let title = "Shared Room"
+    func roomRulesFollowVerifiedAccount(mode: DisplayMode) throws {
         let resolver = SwitchingDeepLinkResolver()
         let directory = StubRoomDirectory()
         directory.accountGeneration = 1
-        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .priorityAll),
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode),
                             deepLinkResolver: resolver, roomDirectory: directory)
         let scope = String(repeating: "b", count: 64)
-        var item = makeNotif(title: title, body: "Alex: Current", deliveredDate: h.clock.now(), channelId: "902")
+        var item = makeNotif(title: "Shared Room", body: "Alex: Current", deliveredDate: h.clock.now(), channelId: "902")
         item.tenantHost = resolver.apiHost
         item.roomReadAccountGeneration = 1
-        item.tenantDiscriminator = scope
+        item.accountDiscriminator = scope
         h.engine.show(item)
-        #expect(h.engine.roomMuteTarget(for: item) == .title(title))
+        let target = try #require(h.engine.roomMuteTarget(for: item))
+        #expect(target == .conversation("a/\(scope)/902"))
 
-        directory.sharedTitles = [title]
-        #expect(h.engine.roomMuteTarget(for: item) == .conversation("\(scope)/902"))
-        // Nothing but the tenant scope can keep a room rule apart from the same number elsewhere.
-        var unscoped = item
-        unscoped.tenantDiscriminator = nil
-        #expect(h.engine.roomMuteTarget(for: unscoped) == nil)
+        var other = makeNotif(title: item.title, body: "Another room", deliveredDate: h.clock.now(), channelId: "903")
+        other.tenantHost = item.tenantHost
+        other.roomReadAccountGeneration = 1
+        other.accountDiscriminator = scope
+        h.engine.show(other)
+        #expect(h.engine.recentRuleRooms.map(\.key) == ["a/\(scope)/903", target.key])
 
-        // The next account's room list says nothing about this message's title.
-        directory.sharedTitles = []
+        var renamed = makeNotif(title: "Renamed Room", body: "Same room", deliveredDate: h.clock.now(), channelId: "902")
+        renamed.tenantHost = item.tenantHost
+        renamed.roomReadAccountGeneration = 1
+        renamed.accountDiscriminator = scope
+        h.engine.show(renamed)
+        #expect(h.engine.recentRuleRooms == [
+            RoomRuleOption(key: target.key, title: "Renamed Room"),
+            RoomRuleOption(key: "a/\(scope)/903", title: "Shared Room"),
+        ])
+
+        h.engine.addVIPChannel(target)
+        h.engine.muteRoom(target)
         directory.accountGeneration = 2
-        #expect(h.engine.roomMuteTarget(for: item) == .conversation("\(scope)/902"))
-
-        _ = h.engine.hideChannel(title: title)
-        #expect(h.store.load().hiddenChannelTitles == [title])
-        #expect(h.engine.recentHistory().filter(\.isCurrentlyVisible).isEmpty)
+        #expect(h.engine.roomMuteTarget(for: item) == nil)
+        #expect(h.engine.recentRuleRooms.isEmpty)
+        h.engine.removeVIPRule(target)
+        h.engine.undoRoomMute(target, temporarily: false)
+        h.engine.muteRoom(target)
+        h.engine.addVIPChannel(target)
+        #expect(h.store.load().hiddenChannelIds.isEmpty)
+        #expect(h.store.load().vipChannelIds.isEmpty)
+        #expect(h.engine.recentHistory().filter(\.isCurrentlyVisible).map(\.id) == [other.id])
     }
 
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
     func explicitRoomMuteOnlyAffectsItsOrigin(mode: DisplayMode, temporary: Bool) throws {
-        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+        let resolver = SwitchingDeepLinkResolver()
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode), deepLinkResolver: resolver)
         func item(_ record: Int64, _ host: String, _ title: String, _ channel: String) -> DoorayNotification {
             var notification = makeNotif(title: title, body: "Alex: Note \(record)",
                                          deliveredDate: h.clock.now().addingTimeInterval(Double(record)),
                                          channelId: channel)
             notification.tenantHost = host
-            notification.tenantDiscriminator = String(repeating: host == "alpha.example" ? "a" : "b", count: 64)
+            notification.accountDiscriminator = String(repeating: host == "alpha.example" ? "a" : "b", count: 64)
             return notification
         }
         let room = item(1, "alpha.example", "Weekly Updates", "901")
@@ -641,10 +661,6 @@ struct BoardEngineTests {
         h.engine.showBatch([room, alias, other])
 
         let target = try #require(h.engine.roomMuteTarget(for: room))
-        guard case .conversation = target else {
-            Issue.record("Expected an explicit room action, not a title rule")
-            return
-        }
         _ = h.engine.muteRoom(target, duration: temporary ? 600 : nil)
         #expect(Set(h.engine.recentHistory().filter(\.isCurrentlyVisible).map(\.id)) == [alias.id, other.id])
 
@@ -1393,6 +1409,7 @@ struct BoardEngineTests {
                 inferSenderFromBody: false, thread: thread, channelSeq: 3
             )
             item.tenantHost = "tenant.example"
+            item.accountDiscriminator = String(repeating: "a", count: 64)
             return item
         }
         func visibleIDs() -> Set<UUID> {
@@ -1432,6 +1449,7 @@ struct BoardEngineTests {
         let body = "커스텀알람"
         var first = makeNotif(title: title, body: body, deliveredDate: h.clock.now(), channelId: "9101")
         first.tenantHost = resolver.apiHost
+        first.accountDiscriminator = String(repeating: "a", count: 64)
         h.engine.show(first, bypassFilter: false)
         try #require(h.engine.visibleCount == 1)
         try #require(h.engine.snapshot.recentNotifications.first?.priority == .dm)
@@ -1440,6 +1458,7 @@ struct BoardEngineTests {
         var second = makeNotif(title: title, body: body, deliveredDate: h.clock.now(),
                                channelId: distinctRoom ? "9102" : "9101")
         second.tenantHost = resolver.apiHost
+        second.accountDiscriminator = first.accountDiscriminator
         let effects = h.engine.show(second, bypassFilter: false)
         let expectedPriority: PriorityTier = distinctRoom ? .bot : .dm
         let expectedVisibleIDs: Set<UUID> = distinctRoom ? [] : [first.id, second.id]
@@ -1457,7 +1476,7 @@ struct BoardEngineTests {
     func vipBannerBroadcastDowngradeUpdatesWithoutReplay(stackHidden: Bool) throws {
         let room = "Deploy room"
         let h = makeHarness(settings: SettingsSnapshot(
-            displayMode: .banner, filterMode: .humanOnly, vipChannelTitles: [room]
+            displayMode: .banner, filterMode: .humanOnly, vipChannelIds: ["9101"]
         ))
         let first = makeNotif(title: room, body: "커스텀알람",
                               deliveredDate: h.clock.now(), channelId: "9101")
@@ -1525,7 +1544,7 @@ struct BoardEngineTests {
     func snoozedBroadcastDowngradeHonorsHumanFilterAtWake(isVIP: Bool) throws {
         let room = "Deploy room"
         let h = makeHarness(settings: SettingsSnapshot(
-            displayMode: .dedicatedBoard, filterMode: .humanOnly, vipChannelTitles: isVIP ? [room] : []
+            displayMode: .dedicatedBoard, filterMode: .humanOnly, vipChannelIds: isVIP ? ["9101"] : []
         ))
         let engine = h.engine
         let now = h.clock.now()
@@ -1550,6 +1569,35 @@ struct BoardEngineTests {
         #expect(visible.map(\.id) == expectedIDs, "Visible priorities: \(visible.map(\.priority))")
     }
 
+    @Test(arguments: DisplayMode.allCases)
+    func mutingOneRoomLeavesSameTitleSnoozesIntact(mode: DisplayMode) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+        let first = makeNotif(title: "Shift handover", body: "Alex: Pending",
+                              deliveredDate: h.clock.now(), channelId: "9001")
+        let second = makeNotif(title: first.title, body: "Blair: Done",
+                               deliveredDate: h.clock.now(), channelId: "9002")
+        h.engine.showBatch([first, second])
+        let firstCardId = try #require(mode == .banner ? first.id : h.engine.snapshot.cards.first {
+            $0.channelId == first.channelId
+        }?.id)
+        let secondCardId = try #require(mode == .banner ? second.id : h.engine.snapshot.cards.first {
+            $0.channelId == second.channelId
+        }?.id)
+        h.engine.snoozeCard(cardId: firstCardId, duration: 60)
+        h.engine.snoozeCard(cardId: secondCardId, duration: 60)
+        try #require(h.engine.snapshot.snoozedCards.count == 2)
+
+        let target = try #require(h.engine.roomMuteTarget(for: first))
+        h.engine.muteRoom(target)
+        #expect(h.engine.snapshot.snoozedCards.map(\.card.channelId) == ["9002"])
+        let effects = h.engine.wakeAllSnoozedCards()
+        if mode == .banner {
+            #expect(presented(effects) == [second.id])
+        } else {
+            #expect(h.engine.snapshot.cards.flatMap(\.messages).map(\.id) == [second.id])
+        }
+    }
+
     @Test(arguments: [false, true])
     func temporaryMuteUndoPreservesPhotoPreview(completesWhileMuted: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
@@ -1560,14 +1608,15 @@ struct BoardEngineTests {
         if !completesWhileMuted {
             h.engine.applyAttachment(notificationId: item.id, channelId: item.channelId, attachment: preview)
         }
-        h.engine.muteChannelTemporarily(title: item.title, duration: 600)
+        let target = try #require(h.engine.roomMuteTarget(for: item))
+        h.engine.muteRoom(target, duration: 600)
         #expect(h.engine.snapshot.cards.isEmpty)
         if completesWhileMuted {
             h.engine.applyAttachment(notificationId: item.id, channelId: item.channelId, attachment: preview)
             #expect(h.engine.snapshot.cards.isEmpty)
         }
 
-        h.engine.undoTemporaryMuteChannel(title: item.title)
+        h.engine.undoRoomMute(target, temporarily: true)
         let restored = try #require(h.engine.snapshot.cards.first?.messages.first)
         #expect(restored.id == item.id)
         #expect(restored.attachment == preview)
@@ -1687,11 +1736,11 @@ struct BoardEngineTests {
           arguments: ["vip", "notVIP", "hidden", "read", "partiallyRead"])
     func vipParentAdmitsUnreadThreadReply(reason: String) {
         let parent = "개발팀"
-        let thread = ThreadIdentity(channelId: "9101", parentRoom: parent, topic: "운영")
+        let thread = ThreadIdentity(channelId: "9101", parentChannelId: "9100", parentRoom: parent, topic: "운영")
         let h = makeHarness(settings: SettingsSnapshot(
             displayMode: .banner, filterMode: .dmAndMentionOnly,
-            hiddenChannelTitles: reason == "hidden" ? [parent] : [],
-            vipChannelTitles: reason == "notVIP" ? [] : [parent]
+            hiddenChannelIds: reason == "hidden" ? ["9100"] : [],
+            vipChannelIds: reason == "notVIP" ? [] : ["9100"]
         ))
         let reply = NotificationClassifier.makeNotification(
             title: "개발팀 | 운영", subtitle: nil, body: "배포 결과를 공유합니다.",
@@ -2282,14 +2331,14 @@ struct BoardEngineTests {
         engine.snoozeCard(cardId: try #require(engine.snapshot.cards.first?.id), duration: 60)
         let pinned = try fillPinnedBoard(engine, now: h.clock.now(), count: 29)
         let late = makeNotif(title: title, body: "Sender: Photo", deliveredDate: h.clock.now(), channelId: "2")
-        engine.hideChannel(title: "Room")
+        engine.muteRoom(.conversation("3"))
         engine.show(late)
         try #require(engine.snapshot.cards.count == 30)
         h.scheduler.advance(by: 60)
         try #require(engine.snapshot.snoozedCards.count == 1)
         #expect(h.scheduler.pendingCount == 0)
 
-        let effects = engine.confirmThreads([ThreadIdentity(channelId: "2", parentRoom: "Room", topic: "Topic")])
+        let effects = engine.confirmThreads([ThreadIdentity(channelId: "2", parentChannelId: "3", parentRoom: "Room", topic: "Topic")])
         #expect(engine.snapshot.cards.count == 30)
         #expect(pinned.isSubset(of: Set(engine.snapshot.cards.map(\.id))))
         let active = engine.snapshot.cards.flatMap(\.messages).map(\.id)
@@ -2313,7 +2362,7 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(
             displayMode: .dedicatedBoard, mentionKeywords: ["@김개발"],
             autoExpireOption: change == .autoExpiry ? .minutes30 : .off,
-            vipChannelTitles: change == .vipRule ? [title] : []
+            vipChannelIds: change == .vipRule ? ["2"] : []
         ))
         let engine = h.engine
         let now = h.clock.now()
@@ -2378,7 +2427,7 @@ struct BoardEngineTests {
             h.store.update { $0.mentionKeywords = [] }
             effects = engine.reclassifyAll()
         case .vipRule:
-            effects = engine.removeVIPRule(title: title)
+            effects = engine.removeVIPRule(.conversation("2"))
         case .threadConfirmation:
             effects = engine.confirmThreads([ThreadIdentity(channelId: "2", parentRoom: "Resident", topic: "Topic")])
         case .roomMute:
@@ -3061,16 +3110,19 @@ struct BoardEngineTests {
         }
     }
 
-    @Test("Test notifications, which name no room, are grouped by title", arguments: [DisplayMode.dedicatedBoard, .banner])
-    func testNotificationsGroupByTitle(mode: DisplayMode) {
+    @Test("Test notifications group by their explicit fixture room, never by title",
+          arguments: [DisplayMode.dedicatedBoard, .banner])
+    func testNotificationsGroupById(mode: DisplayMode) {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
         let now = h.clock.now()
-        let first = makeNotif(title: "Weekly Updates", body: "Alex: Schedule posted", deliveredDate: now, isTest: true)
-        let second = makeNotif(title: "Weekly Updates", body: "Blair: Notes published",
-                               deliveredDate: now.addingTimeInterval(1), isTest: true)
-        let other = makeNotif(title: "Daily Updates", body: "Blair: Notes published",
+        let first = makeNotif(title: "Weekly Updates", body: "Alex: Schedule posted",
+                              deliveredDate: now, isTest: true, channelId: "901")
+        let second = makeNotif(title: "Renamed", body: "Blair: Notes published",
+                               deliveredDate: now.addingTimeInterval(1), isTest: true, channelId: "901")
+        let other = makeNotif(title: first.title, body: "Blair: Notes published",
                               deliveredDate: now.addingTimeInterval(2), isTest: true)
-        let server = makeNotif(title: "Weekly Updates", body: "Dana: Real message", deliveredDate: now.addingTimeInterval(3))
+        let server = makeNotif(title: first.title, body: "Dana: Real message",
+                               deliveredDate: now.addingTimeInterval(3), channelId: "901")
         h.engine.showBatch([first, second, other], bypassFilter: true)
         h.engine.show(server)
 
@@ -3654,10 +3706,10 @@ struct BoardEngineTests {
     func unpinReappliesHumanOnlyFilter(isVIP: Bool) throws {
         let room = "Dooray! News"
         let h = makeHarness(settings: SettingsSnapshot(
-            displayMode: .dedicatedBoard, vipChannelTitles: isVIP ? [room] : []
+            displayMode: .dedicatedBoard, vipChannelIds: isVIP ? ["333"] : []
         ))
         let engine = h.engine
-        let bot = makeNotif(title: room, body: "Comment", deliveredDate: h.clock.now())
+        let bot = makeNotif(title: room, body: "Comment", deliveredDate: h.clock.now(), channelId: "333")
 
         engine.show(bot)
         let card = try #require(engine.snapshot.cards.first)
@@ -3886,7 +3938,7 @@ struct BoardEngineTests {
         let h = makeHarness(
             settings: SettingsSnapshot(
                 mentionKeywords: ["@김개발"],
-                hiddenChannelTitles: ["숨김방"],
+                hiddenChannelIds: ["101"],
                 isPaused: true,
                 playSoundOnHighPriority: true
             )
@@ -4038,9 +4090,9 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.cards.count == 1)
         #expect(h.engine.snapshot.cards.first?.channelId == "7002")
 
-        h.engine.hideChannel(title: "테스트")
-        #expect(h.engine.snapshot.cards.isEmpty)
-        #expect(h.store.load().hiddenChannelTitles.contains("테스트"))
+        #expect(h.engine.roomMuteTarget(for: testMsg) == nil)
+        h.engine.muteRoom(.conversation("7002"))
+        #expect(h.engine.snapshot.cards.first?.messages.first?.id == testMsg.id)
 
         h.engine.setBoardHidden(true)
         #expect(h.engine.snapshot.isBoardHidden)
@@ -4434,9 +4486,9 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "9500" })?.highestPriority == .bot)
     }
 
-    @Test("Learned bot room identity does not hide a DM from another tenant",
-          arguments: [DisplayMode.dedicatedBoard, .banner])
-    func learnedBotRoomIsTenantScoped(mode: DisplayMode) throws {
+    @Test("Learned bot room identity does not hide a DM from another account",
+          arguments: [DisplayMode.dedicatedBoard, .banner], [true, false])
+    func learnedBotRoomIsAccountScoped(mode: DisplayMode, sameHost: Bool) throws {
         var settings = SettingsSnapshot(displayMode: mode)
         settings.filterMode = .dmAndMentionOnly
         let h = makeHarness(settings: settings)
@@ -4444,6 +4496,7 @@ struct BoardEngineTests {
         let title = "이디자인"
         var bot = makeNotif(title: title, body: "Alert Monitor", deliveredDate: now, channelId: "9300")
         bot.tenantHost = "alpha.example"
+        bot.accountDiscriminator = String(repeating: "a", count: 64)
         try #require(bot.priority == .bot)
         h.engine.show(bot)
 
@@ -4454,15 +4507,17 @@ struct BoardEngineTests {
                 h.engine.snapshot.cards.contains { $0.messages.contains { $0.id == notification.id } }
         }
 
-        var sameTenant = makeNotif(title: title, body: "다시 볼게요",
-                                   deliveredDate: now.addingTimeInterval(1), channelId: channelId)
-        sameTenant.tenantHost = bot.tenantHost
-        var otherTenant = makeNotif(title: title, body: "네 맞아요",
-                                    deliveredDate: now.addingTimeInterval(2), channelId: channelId)
-        otherTenant.tenantHost = "beta.example"
-        try #require(sameTenant.priority == .dm && otherTenant.priority == .dm)
-        #expect(isDisplayed(sameTenant) == false)
-        #expect(isDisplayed(otherTenant))
+        var sameAccount = makeNotif(title: "Renamed", body: "다시 볼게요",
+                                    deliveredDate: now.addingTimeInterval(1), channelId: channelId)
+        sameAccount.tenantHost = bot.tenantHost
+        sameAccount.accountDiscriminator = bot.accountDiscriminator
+        var otherAccount = makeNotif(title: title, body: "네 맞아요",
+                                     deliveredDate: now.addingTimeInterval(2), channelId: channelId)
+        otherAccount.tenantHost = sameHost ? bot.tenantHost : "beta.example"
+        otherAccount.accountDiscriminator = String(repeating: "b", count: 64)
+        try #require(sameAccount.priority == .dm && otherAccount.priority == .dm)
+        #expect(isDisplayed(sameAccount) == false)
+        #expect(isDisplayed(otherAccount))
     }
 
     @Test("Different tenants' senders do not establish a shared group room")
@@ -4475,15 +4530,18 @@ struct BoardEngineTests {
         let channelId = "9300"
         var first = makeNotif(title: title, body: "김개발: 회의 시작", deliveredDate: now, channelId: channelId)
         first.tenantHost = "alpha.example"
+        first.accountDiscriminator = String(repeating: "a", count: 64)
         var second = makeNotif(title: title, body: "박리드: 일정 변경", deliveredDate: now.addingTimeInterval(1),
                                channelId: channelId)
         second.tenantHost = "beta.example"
+        second.accountDiscriminator = String(repeating: "b", count: 64)
         try #require(first.sender != nil && second.sender != nil && first.sender != second.sender)
         h.engine.showBatch([first, second], bypassFilter: false)
 
         var dm = makeNotif(title: title, body: "네 맞아요", deliveredDate: now.addingTimeInterval(2),
                            channelId: channelId)
         dm.tenantHost = second.tenantHost
+        dm.accountDiscriminator = second.accountDiscriminator
         try #require(dm.priority == .dm)
         h.engine.show(dm)
         #expect(h.engine.snapshot.cards.flatMap(\.messages).contains { $0.id == dm.id && $0.priority == .dm })
@@ -4498,8 +4556,10 @@ struct BoardEngineTests {
         let body = "커스텀알람"
         var first = makeNotif(title: "첫 대화", body: body, deliveredDate: now, channelId: "9300")
         first.tenantHost = "alpha.example"
+        first.accountDiscriminator = String(repeating: "a", count: 64)
         var second = makeNotif(title: "다른 대화", body: body, deliveredDate: now.addingTimeInterval(1), channelId: "9400")
         second.tenantHost = "beta.example"
+        second.accountDiscriminator = String(repeating: "b", count: 64)
         try #require(first.priority == .dm && second.priority == .dm)
         h.engine.show(first)
         h.engine.show(second)
@@ -4957,19 +5017,19 @@ struct BoardEngineTests {
         #expect(Set(hCold.engine.snapshot.cards.compactMap(\.channelId)) == ["c3", "c2", "c1"])
 
         // 4. A message that was read before it arrived is still captured in recentNotifications, whereas muted rooms are excluded
-        let hReadSkip = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, hiddenChannelTitles: ["숨긴방"]))
+        let hReadSkip = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, hiddenChannelIds: ["7002"]))
         var skippedRead = makeNotif(title: "스킵된방", body: "박리드: 놓친 메시지", deliveredDate: t0, channelId: "7001", channelSeq: 3)
         skippedRead.roomReadAccountGeneration = 0
         hReadSkip.engine.markRoomsRead([RoomReadReceipt(channelId: "7001", through: 3)], tenantHost: nil, accountGeneration: 0)
-        let mutedNotif = makeNotif(title: "숨긴방", body: "박리드: 숨김", deliveredDate: t0.addingTimeInterval(1), channelId: "mute-ch")
+        let mutedNotif = makeNotif(title: "숨긴방", body: "박리드: 숨김", deliveredDate: t0.addingTimeInterval(1), channelId: "7002")
         hReadSkip.engine.showBatch([skippedRead, mutedNotif], bypassFilter: false)
         #expect(hReadSkip.engine.snapshot.cards.isEmpty)
         #expect(hReadSkip.engine.snapshot.recentNotifications.map(\.id) == [skippedRead.id])
         hReadSkip.engine.replayLatest()
         #expect(hReadSkip.engine.snapshot.cards.first?.channelId == "7001")
 
-        // hideChannel purges from recentNotifications
-        hReadSkip.engine.hideChannel(title: "스킵된방")
+        // Hiding a room also removes its notifications from recent history.
+        hReadSkip.engine.muteRoom(.conversation("7001"))
         #expect(hReadSkip.engine.snapshot.recentNotifications.isEmpty)
 
         // 5. replayNotification(id:) preserves attachment/mention, unhides board, and resists immediate auto-expire
@@ -5090,14 +5150,6 @@ struct BoardEngineTests {
         let unrelated = makeNotif(title: "이디자인", body: "짧은 인사", deliveredDate: now.addingTimeInterval(1), channelId: "other-ch")
         let nextEffects = hHidden.engine.show(unrelated)
         #expect(!nextEffects.contains(where: { if case .requestCardSummary = $0 { return true }; return false }))
-
-        // 4. hideChannel uses ChannelTitleMatcher across multi-tenant prefix
-        let hMute = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
-        let tenantRoom = makeNotif(title: "[CORP] 공지방", body: "김개발: 공지", deliveredDate: now, channelId: "8001")
-        hMute.engine.show(tenantRoom)
-        #expect(hMute.engine.snapshot.cards.count == 1)
-        hMute.engine.hideChannel(title: "공지방")
-        #expect(hMute.engine.snapshot.cards.isEmpty)
 
         // 5. Cross-room broadcast custom webhook downgrades first card from .dm -> .bot and learns non-DM
         let hBroadcast = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
@@ -5274,13 +5326,13 @@ struct BoardEngineTests {
             title: "조용히할방",
             body: "김개발: 테스트",
             deliveredDate: h.clock.now(),
-            channelId: "ch-mute"
+            channelId: "8901"
         )
         _ = h.engine.show(nMute)
         let cardToDismiss = h.engine.snapshot.cards.first!
         _ = h.engine.dismissCard(cardId: cardToDismiss.id)
         #expect(h.engine.snapshot.dismissedHistory.count == 1)
-        _ = h.engine.hideChannel(title: "조용히할방")
+        h.engine.muteRoom(.conversation("8901"))
         #expect(h.engine.snapshot.dismissedHistory.isEmpty)
 
         // 2. markCardsSummarizing batches multiple summary loading states into a single .renderBoard
@@ -5339,7 +5391,7 @@ struct BoardEngineTests {
                 title: "알람방-\(i)",
                 body: "Deploy Bot: ok",
                 deliveredDate: h.clock.now(),
-                channelId: "bot-\(i)"
+                channelId: "\(9500 + i)"
             )
             _ = h.engine.show(bot)
         }
@@ -5347,12 +5399,12 @@ struct BoardEngineTests {
             title: "알람방-519",
             body: "서버 정상 복구",
             deliveredDate: h.clock.now(),
-            channelId: "bot-519"
+            channelId: "10019"
         )
         let probeEffects = h.engine.show(laterProbe)
         let renderedCard = probeEffects.compactMap { eff -> ChannelCard? in
             if case .renderBoard(let snap) = eff {
-                return snap.cards.first(where: { $0.channelId == "bot-519" })
+                return snap.cards.first(where: { $0.channelId == "10019" })
             }
             return nil
         }.first
@@ -5365,22 +5417,22 @@ struct BoardEngineTests {
 
         // 1. humanOnly filters out .bot while keeping .group, .dm, .mention
         let botMsg = makeNotif(title: "CI Alerts", body: "GitHub Bot: passed", deliveredDate: h.clock.now(), channelId: "ch-bot")
-        let grpMsg = makeNotif(title: "개발팀", body: "박리드: 배포 완료", deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "ch-grp")
+        let grpMsg = makeNotif(title: "개발팀", body: "박리드: 배포 완료", deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "8001")
         let dmMsg = makeNotif(title: "이디자인", body: "잠시 확인 부탁", deliveredDate: h.clock.now().addingTimeInterval(2), channelId: "ch-dm")
         _ = h.engine.showBatch([botMsg, grpMsg, dmMsg])
         #expect(h.engine.snapshot.cards.map(\.title) == ["이디자인", "개발팀"])
 
         // 2. Temporary mute removes card & blocks arrivals until expiry
-        _ = h.engine.muteChannelTemporarily(title: "개발팀", duration: 3600)
+        h.engine.muteRoom(.conversation("8001"), duration: 3600)
         #expect(h.engine.snapshot.cards.map(\.title) == ["이디자인"])
-        let mutedArrival = makeNotif(title: "개발팀", body: "박리드: 추가 알림", deliveredDate: h.clock.now().addingTimeInterval(5), channelId: "ch-grp")
+        let mutedArrival = makeNotif(title: "개발팀", body: "박리드: 추가 알림", deliveredDate: h.clock.now().addingTimeInterval(5), channelId: "8001")
         _ = h.engine.show(mutedArrival)
         #expect(h.engine.snapshot.cards.map(\.title) == ["이디자인"])
 
         h.clock.advance(by: 3601)
         _ = h.engine.pruneExpiredNotifications()
-        #expect(h.store.load().mutedUntilByTitle.isEmpty)
-        let unmutedArrival = makeNotif(title: "개발팀", body: "박리드: 다시 알림", deliveredDate: h.clock.now(), channelId: "ch-grp")
+        #expect(h.store.load().mutedUntilByChannelId.isEmpty)
+        let unmutedArrival = makeNotif(title: "개발팀", body: "박리드: 다시 알림", deliveredDate: h.clock.now(), channelId: "8001")
         _ = h.engine.show(unmutedArrival)
         #expect(h.engine.snapshot.cards.contains(where: { $0.title == "개발팀" }))
 
@@ -5451,21 +5503,19 @@ struct BoardEngineTests {
             return false
         }))
 
-        // 2. undoMuteChannel & undoTemporaryMuteChannel normalize tenant prefix via titlesMatch & restore cards
+        // 2. Undo a permanent or temporary room rule and restore the matching card.
         _ = h.store.update { $0.displayMode = .dedicatedBoard }
-        let prefixedMsg = makeNotif(title: "개발팀", body: "김개발: PR 리뷰", deliveredDate: h.clock.now().addingTimeInterval(3), channelId: "ch-prefixed")
+        let prefixedMsg = makeNotif(title: "[TENANT] 개발팀", body: "김개발: PR 리뷰",
+                                    deliveredDate: h.clock.now().addingTimeInterval(3), channelId: "8002")
         _ = h.engine.show(prefixedMsg)
-        _ = h.engine.hideChannel(title: "[TENANT] 개발팀")
-        #expect(!h.engine.snapshot.cards.contains(where: { $0.title == "개발팀" }))
-        _ = h.engine.undoMuteChannel(title: "개발팀")
-        #expect(h.store.load().hiddenChannelTitles.isEmpty)
-        #expect(h.engine.snapshot.cards.contains(where: { $0.title == "개발팀" }))
-
-        _ = h.engine.muteChannelTemporarily(title: "[TENANT] 개발팀", duration: 3600)
-        #expect(!h.engine.snapshot.cards.contains(where: { $0.title == "개발팀" }))
-        _ = h.engine.undoTemporaryMuteChannel(title: "개발팀")
-        #expect(h.store.load().mutedUntilByTitle.isEmpty)
-        #expect(h.engine.snapshot.cards.contains(where: { $0.title == "개발팀" }))
+        let target = RoomMuteTarget.conversation("8002")
+        for temporary in [false, true] {
+            h.engine.muteRoom(target, duration: temporary ? 3600 : nil)
+            #expect(!h.engine.snapshot.cards.flatMap(\.messages).contains { $0.id == prefixedMsg.id })
+            h.engine.undoRoomMute(target, temporarily: temporary)
+            #expect(h.store.load().hiddenChannelIds.isEmpty && h.store.load().mutedUntilByChannelId.isEmpty)
+            #expect(h.engine.snapshot.cards.flatMap(\.messages).contains { $0.id == prefixedMsg.id })
+        }
 
         // 3. Broadcast-bot downgrade in humanOnly filter keeps valid human card summary requests intact
         _ = h.store.update { $0.filterMode = .humanOnly }
@@ -5514,8 +5564,8 @@ struct BoardEngineTests {
 
     @Test func coldStartFallbackKeepsRepliesToHiddenParentsOutOfRecall() {
         let parent = "Release Team"
-        let hidden = SettingsSnapshot(displayMode: .dedicatedBoard, hiddenChannelTitles: [parent])
-        let thread = ThreadIdentity(channelId: "9101", parentRoom: parent, topic: "Rollout")
+        let hidden = SettingsSnapshot(displayMode: .dedicatedBoard, hiddenChannelIds: ["9100"])
+        let thread = ThreadIdentity(channelId: "9101", parentChannelId: "9100", parentRoom: parent, topic: "Rollout")
         let history = makeHarness(settings: hidden)
         let reply = NotificationClassifier.makeNotification(
             title: "\(parent) | Rollout", subtitle: nil, body: "Ready to deploy.",

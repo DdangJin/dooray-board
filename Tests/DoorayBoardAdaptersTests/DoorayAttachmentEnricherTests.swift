@@ -2977,13 +2977,19 @@ struct DoorayAttachmentEnricherTests {
                 title: "서버 도구", updatedAt: clock.now(),
                 receipt: RoomReadReceipt(channelId: "201", through: 1)
             )], tenantHost: host, accountGeneration: generation, update: .complete)
-            try #require(!directory.isRoomTitleShared("서버 도구", besides: "201"))
+            let account = DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: "910")
+            let scope = RoomRequestScope(host: host, accountGeneration: generation)
+            let rooms = [RoomRuleOption(key: RoomMuteTarget.accountKey("201", accountDiscriminator: account), title: "서버 도구")]
+            try #require(directory.ruleRooms == rooms)
+            #expect(enricher.confirmedRoomAccountDiscriminator(for: scope) == account)
+            #expect(enricher.confirmedRoomAccountDiscriminator(for: .init(host: host, accountGeneration: generation &+ 1)) == nil)
 
             try FileManager.default.removeItem(at: db)
             try FileManager.default.moveItem(at: replacement, to: db)
             // Messenger rewrites this file every few minutes; nothing else observes the session in between.
             for _ in 0..<2 {
-                #expect(directory.isRoomTitleShared("서버 도구", besides: "201") == !sameSession)
+                #expect(directory.ruleRooms == (sameSession ? rooms : []))
+                #expect(enricher.confirmedRoomAccountDiscriminator(for: scope) == (sameSession ? account : nil))
                 #expect(directory.isCurrentRoutingAccount(tenantHost: host, accountGeneration: generation) == sameSession)
             }
             #expect(enricher.confirmedMemberId(forHost: host) == "910")

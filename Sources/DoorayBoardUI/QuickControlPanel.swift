@@ -45,10 +45,7 @@ public struct QuickControlState: Sendable {
     var bannerReplayAllCount = 0
     public var dismissedHistory: [ChannelCard]
     public var snoozedCards: [SnoozedCard]
-    public var recentTitles: [String]
-    var recentTitleRuleSources: [String: BoardEngine.RoomMuteSource] = [:]
-    var settingsThreadParents: [String: String] = [:]
-    var mutedConversationTitles: [String: String] = [:]
+    public var roomRuleOptions: [RoomRuleOption]
     public var visibleCount: Int
     public var pausedArrivalCount: Int
     public var pausedCatchUpSummary: String?
@@ -75,7 +72,7 @@ public struct QuickControlState: Sendable {
         recentItems: [RecentNotificationMenuItem],
         dismissedHistory: [ChannelCard],
         snoozedCards: [SnoozedCard],
-        recentTitles: [String],
+        roomRuleOptions: [RoomRuleOption] = [],
         visibleCount: Int,
         pausedArrivalCount: Int = 0,
         pausedCatchUpSummary: String? = nil,
@@ -99,7 +96,7 @@ public struct QuickControlState: Sendable {
         self.recentItems = recentItems
         self.dismissedHistory = dismissedHistory
         self.snoozedCards = snoozedCards
-        self.recentTitles = recentTitles
+        self.roomRuleOptions = roomRuleOptions
         self.visibleCount = visibleCount
         self.pausedArrivalCount = pausedArrivalCount
         self.pausedCatchUpSummary = pausedCatchUpSummary
@@ -272,7 +269,6 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         var bannerReplayAllCount: Int
         var dismissedHistory: [ChannelCard]
         var snoozedCount: Int
-        var recentTitles: [String]
         var visibleCount: Int
         var pausedArrivalCount: Int
         var pausedCatchUpSummary: String?
@@ -314,7 +310,6 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             self.bannerReplayAllCount = state.bannerReplayAllCount
             self.dismissedHistory = state.dismissedHistory
             self.snoozedCount = state.snoozedCards.count
-            self.recentTitles = state.recentTitles
             self.visibleCount = state.visibleCount
             self.pausedArrivalCount = state.pausedArrivalCount
             self.pausedCatchUpSummary = state.pausedCatchUpSummary

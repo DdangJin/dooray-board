@@ -5,7 +5,7 @@ import Foundation
 public final class RoomDirectory: @unchecked Sendable, RoomDirectoryPort {
     /// The account a result belongs to. A session can end before its replacement is confirmed.
     public struct AccountScope: Equatable, Sendable {
-        enum Session: Equatable, Sendable {
+        package enum Session: Equatable, Sendable {
             case unprofiled
             case awaitingProfile
             case confirmed(UInt64)
@@ -13,14 +13,20 @@ public final class RoomDirectory: @unchecked Sendable, RoomDirectoryPort {
 
         let generation: UInt64
         let session: Session
+        let discriminator: String?
 
         public init(generation: UInt64) {
             self.init(generation: generation, session: .unprofiled)
         }
 
-        init(generation: UInt64, session: Session) {
+        package init(generation: UInt64, session: Session, discriminator: String? = nil) {
             self.generation = generation
             self.session = session
+            if case .confirmed = session {
+                self.discriminator = discriminator
+            } else {
+                self.discriminator = nil
+            }
         }
     }
 
@@ -31,18 +37,14 @@ public final class RoomDirectory: @unchecked Sendable, RoomDirectoryPort {
 
     private struct Listing {
         let ids: Set<String>
-        // Only to tell whether a title names a single room.
-        let idsByTitle: [String: Set<String>]
-        let hasMissingNames: Bool
+        let ruleRooms: [RoomRuleOption]
     }
 
     private struct UnlistedRooms {
         private static let limit = 256
         private var revisions: [String: UInt64] = [:]
-        // A dropped ID cannot be checked against the directory. Titles stay unproven
-        // for this account without treating every subsequent unknown ID as new.
+        // An overflow prompts one more refresh without storing every unknown ID.
         private var overflowRevision: UInt64?
-        var isEmpty: Bool { revisions.isEmpty && overflowRevision == nil }
         var newestRevision: UInt64 { max(revisions.values.max() ?? 0, overflowRevision ?? 0) }
 
         mutating func insert(_ id: String, revision: UInt64) -> Bool {
@@ -111,23 +113,15 @@ public final class RoomDirectory: @unchecked Sendable, RoomDirectoryPort {
         currentOwner(tenantHost: tenantHost, accountGeneration: accountGeneration) != nil
     }
 
-    public func isRoomTitleShared(_ title: String, besides channelId: String?) -> Bool {
-        let current = currentOwner()
-        return lock.withLock {
-            // An unlisted or unnamed room could have any title.
-            guard let current, owner == current, let listing, unlisted.isEmpty, !listing.hasMissingNames else { return true }
-            return listing.idsByTitle[Self.titleKey(title)]?.contains { $0 != channelId } == true
-        }
+    public var ruleRooms: [RoomRuleOption] {
+        guard let current = currentOwner() else { return [] }
+        return lock.withLock { owner == current ? listing?.ruleRooms ?? [] : [] }
     }
 
     public func simulateRead() -> SimulatedChannelRead? {
         // A generation alone does not identify an owner in a never-profiled tenant.
         guard let owner = currentOwner(), let host = owner.host, case .confirmed = owner.account.session else { return nil }
         return SimulatedChannelRead(tenantHost: host, accountGeneration: owner.account.generation, observedAt: clock.now())
-    }
-
-    private static func titleKey(_ title: String) -> String {
-        ChannelTitleMatcher.strippingMultiTenantPrefix(ChannelTitleMatcher.comparisonKey(title))
     }
 
     private func adoptLocked(_ newOwner: Owner) {
@@ -137,8 +131,7 @@ public final class RoomDirectory: @unchecked Sendable, RoomDirectoryPort {
         unlisted = UnlistedRooms()
     }
 
-    /// Returns whether the message came from a room the list does not have yet.
-    /// A message gives us a room ID, not its title, so titles stay unproven until the list has the room.
+    /// Returns whether a previously unlisted room needs a fresh list.
     func observeServerRoomMessage(_ id: String, tenantHost: String?, accountGeneration: UInt64) -> Bool {
         guard let current = currentOwner(tenantHost: tenantHost, accountGeneration: accountGeneration) else { return false }
         return lock.withLock {
@@ -173,17 +166,20 @@ public final class RoomDirectory: @unchecked Sendable, RoomDirectoryPort {
         if update == .read {
             listing = nil
         } else {
-            var titles: [String: Set<String>] = [:]
+            var ids = Set<String>()
+            var ruleRooms: [RoomRuleOption] = []
             for room in rooms {
-                if let title = room.trimmedTitle { titles[Self.titleKey(title), default: []].insert(room.receipt.channelId) }
+                let id = room.receipt.channelId
+                guard ids.insert(id).inserted, let account = current.account.discriminator,
+                      DoorayDeepLinkResolver.isStrictAsciiDigits(id) else { continue }
+                ruleRooms.append(.init(key: RoomMuteTarget.accountKey(id, accountDiscriminator: account),
+                                       title: room.trimmedTitle ?? id))
             }
-            listing = Listing(ids: Set(rooms.lazy.map(\.receipt.channelId)), idsByTitle: titles,
-                              hasMissingNames: update == .incompleteNames)
+            listing = Listing(ids: ids, ruleRooms: ruleRooms)
         }
         let receipts = rooms.map(\.receipt)
         let deliver: @Sendable () -> Void = { [weak self] in
             guard let self, isCurrent(), self.currentOwner() == current else { return published(false) }
-            // A rejected connection must not change which rooms a title can mute.
             if let listing {
                 self.lock.withLock {
                     self.adoptLocked(current)

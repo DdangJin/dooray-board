@@ -103,7 +103,7 @@ extension BoardEngine {
             let messages = group.reversed().sorted { $0.deliveredDate > $1.deliveredDate }
             let latest = messages[0]
             let primaryID = messages.lazy.compactMap(\.conversationChannelId).first
-            let isVIP = settingsStore.load().isVIPChannel(title: latest.title, thread: latest.thread)
+            let isVIP = settingsStore.load().isVIPChannel(latest)
             var card = ChannelCard(channelId: primaryID, title: latest.title, messages: messages, isPinned: false, isVIP: isVIP)
             if let index = findCardIndexLocked(latest), _snapshot.cards[index].isPinned,
                _snapshot.cards[index].retainedMessages.contains(where: { row in
