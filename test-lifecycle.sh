@@ -8,7 +8,7 @@ CDPATH= cd -- "${script_path%/*}/"
 ROOT=$PWD
 tmp=$(mktemp -d)
 tmp=$(cd -P -- "$tmp" && pwd -P)
-trap 'rm -rf "$tmp"' EXIT
+trap '/bin/rm -rf "$tmp"' EXIT
 for name in $(git rev-parse --local-env-vars); do unset "$name"; done
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TEMPLATE_DIR=
 export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.com
@@ -24,6 +24,11 @@ chmod +x "$tmp/bin/sha256sum"
 export PATH="$tmp/bin:$PATH"
 
 if [[ $# == 0 ]]; then
+    launch_jobs=${LIFECYCLE_JOBS-4}
+    if [[ $launch_jobs != [1-8] ]]; then
+        echo 'LIFECYCLE_JOBS must be an integer from 1 to 8.' >&2
+        exit 2
+    fi
     command -v jq >/dev/null || { echo 'jq is required for the release publication tests.' >&2; exit 1; }
     /bin/bash "$ROOT/Tests/test-cli-diagnostics.sh"
     /bin/bash "$ROOT/test-lifecycle-build.sh"
@@ -31,10 +36,10 @@ elif [[ $# != 2 || ( $1 != install-launchagent && $1 != uninstall ) ]]; then
     echo "Usage: $0 [install-launchagent|uninstall scenario]" >&2
     exit 2
 fi
-(
-export sandbox="$tmp/launch" HOME="$tmp/home"
+prepare_launch_fixture() {
+export sandbox="$1/launch" HOME="$1/home" TMPDIR="$1/tmp"
 export PATH="$sandbox/bin:$PATH" applications="$sandbox/applications"
-mkdir -p "$sandbox/bin" "$applications" "$HOME/Library/LaunchAgents"
+mkdir -p "$sandbox/bin" "$applications" "$HOME/Library/LaunchAgents" "$TMPDIR"
 cd "$sandbox"
 for script in install-launchagent.sh uninstall.sh launchagent-common.sh lifecycle-paths.sh; do
     [[ -f $ROOT/$script ]] || continue
@@ -371,6 +376,7 @@ plist="$HOME/Library/LaunchAgents/$label.plist"
 app="$applications/DoorayBoard.app"
 lock="$sandbox/dooray-board-$(id -u).lock"
 touch "$lock" "$sandbox/.DoorayBoard.app.old.other"
+}
 seed_launch_case() {
     # A prior fault injection must neither suppress this exchange nor supply its recovery copy.
     /bin/rm -f install-exchanged "${plist%/*}/displaced.plist" "${plist%/*}/displaced-replacement.plist"
@@ -397,13 +403,8 @@ seed_launch_case() {
     printf '\tminimum runtime = 10\n' > registered-runtime
     : > events
 }
-selected_command=${1:-}
-selected_scenario=${2:-}
-matched=no
-run_case() {
+assert_launch_case() {
     local command=$1 expected=$3 result=0 script="$1.sh" keepalive=false runatload=false saved_runtime
-    if [[ -n $selected_command && ( $command != "$selected_command" || $2 != "$selected_scenario" ) ]]; then return 0; fi
-    matched=yes
     export SCENARIO=$2
     seed_launch_case
     case $SCENARIO in
@@ -974,6 +975,70 @@ run_case() {
     esac
     echo "PASS $command $2"
 }
+
+selected_command=${1:-}
+selected_scenario=${2:-}
+launch_first=0 launch_next=0 launch_status=0
+remove_launch_fixture() {
+    local dir="$1/launch/applications"
+    # Cancellation can interrupt uninstall-unwritable before it restores this mode.
+    if [[ -d $dir && ! -w $dir ]]; then chmod u+w "$dir"; fi
+    /bin/rm -rf "$1"
+}
+cleanup_launch_workers() {
+    local pid root
+    local workers
+    workers=$(jobs -p)
+    # macOS Bash 3.2 gives each monitored background job its own process group.
+    # Stop whole groups before removing their sandboxes, including any blocked children.
+    for pid in $workers; do /bin/kill -KILL -- "-$pid" 2>/dev/null || :; done
+    for pid in $workers; do wait "$pid" 2>/dev/null || :; done
+    for root in "$tmp"/launch-case-*; do
+        if [[ -d $root ]]; then remove_launch_fixture "$root"; fi
+    done
+    /bin/rm -rf "$tmp"
+}
+wait_launch_case() {
+    local index=$launch_first status=0 log="$tmp/launch-$launch_first.log"
+    wait "${launch_pids[index]}" || status=$?
+    if (( status != 0 )); then
+        printf 'FAIL %s (status %s)\n' "${launch_names[index]}" "$status" >&2
+        cat "$log" >&2
+        if (( launch_status == 0 )); then launch_status=$status; fi
+    else
+        cat "$log"
+    fi
+    remove_launch_fixture "$tmp/launch-case-$index"
+    /bin/rm -f "$log"
+    launch_first=$((launch_first + 1))
+}
+run_case() {
+    if [[ -n $selected_command ]]; then
+        if [[ $1 != "$selected_command" || $2 != "$selected_scenario" ]]; then return 0; fi
+        trap 'remove_launch_fixture "$tmp"' EXIT
+        prepare_launch_fixture "$tmp"
+        assert_launch_case "$@"
+        exit 0
+    fi
+
+    if (( launch_next - launch_first == launch_jobs )); then wait_launch_case; fi
+    local index=$launch_next
+    (
+        prepare_launch_fixture "$tmp/launch-case-$index"
+        assert_launch_case "$@"
+    ) > "$tmp/launch-$index.log" 2>&1 &
+    launch_pids[index]=$!
+    launch_names[index]="$1 $2"
+    launch_next=$((launch_next + 1))
+}
+
+if [[ -z $selected_command ]]; then
+    trap cleanup_launch_workers EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    set -m
+fi
 for command in install-launchagent uninstall; do
     for scenario in bootout domain stuck relative query query-after foreign foreign-bundle-newline linked-metadata foreign-label foreign-plist foreign-program-with-args bad-program bad-program-arguments link alias other-registration other-registered-program other-registered-arguments; do run_case "$command" "$scenario" 1; done
     for scenario in stop-app-before-bootout stop-metadata-before-bootout stop-app-before-TERM stop-binary-before-TERM stop-binary-before-KILL \
@@ -1037,11 +1102,15 @@ run_case install-launchagent install-plist-enable 1
 run_case install-launchagent install-plist-rollback-bootstrap 1
 
 if [[ -n $selected_command ]]; then
-    if [[ $matched == yes ]]; then exit 0; fi
     echo "Unknown fixture case: $selected_command $selected_scenario" >&2
     exit 2
 fi
+while (( launch_first < launch_next )); do wait_launch_case; done
+if (( launch_status != 0 )); then exit "$launch_status"; fi
 
+# These writers intentionally share one sandbox, separate from all scenario workers.
+(
+prepare_launch_fixture "$tmp/competing"
 export SCENARIO=concurrent
 mkfifo first-ready first-release
 exec 7<>first-ready 8<>first-release
@@ -1072,8 +1141,11 @@ for command in install-launchagent uninstall; do
     fi
     echo "PASS competing $command"
 done
-)
-if [[ $# != 0 ]]; then exit 0; fi
+) &
+wait "$!"
+set +m
+trap - HUP INT TERM
+trap '/bin/rm -rf "$tmp"' EXIT
 
 # Intercept either the old mv call or the exclusive rename in these synthetic fixtures.
 copy_package_fixture() {
@@ -2909,29 +2981,112 @@ SH
             body { exit }
         ' "$ROOT/.github/workflows/release.yml"
     }
+    extract_step 'Find trusted CI package' > "$work/ci.sh"
+    (
+        cd "$work"
+        export SHA=1111111111111111111111111111111111111111 REPO_ID=10 GITHUB_REPOSITORY=fixture/repo
+        export GITHUB_OUTPUT="$work/ci-output" PATH="$work/bin:$PATH"
+        cat > bin/gh <<'SH'
+#!/bin/bash
+set -euo pipefail
+ci_lookup() {
+            case "$1 $2" in
+                'api repos/fixture/repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha='*'&per_page=1')
+                    if [[ $scenario == absent ]]; then echo '{"workflow_runs":[]}'; return; fi
+                    if [[ $scenario == lookup-error ]]; then return 1; fi
+                    jq -n --argjson run "$run_data" '{workflow_runs:[$run]}' ;;
+                'run watch')
+                    [[ $3 == 42 && $scenario == pending ]] || return 1
+                    touch waited ;;
+                'api repos/fixture/repo/actions/runs/42')
+                    [[ -f waited ]] || return 1
+                    printf '%s\n' "$success" ;;
+                "api repos/fixture/repo/actions/runs/42/artifacts?name=dmg-$SHA")
+                    printf '%s\n' "$artifact_data" ;;
+                'api repos/fixture/repo/actions/runs/42/jobs?filter=latest&per_page=100')
+                    printf '%s\n' "$job_data" ;;
+                *) return 99 ;;
+            esac
+}
+ci_lookup "$@"
+SH
+        chmod +x bin/gh
+        success=$(jq -n --arg sha "$SHA" '{id:42,run_attempt:1,event:"push",path:".github/workflows/ci.yml",
+            status:"completed",conclusion:"success",head_sha:$sha,head_branch:"main",repository:{id:10},head_repository:{id:10}}')
+        artifact=$(jq -n --arg sha "$SHA" '{total_count:1,artifacts:[{id:99,name:("dmg-"+$sha),expired:false,size_in_bytes:1,
+            digest:("sha256:"+("a"*64)),workflow_run:{id:42,head_sha:$sha,head_branch:"main",repository_id:10,head_repository_id:10}}]}')
+        jobs=$(jq -n --arg sha "$SHA" '{total_count:1,jobs:[{name:"Build, Test & Static Invariants",run_id:42,
+            head_sha:$sha,run_attempt:1,status:"completed",conclusion:"success"}]}')
+        for scenario in valid pending absent expired missing lookup-error failed cancelled fork pr wrong-sha wrong-branch \
+                        wrong-workflow wrong-run wrong-package skipped old-attempt incomplete; do
+            run_data=$success artifact_data=$artifact job_data=$jobs
+            case $scenario in
+                pending) run_data=$(jq '.status="in_progress" | .conclusion=null' <<< "$success") ;;
+                expired) artifact_data=$(jq '.artifacts[0].expired=true' <<< "$artifact") ;;
+                missing) artifact_data='{"total_count":0,"artifacts":[]}' ;;
+                failed|cancelled) run_data=$(jq --arg c "$scenario" '.conclusion=$c' <<< "$success") ;;
+                fork) run_data=$(jq '.head_repository.id=12' <<< "$success") ;;
+                pr) run_data=$(jq '.event="pull_request"' <<< "$success") ;;
+                wrong-sha) run_data=$(jq '.head_sha="other"' <<< "$success") ;;
+                wrong-branch) run_data=$(jq '.head_branch="other"' <<< "$success") ;;
+                wrong-workflow) run_data=$(jq '.path="other.yml"' <<< "$success") ;;
+                wrong-run) artifact_data=$(jq '.artifacts[0].workflow_run.id=41' <<< "$artifact") ;;
+                wrong-package) artifact_data=$(jq '.artifacts[0].name="other"' <<< "$artifact") ;;
+                skipped) job_data=$(jq '.jobs[0].conclusion="skipped"' <<< "$jobs") ;;
+                old-attempt) run_data=$(jq '.run_attempt=2' <<< "$success") ;;
+                incomplete) job_data=$(jq '.total_count=2' <<< "$jobs") ;;
+            esac
+            : > "$GITHUB_OUTPUT"
+            status=0
+            # A separate shell preserves errexit even when failure is expected.
+            export scenario run_data artifact_data job_data success
+            /bin/bash ci.sh >ci.log 2>&1 || status=$?
+            case $scenario in
+                valid|pending) [[ $status == 0 && $(<"$GITHUB_OUTPUT") == $'run=42\nartifact=99' ]] && continue ;;
+                absent|expired|missing) [[ $status == 0 && ! -s $GITHUB_OUTPUT ]] && continue ;;
+                *) [[ $status != 0 && ! -s $GITHUB_OUTPUT ]] && continue ;;
+            esac
+            echo "Unexpected CI reuse decision: $scenario ($status)" >&2
+            cat ci.log >&2
+            exit 1
+        done
+        echo 'CI reuse: 18 cases passed.'
+    )
     extract_step 'Verify tag and downloaded package' > "$work/verify.sh"
     extract_step 'Upload GitHub Release assets' > "$work/publish.sh"
     extract_step 'Check Universal DMG size and checksum' > "$work/rehearse.sh"
     [[ -s "$work/rehearse.sh" ]] || exit 1
     [[ -s "$work/verify.sh" && -s "$work/publish.sh" ]] || { echo 'Release publication shell steps missing' >&2; exit 1; }
-    /usr/bin/ruby -ryaml - "$ROOT/.github/workflows/release.yml" <<'RUBY'
-jobs = YAML.load_file(ARGV.fetch(0)).fetch("jobs")
-test = jobs.fetch("test")
-scripts = test.fetch("strategy").fetch("matrix").fetch("script")
-abort "Missing release check" unless scripts.sort == %w[./test-docs.sh ./test-lifecycle.sh ./test.sh]
-abort "Release checks must run on the verified source" unless test["needs"] == "verify"
-abort "Release checks must be mandatory" if test["continue-on-error"] || test["if"]
-abort "Release checks must execute every script" unless test.fetch("steps").any? do |step|
-  step["run"] == '${{ matrix.script }}' && !step["continue-on-error"] && !step["if"]
+    /usr/bin/ruby -ryaml - "$ROOT/.github/workflows" <<'RUBY'
+def jobs(name)
+  YAML.load_file(File.join(ARGV.fetch(0), "#{name}.yml")).fetch("jobs")
 end
-publish = jobs.fetch("publish")
-rehearse = jobs.fetch("rehearse")
-[publish, rehearse].each do |job|
-  abort "Release must wait for all checks and the DMG" unless job.fetch("needs").sort == %w[package test verify]
+release = jobs("release")
+checks = jobs("validation")
+[release, jobs("ci")].each do |workflow|
+  abort "Checks must use the same workflow" unless workflow.fetch("validation")["uses"] == "./.github/workflows/validation.yml"
 end
-abort "Dry run must not publish" unless publish["if"] == "github.event_name == 'push' || github.event.inputs.dry_run == 'false'"
-abort "Rehearsal must be read-only" unless rehearse["if"] == "inputs.dry_run" &&
-  jobs.select { |_, job| job.dig("permissions", "contents") == "write" }.keys == ["publish"]
+targets = checks.fetch("swift").fetch("strategy").fetch("matrix").fetch("target")
+abort "Missing Swift tests" unless targets.sort == %w[DoorayBoardAdaptersTests DoorayBoardCoreTests DoorayBoardUITests]
+{"lifecycle"=>"./test-lifecycle.sh", "documentation"=>"./test-docs.sh", "swift"=>'./test.sh "${{ matrix.target }}"'}.each do |name, script|
+  job = checks.fetch(name)
+  abort "Optional #{name} checks" if job["continue-on-error"] || job["if"]
+  abort "Missing #{script}" unless job.fetch("steps").any? do |step|
+    step["run"] == script && !step["continue-on-error"] && !step["if"]
+  end
+end
+abort "Missing package build" unless checks.fetch("package")["needs"] == "build"
+abort "Wrong fallback source" unless release.fetch("validation").fetch("with")["sha"] == '${{ needs.verify.outputs.sha }}'
+%w[publish rehearse].each do |name|
+  job = release.fetch(name)
+  abort "Release must await verification" unless job.fetch("needs").sort == %w[validation verify]
+  guard = job.fetch("if")
+  abort "Release must reject unverified skips" unless guard.include?("needs.verify.result == 'success'") &&
+    guard.include?("needs.validation.result == 'success'") && guard.include?("needs.verify.outputs.ci_run != ''")
+end
+abort "Dry run must not publish" unless release.fetch("publish")["if"].include?("github.event_name == 'push' || github.event.inputs.dry_run == 'false'")
+abort "Rehearsal must be read-only" unless release.fetch("rehearse")["if"].include?("inputs.dry_run") &&
+  release.select { |_, job| job.dig("permissions", "contents") == "write" }.keys == ["publish"]
 RUBY
 
     cd "$work"

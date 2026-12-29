@@ -4,6 +4,8 @@ DoorayBoard는 외부 패키지 의존성(`.package(` 금지) 없이 `Foundation
 
 ## 0. SwiftPM 모듈 구성 (`Sources/`)
 
+CI는 `test.sh`에서 지정한 테스트 타깃과 그 의존 타깃만 별도 경로에 빌드합니다. 인자 없이 실행하면 전체 타깃을 검사합니다. 배포용 바이너리는 테스트 캐시를 사용하지 않습니다.
+
 | 타깃 | 파일 | 역할 |
 |---|---|---|
 | **`DoorayBoardCore`** *(순수 Foundation)* | [`DomainModels.swift`](../Sources/DoorayBoardCore/DomainModels.swift), [`MessageRevision.swift`](../Sources/DoorayBoardCore/MessageRevision.swift), [`SettingsSchema.swift`](../Sources/DoorayBoardCore/SettingsSchema.swift), [`Ports.swift`](../Sources/DoorayBoardCore/Ports.swift), [`RoomReadSync.swift`](../Sources/DoorayBoardCore/RoomReadSync.swift), [`ParsingAndClassification.swift`](../Sources/DoorayBoardCore/ParsingAndClassification.swift), [`TriageAndSummary.swift`](../Sources/DoorayBoardCore/TriageAndSummary.swift), [`LoginItemPolicy.swift`](../Sources/DoorayBoardCore/LoginItemPolicy.swift), [`AppUpdatePolicy.swift`](../Sources/DoorayBoardCore/AppUpdatePolicy.swift), [`BoardEngineContract.swift`](../Sources/DoorayBoardCore/BoardEngineContract.swift), [`BoardEngine.swift`](../Sources/DoorayBoardCore/BoardEngine.swift) ([`+Snooze`](../Sources/DoorayBoardCore/BoardEngine+Snooze.swift), [`+Enrichment`](../Sources/DoorayBoardCore/BoardEngine+Enrichment.swift), [`+Revision`](../Sources/DoorayBoardCore/BoardEngine+Revision.swift), [`+ReadSyncAndFilter`](../Sources/DoorayBoardCore/BoardEngine+ReadSyncAndFilter.swift), [`+Lifecycle`](../Sources/DoorayBoardCore/BoardEngine+Lifecycle.swift), [`+Helpers`](../Sources/DoorayBoardCore/BoardEngine+Helpers.swift)) | 도메인 모델(`ChannelCard`, `SnoozedCard`, `PriorityTier`), 설정 스키마(`SettingsSnapshot`), 스와이프/요약/로그인/업데이트 정책, 포트 프로토콜, 멘션/발신자/웹훅 파서·분류기, `BoardEngine` 상태 머신(`AppKit`·`RunLoop`·전역 상태 비의존) |

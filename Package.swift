@@ -1,5 +1,6 @@
 // swift-tools-version: 6.0
 
+import Foundation
 import PackageDescription
 
 let package = Package(
@@ -75,7 +76,8 @@ let package = Package(
         ),
         .testTarget(
             name: "DoorayBoardAdaptersTests",
-            dependencies: ["DoorayBoardAdapters", "DoorayBoardCore", "DoorayBoardScreenshots"],
+            // CLI and lifecycle fixtures need the adjacent app executable too.
+            dependencies: ["DoorayBoardAdapters", "DoorayBoardCore", "DoorayBoardScreenshots", "DoorayBoard"],
             swiftSettings: [
                 .swiftLanguageMode(.v6),
             ]
@@ -89,3 +91,30 @@ let package = Package(
         ),
     ]
 )
+
+// test.sh alone opts into this reduced graph. A test filter would still build
+// all targets with SwiftPM 6.0/6.1.
+if let shard = ProcessInfo.processInfo.environment["DOORAY_BOARD_TEST_SHARD"] {
+    let targets = Dictionary(uniqueKeysWithValues: package.targets.map { ($0.name, $0) })
+    guard targets[shard]?.type == .test else {
+        fatalError("Unknown DoorayBoard test target: \(shard)")
+    }
+
+    var required: Set<String> = []
+    var pending = [shard]
+    while let name = pending.popLast() {
+        guard required.insert(name).inserted else { continue }
+        for dependency in targets[name]!.dependencies {
+            switch dependency {
+            case let .targetItem(name, _), let .byNameItem(name, _):
+                pending.append(name)
+            default:
+                fatalError("Expected a local target dependency in \(name)")
+            }
+        }
+    }
+
+    package.targets.removeAll { !required.contains($0.name) }
+    // Each product exposes the single target of the same name.
+    package.products.removeAll { !required.contains($0.name) }
+}

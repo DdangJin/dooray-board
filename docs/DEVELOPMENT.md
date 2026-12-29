@@ -227,9 +227,10 @@ Install the local hook in each clone with `./check-docs.sh --install`. It refuse
 to overwrite a different hook or replace custom hook configuration; ask the hook
 administrator to chain `./check-docs.sh --commit-msg "$1"` in that case.
 CI and release verification use read-only repository access. All checkouts disable credential persistence; subsequent Git checks use the local history. Only the Release publication job requests `contents: write`.
-Both workflows run `./test-lifecycle.sh`, `./test-docs.sh` and `./test.sh` on separate macOS runners.
-The required CI check also waits for the per-commit documentation checks and the release build. A skipped, cancelled or failed job cannot satisfy it.
-The release workflow runs all three checks and both CPU builds against the same verified commit. Packaging can start once the builds finish; publication waits for the package and every check.
+`validation.yml` runs documentation tests on Linux and isolated installation checks and Swift test targets on macOS. CI also checks each commit's documentation on Linux.
+A push to `main` builds both CPU slices and a Universal DMG in parallel with checks. Other CI events build the native release instead.
+Release waits for the latest matching same-repository `main` push in `ci.yml`. It requires the exact commit, a successful run and every job in that attempt, including the aggregate check. Failure or cancellation blocks reuse.
+A missing run or expired/missing package triggers full validation and packaging. The download uses the run and artifact IDs, verifies the archive digest, and checks the DMG name, size and SHA-256 before publication or rehearsal.
 CI checks each non-merge commit in the push or PR range, not the combined diff.
 For a new `main` ref, CI checks the push event's commit list against the checked-out tip.
 It rejects an incomplete list or one at the webhook limit instead of scanning inherited history.
@@ -249,7 +250,7 @@ accuracy of either.
 
 ### Release publication
 
-Run `gh workflow run release.yml --ref main -f dry_run=true` to rehearse the selected commit without creating a tag or release. The read-only rehearsal downloads the Universal DMG artifact and checks its size and SHA-256 after all tests succeed. Artifacts expire after one day.
+Run `gh workflow run release.yml --ref main -f dry_run=true` to rehearse the selected commit without creating a tag or release. For a reused package, download the artifact from the CI run identified in the release verification log. Artifacts expire after one day.
 Manual runs default to rehearsal. To publish manually, supply an existing version tag and explicitly set `dry_run=false`. Version tag pushes still publish automatically.
 
 The macOS version bump checks the files it moves out of the way, and both publication and rollback refuse to replace a file that appears in a live path. If a newly written file is removed before rollback, the script restores the original into the vacant path. The five files are not replaced as a group: wait for the bump to finish before building or packaging. When automatic recovery cannot safely restore a file, the script reports the directory containing the retained files.
@@ -301,6 +302,8 @@ If it reports `Incomplete upload (starter)` for a workflow-owned draft:
   - Exercise repeated use, idle expiry, cancellation and owner release as applicable. Check for retained callbacks, timers and views; a lower peak alone does not establish leak freedom.
 - `BoardEngineTests/deliveryTransitions` crosses delivery order, thread confirmation timing, message kind and display mode with reclassification, snooze, mode changes and read sync. Check the visible item and history after repeated delivery.
 - At capacity, test partial reads with due snoozes and with queued mute undo but no snoozes, both when sequence information is already known and when it arrives through correlation. Also test weakened survivors after attachment revision, thread confirmation, filter or rule changes, partial room mute, expiry, and broadcast learning. Changing a survivor's admission rank can restore a waiting card without freeing a slot. Finish admitting new deliveries in the batch before retrying recovery. Keep pinned cards and entries restored by the same attempt; a surviving mention still blocks lower-priority recoveries.
+- Run `./test.sh DoorayBoardCoreTests`, `./test.sh DoorayBoardAdaptersTests` or `./test.sh DoorayBoardUITests` for the corresponding CI job. Each builds its own dependency graph and rejects an empty test run. Core checks lint and invariants; Adapters checks updater installation; UI checks VoiceOver focus.
+  Test builds use `.build/test-shards/<target>` with separate cache keys for each OS, CPU, compiler, SDK, target and source revision. A cache hit never skips tests. Signing and packaging use private, uncached build directories.
 - `./test.sh` stages (4/4):
   1. `1/4` Shell script lint (`/bin/bash -n` across scripts, including the signing race fixture)
   2. `2/4` Build products and test bundles together with `swift build --build-tests -Xswiftc -warnings-as-errors`. GitHub Actions skips IDE indexing.
@@ -373,6 +376,7 @@ Remove the temporary directory after analysis. Do not commit traces.
 `./test-docs.sh` and the full `./test-lifecycle.sh` require `jq` on `PATH` for the first-push and release fixtures, respectively. Individual installation and removal scenarios do not require `jq`.
 
 Run `./test-lifecycle.sh` on macOS to test installation and removal in an isolated home with simulated launchd and process control.
+Installation and removal cases run in separate temporary homes with up to four workers. Set `LIFECYCLE_JOBS=1` for serial execution or choose up to eight. Competing writers still share one dedicated sandbox.
 The stop fixtures replace the bundle, its metadata, or its executable during process lookup. Installation and removal must reject those changes before unregistering the job or signaling the new occupant. A mapped text file at the installation path with a different inode blocks the operation without authorizing a signal. If launchd identifies that PID as the verified job's own process, let launchd stop it and repeat the process check after unregistering the job.
 The scripts recheck the loaded job after process lookup and just before unregistering it, including when rolling back a failed installation. When a saved definition has been verified for recovery, the loaded configuration must still match it. `launchctl` does not make the check and removal atomic.
 The build, registration, and removal scripts require an exact string bundle identifier before replacing or acting on an existing bundle; linked bundle metadata is rejected. The build also checks that both staged plist version strings match the source version before publication.

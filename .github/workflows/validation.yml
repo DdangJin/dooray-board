@@ -1,0 +1,116 @@
+name: Validate DoorayBoard
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        required: true
+      make_dmg:
+        type: boolean
+        required: true
+    outputs:
+      artifact_id:
+        value: ${{ jobs.package.outputs.artifact_id }}
+
+permissions:
+  contents: read
+
+jobs:
+  lifecycle:
+    name: Installation & distribution
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - run: ./test-lifecycle.sh
+
+  documentation:
+    name: Documentation policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - run: ./test-docs.sh
+
+  swift:
+    name: ${{ matrix.target }}
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [DoorayBoardCoreTests, DoorayBoardAdaptersTests, DoorayBoardUITests]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Identify compiler and test inputs
+        id: swift
+        run: |
+          swift --version
+          toolchain=$( { swift --version; xcodebuild -version; xcrun --show-sdk-build-version; } | shasum -a 256 | cut -d' ' -f1)
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+      # Never restore test products into a signing or packaging directory.
+      - uses: actions/cache@v5
+        with:
+          path: .build/test-shards/${{ matrix.target }}
+          key: swift-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.swift.outputs.toolchain }}-${{ matrix.target }}-${{ hashFiles('Package.swift', 'test.sh', 'Sources/**/*.swift', 'Tests/**/*.swift') }}
+      - run: ./test.sh "${{ matrix.target }}"
+      - name: Check native release build when not packaging
+        if: ${{ !inputs.make_dmg && matrix.target == 'DoorayBoardUITests' }}
+        run: swift build -c release -Xswiftc -warnings-as-errors
+
+  build:
+    name: Build ${{ matrix.arch }}
+    if: inputs.make_dmg
+    runs-on: macos-15
+    strategy:
+      matrix:
+        arch: [arm64, x86_64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - run: ./package-dmg.sh --build-slice "${{ matrix.arch }}" slice
+      - uses: actions/upload-artifact@v7
+        with:
+          name: slice-${{ inputs.sha }}-${{ matrix.arch }}
+          path: slice/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  package:
+    name: Package Universal DMG
+    needs: build
+    outputs:
+      artifact_id: ${{ steps.dmg.outputs.artifact-id }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: slice-${{ inputs.sha }}-*
+          merge-multiple: true
+          path: slices
+      - run: SIGN_IDENTITY="-" ./package-dmg.sh --from-slices slices
+      - uses: actions/upload-artifact@v7
+        id: dmg
+        with:
+          name: dmg-${{ inputs.sha }}
+          path: |
+            dist/DoorayBoard-*-universal.dmg
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1

@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   verify:
@@ -25,6 +26,8 @@ jobs:
     outputs:
       tag: ${{ steps.source.outputs.tag || steps.release.outputs.tag }}
       sha: ${{ steps.source.outputs.sha }}
+      ci_run: ${{ steps.ci.outputs.run }}
+      artifact_id: ${{ steps.ci.outputs.artifact }}
     steps:
       - name: Select release tag
         id: release
@@ -90,77 +93,85 @@ jobs:
           ./bump-version.sh --check-tag "$TAG_NAME"
           printf 'sha=%s\n' "$HEAD_COMMIT" >> "$GITHUB_OUTPUT"
 
-  test:
-    name: Check ${{ matrix.script }}
-    needs: verify
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        script: [./test-lifecycle.sh, ./test-docs.sh, ./test.sh]
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ needs.verify.outputs.sha }}
-          persist-credentials: false
-      - run: ${{ matrix.script }}
+      - name: Find trusted CI package
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.source.outputs.sha }}
+          REPO_ID: ${{ github.repository_id }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          runs="$(gh api "$api/workflows/ci.yml/runs?branch=main&event=push&head_sha=$SHA&per_page=1")"
+          run="$(jq -cer '.workflow_runs | if type == "array" then .[0] // {} else error("invalid CI lookup") end' <<< "$runs")"
+          if [[ "$run" == '{}' ]]; then
+            echo 'No main push for this commit; running full validation.'
+            exit 0
+          fi
+          trusted_run() {
+            jq -er --arg sha "$SHA" --argjson repo "$REPO_ID" '
+              select(.path == ".github/workflows/ci.yml" and .event == "push" and
+                     .head_branch == "main" and .head_sha == $sha and
+                     .repository.id == $repo and .head_repository.id == $repo) |
+              .id | select(type == "number" and . > 0 and floor == .)'
+          }
+          id="$(trusted_run <<< "$run")"
+          if [[ "$(jq -r .status <<< "$run")" != completed ]]; then
+            gh run watch "$id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 10
+            run="$(gh api "$api/runs/$id")"
+            [[ "$(trusted_run <<< "$run")" == "$id" ]]
+          fi
+          if ! jq -e '.status == "completed" and .conclusion == "success"' <<< "$run" >/dev/null; then
+            echo "CI $id did not succeed; resolve it before releasing." >&2
+            exit 1
+          fi
+          name="dmg-$SHA"
+          assets="$(gh api "$api/runs/$id/artifacts?name=$name")"
+          artifact="$(jq -er --arg name "$name" --arg sha "$SHA" --argjson id "$id" --argjson repo "$REPO_ID" '
+            if .total_count == 0 or (.total_count == 1 and .artifacts[0].expired == true) then "missing"
+            elif .total_count == 1 and (.artifacts | length) == 1 then
+              .artifacts[0] | select(.name == $name and .expired == false and .size_in_bytes > 0 and
+                .workflow_run.id == $id and .workflow_run.head_sha == $sha and
+                .workflow_run.head_branch == "main" and .workflow_run.repository_id == $repo and
+                .workflow_run.head_repository_id == $repo and (.digest | test("^sha256:[0-9a-f]{64}$"))) |
+              .id | select(type == "number" and . > 0 and floor == .)
+            else error("ambiguous CI package") end' <<< "$assets")"
+          if [[ "$artifact" == missing ]]; then
+            echo 'CI package unavailable; running full validation.'
+            exit 0
+          fi
+          jobs="$(gh api "$api/runs/$id/jobs?filter=latest&per_page=100")"
+          jq -e --arg sha "$SHA" --argjson id "$id" --argjson attempt "$(jq -e .run_attempt <<< "$run")" '
+            .total_count == (.jobs | length) and
+            any(.jobs[]; .name == "Build, Test & Static Invariants") and
+            all(.jobs[]; .run_id == $id and .head_sha == $sha and .run_attempt == $attempt and
+                         .status == "completed" and .conclusion == "success")' <<< "$jobs" >/dev/null
+          printf 'run=%s\nartifact=%s\n' "$id" "$artifact" >> "$GITHUB_OUTPUT"
+          echo "Reusing verified CI run $id, artifact $artifact for $SHA."
 
-  build:
-    name: Build ${{ matrix.arch }}
+  validation:
     needs: verify
-    runs-on: macos-15
-    strategy:
-      matrix:
-        arch: [arm64, x86_64]
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ needs.verify.outputs.sha }}
-          persist-credentials: false
-      - run: ./package-dmg.sh --build-slice "${{ matrix.arch }}" slice
-      - uses: actions/upload-artifact@v7
-        with:
-          name: slice-${{ needs.verify.outputs.sha }}-${{ matrix.arch }}
-          path: slice/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 1
-
-  package:
-    name: Package Universal DMG
-    needs: [verify, build]
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ needs.verify.outputs.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@v6
-        with:
-          pattern: slice-${{ needs.verify.outputs.sha }}-*
-          merge-multiple: true
-          path: slices
-      - run: SIGN_IDENTITY="-" ./package-dmg.sh --from-slices slices
-      - uses: actions/upload-artifact@v7
-        with:
-          name: dmg-${{ needs.verify.outputs.sha }}
-          path: |
-            dist/DoorayBoard-*-universal.dmg
-            dist/SHA256SUMS.txt
-          if-no-files-found: error
-          compression-level: 0
-          overwrite: true
-          retention-days: 1
+    if: needs.verify.outputs.ci_run == ''
+    uses: ./.github/workflows/validation.yml
+    with:
+      sha: ${{ needs.verify.outputs.sha }}
+      make_dmg: true
 
   rehearse:
     name: Verify dry-run artifacts
-    if: inputs.dry_run
-    needs: [verify, test, package]
+    needs: [verify, validation]
+    if: >-
+      !cancelled() && inputs.dry_run && needs.verify.result == 'success' &&
+      (needs.validation.result == 'success' ||
+       (needs.validation.result == 'skipped' && needs.verify.outputs.ci_run != ''))
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v8
         with:
-          name: dmg-${{ needs.verify.outputs.sha }}
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.verify.outputs.ci_run || github.run_id }}
+          artifact-ids: ${{ needs.verify.outputs.artifact_id || needs.validation.outputs.artifact_id || '0' }}
+          merge-multiple: true
           path: dist
       - name: Check Universal DMG size and checksum
         working-directory: dist
@@ -174,22 +185,30 @@ jobs:
 
   publish:
     name: Publish verified release
-    if: github.event_name == 'push' || github.event.inputs.dry_run == 'false'
-    needs: [verify, test, package]
+    needs: [verify, validation]
+    if: >-
+      !cancelled() && (github.event_name == 'push' || github.event.inputs.dry_run == 'false') &&
+      needs.verify.result == 'success' &&
+      (needs.validation.result == 'success' ||
+       (needs.validation.result == 'skipped' && needs.verify.outputs.ci_run != ''))
     runs-on: ubuntu-latest
     concurrency:
       group: release-publish-${{ needs.verify.outputs.tag }}
       cancel-in-progress: false
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v6
         with:
           ref: refs/tags/${{ needs.verify.outputs.tag }}
           persist-credentials: false
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v8
         with:
-          name: dmg-${{ needs.verify.outputs.sha }}
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.verify.outputs.ci_run || github.run_id }}
+          artifact-ids: ${{ needs.verify.outputs.artifact_id || needs.validation.outputs.artifact_id || '0' }}
+          merge-multiple: true
           path: dist
       - name: Verify tag and downloaded package
         env:

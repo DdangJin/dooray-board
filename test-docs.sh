@@ -64,6 +64,8 @@ rejects $'readme\t'
 rejects $'architecture\t'
 rejects $'glossary\t'
 rejects $'images\t'
+expect 0 ./check-docs.sh --plan .github/workflows/validation.yml
+contains $'development\tdocs/DEVELOPMENT.md'
 expect 0 ./check-docs.sh --plan test-lifecycle.sh
 contains $'development\tdocs/DEVELOPMENT.md'
 rejects $'usage\t'
