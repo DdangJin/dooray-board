@@ -504,16 +504,6 @@ extension BoardEngine {
     }
 
     @discardableResult
-    public func consumePausedArrivalCount() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        let count = _snapshot.pausedArrivalCount
-        pausedArrivals.removeAll()
-        updatePausedCatchUpSnapshotLocked()
-        return count
-    }
-
-    @discardableResult
     public func openPausedArrivals() -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }

@@ -59,7 +59,7 @@ struct ThreadAndAdapterResilienceTests {
         let stream = Events()
         let host = "thread-rules.example.invalid"
         let account = DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: "42")
-        let parentKey = RoomMuteTarget.accountKey("9100", accountDiscriminator: account)
+        let parentKey = RoomRuleTarget.accountKey("9100", accountDiscriminator: account)
         let settings = MemSettings(SettingsSnapshot(
             displayMode: mode, filterMode: .dmAndMentionOnly,
             hiddenChannelIds: filter == .hiddenParent ? [parentKey] : [],
@@ -110,7 +110,7 @@ struct ThreadAndAdapterResilienceTests {
 
         try #require(events.elements == ["confirmed"])
         let server = try #require(emitted.elements.first)
-        #expect(server.roomRuleKey == RoomMuteTarget.accountKey("9101", accountDiscriminator: account))
+        #expect(server.roomRuleKey == RoomRuleTarget.accountKey("9101", accountDiscriminator: account))
         #expect(server.parentRoomRuleKey == parentKey)
         #expect(emitted.elements.count == 1)
         let admitted = filter == .priority || filter == .keyword
@@ -1447,7 +1447,7 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.isEmpty)
         #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == [7])
         let account = DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: "42")
-        #expect(h.watcher.recentNotifications.first?.roomRuleKey == RoomMuteTarget.accountKey("9101", accountDiscriminator: account))
+        #expect(h.watcher.recentNotifications.first?.roomRuleKey == RoomRuleTarget.accountKey("9101", accountDiscriminator: account))
         h.setFeed(8, read: 0, entries: [h.entry(8)])
         stream.send(.changed(channelId: "9101", seq: 8))
         h.watcher.flushForTesting()
@@ -1533,7 +1533,6 @@ struct ThreadAndAdapterResilienceTests {
     private final class ObservedDetailFetcher: ChannelLogsFetching, AuthenticatedSessionObserving {
         let enricher: DoorayAttachmentEnricher
         var authenticatedSessionGeneration: UInt64 { enricher.authenticatedSessionGeneration }
-        func beginTrackingThreadSession() -> UInt64 { enricher.beginTrackingThreadSession() }
         let completed: AsyncStream<[String]>.Continuation
         private let logFixture: (@Sendable (String) -> DoorayChannelLogsPage?)?
         private let namesCompleted: AsyncStream<Void>.Continuation?

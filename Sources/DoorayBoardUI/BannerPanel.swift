@@ -435,10 +435,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     var cardRoomOpening: ((UUID) -> CardRoomOpening)?
     public var onSnoozeRequested: ((BannerPanel) -> Void)?
     public var onSnoozeScheduleRequested: ((BannerPanel, SnoozeSchedule) -> Void)?
-    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = RoomRuleSelection.target
-    public var onMuteChannelRequested: ((BannerPanel, RoomMuteTarget) -> Void)?
-    public var onMuteChannelTemporarilyRequested: ((BannerPanel, RoomMuteTarget, TimeInterval) -> Void)?
-    public var onToggleVIPRequested: ((BannerPanel, RoomMuteTarget) -> Void)?
+    var resolveRoomRuleTarget: (DoorayNotification) -> RoomRuleTarget? = RoomRuleSelection.target
+    public var onMuteChannelRequested: ((BannerPanel, RoomRuleTarget) -> Void)?
+    public var onMuteChannelTemporarilyRequested: ((BannerPanel, RoomRuleTarget, TimeInterval) -> Void)?
+    public var onToggleVIPRequested: ((BannerPanel, RoomRuleTarget) -> Void)?
 
     public static let cardWidth: CGFloat = 360
     public static var alwaysOnTopLevel: NSWindow.Level {
@@ -1911,7 +1911,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     private func makeRoomRuleAccessibilityActions() -> [NSAccessibilityCustomAction] {
-        guard hasPresentedContent, let selection = RoomRuleSelection(for: notification, using: resolveRoomMuteTarget) else { return [] }
+        guard hasPresentedContent, let selection = RoomRuleSelection(for: notification, using: resolveRoomRuleTarget) else { return [] }
         var actions: [NSAccessibilityCustomAction] = []
         if onToggleVIPRequested != nil {
             let actionTitle = vipActionTitle
@@ -1954,7 +1954,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             addCopyItem("첨부 링크 복사", action: #selector(contextCopyAttachmentLink))
         }
 
-        let selection = RoomRuleSelection(for: notification, using: resolveRoomMuteTarget)
+        let selection = RoomRuleSelection(for: notification, using: resolveRoomRuleTarget)
         if onToggleVIPRequested != nil, let selection {
             let vipItem = NSMenuItem(
                 title: vipActionTitle,
@@ -2104,9 +2104,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
     }
 
-    private func validatedRoomRuleTarget(_ selection: RoomRuleSelection?) -> RoomMuteTarget? {
+    private func validatedRoomRuleTarget(_ selection: RoomRuleSelection?) -> RoomRuleTarget? {
         guard hasPresentedContent else { return nil }
-        return selection?.validatedTarget(for: notification, using: resolveRoomMuteTarget)
+        return selection?.validatedTarget(for: notification, using: resolveRoomRuleTarget)
     }
 
     @discardableResult

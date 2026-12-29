@@ -31,11 +31,11 @@ public struct SettingsWindowCallbacks {
     public var onToggleHideFromScreenSharing: () -> Void = {}
     public var onTogglePrivacyMode: (() -> Void)? = nil
 
-    public var onMuteRoom: (RoomMuteTarget) -> Void = { _ in }
+    public var onMuteRoom: (RoomRuleTarget) -> Void = { _ in }
     public var onUnmuteConversation: (String, Bool) -> Void = { _, _ in }
     public var onUnmuteAllRooms: () -> Void = {}
-    public var onAddVIPRoom: (RoomMuteTarget) -> Void = { _ in }
-    public var onRemoveVIPRoom: (RoomMuteTarget) -> Void = { _ in }
+    public var onAddVIPRoom: (RoomRuleTarget) -> Void = { _ in }
+    public var onRemoveVIPRoom: (RoomRuleTarget) -> Void = { _ in }
 
     public var onToggleGlobalHotKeys: () -> Void = {}
     public var onToggleDeepLinkOnCardClick: () -> Void = {}
@@ -104,7 +104,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
     private struct RoomsRenderKey: Equatable {
         struct Room: Equatable {
-            let target: RoomMuteTarget
+            let target: RoomRuleTarget
             let label: String
         }
         struct TempMute: Equatable {
@@ -246,7 +246,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let roomsScrollView = NSScrollView()
     private let roomsDocumentView = FlippedView()
     private let roomsStackView = NSStackView()
-    private var roomActions: [ObjectIdentifier: (RoomAction, RoomMuteTarget)] = [:]
+    private var roomActions: [ObjectIdentifier: (RoomAction, RoomRuleTarget)] = [:]
     private var lastRoomsRenderKey: RoomsRenderKey?
 
     // Tab 3 controls ("동작 · 시스템")
@@ -1361,7 +1361,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             .mapValues { $0.sorted() }
 
         func room(_ key: String) -> RoomsRenderKey.Room? {
-            guard let target = RoomMuteTarget(key: key) else { return nil }
+            guard let target = RoomRuleTarget(key: key) else { return nil }
             let id = visibleID(key)
             let title = titles[key].flatMap { $0.isEmpty || $0 == id ? nil : $0 } ?? "대화방"
             let scope = duplicateIDs[id]?.firstIndex(of: key).map { " · \($0 + 1)" } ?? ""

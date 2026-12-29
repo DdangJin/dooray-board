@@ -1257,7 +1257,7 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertEqual(Set(initial.highPriorityItems.map(\.id)), [merged.id, newest.id, read.id, hidden.id])
 
         h.engine.markRoomsRead([RoomReadReceipt(channelId: "42", through: 134)], tenantHost: nil, accountGeneration: 1)
-        h.engine.muteRoom(.conversation("43"))
+        h.engine.muteRoom(RoomRuleTarget(key: "43")!)
         let afterRemoval = state()
         XCTAssertEqual(h.engine.totalHighPriorityRoomCount, 2)
         XCTAssertEqual(Set(afterRemoval.highPriorityItems.map(\.id)), [merged.id, newest.id])
@@ -2592,11 +2592,11 @@ final class EndToEndContractTests: XCTestCase {
         let h = makeHarness()
         defer { h.overlay.stop() }
         let first = RoomRuleOption(
-            key: RoomMuteTarget.accountKey("202", accountDiscriminator: String(repeating: "a", count: 64)),
+            key: RoomRuleTarget.accountKey("202", accountDiscriminator: String(repeating: "a", count: 64)),
             title: "Example room"
         )
         let second = RoomRuleOption(
-            key: RoomMuteTarget.accountKey("202", accountDiscriminator: String(repeating: "b", count: 64)),
+            key: RoomRuleTarget.accountKey("202", accountDiscriminator: String(repeating: "b", count: 64)),
             title: first.title
         )
         h.roomDirectory.ruleRooms = [first]
@@ -2652,7 +2652,7 @@ final class EndToEndContractTests: XCTestCase {
             nowProvider: { now },
             calendar: FixedCalendar().calendar
         )
-        var muted: [RoomMuteTarget] = []
+        var muted: [RoomRuleTarget] = []
         panel.onChannelMute = { muted.append($0) }
 
         panel.update(
@@ -2690,7 +2690,7 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertTrue(cardTexts.contains("김멘션"))
         XCTAssertTrue(cardTexts.contains("긴급 수정본"))
         panel.triggerCardActionForTesting(.mute, cardId: cardId)
-        XCTAssertEqual(muted, [.conversation("50")])
+        XCTAssertEqual(muted, [RoomRuleTarget(key: "50")!])
 
         // Decorative NSImageViews in BoardHeaderView and BoardCardView must stay hidden from VoiceOver
         let header = panel.headerViewForTesting

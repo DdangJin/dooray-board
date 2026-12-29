@@ -20,7 +20,7 @@ struct RoomMessageFeedTests {
         #expect(message.channelId == "101" && message.channelSeq == 5)
         #expect(message.title == "배포 알림" && message.sender == "홍길동" && message.cleanBody == "확인 부탁드립니다")
         #expect(message.tenantHost == Harness.host && message.roomReadAccountGeneration == 1)
-        #expect(message.roomRuleKey == RoomMuteTarget.accountKey("101", accountDiscriminator: Harness.account(for: 1)))
+        #expect(message.roomRuleKey == RoomRuleTarget.accountKey("101", accountDiscriminator: Harness.account(for: 1)))
         #expect(message.tenantDiscriminator == DoorayDeepLinkResolver.tenantDiscriminator(for: Harness.host))
         #expect(message.priority == .group && message.messageKind == .group)
         #expect(h.logger.messages.contains { $0.contains("event=detected") && $0.contains("channelId=101 seq=5 source=server") })
@@ -381,8 +381,8 @@ struct RoomMessageFeedTests {
         h.advance(by: 1)
         #expect(h.shown.elements.map(\.channelSeq) == [7])
         #expect(h.shown.elements.first?.roomReadAccountGeneration == h.accountGeneration.value)
-        let current = RoomMuteTarget.accountKey("101", accountDiscriminator: Harness.account(for: 2))
-        let previous = RoomMuteTarget.accountKey("101", accountDiscriminator: Harness.account(for: 1))
+        let current = RoomRuleTarget.accountKey("101", accountDiscriminator: Harness.account(for: 2))
+        let previous = RoomRuleTarget.accountKey("101", accountDiscriminator: Harness.account(for: 1))
         #expect(h.shown.elements.first?.roomRuleKey == current)
         #expect(h.shown.elements.first?.matchesRoomRule(previous) == false)
     }
@@ -404,7 +404,7 @@ struct RoomMessageFeedTests {
         h.post(h.entry(5))
         h.advance(by: 1)
         #expect(h.sync.recentNotifications.map(\.channelSeq) == [5, 3])
-        let key = RoomMuteTarget.accountKey("101", accountDiscriminator: Harness.account(for: 1))
+        let key = RoomRuleTarget.accountKey("101", accountDiscriminator: Harness.account(for: 1))
         #expect(h.sync.recentNotifications.map(\.roomRuleKey) == [key, key])
         h.send(.disconnected)
         h.accountGeneration.value = 2

@@ -31,7 +31,7 @@ public final class RoomDirectory: @unchecked Sendable, RoomDirectoryPort {
     }
 
     private struct Owner: Equatable {
-        let host: String?
+        let host: String
         let account: AccountScope
     }
 
@@ -120,8 +120,8 @@ public final class RoomDirectory: @unchecked Sendable, RoomDirectoryPort {
 
     public func simulateRead() -> SimulatedChannelRead? {
         // A generation alone does not identify an owner in a never-profiled tenant.
-        guard let owner = currentOwner(), let host = owner.host, case .confirmed = owner.account.session else { return nil }
-        return SimulatedChannelRead(tenantHost: host, accountGeneration: owner.account.generation, observedAt: clock.now())
+        guard let owner = currentOwner(), case .confirmed = owner.account.session else { return nil }
+        return SimulatedChannelRead(tenantHost: owner.host, accountGeneration: owner.account.generation, observedAt: clock.now())
     }
 
     private func adoptLocked(_ newOwner: Owner) {
@@ -172,7 +172,7 @@ public final class RoomDirectory: @unchecked Sendable, RoomDirectoryPort {
                 let id = room.receipt.channelId
                 guard ids.insert(id).inserted, let account = current.account.discriminator,
                       DoorayDeepLinkResolver.isStrictAsciiDigits(id) else { continue }
-                ruleRooms.append(.init(key: RoomMuteTarget.accountKey(id, accountDiscriminator: account),
+                ruleRooms.append(.init(key: RoomRuleTarget.accountKey(id, accountDiscriminator: account),
                                        title: room.trimmedTitle ?? id))
             }
             listing = Listing(ids: ids, ruleRooms: ruleRooms)

@@ -453,7 +453,7 @@ extension BoardEngine {
         if card.retainedMessages.count != count { clearCardSummary(&card) }
     }
 
-    func restoreMutedCardsFromBufferLocked(matching target: RoomMuteTarget? = nil,
+    func restoreMutedCardsFromBufferLocked(matching target: RoomRuleTarget? = nil,
                                            preserving previouslyRecovered: Set<UUID> = [],
                                            to effects: inout [BoardEffect]) -> Set<UUID> {
         guard !mutedCardRestoreBuffer.isEmpty,

@@ -330,7 +330,7 @@ public enum QuietHoursOption: String, CaseIterable, Sendable {
     }
 }
 
-// MARK: - Legacy UserDefaults Key Contract (27 Keys, ADR-0005)
+// MARK: - Persistent settings keys
 
 public enum SettingsKey: String, CaseIterable, Sendable {
     case displayStyle
@@ -630,7 +630,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
 
     package func isChannelMuted(_ item: DoorayNotification, at now: Date) -> Bool {
         guard !hiddenChannelIds.isEmpty || !mutedUntilByChannelId.isEmpty else { return false }
-        return item.containsRoomRule {
+        return item.containsMuteRule {
             hiddenChannelIds.contains($0) || (mutedUntilByChannelId[$0].map { $0 > now } ?? false)
         }
     }
@@ -680,11 +680,12 @@ public struct SettingsSnapshot: Equatable, Sendable {
     }
 
     package func isVIPChannel(_ item: DoorayNotification) -> Bool {
-        !vipChannelIds.isEmpty && item.containsRoomRule(where: vipChannelIds.contains)
+        guard !vipChannelIds.isEmpty else { return false }
+        return hasExplicitVIPRule(item) || item.parentRoomRuleKey.map(vipChannelIds.contains) == true
     }
 
     package func hasExplicitVIPRule(_ item: DoorayNotification) -> Bool {
-        !vipChannelIds.isEmpty && item.containsRoomRule(includingParent: false, where: vipChannelIds.contains)
+        item.roomRuleKey.map(vipChannelIds.contains) == true
     }
 
     private static func formatHourMinute(_ date: Date, calendar: Calendar) -> String {

@@ -109,7 +109,7 @@ struct CoreBaselineTests {
         let firstAccount = String(repeating: "a", count: 64)
         let secondAccount = String(repeating: "b", count: 64)
         let tenant = String(repeating: "c", count: 64)
-        let firstKey = RoomMuteTarget.accountKey("42", accountDiscriminator: firstAccount)
+        let firstKey = RoomRuleTarget.accountKey("42", accountDiscriminator: firstAccount)
 
         var first = DoorayNotification(title: "Same room label", subtitle: nil, body: "Message",
                                        deliveredDate: now, isTest: false, channelId: "42")
@@ -129,11 +129,21 @@ struct CoreBaselineTests {
         #expect(settings.isChannelMuted(first, at: now))
         #expect(!settings.isChannelMuted(second, at: now))
 
-        settings.hiddenChannelIds = [RoomMuteTarget.conversationKey("42", tenantDiscriminator: tenant)]
+        let tenantKey = RoomRuleTarget.tenantKey("42", tenantDiscriminator: tenant)
+        settings.hiddenChannelIds = [tenantKey]
+        settings.vipChannelIds = [tenantKey]
+        #expect(!settings.isVIPChannel(first))
+        #expect(!settings.hasExplicitVIPRule(second))
         #expect(settings.isChannelMuted(first, at: now))
         #expect(settings.isChannelMuted(second, at: now))
         second.tenantDiscriminator = String(repeating: "d", count: 64)
         #expect(!settings.isChannelMuted(second, at: now))
+    }
+
+    @Test("A rule cannot be made from a title or a partial account key",
+          arguments: ["", "Team", "a/42", "a//42", "a/" + String(repeating: "a", count: 64) + "/42/3", "４２"])
+    func rejectsInvalidRoomTargets(key: String) {
+        #expect(RoomRuleTarget(key: key) == nil)
     }
 
     @Test("Only confirmed threads inherit room settings and group by the verified channel")

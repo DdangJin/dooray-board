@@ -67,7 +67,6 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public var isPrivacyPillVisibleForTesting: Bool { !privacyPill.isHidden }
     public var settingsButtonTitleForTesting: String { settingsButton.title }
     public var undoToolTipForTesting: String? { undoButton.toolTip }
-    public var rightContainerTypeNameForTesting: String { String(describing: type(of: headerRightContainer!)) }
 
     func cancelUndoPress() {
         undoButton.cancelPress()

@@ -329,7 +329,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             self.watcherStartup = self.readClock.sampleWithElapsed()
             self.tenantHost = self.apiHostProvider?()?.lowercased()
             self.tenantDiscriminator = self.tenantHost.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
-            self.sessionGeneration = self.sessionObserver?.beginTrackingThreadSession()
+            self.sessionGeneration = self.sessionObserver?.authenticatedSessionGeneration
             self.accountGeneration = self.accountGenerationProvider?()
             self.updateSocketLocked()
             self.scheduleSafetyTimerLocked()

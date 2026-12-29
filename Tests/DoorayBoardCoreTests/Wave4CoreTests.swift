@@ -521,7 +521,7 @@ struct Wave4CoreTests {
         settings.keepHighPriorityOnAutoExpire = true
         let h = makeHarness(settings: settings)
 
-        h.engine.toggleVIPChannel(.conversation("500"))
+        h.engine.toggleVIPChannel(RoomRuleTarget(key: "500")!)
 
         let vipMsg = DoorayNotification(
             title: "장애 대응방",

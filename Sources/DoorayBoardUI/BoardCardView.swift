@@ -4,10 +4,10 @@ import Foundation
 
 /// A menu or VoiceOver action captures the displayed ID and must resolve it again when invoked.
 struct RoomRuleSelection {
-    let target: RoomMuteTarget
+    let target: RoomRuleTarget
 
-    static func target(for item: DoorayNotification) -> RoomMuteTarget? {
-        item.roomRuleKey.map(RoomMuteTarget.conversation)
+    static func target(for item: DoorayNotification) -> RoomRuleTarget? {
+        item.roomRuleKey.flatMap(RoomRuleTarget.init(key:))
     }
 
     static func muteTitle(isThread: Bool, temporarily: Bool = false) -> String {
@@ -16,14 +16,14 @@ struct RoomRuleSelection {
         return "\(subject) \(action)"
     }
 
-    init?(for item: DoorayNotification, using resolve: (DoorayNotification) -> RoomMuteTarget?) {
+    init?(for item: DoorayNotification, using resolve: (DoorayNotification) -> RoomRuleTarget?) {
         guard let target = resolve(item) else { return nil }
         self.target = target
     }
 
     func validatedTarget(
-        for current: DoorayNotification?, using resolve: (DoorayNotification) -> RoomMuteTarget?
-    ) -> RoomMuteTarget? {
+        for current: DoorayNotification?, using resolve: (DoorayNotification) -> RoomRuleTarget?
+    ) -> RoomRuleTarget? {
         guard let current, resolve(current) == target else { return nil }
         return target
     }
@@ -67,7 +67,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     private let onActivate: (Bool) -> Void
     private let onDismiss: () -> Void
-    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = RoomRuleSelection.target {
+    var resolveRoomRuleTarget: (DoorayNotification) -> RoomRuleTarget? = RoomRuleSelection.target {
         didSet { muteButton?.isEnabled = roomRuleSelection != nil }
     }
     var currentRoomRuleItem: (() -> DoorayNotification?)?
@@ -79,13 +79,13 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     private var roomRuleSelection: RoomRuleSelection? {
-        card.messages.first.flatMap { RoomRuleSelection(for: $0, using: resolveRoomMuteTarget) }
+        card.messages.first.flatMap { RoomRuleSelection(for: $0, using: resolveRoomRuleTarget) }
     }
 
-    private let onMute: (RoomMuteTarget) -> Void
-    private let onMuteTemporarily: ((RoomMuteTarget, TimeInterval) -> Void)?
+    private let onMute: (RoomRuleTarget) -> Void
+    private let onMuteTemporarily: ((RoomRuleTarget, TimeInterval) -> Void)?
     private let onTogglePin: () -> Void
-    private let onToggleVIP: ((RoomMuteTarget) -> Void)?
+    private let onToggleVIP: ((RoomRuleTarget) -> Void)?
     private let onSnooze: ((SnoozeSchedule) -> Void)?
     private let onOpenAttachmentLink: (URL) -> Void
     private var onToggleExpand: (() -> Void)?
@@ -284,10 +284,10 @@ public final class BoardCardView: AccessibleCardContainerView {
         calendar: Calendar = .autoupdatingCurrent,
         onActivate: @escaping (Bool) -> Void,
         onDismiss: @escaping () -> Void,
-        onMute: @escaping (RoomMuteTarget) -> Void,
-        onMuteTemporarily: ((RoomMuteTarget, TimeInterval) -> Void)? = nil,
+        onMute: @escaping (RoomRuleTarget) -> Void,
+        onMuteTemporarily: ((RoomRuleTarget, TimeInterval) -> Void)? = nil,
         onTogglePin: @escaping () -> Void,
-        onToggleVIP: ((RoomMuteTarget) -> Void)? = nil,
+        onToggleVIP: ((RoomRuleTarget) -> Void)? = nil,
         onSnooze: ((SnoozeSchedule) -> Void)? = nil,
         onOpenAttachmentLink: @escaping (URL) -> Void,
         onToggleExpand: (() -> Void)? = nil
@@ -2423,7 +2423,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     @discardableResult
     private func toggleContextualVIP(_ selection: RoomRuleSelection, label: String) -> Bool {
         guard let toggle = onToggleVIP, let current = roomRuleItem,
-              let target = selection.validatedTarget(for: current, using: resolveRoomMuteTarget),
+              let target = selection.validatedTarget(for: current, using: resolveRoomRuleTarget),
               VIPActionLabel.title(for: current, settings: roomRuleSettings()) == label else { return false }
         toggle(target)
         return true
@@ -2443,8 +2443,8 @@ public final class BoardCardView: AccessibleCardContainerView {
         onTogglePin()
     }
 
-    private func validatedRoomRuleTarget(_ selection: RoomRuleSelection?) -> RoomMuteTarget? {
-        selection?.validatedTarget(for: roomRuleItem, using: resolveRoomMuteTarget)
+    private func validatedRoomRuleTarget(_ selection: RoomRuleSelection?) -> RoomRuleTarget? {
+        selection?.validatedTarget(for: roomRuleItem, using: resolveRoomRuleTarget)
     }
 
     @discardableResult

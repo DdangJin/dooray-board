@@ -186,24 +186,27 @@ public struct ThreadIdentity: Equatable, Sendable {
     }
 }
 
-public enum RoomMuteTarget: Hashable, Sendable {
-    case conversation(String)
+public struct RoomRuleTarget: Hashable, Sendable {
+    public let key: String
 
-    package var key: String {
-        switch self { case .conversation(let key): key }
-    }
-
-    package init?(key: String) {
+    public init?(key: String) {
         guard Self.isValidConversationKey(key) else { return nil }
-        self = .conversation(key)
+        self.key = key
     }
 
     package static func accountKey(_ id: String, accountDiscriminator: String) -> String {
         "a/\(accountDiscriminator)/\(id)"
     }
 
-    package static func conversationKey(_ id: String, tenantDiscriminator: String?) -> String {
-        tenantDiscriminator.map { "\($0)/\(id)" } ?? id
+    package static func tenantKey(_ id: String, tenantDiscriminator: String) -> String {
+        "\(tenantDiscriminator)/\(id)"
+    }
+
+    var isAccountScoped: Bool { key.hasPrefix("a/") }
+
+    // Only mute rules predate account scoping.
+    package static func isValidVIPKey(_ key: String) -> Bool {
+        key.hasPrefix("a/") && isValidConversationKey(key)
     }
 
     package static func isValidConversationKey(_ key: String) -> Bool {
@@ -495,7 +498,7 @@ extension DoorayNotification {
     private func ruleKey(for id: String?) -> String? {
         guard !isTest, let id, DeepLinkValidator.isStrictAsciiDigits(id) else { return nil }
         if let accountDiscriminator {
-            return RoomMuteTarget.accountKey(id, accountDiscriminator: accountDiscriminator)
+            return RoomRuleTarget.accountKey(id, accountDiscriminator: accountDiscriminator)
         }
         guard tenantHost == nil, tenantDiscriminator == nil else { return nil }
         return id
@@ -504,19 +507,19 @@ extension DoorayNotification {
     package var roomRuleKey: String? { ruleKey(for: verifiedMuteChannelId) }
     package var parentRoomRuleKey: String? { ruleKey(for: verifiedMuteParentId) }
 
-    package func containsRoomRule(includingParent: Bool = true, where matches: (String) -> Bool) -> Bool {
+    func containsMuteRule(where matches: (String) -> Bool) -> Bool {
         guard let key = roomRuleKey else { return false }
         if matches(key) { return true }
-        if includingParent, let parentRoomRuleKey, matches(parentRoomRuleKey) { return true }
+        if let parentRoomRuleKey, matches(parentRoomRuleKey) { return true }
         // Older ID mutes were scoped to a tenant rather than a member.
         guard let tenantDiscriminator, let id = verifiedMuteChannelId else { return false }
-        if matches(RoomMuteTarget.conversationKey(id, tenantDiscriminator: tenantDiscriminator)) { return true }
-        guard includingParent, let parent = verifiedMuteParentId, DeepLinkValidator.isStrictAsciiDigits(parent) else { return false }
-        return matches(RoomMuteTarget.conversationKey(parent, tenantDiscriminator: tenantDiscriminator))
+        if matches(RoomRuleTarget.tenantKey(id, tenantDiscriminator: tenantDiscriminator)) { return true }
+        guard let parent = verifiedMuteParentId, DeepLinkValidator.isStrictAsciiDigits(parent) else { return false }
+        return matches(RoomRuleTarget.tenantKey(parent, tenantDiscriminator: tenantDiscriminator))
     }
 
-    package func matchesRoomRule(_ key: String, includingParent: Bool = true) -> Bool {
-        containsRoomRule(includingParent: includingParent) { $0 == key }
+    package func matchesRoomRule(_ key: String) -> Bool {
+        containsMuteRule { $0 == key }
     }
 
     /// Without a room ID only the same local delivery can be grouped.

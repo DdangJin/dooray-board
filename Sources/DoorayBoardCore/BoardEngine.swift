@@ -116,10 +116,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var recentRoomRules: [RecentRoomRule] = []
     var bannerReplayCursor: Int = 0
     var readRecentIDs: Set<UUID> = []
-    struct TenantChannelKey: Hashable {
-        let tenantHost: String?
-        let channelId: String
-    }
     struct ThreadAccountChannelKey: Hashable {
         let tenantHost: String?
         let channelId: String

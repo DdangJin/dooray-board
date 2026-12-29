@@ -36,7 +36,7 @@ struct ReadSyncAndFilterTests {
         )
         engine.show(item)
         try #require(engine.snapshot.cards.first?.highestPriority == (removeKeyword ? .mention : .group))
-        let target = try #require(engine.roomMuteTarget(for: item))
+        let target = try #require(engine.roomRuleTarget(for: item))
         engine.muteRoom(target, duration: temporaryMute ? 600 : nil)
         try #require(engine.snapshot.cards.isEmpty)
 
@@ -65,7 +65,7 @@ struct ReadSyncAndFilterTests {
         let card = try #require(engine.snapshot.cards.first)
         try #require(Set(card.messages.map(\.id)) == [candidate.id, sibling.id])
 
-        let target = try #require(engine.roomMuteTarget(for: candidate))
+        let target = try #require(engine.roomRuleTarget(for: candidate))
         switch path {
         case .active: break
         case .dismissed: engine.dismissCard(cardId: card.id)
@@ -133,7 +133,7 @@ struct ReadSyncAndFilterTests {
         engine.showBatch([older, newer], bypassFilter: false)
         #expect(Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) == [older.id, newer.id])
 
-        let target = RoomMuteTarget.conversation(ruleKey("101"))
+        let target = RoomRuleTarget(key: ruleKey("101"))!
         engine.muteRoom(target, duration: temporary ? 600 : nil)
         #expect(engine.snapshot.cards.isEmpty)
         readThread(engine, through: 5)
@@ -149,7 +149,7 @@ struct ReadSyncAndFilterTests {
     private static let account = String(repeating: "a", count: 64)
 
     private func ruleKey(_ id: String) -> String {
-        RoomMuteTarget.accountKey(id, accountDiscriminator: Self.account)
+        RoomRuleTarget.accountKey(id, accountDiscriminator: Self.account)
     }
 
     private struct FixtureResolver: DeepLinkResolverPort {
@@ -430,7 +430,7 @@ struct ReadSyncAndFilterTests {
         switch transition {
         case .active: break
         case .snoozed: engine.snoozeCard(cardId: card.id, duration: 600)
-        case .muted: engine.muteRoom(.conversation(ruleKey("101")), duration: 600)
+        case .muted: engine.muteRoom(RoomRuleTarget(key: ruleKey("101"))!, duration: 600)
         case .dismissed: engine.dismissCard(cardId: card.id)
         }
         store.update { $0.mutedKeywords = ["[broadcast]"] }
@@ -438,7 +438,7 @@ struct ReadSyncAndFilterTests {
         switch transition {
         case .active: break
         case .snoozed: engine.wakeSnoozedCard(cardId: card.id)
-        case .muted: engine.undoRoomMute(.conversation(ruleKey("101")), temporarily: true)
+        case .muted: engine.undoRoomMute(RoomRuleTarget(key: ruleKey("101"))!, temporarily: true)
         case .dismissed: _ = engine.restoreLastDismissed()
         }
         let restored = try #require(engine.snapshot.cards.first)
@@ -541,7 +541,7 @@ struct ReadSyncAndFilterTests {
     @Test func parentRulesOnlyApplyAfterThreadIdentityIsConfirmed() {
         let (engine, store) = makeEngine()
         let raw = message(1)
-        let parent = RoomMuteTarget.conversation(ruleKey("100"))
+        let parent = RoomRuleTarget(key: ruleKey("100"))!
         engine.show(raw)
         engine.toggleVIPChannel(parent)
         #expect(engine.snapshot.cards.first?.isVIP == false)
@@ -569,7 +569,7 @@ struct ReadSyncAndFilterTests {
         let (engine, store) = makeEngine()
         let item = message(1)
         engine.show(item)
-        let target = RoomMuteTarget.conversation(ruleKey("101"))
+        let target = RoomRuleTarget(key: ruleKey("101"))!
         engine.muteRoom(target, duration: 600)
         #expect(engine.snapshot.cards.isEmpty)
 
@@ -588,7 +588,7 @@ struct ReadSyncAndFilterTests {
         let later = message(3, seq: 7, thread: thread)
         engine.showBatch([old, new, later], bypassFilter: false)
         let original = try #require(engine.snapshot.cards.first)
-        let target = RoomMuteTarget.conversation(ruleKey("101"))
+        let target = RoomRuleTarget(key: ruleKey("101"))!
         engine.muteRoom(target)
 
         readThread(engine, through: 5)
@@ -629,7 +629,7 @@ struct ReadSyncAndFilterTests {
         let identity = ThreadIdentity(channelId: "101", parentChannelId: "100", parentRoom: room, topic: "Report")
         let item = message(1, title: "Old display title", thread: identity)
         engine.show(item)
-        let target = try #require(engine.roomMuteTarget(for: item))
+        let target = try #require(engine.roomRuleTarget(for: item))
 
         engine.muteRoom(target, duration: 600)
         #expect(engine.snapshot.cards.isEmpty)

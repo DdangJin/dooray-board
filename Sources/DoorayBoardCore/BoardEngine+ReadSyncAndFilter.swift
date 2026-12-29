@@ -279,12 +279,12 @@ extension BoardEngine {
         card.isSummarizing = false
     }
 
-    public func roomMuteTarget(for item: DoorayNotification) -> RoomMuteTarget? {
+    public func roomRuleTarget(for item: DoorayNotification) -> RoomRuleTarget? {
         lock.lock()
         defer { lock.unlock() }
 
         guard isCurrentRoutingAccount(for: item), let key = item.roomRuleKey else { return nil }
-        return RoomMuteTarget(key: key)
+        return RoomRuleTarget(key: key)
     }
 
     package var recentRuleRooms: [RoomRuleOption] {
@@ -297,9 +297,9 @@ extension BoardEngine {
         }
     }
 
-    private func canAddRoomRuleLocked(_ key: String) -> Bool {
-        if DeepLinkValidator.isStrictAsciiDigits(key) { return true } // Hostless local data.
-        guard key.hasPrefix("a/") else { return false } // Legacy scoped rules may only be removed.
+    private func canAddRoomRuleLocked(_ target: RoomRuleTarget) -> Bool {
+        let key = target.key
+        guard target.isAccountScoped else { return DeepLinkValidator.isStrictAsciiDigits(key) }
         if recentRoomRules.contains(where: {
             $0.option.key == key
                 && isCurrentRoutingAccount(tenantHost: $0.tenantHost, accountGeneration: $0.accountGeneration)
@@ -316,12 +316,12 @@ extension BoardEngine {
     }
 
     @discardableResult
-    public func muteRoom(_ target: RoomMuteTarget, duration: TimeInterval? = nil) -> [BoardEffect] {
+    public func muteRoom(_ target: RoomRuleTarget, duration: TimeInterval? = nil) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
         let key = target.key
-        guard canAddRoomRuleLocked(key) else { return [] }
+        guard canAddRoomRuleLocked(target) else { return [] }
         let until = duration.map { clock.now().addingTimeInterval(max(60, $0)) }
         _ = settingsStore.update { settings in
             if let until {
@@ -335,7 +335,7 @@ extension BoardEngine {
     }
 
     @discardableResult
-    public func undoRoomMute(_ target: RoomMuteTarget, temporarily: Bool) -> [BoardEffect] {
+    public func undoRoomMute(_ target: RoomRuleTarget, temporarily: Bool) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
@@ -359,17 +359,17 @@ extension BoardEngine {
     }
 
     @discardableResult
-    public func toggleVIPChannel(_ target: RoomMuteTarget) -> [BoardEffect] {
+    public func toggleVIPChannel(_ target: RoomRuleTarget) -> [BoardEffect] {
         changeVIPChannel(target, toggle: true)
     }
 
     @discardableResult
-    package func addVIPChannel(_ target: RoomMuteTarget) -> [BoardEffect] {
+    package func addVIPChannel(_ target: RoomRuleTarget) -> [BoardEffect] {
         changeVIPChannel(target, toggle: false)
     }
 
     @discardableResult
-    package func removeVIPRule(_ target: RoomMuteTarget) -> [BoardEffect] {
+    package func removeVIPRule(_ target: RoomRuleTarget) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
@@ -378,12 +378,12 @@ extension BoardEngine {
         return removed ? applyVIPRuleChangeLocked() : []
     }
 
-    private func changeVIPChannel(_ target: RoomMuteTarget, toggle: Bool) -> [BoardEffect] {
+    private func changeVIPChannel(_ target: RoomRuleTarget, toggle: Bool) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
         let key = target.key
-        guard canAddRoomRuleLocked(key) else { return [] }
+        guard canAddRoomRuleLocked(target) else { return [] }
         var changed = false
         _ = settingsStore.update { settings in
             if toggle, settings.vipChannelIds.remove(key) != nil {
@@ -400,7 +400,7 @@ extension BoardEngine {
         return applyFilterChangesLocked()
     }
 
-    private func removeMutedChannelStateLocked(_ target: RoomMuteTarget) -> [BoardEffect] {
+    private func removeMutedChannelStateLocked(_ target: RoomRuleTarget) -> [BoardEffect] {
         var effects: [BoardEffect] = []
         let admission = boardRecoveryAdmissionLocked()
         func isMuted(_ card: ChannelCard) -> Bool {

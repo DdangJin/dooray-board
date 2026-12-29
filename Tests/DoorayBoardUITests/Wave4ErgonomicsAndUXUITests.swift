@@ -211,7 +211,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
             onDismiss: {},
             onMute: { _ in },
             onTogglePin: {},
-            onToggleVIP: { vipToggled = $0 == .conversation("191") },
+            onToggleVIP: { vipToggled = $0 == RoomRuleTarget(key: "191")! },
             onOpenAttachmentLink: { _ in }
         )
         let cardText = collectSubviews(ofType: NSTextField.self, in: cardView).map(\.stringValue).joined(separator: " ")
@@ -318,7 +318,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
         XCTAssertLessThanOrEqual(clamped.maxY, 800)
 
         var unmuteAllCount = 0
-        var removedVIP: [RoomMuteTarget] = []
+        var removedVIP: [RoomRuleTarget] = []
         var callbacks = SettingsWindowCallbacks()
         callbacks.onUnmuteAllRooms = { unmuteAllCount += 1 }
         callbacks.onRemoveVIPRoom = { removedVIP.append($0) }
@@ -371,7 +371,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
         let tab2Buttons = collectSubviews(ofType: NSButton.self, in: tab2)
         let vipRemoveBtn = try XCTUnwrap(tab2Buttons.first(where: { $0.title == "VIP 해제" }))
         vipRemoveBtn.performClick(nil)
-        XCTAssertEqual(removedVIP, [.conversation("3")])
+        XCTAssertEqual(removedVIP, [RoomRuleTarget(key: "3")!])
 
         // Accessibility: Reduce Transparency = true produces 1.0 alpha on backdrop & ticker
         let opaqueBackdrop = BoardColors.backdrop(opacity: .translucent, reduceTransparency: true)

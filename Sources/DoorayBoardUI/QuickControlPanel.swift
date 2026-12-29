@@ -245,7 +245,6 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private var shortcutSession: UInt64 = 0
     private var recentDrawerSession: UInt64 = 0
     private var isUsingScrollFallback = false
-    private var hasOpaqueBgTint = false
 
     private let monitorBox = EventMonitorBox()
     private let escapeCancelBox = EscapeCancelBox()
@@ -374,7 +373,6 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     public var closeButtonForTesting: PillActionButton? { closePanelButton }
     public var boardWindowResetButtonForTesting: PillActionButton? { boardWindowResetButton }
     public var isUsingScrollFallbackForTesting: Bool { isUsingScrollFallback }
-    public var hasOpaqueBgTintForTesting: Bool { hasOpaqueBgTint }
     public var surfaceIdentifierForTesting: ObjectIdentifier? {
         persistentSurfaceContainer.map { ObjectIdentifier($0) }
     }
@@ -764,7 +762,6 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             bgTint.layer?.borderColor = motion.increaseContrast
                 ? NSColor.white.withAlphaComponent(0.32).cgColor
                 : nil
-            hasOpaqueBgTint = false
         } else {
             bgTint.layer?.backgroundColor = NSColor(
                 calibratedWhite: 0.07,
@@ -772,7 +769,6 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             ).cgColor
             bgTint.layer?.borderWidth = 1.0
             bgTint.layer?.borderColor = NSColor.white.withAlphaComponent(motion.increaseContrast ? 0.30 : 0.16).cgColor
-            hasOpaqueBgTint = true
         }
 
         if needsScrollFallback {

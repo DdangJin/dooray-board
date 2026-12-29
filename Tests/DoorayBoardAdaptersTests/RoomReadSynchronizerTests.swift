@@ -518,7 +518,7 @@ struct RoomReadSynchronizerTests {
                                       isCurrent: isCurrent, published: published)
         }
         func listedOptions() -> [String] { directory.ruleRooms.map(\.key).sorted() }
-        func key(_ id: String) -> String { RoomMuteTarget.accountKey(id, accountDiscriminator: account) }
+        func key(_ id: String) -> String { RoomRuleTarget.accountKey(id, accountDiscriminator: account) }
         func flush() { sync.flushForTesting() }
         func receive(_ id: String, from accountGeneration: UInt64? = nil) throws {
             let frame = #"{"type":"channelLogCreate","content":{"channelId":"\#(id)","seq":5}}"#
@@ -1004,7 +1004,7 @@ struct RoomReadSynchronizerTests {
         deliveries.sync {}
         // The current list names room 103 only.
         let account = DoorayDeepLinkResolver.accountDiscriminator(host: Self.host, memberId: "2")
-        #expect(directory.ruleRooms == [.init(key: RoomMuteTarget.accountKey("103", accountDiscriminator: account), title: "Current B")])
+        #expect(directory.ruleRooms == [.init(key: RoomRuleTarget.accountKey("103", accountDiscriminator: account), title: "Current B")])
         #expect(events.elements == [
             Delivery(receipts: [first.receipt], accountGeneration: 0, replacesDirectory: false),
             Delivery(receipts: [current.receipt], accountGeneration: 1, replacesDirectory: true),

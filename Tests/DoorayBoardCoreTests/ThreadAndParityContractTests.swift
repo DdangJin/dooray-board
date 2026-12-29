@@ -113,7 +113,7 @@ struct ThreadAndParityContractTests {
             #expect(h.engine.recentHistory().first?.thread == identity)
             h.engine.show(makeMsg(title: msg.title, body: "내용", deliveredDate: h.clock.now(), channelId: "102"))
             #expect(h.engine.snapshot.cards.count == 2)
-            h.engine.muteRoom(.conversation("100"))
+            h.engine.muteRoom(RoomRuleTarget(key: "100")!)
             #expect(h.engine.snapshot.cards.map(\.channelId) == ["102"])
         }
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, hiddenChannelIds: ["100"]))
@@ -237,7 +237,7 @@ struct ThreadAndParityContractTests {
         #expect(h.engine.snapshot.cards.count == 3)
 
         // Permanent hide on parent room removes BOTH parent and child thread cards
-        let parentTarget = RoomMuteTarget.conversation("100")
+        let parentTarget = RoomRuleTarget(key: "100")!
         h.engine.muteRoom(parentTarget)
         #expect(h.engine.snapshot.cards.map(\.title) == [unrelatedTitle])
         #expect(h.store.load().isChannelMuted(childThreadMsg, at: now))
@@ -269,7 +269,7 @@ struct ThreadAndParityContractTests {
         #expect(Set(h.engine.snapshot.cards.map(\.title)).contains(threadTitle))
 
         // Muting ONLY a specific thread leaves parent room and sibling thread unmuted
-        h.engine.muteRoom(.conversation("9001"))
+        h.engine.muteRoom(RoomRuleTarget(key: "9001")!)
         #expect(h.store.load().isChannelMuted(childThreadMsg, at: now))
         #expect(!h.store.load().isChannelMuted(parentMsg, at: now))
         #expect(!h.store.load().isChannelMuted(blockedSibling, at: now))
@@ -305,7 +305,7 @@ struct ThreadAndParityContractTests {
         #expect(h.engine.snapshot.cards.count == 1)
 
         // Toggling parent VIP off updates child thread card live and prunes under dmAndMentionOnly
-        h.engine.toggleVIPChannel(.conversation("100"))
+        h.engine.toggleVIPChannel(RoomRuleTarget(key: "100")!)
         #expect(h.engine.snapshot.cards.isEmpty)
     }
 
@@ -699,7 +699,7 @@ struct ThreadAndParityContractTests {
         )
         _ = h.engine.showBatch([hidden], bypassFilter: false)
         #expect(h.engine.visibleCount == 1)
-        h.engine.muteRoom(.conversation("300300"))
+        h.engine.muteRoom(RoomRuleTarget(key: "300300")!)
         #expect(h.engine.visibleCount == 0)
 
         let siblings = ["점검", "점검 결과"].enumerated().map { offset, topic in
@@ -886,8 +886,8 @@ struct ThreadAndParityContractTests {
         _ = h.engine.showBatch([feedMsg], bypassFilter: false)
         #expect(h.engine.visibleCount == 1)
 
-        let originalTarget = try #require(h.engine.roomMuteTarget(for: osMsg))
-        let latestTarget = try #require(h.engine.roomMuteTarget(for: feedMsg))
+        let originalTarget = try #require(h.engine.roomRuleTarget(for: osMsg))
+        let latestTarget = try #require(h.engine.roomRuleTarget(for: feedMsg))
         #expect(originalTarget == latestTarget)
         let hideEffects = h.engine.muteRoom(latestTarget)
         #expect(hideEffects.contains(.dismissBanner(osMsg.id)))

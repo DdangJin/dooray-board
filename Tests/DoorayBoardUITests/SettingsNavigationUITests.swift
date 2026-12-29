@@ -221,7 +221,7 @@ final class SettingsNavigationUITests: XCTestCase {
     func testSameNamedRoomsOfferSeparateHideActions() throws {
         let first = RoomRuleOption(key: "11", title: "공용 회의")
         let second = RoomRuleOption(key: "12", title: "공용 회의")
-        var muted: [RoomMuteTarget] = []
+        var muted: [RoomRuleTarget] = []
         var callbacks = SettingsWindowCallbacks()
         callbacks.onMuteRoom = { muted.append($0) }
         let controller = SettingsWindowController(
@@ -238,11 +238,11 @@ final class SettingsNavigationUITests: XCTestCase {
         let secondButton = try XCTUnwrap(buttons.first { $0.accessibilityLabel()?.contains("ID 12") == true })
         firstButton.performClick(nil)
         secondButton.performClick(nil)
-        XCTAssertEqual(muted, [.conversation("11"), .conversation("12")])
+        XCTAssertEqual(muted, [RoomRuleTarget(key: "11")!, RoomRuleTarget(key: "12")!])
 
         controller.refresh(state: makeState(settings: SettingsSnapshot(), roomRuleOptions: [second]))
         firstButton.performClick(nil)
-        XCTAssertEqual(muted, [.conversation("11"), .conversation("12")], "A removed row must not apply another room's rule")
+        XCTAssertEqual(muted, [RoomRuleTarget(key: "11")!, RoomRuleTarget(key: "12")!], "A removed row must not apply another room's rule")
     }
 
     func testRoomSearchRefreshUpdatesRecentVIPActionForMatchingRoom() throws {

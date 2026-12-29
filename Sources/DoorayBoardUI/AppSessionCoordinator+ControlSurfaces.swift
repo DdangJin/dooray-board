@@ -99,7 +99,7 @@ extension AppSessionCoordinator {
         return options
     }
 
-    private func offersRoomRuleTarget(_ target: RoomMuteTarget) -> Bool {
+    private func offersRoomRuleTarget(_ target: RoomRuleTarget) -> Bool {
         roomDirectory.ruleRooms.contains { $0.key == target.key }
             || engine.recentRuleRooms.contains { $0.key == target.key }
     }

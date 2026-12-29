@@ -752,7 +752,7 @@ final class BannerAndBoardUITests: XCTestCase {
     func testBoardCardViewActionButtonsBlockOnActivateAndSnoozeProviderWorks() throws {
         var activatedOption: Bool?
         var dismissed = false
-        var muted: RoomMuteTarget?
+        var muted: RoomRuleTarget?
         var toggledPin = false
         var openedURL: URL?
 
@@ -824,7 +824,7 @@ final class BannerAndBoardUITests: XCTestCase {
         }
         XCTAssertEqual(copied, link.absoluteString)
         XCTAssertTrue(dismissed)
-        XCTAssertEqual(muted, .conversation("501"))
+        XCTAssertEqual(muted, RoomRuleTarget(key: "501")!)
         XCTAssertTrue(toggledPin)
     }
 
@@ -884,7 +884,7 @@ final class BannerAndBoardUITests: XCTestCase {
             motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
         )
         defer { board.close() }
-        var restored: [RoomMuteTarget] = []
+        var restored: [RoomRuleTarget] = []
         board.onChannelUnmute = { restored.append($0) }
         let applySettings: [(SettingsSnapshot) -> Void] = [
             { board.update(snapshot: snapshot, settings: $0) },
@@ -904,7 +904,7 @@ final class BannerAndBoardUITests: XCTestCase {
             board.triggerUndoToastTapForTesting()
             XCTAssertEqual(board.undoToastMessageForTesting, "")
         }
-        XCTAssertEqual(restored, Array(repeating: .conversation("874"), count: 3))
+        XCTAssertEqual(restored, Array(repeating: RoomRuleTarget(key: "874")!, count: 3))
 
         board.update(snapshot: snapshot, settings: masked)
         board.triggerCardActionForTesting(.mute, cardId: card.id)
@@ -3214,7 +3214,7 @@ final class BannerAndBoardUITests: XCTestCase {
             displaysProvider: { [display] },
             nowProvider: { now }
         )
-        var muted: [RoomMuteTarget] = []
+        var muted: [RoomRuleTarget] = []
         boardPanel.onChannelMute = { muted.append($0) }
         boardPanel.update(
             snapshot: BoardSnapshot(cards: [card], snoozedCards: [], dismissedHistory: [], connectionStatus: .connected, displayMode: .dedicatedBoard),
@@ -3223,7 +3223,7 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertFalse(boardPanel.botTickerMenuForTesting(for: [botCard]).items.contains { $0.title.contains("\n") })
         boardPanel.triggerCardActionForTesting(.mute, cardId: card.id)
         XCTAssertFalse(boardPanel.undoToastMessageForTesting.contains("\n"))
-        XCTAssertEqual(muted, [.conversation("300300")])
+        XCTAssertEqual(muted, [RoomRuleTarget(key: "300300")!])
 
         // Quick Control high-priority and recent rows
         let quickState = QuickControlState(
@@ -3300,8 +3300,8 @@ final class BannerAndBoardUITests: XCTestCase {
         }
         let panel = BannerPanel(notification: note(title: "Shared room", room: "2201"), settings: settings)
         defer { panel.close() }
-        var muted: [RoomMuteTarget] = []
-        var promoted: [RoomMuteTarget] = []
+        var muted: [RoomRuleTarget] = []
+        var promoted: [RoomRuleTarget] = []
         panel.onMuteChannelRequested = { _, target in muted.append(target) }
         panel.onToggleVIPRequested = { _, target in promoted.append(target) }
         let menu = panel.contextMenuForTesting()
@@ -3312,14 +3312,14 @@ final class BannerAndBoardUITests: XCTestCase {
         panel.update(with: note(title: "Renamed room", room: "2201"), settings: settings)
         menu.dispatchEnabledItem(at: hide)
         XCTAssertTrue(vip.handler?() == true)
-        XCTAssertEqual(muted, [.conversation("2201")])
-        XCTAssertEqual(promoted, [.conversation("2201")])
+        XCTAssertEqual(muted, [RoomRuleTarget(key: "2201")!])
+        XCTAssertEqual(promoted, [RoomRuleTarget(key: "2201")!])
 
         panel.update(with: note(title: "Shared room", room: "2202"), settings: settings)
         menu.dispatchEnabledItem(at: hide)
         XCTAssertFalse(vip.handler?() == true)
-        XCTAssertEqual(muted, [.conversation("2201")])
-        XCTAssertEqual(promoted, [.conversation("2201")])
+        XCTAssertEqual(muted, [RoomRuleTarget(key: "2201")!])
+        XCTAssertEqual(promoted, [RoomRuleTarget(key: "2201")!])
     }
 
     func testCoalescedBannerContextMenuCopiesAllMergedMessages() throws {

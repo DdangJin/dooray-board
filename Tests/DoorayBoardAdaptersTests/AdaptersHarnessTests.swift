@@ -41,7 +41,7 @@ struct AdaptersHarnessTests {
         let scopedHidden = "\(DoorayDeepLinkResolver.tenantDiscriminator(for: "alpha.example"))/55502"
         let scopedTemporary = "\(DoorayDeepLinkResolver.tenantDiscriminator(for: "beta.example"))/55503"
         let account = DoorayDeepLinkResolver.accountDiscriminator(host: "alpha.example", memberId: "42")
-        let accountRoom = RoomMuteTarget.accountKey("55502", accountDiscriminator: account)
+        let accountRoom = RoomRuleTarget.accountKey("55502", accountDiscriminator: account)
 
         var input = SettingsSnapshot(
             displayMode: .banner,
@@ -103,7 +103,12 @@ struct AdaptersHarnessTests {
             $0.hiddenChannelIds.insert("alpha.example/55502")
             $0.mutedUntilByChannelId["beta.example/55503"] = mutedUntilDate
             $0.vipChannelIds.insert("Room that has no ID")
+            $0.vipChannelIds.insert(scopedHidden)
         }
+        let cached = store.load()
+        #expect(cached.hiddenChannelIds == input.hiddenChannelIds)
+        #expect(cached.mutedUntilByChannelId == input.mutedUntilByChannelId)
+        #expect(cached.vipChannelIds == input.vipChannelIds)
         let reloaded = UserDefaultsSettingsStore(defaults: defaults).load()
         #expect(reloaded.hiddenChannelIds == input.hiddenChannelIds)
         #expect(reloaded.mutedUntilByChannelId == input.mutedUntilByChannelId)

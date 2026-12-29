@@ -56,12 +56,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         lock.lock()
         defer { lock.unlock() }
         var normalized = snapshot
-        normalized.mentionKeywords = snapshot.mentionKeywords
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        normalized.mutedKeywords = snapshot.mutedKeywords
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        normalize(&normalized, previous: nil)
         saveLocked(normalized, previous: nil)
         cachedSnapshot = normalized
     }
@@ -80,12 +75,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         }
         var snapshot = previous
         mutate(&snapshot)
-        snapshot.mentionKeywords = snapshot.mentionKeywords
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        snapshot.mutedKeywords = snapshot.mutedKeywords
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        normalize(&snapshot, previous: previous)
         cliDisplayOverride = snapshot.cliDisplayOverride
         isMacOSFocusActive = snapshot.isMacOSFocusActive
         if hasPersistentChanges(from: previous, to: snapshot) {
@@ -93,6 +83,31 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         }
         cachedSnapshot = snapshot
         return snapshot
+    }
+
+    // The cache and the next process must see exactly the same rules.
+    private func normalize(_ snapshot: inout SettingsSnapshot, previous: SettingsSnapshot?) {
+        func keywords(_ values: [String]) -> [String] {
+            values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+        if previous?.mentionKeywords != snapshot.mentionKeywords {
+            snapshot.mentionKeywords = keywords(snapshot.mentionKeywords)
+        }
+        if previous?.mutedKeywords != snapshot.mutedKeywords {
+            snapshot.mutedKeywords = keywords(snapshot.mutedKeywords)
+        }
+        if previous?.hiddenChannelIds != snapshot.hiddenChannelIds {
+            snapshot.hiddenChannelIds = snapshot.hiddenChannelIds.filter(RoomRuleTarget.isValidConversationKey)
+        }
+        if previous?.mutedUntilByChannelId != snapshot.mutedUntilByChannelId {
+            snapshot.mutedUntilByChannelId = snapshot.mutedUntilByChannelId.filter {
+                RoomRuleTarget.isValidConversationKey($0.key) && $0.value.timeIntervalSince1970.isFinite
+                    && $0.value.timeIntervalSince1970 > 0
+            }
+        }
+        if previous?.vipChannelIds != snapshot.vipChannelIds {
+            snapshot.vipChannelIds = snapshot.vipChannelIds.filter(RoomRuleTarget.isValidVIPKey)
+        }
     }
 
     private func hasPersistentChanges(from old: SettingsSnapshot, to new: SettingsSnapshot) -> Bool {
@@ -118,7 +133,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
                 return [:]
             }
             var parsed: [String: Date] = [:]
-            for (key, rawVal) in rawDict where RoomMuteTarget.isValidConversationKey(key) {
+            for (key, rawVal) in rawDict where RoomRuleTarget.isValidConversationKey(key) {
                 if let num = rawVal as? NSNumber {
                     let ts = num.doubleValue
                     if ts.isFinite, ts > 0 {
@@ -177,7 +192,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         let useDeepLinkOnCardClick = readBool(forKey: SettingsKey.useDeepLinkOnCardClick.rawValue, defaultValue: true)
         let enableOnDeviceSummary = readBool(forKey: SettingsKey.enableOnDeviceSummary.rawValue, defaultValue: true)
         let vipChannelIds = Set((defaults.stringArray(forKey: SettingsKey.vipChannelIds.rawValue) ?? [])
-            .filter(RoomMuteTarget.isValidConversationKey))
+            .filter(RoomRuleTarget.isValidVIPKey))
         let privacyModeEnabled = defaults.bool(forKey: SettingsKey.privacyModeEnabled.rawValue)
         let mutedKeywords = (defaults.stringArray(forKey: SettingsKey.mutedKeywords.rawValue) ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -197,7 +212,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             includeChannelMention: includeChannelMention,
             mentionKeywords: mentionKeywords,
             hiddenChannelIds: Set((defaults.stringArray(forKey: SettingsKey.mutedChannelIds.rawValue) ?? [])
-                .filter(RoomMuteTarget.isValidConversationKey)),
+                .filter(RoomRuleTarget.isValidConversationKey)),
             mutedUntilByChannelId: loadTemporaryMutes(),
             doorayMemberId: doorayMemberId,
             targetDisplayName: targetDisplayName,
@@ -260,19 +275,15 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         if previous == nil || previous?.includeChannelMention != snapshot.includeChannelMention {
             defaults.set(snapshot.includeChannelMention, forKey: SettingsKey.includeChannelMention.rawValue)
         }
-        let cleanedKeywords = snapshot.mentionKeywords
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        if previous == nil || previous?.mentionKeywords != cleanedKeywords {
-            defaults.set(cleanedKeywords, forKey: SettingsKey.mentionKeywords.rawValue)
+        if previous?.mentionKeywords != snapshot.mentionKeywords {
+            defaults.set(snapshot.mentionKeywords, forKey: SettingsKey.mentionKeywords.rawValue)
         }
         if previous == nil || previous?.hiddenChannelIds != snapshot.hiddenChannelIds {
-            defaults.set(snapshot.hiddenChannelIds.filter(RoomMuteTarget.isValidConversationKey).sorted(),
+            defaults.set(snapshot.hiddenChannelIds.sorted(),
                          forKey: SettingsKey.mutedChannelIds.rawValue)
         }
         if previous == nil || previous?.mutedUntilByChannelId != snapshot.mutedUntilByChannelId {
-            let encoded = snapshot.mutedUntilByChannelId.filter { RoomMuteTarget.isValidConversationKey($0.key) }
-                .mapValues { $0.timeIntervalSince1970 }
+            let encoded = snapshot.mutedUntilByChannelId.mapValues { $0.timeIntervalSince1970 }
             defaults.set(encoded, forKey: SettingsKey.mutedUntilByChannelId.rawValue)
         }
         if previous == nil || previous?.knownThreads != snapshot.knownThreads {
@@ -357,7 +368,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             defaults.set(snapshot.enableOnDeviceSummary, forKey: SettingsKey.enableOnDeviceSummary.rawValue)
         }
         if previous == nil || previous?.vipChannelIds != snapshot.vipChannelIds {
-            defaults.set(snapshot.vipChannelIds.filter(RoomMuteTarget.isValidConversationKey).sorted(),
+            defaults.set(snapshot.vipChannelIds.sorted(),
                          forKey: SettingsKey.vipChannelIds.rawValue)
         }
         if previous == nil || previous?.privacyModeEnabled != snapshot.privacyModeEnabled {

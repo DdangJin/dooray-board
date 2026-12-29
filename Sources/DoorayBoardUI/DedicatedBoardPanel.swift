@@ -98,9 +98,6 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     var windowMouseLocationForTesting: (() -> NSPoint)?
     private var windowMouseLocation: NSPoint { windowMouseLocationForTesting?() ?? NSEvent.mouseLocation }
 
-    public var undoToastToolTipForTesting: String? { undoToastButton.toolTip }
-    public var isAmbientP1EdgeHiddenForTesting: Bool { ambientP1EdgeView.isHidden }
-
     private final class HoverTrackingBarView: NSView {
         var onHoverChanged: ((Bool) -> Void)?
         private var trackingArea: NSTrackingArea?
@@ -160,11 +157,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onCardActivate: ((UUID, Bool) -> Void)?
     var cardRoomOpening: ((UUID) -> CardRoomOpening)?
     public var onCardDismiss: ((UUID) -> Void)?
-    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = RoomRuleSelection.target
-    package var onChannelMute: ((RoomMuteTarget) -> Void)?
-    package var onChannelMuteTemporarily: ((RoomMuteTarget, TimeInterval) -> Void)?
-    package var onChannelUnmute: ((RoomMuteTarget) -> Void)?
-    package var onChannelUnmuteTemporary: ((RoomMuteTarget) -> Void)?
+    var resolveRoomRuleTarget: (DoorayNotification) -> RoomRuleTarget? = RoomRuleSelection.target
+    package var onChannelMute: ((RoomRuleTarget) -> Void)?
+    package var onChannelMuteTemporarily: ((RoomRuleTarget, TimeInterval) -> Void)?
+    package var onChannelUnmute: ((RoomRuleTarget) -> Void)?
+    package var onChannelUnmuteTemporary: ((RoomRuleTarget) -> Void)?
     public var onCardTogglePin: ((UUID) -> Void)?
     public var onCardSnooze: ((UUID, SnoozeSchedule) -> Void)?
     public var onWakeSnoozedCard: ((UUID) -> Void)?
@@ -181,7 +178,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onTogglePause: (() -> Void)?
     public var onPauseDuration: ((Int) -> Void)?
     public var onTogglePrivacyMode: (() -> Void)?
-    public var onToggleVIPChannel: ((RoomMuteTarget) -> Void)?
+    public var onToggleVIPChannel: ((RoomRuleTarget) -> Void)?
     public var onResetFilterToAll: (() -> Void)?
     public var onCycleFilterMode: (() -> Void)?
     public var onPauseStateTransition: (() -> Void)?
@@ -1924,7 +1921,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 container.addSubview(cardView)
             }
 
-            cardView.resolveRoomMuteTarget = resolveRoomMuteTarget
+            cardView.resolveRoomRuleTarget = resolveRoomRuleTarget
             orderedViews.append(cardView)
             if isTarget && !animationsPaused {
                 animateCardEntrance(cardView)
@@ -2045,7 +2042,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 sub.addItem(linkSub)
             }
 
-            if let item = card.messages.first, let rule = RoomRuleSelection(for: item, using: resolveRoomMuteTarget) {
+            if let item = card.messages.first, let rule = RoomRuleSelection(for: item, using: resolveRoomRuleTarget) {
                 let selection = BotTickerRuleSelection(cardId: card.id, rule: rule)
                 if onChannelMute != nil {
                     let mute = NSMenuItem(title: RoomRuleSelection.muteTitle(isThread: card.isThread),
@@ -2118,10 +2115,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         onCardOpenLink?(link.cardId, link.url)
     }
 
-    private func botTickerRoomRule(_ sender: NSMenuItem) -> (RoomMuteTarget, DoorayNotification)? {
+    private func botTickerRoomRule(_ sender: NSMenuItem) -> (RoomRuleTarget, DoorayNotification)? {
         guard let selection = sender.representedObject as? BotTickerRuleSelection,
               let item = activeBotTickerCard(id: selection.cardId)?.messages.first,
-              let target = selection.rule.validatedTarget(for: item, using: resolveRoomMuteTarget) else { return nil }
+              let target = selection.rule.validatedTarget(for: item, using: resolveRoomRuleTarget) else { return nil }
         return (target, item)
     }
 
@@ -2292,7 +2289,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
     }
 
-    private func muteCardRoom(_ cardId: UUID, target: RoomMuteTarget, duration: TimeInterval? = nil) {
+    private func muteCardRoom(_ cardId: UUID, target: RoomRuleTarget, duration: TimeInterval? = nil) {
         guard let card = snapshot.cards.first(where: { $0.id == cardId }) else { return }
         let temporarily = duration != nil
         showRoomUndoToast(

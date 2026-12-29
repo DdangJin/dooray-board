@@ -145,13 +145,13 @@ public protocol BoardEngineProtocol: AnyObject {
     func applyMessageChange(_ change: MessageChange, tenantHost: String?, accountGeneration: UInt64?) -> [BoardEffect]
     @discardableResult
     func markAllRead(includeTest: Bool) -> [BoardEffect]
-    func roomMuteTarget(for item: DoorayNotification) -> RoomMuteTarget?
+    func roomRuleTarget(for item: DoorayNotification) -> RoomRuleTarget?
     @discardableResult
-    func muteRoom(_ target: RoomMuteTarget, duration: TimeInterval?) -> [BoardEffect]
+    func muteRoom(_ target: RoomRuleTarget, duration: TimeInterval?) -> [BoardEffect]
     @discardableResult
-    func undoRoomMute(_ target: RoomMuteTarget, temporarily: Bool) -> [BoardEffect]
+    func undoRoomMute(_ target: RoomRuleTarget, temporarily: Bool) -> [BoardEffect]
     @discardableResult
-    func toggleVIPChannel(_ target: RoomMuteTarget) -> [BoardEffect]
+    func toggleVIPChannel(_ target: RoomRuleTarget) -> [BoardEffect]
     @discardableResult
     func openPausedArrivals() -> [BoardEffect]
     @discardableResult

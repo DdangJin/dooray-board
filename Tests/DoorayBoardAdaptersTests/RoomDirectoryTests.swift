@@ -9,7 +9,7 @@ struct RoomDirectoryTests {
     private static let discriminator = DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: "42")
 
     private static func option(_ id: String, _ title: String) -> RoomRuleOption {
-        .init(key: RoomMuteTarget.accountKey(id, accountDiscriminator: discriminator), title: title)
+        .init(key: RoomRuleTarget.accountKey(id, accountDiscriminator: discriminator), title: title)
     }
 
     private struct Delivery: Equatable {
@@ -161,7 +161,7 @@ struct RoomDirectoryTests {
         f.account.value = .init(generation: 2, session: .confirmed(2), discriminator: other)
         #expect(f.directory.ruleRooms.isEmpty)
         f.record([f.room("201", "Renamed")])
-        #expect(f.directory.ruleRooms == [.init(key: RoomMuteTarget.accountKey("201", accountDiscriminator: other), title: "Renamed")])
+        #expect(f.directory.ruleRooms == [.init(key: RoomRuleTarget.accountKey("201", accountDiscriminator: other), title: "Renamed")])
     }
 
     @Test("Unlisted rooms are remembered up to a limit, and each asks for the list once")

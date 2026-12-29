@@ -29,21 +29,6 @@ public extension CardScale {
 
     var titleMaxLines: Int { 1 }
 
-    func subtitleFontSize(multiplier: Double = 1.0, isDense: Bool = false) -> CGFloat {
-        let base: CGFloat
-        if isDense {
-            base = 11
-        } else {
-            switch self {
-            case .hero: base = 18
-            case .large: base = 15
-            case .medium: base = 13
-            case .compact: base = 12
-            }
-        }
-        return round(base * CGFloat(multiplier))
-    }
-
     func bodyFontSize(multiplier: Double = 1.0, isDense: Bool = false) -> CGFloat {
         let base: CGFloat
         if isDense {

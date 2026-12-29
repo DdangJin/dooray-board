@@ -150,8 +150,8 @@ public final class AppSessionCoordinator {
             guard let self else { return }
             self.applyAdmissionEffects(self.engine.dismissCard(cardId: id))
         }
-        overlayCoordinator.resolveRoomMuteTarget = { [weak self] item in
-            self?.engine.roomMuteTarget(for: item)
+        overlayCoordinator.resolveRoomRuleTarget = { [weak self] item in
+            self?.engine.roomRuleTarget(for: item)
         }
         overlayCoordinator.onChannelMute = { [weak self] target in
             self?.muteRoom(target)
@@ -892,15 +892,15 @@ public final class AppSessionCoordinator {
         logger?.log(logCategory, "privacyModeChanged", fields: ["enabled": .bool(updated.privacyModeEnabled)])
     }
 
-    func addVIPRoom(_ target: RoomMuteTarget) {
+    func addVIPRoom(_ target: RoomRuleTarget) {
         withObservedFocus { finishVIPRoomChange(engine.addVIPChannel(target)) }
     }
 
-    func removeVIPRule(_ target: RoomMuteTarget) {
+    func removeVIPRule(_ target: RoomRuleTarget) {
         withObservedFocus { finishVIPRoomChange(engine.removeVIPRule(target)) }
     }
 
-    public func toggleVIPRoom(_ target: RoomMuteTarget) {
+    public func toggleVIPRoom(_ target: RoomRuleTarget) {
         withObservedFocus { finishVIPRoomChange(engine.toggleVIPChannel(target)) }
         logger?.log("app", "vipRoomToggled")
     }
@@ -1326,15 +1326,15 @@ public final class AppSessionCoordinator {
         logger?.log("app", "alertSoundChanged", fields: ["usesDefault": .bool(resolved == "Glass")])
     }
 
-    public func muteRoom(_ target: RoomMuteTarget) {
+    public func muteRoom(_ target: RoomRuleTarget) {
         applyRoomMute(target)
     }
 
-    public func muteRoomTemporarily(_ target: RoomMuteTarget, duration: TimeInterval) {
+    public func muteRoomTemporarily(_ target: RoomRuleTarget, duration: TimeInterval) {
         applyRoomMute(target, duration: duration)
     }
 
-    private func applyRoomMute(_ target: RoomMuteTarget, duration: TimeInterval? = nil) {
+    private func applyRoomMute(_ target: RoomRuleTarget, duration: TimeInterval? = nil) {
         withObservedFocus {
             let effects = engine.muteRoom(target, duration: duration)
             guard !effects.isEmpty else { return }
@@ -1360,7 +1360,7 @@ public final class AppSessionCoordinator {
         if temporarily { rescheduleMaintenanceIfAwake() }
     }
 
-    private func undoRoomMute(_ target: RoomMuteTarget, temporarily: Bool) {
+    private func undoRoomMute(_ target: RoomRuleTarget, temporarily: Bool) {
         applyEffects(engine.undoRoomMute(target, temporarily: temporarily), refreshStatus: true)
         overlayCoordinator.relayoutIfNeeded()
         if temporarily { rescheduleMaintenanceIfAwake() }

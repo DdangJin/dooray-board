@@ -2983,7 +2983,7 @@ struct DoorayAttachmentEnricherTests {
             )], tenantHost: host, accountGeneration: generation, update: .complete)
             let account = DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: "910")
             let scope = RoomRequestScope(host: host, accountGeneration: generation)
-            let rooms = [RoomRuleOption(key: RoomMuteTarget.accountKey("201", accountDiscriminator: account), title: "서버 도구")]
+            let rooms = [RoomRuleOption(key: RoomRuleTarget.accountKey("201", accountDiscriminator: account), title: "서버 도구")]
             try #require(directory.ruleRooms == rooms)
             #expect(enricher.confirmedRoomAccountDiscriminator(for: scope) == account)
             #expect(enricher.confirmedRoomAccountDiscriminator(for: .init(host: host, accountGeneration: generation &+ 1)) == nil)
@@ -3104,14 +3104,8 @@ struct DoorayAttachmentEnricherTests {
                 read(through: 1)
 
                 let profilePath = "/messenger/v1/api/members/me"
-                if scenario == .returnToUnprofiledTenant {
-                    #expect(requests.elements == [profilePath])
-                    #expect(receipts.elements == [returningGeneration])
-                    #expect(visibleAlerts().isEmpty)
-                    return
-                }
-
-                #expect(requests.elements == [profilePath, profilePath])
+                let beforeConfirmation = scenario == .returnToUnprofiledTenant ? 1 : 2
+                #expect(requests.elements == Array(repeating: profilePath, count: beforeConfirmation))
                 #expect(receipts.elements.isEmpty)
                 #expect(visibleAlerts() == [returningAlert])
 
@@ -3125,7 +3119,7 @@ struct DoorayAttachmentEnricherTests {
                 read(through: 2)
                 #expect(receipts.elements == [confirmedGeneration])
                 #expect(visibleAlerts() == [returningAlert])
-                #expect(requests.elements == [profilePath, profilePath, profilePath])
+                #expect(requests.elements == Array(repeating: profilePath, count: beforeConfirmation + 1))
                 return
             }
 
@@ -3137,13 +3131,20 @@ struct DoorayAttachmentEnricherTests {
                 if scenario != .passiveSameMember && scenario != .passiveOtherMember {
                     #expect(enricher.authenticatedSessionGeneration != oldSession)
                 }
+                if scenario == .unprofiled {
+                    #expect(enricher.observedAccountGeneration > oldGeneration)
+                    read(through: 1)
+                    #expect(visibleAlerts() == [oldAlert])
+                    #expect(requests.elements.isEmpty)
+                    return
+                }
                 #expect(enricher.observedAccountGeneration == oldGeneration)
             }
             read(through: 1)
-            if scenario == .unprofiled || scenario == .unchanged {
+            if scenario == .unchanged {
                 #expect(receipts.elements == [oldGeneration])
                 #expect(visibleAlerts().isEmpty)
-                #expect(requests.elements == (scenario == .unprofiled ? [] : ["/messenger/v1/api/members/me"]))
+                #expect(requests.elements == ["/messenger/v1/api/members/me"])
                 return
             }
             #expect(receipts.elements.isEmpty)
