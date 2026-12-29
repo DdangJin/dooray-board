@@ -1224,6 +1224,17 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func resolve(_ delivery: DoorayNotification) { asked.append(delivery.id) }
     }
 
+    private final class FakePairing: DeliveryPairingPort, @unchecked Sendable {
+        var known: [String: Int64] = [:]
+        func identify(_ delivery: DoorayNotification) -> DoorayNotification {
+            guard let seq = known[delivery.cleanBody] else { return delivery }
+            var delivery = delivery
+            delivery.channelId = "401"
+            delivery.channelSeq = seq
+            return delivery
+        }
+    }
+
     private final class SyntheticRoomDirectory: RoomDirectoryFetching, @unchecked Sendable {
         private let lock = NSLock()
         private var rooms: [DoorayRoomSummary] = []
@@ -1288,6 +1299,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         canResolveDeepLink: Bool = true,
         makeFocusWatcher: ((FixedClock) -> any FocusModeWatcherPort)? = nil,
         roomFeed: (any RoomFeedPort)? = nil,
+        deliveryPairing: (any DeliveryPairingPort)? = nil,
         makeReadSyncWatcher: ((FixedClock, MemorySettings) -> any ReadSyncWatcherPort)? = nil,
         scheduler: any SchedulerPort = InlineScheduler()
     ) -> Harness {
@@ -1356,6 +1368,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             attachmentEnricher: enricher,
             threadReplyWatcher: threadReplyWatcher,
             roomFeed: roomFeed,
+            deliveryPairing: deliveryPairing,
             summarizer: summarizer,
             loginItemManager: loginItem,
             updater: updater,
@@ -2890,7 +2903,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 let thread = ThreadIdentity(channelId: "202", parentRoom: "Weekly Updates", topic: "Schedule")
                 let reply = serverCopy(second, room: "202", seq: 10, thread: thread)
                 let samples = [first, second]
-                let match = try XCTUnwrap(reply.deliverySelection(in: samples, batch: [reply], within: 5, diagnose: true).index)
+                let match = try XCTUnwrap(reply.matchingDeliveryIndex(in: samples, batch: [reply]))
                 XCTAssertEqual(samples[match].id, second.id)
                 h.threadReplyWatcher.onDeliveryMatched?(reply, samples[match].id)
             }
@@ -7131,6 +7144,33 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.clock.current = laterExpiry
         h.coordinator.handleAutoExpireTick()
         XCTAssertFalse(hasMuteRow(otherTitle, in: page))
+    }
+
+    func testIdentifiedDeliveryJoinsItsServerMessageAndOnlyOthersAreFollowedUp() {
+        let feed = FakeRoomFeed()
+        let pairing = FakePairing()
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll),
+                            roomFeed: feed, deliveryPairing: pairing)
+        defer { h.overlay.stop() }
+        h.coordinator.wire()
+        func delivery(_ recId: Int64, _ text: String) -> DoorayNotification {
+            NotificationClassifier.makeNotification(
+                recId: recId, title: "이전 방 이름", subtitle: nil, body: "홍길동: \(text)", deliveredDate: h.clock.now(), isTest: false,
+                rule: MentionRule()
+            )
+        }
+        let shown = NotificationClassifier.makeNotification(
+            recId: 0, title: "배포 알림", subtitle: nil, body: "서버 메시지", deliveredDate: h.clock.now(), isTest: false,
+            channelId: "401", rule: MentionRule(), explicitSender: "홍길동", inferSenderFromBody: false, channelSeq: 3
+        )
+        feed.onNotifications?([shown])
+        pairing.known = ["서버 메시지": 3]
+        let unknown = delivery(2, "모르는 메시지")
+        h.coordinator.handleWatcherEvent(.notifications([delivery(1, "서버 메시지"), unknown]))
+        let messages = h.engine.snapshot.cards.flatMap(\.messages)
+        XCTAssertEqual(Set(messages.map(\.id)), [shown.id, unknown.id])
+        XCTAssertEqual(messages.first { $0.id == shown.id }?.recId, 1)
+        XCTAssertEqual(feed.asked, [unknown.id])
     }
 
     func testThreadReplyWatcherWiringForwardsEventsAndIngestsReplies() async {

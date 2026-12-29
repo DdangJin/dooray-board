@@ -475,18 +475,6 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
-    // Hold the title and membership proof through the claim, not through delivery.
-    func claimWithCurrentRoomCandidates(
-        forTitle title: String, tenantHost: String?, accountGeneration: UInt64, claim: (Set<String>) -> Bool
-    ) -> Bool {
-        let host = currentHost
-        return mapLock.withLock {
-            guard tenantHost == appliedHost, accountGeneration == appliedAccount.generation,
-                  hasUsableTitleDirectoryLocked, hasCurrentTenantLocked(host: host) else { return false }
-            return claim(candidateChannelIdsLocked(forTitle: title))
-        }
-    }
-
     private func candidateChannelIdsLocked(forTitle title: String) -> Set<String> {
         var rooms: Set<String> = []
         for key in mappingKeysLocked(for: title) {
@@ -672,12 +660,6 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             return SimulatedChannelRead(tenantHost: tenantHost, accountGeneration: appliedAccount.generation,
                                         observedAt: observedAt, clockGeneration: clockGeneration)
         }
-    }
-
-    // Identification needs the exact wall sample and boundary, including when
-    // it checks the read clock while already holding the title-directory lock.
-    func sampleRoomIdentificationClock() -> ReadClock.Sample? {
-        ownsTitleMappingCache ? readClock.sampleWithElapsed() : nil
     }
 
     /// Captures the local read clock before a lookup produces date-based evidence.

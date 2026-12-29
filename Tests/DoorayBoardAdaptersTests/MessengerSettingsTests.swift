@@ -187,11 +187,13 @@ struct MessengerSettingsTests {
         let fetcher = ThreadFetcher()
         let logger = StubLogger()
         let context = MessengerNotificationContext()
+        let pairing = DeliveryPairing(clock: clock)
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: fetcher, settingsStore: InMemorySettingsStore(), memberIdProvider: { nil },
             activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock, scheduler: FakeScheduler(clock: clock),
             logger: logger, callbackQueue: nil, initialLowPowerMode: false, eventStream: stream,
-            apiHostProvider: { "example.invalid" }, accountGenerationProvider: { 1 }, notificationContext: context
+            apiHostProvider: { "example.invalid" }, accountGenerationProvider: { 1 }, notificationContext: context,
+            pairing: pairing
         )
         let shown = LockedArray<DoorayNotification>()
         let signals = LockedArray<RoomSyncSignal>()
@@ -236,5 +238,13 @@ struct MessengerSettingsTests {
         #expect(shown.elements.compactMap(\.channelSeq) == (reason == nil ? [1] : []))
         let filtered = logger.messages.filter { $0.contains("event=filtered") }
         #expect(filtered.map { $0.contains("reason=\(reason ?? "-")") } == (reason == nil ? [] : [true]))
+
+        // A withheld reply can still give its thread to a notification that macOS posts for it.
+        var delivery = threadWatcherOSNotification(nil, title: "배포 알림 | 주제", body: "홍길동: 확인 부탁드립니다", at: entry.sentAt)
+        delivery.tenantHost = "example.invalid"
+        delivery.roomReadAccountGeneration = 1
+        let withheld = pairing.suppressed(near: delivery)
+        #expect(withheld.map(\.reason) == (reason == nil || reason == "systemMessage" ? [] : [reason]))
+        #expect(withheld.allSatisfy { $0.thread?.channelId == "301" && $0.viewerId == "42" })
     }
 }

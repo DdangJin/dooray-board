@@ -17,13 +17,6 @@ final class RoomMessageFeed {
         let delivery: UUID?
     }
 
-    private struct Held {
-        let message: DeliveryPairing.ServerMessage
-        let channelId: String
-        let seq: Int64
-        let dueAt: Date
-    }
-
     // Messenger marks a message read within 50 ms if its room is on screen, and shows no notification for it.
     private static let readGrace: TimeInterval = 0.5
     // A message can reach the socket before the room's log.
@@ -56,8 +49,6 @@ final class RoomMessageFeed {
     private var receiving: [String: Set<Int64>] = [:]
     // Messages of rooms that are not known yet, or that are being caught up.
     private var pending: [(channelId: String, seq: Int64, receivedAt: Date)] = []
-    private var held: [Held] = []
-    private var holdWake: (any SchedulerToken)?
     // When messages may have started to go unseen; `nil` once every room is caught up.
     private var gapBeganAt: Date?
     private var discardsGap = false
@@ -85,9 +76,6 @@ final class RoomMessageFeed {
         hasReportedUnavailable = false
         receiving.removeAll()
         pending.removeAll()
-        held.removeAll()
-        holdWake?.cancel()
-        holdWake = nil
         catchUpRooms.removeAll()
         gapBeganAt = gapBeganAt ?? date
     }
@@ -161,7 +149,7 @@ final class RoomMessageFeed {
 
     func markRead(_ channelId: String, through seq: Int64) {
         guard !isReady || rooms[channelId] != nil, seq > readThrough[channelId] ?? 0 else { return }
-        // `releaseHeld` checks waiting messages against it.
+        // Messages still waiting are checked against it when they are released.
         readThrough[channelId] = seq
     }
 
@@ -243,11 +231,12 @@ final class RoomMessageFeed {
     }
 
     private func hold(_ entries: [DoorayChannelLogEntry], in room: DoorayRoomSummary, names: [String: String], dueAt: Date) {
-        guard let scope = connection?.scope else { return }
-        let messageScope = ServerMessageFactory.Scope(
-            tenantHost: scope.host, accountGeneration: scope.accountGeneration,
-            tenantDiscriminator: DoorayDeepLinkResolver.tenantDiscriminator(for: scope.host)
+        guard let connection else { return }
+        let scope = ServerMessageFactory.Scope(
+            tenantHost: connection.scope.host, accountGeneration: connection.scope.accountGeneration,
+            tenantDiscriminator: DoorayDeepLinkResolver.tenantDiscriminator(for: connection.scope.host)
         )
+        var messages: [DeliveryPairing.ServerMessage] = []
         for entry in entries {
             let sender = entry.senderName(resolving: names)
             guard let title = title(of: room, sender: sender, names: names) else {
@@ -263,41 +252,34 @@ final class RoomMessageFeed {
             let rule = MentionRule()
             var notification = ServerMessageFactory.notification(
                 for: entry, title: title, thread: nil, isDirect: room.isDirect, viewerId: room.viewerId,
-                sender: sender, mentionRule: rule, scope: messageScope
+                sender: sender, mentionRule: rule, scope: scope
             )
             notification.queuedMentionClassification = .init(rule: rule)
-            held.append(Held(
-                message: .init(notification: notification, alternateBodies: entry.translations, isDirect: room.isDirect),
-                channelId: room.channelId, seq: entry.seq, dueAt: dueAt
-            ))
+            messages.append(.init(notification: notification, alternateBodies: entry.translations, isDirect: room.isDirect))
         }
-        releaseHeld()
+        guard !messages.isEmpty else { return }
+        // A clock correction must not stretch the wait.
+        let delay = min(Self.readGrace, dueAt.timeIntervalSince(clock.now()))
+        guard delay > 0 else { return release(messages, in: room.channelId) }
+        _ = scheduler.scheduleOnce(after: delay) { [messages, enqueue = connection.enqueue] in
+            enqueue { $0.release(messages, in: room.channelId) }
+        }
     }
 
-    private func releaseHeld() {
-        let now = clock.now()
-        let due = held.filter { item in
-            guard item.dueAt <= now else { return false }
-            guard item.seq > readThrough[item.channelId] ?? 0 else {
-                suppress(item.channelId, seq: item.seq, at: item.message.notification.deliveredDate, reason: "read")
-                return false
+    private func release(_ messages: [DeliveryPairing.ServerMessage], in channelId: String) {
+        let outputs = messages.compactMap { message -> Output? in
+            let notification = message.notification
+            let seq = notification.channelSeq ?? 0
+            guard seq > readThrough[channelId] ?? 0 else {
+                suppress(channelId, seq: seq, at: notification.deliveredDate, reason: "read")
+                return nil
             }
-            return true
+            settle(seq, in: channelId)
+            let delivery = pairing?.pair(message)
+            logger?.log("read-sync", "detected", fields: notification.logFields)
+            return Output(message: delivery.map(message.identifying) ?? notification, delivery: delivery?.id)
         }
-        held.removeAll { $0.dueAt <= now }
-        holdWake?.cancel()
-        holdWake = nil
-        if let next = held.lazy.map(\.dueAt).min(), let enqueue = connection?.enqueue {
-            holdWake = scheduler.scheduleOnce(after: next.timeIntervalSince(now)) { enqueue { $0.releaseHeld() } }
-        }
-        guard !due.isEmpty else { return }
-        deliver(due.map { item in
-            settle(item.seq, in: item.channelId)
-            let delivery = pairing?.claimDelivery(for: item.message)
-            pairing?.recordEmitted(item.message, pairedWith: delivery)
-            logger?.log("read-sync", "detected", fields: item.message.notification.logFields)
-            return Output(message: item.message.notification, delivery: delivery?.id)
-        })
+        if !outputs.isEmpty { deliver(outputs) }
     }
 
     private func settle(_ seq: Int64, in channelId: String) {
@@ -310,7 +292,8 @@ final class RoomMessageFeed {
         guard let scope = connection?.scope else { return }
         pairing?.recordSuppressed(.init(
             channelId: channelId, seq: seq, at: date, reason: reason,
-            tenantHost: scope.host, accountGeneration: scope.accountGeneration
+            tenantHost: scope.host, accountGeneration: scope.accountGeneration,
+            viewerId: rooms[channelId]?.viewerId, isDirect: rooms[channelId]?.isDirect == true
         ))
     }
 

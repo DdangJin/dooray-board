@@ -5,12 +5,20 @@ import Foundation
 ///
 /// A macOS notification carries a title and text but no ID. The server message carries the ID and arrives first,
 /// so the notification normally only has to find a message that was already shown.
-public final class DeliveryPairing: @unchecked Sendable {
+public final class DeliveryPairing: @unchecked Sendable, DeliveryPairingPort {
     struct ServerMessage: Sendable {
         let notification: DoorayNotification
         /// The same message in the other languages Messenger may announce it in.
         let alternateBodies: [String]
         let isDirect: Bool
+
+        /// The message as evidence for a delivery that is already classified. Only its identity is new.
+        func identifying(_ delivery: DoorayNotification) -> DoorayNotification {
+            var message = notification
+            message.queuedMentionClassification = nil
+            if !message.hasDirectMemberMention { message.priority = delivery.priority }
+            return message
+        }
     }
 
     /// A message the notification rule kept off the board. Its text is fetched only if a delivery contradicts the rule.
@@ -21,6 +29,14 @@ public final class DeliveryPairing: @unchecked Sendable {
         let reason: String
         let tenantHost: String?
         let accountGeneration: UInt64?
+        var viewerId: String?
+        var isDirect = false
+        var thread: ThreadIdentity?
+    }
+
+    /// False for messages held back for other causes, such as an unknown sender. macOS is expected to announce those.
+    static func isRuleDecision(_ reason: String) -> Bool {
+        reason == "read" || MessengerNotificationRule.Suppression(rawValue: reason) != nil
     }
 
     private struct Emitted {
@@ -62,12 +78,51 @@ public final class DeliveryPairing: @unchecked Sendable {
         countedSince = clock.now()
     }
 
-    func recordEmitted(_ message: ServerMessage, pairedWith delivery: DoorayNotification? = nil) {
+    /// Gives a delivery the identity of the one shown message it announces, or remembers it for a later message.
+    public func identify(_ delivery: DoorayNotification) -> DoorayNotification {
+        guard delivery.recId > 0, !delivery.isTest, !delivery.hasUnverifiedTenantOrigin,
+              delivery.channelId == nil || delivery.channelIdInferredFromTitle else { return delivery }
+        return update { now in
+            pruneEmitted(at: now)
+            guard let index = announcedMessage(by: delivery) else {
+                remember(delivery, at: now)
+                return delivery
+            }
+            if emitted[index].delivery == nil {
+                emitted[index].delivery = delivery
+                counts.paired += 1
+            }
+            let message = emitted[index].message
+            var identified = delivery
+            identified.channelId = message.notification.channelId
+            identified.channelSeq = message.notification.channelSeq
+            identified.channelLogId = message.notification.channelLogId
+            identified.thread = message.notification.thread
+            identified.channelIdInferredFromTitle = false
+            if message.isDirect { identified.hasVerifiedDirectOpponent = true }
+            return identified
+        }
+    }
+
+    /// Records a message that is being shown. Returns the waiting delivery that already announced it, if any.
+    func pair(_ message: ServerMessage) -> DoorayNotification? {
         update { now in
-            emitted.removeAll { now.timeIntervalSince($0.recordedAt) > Self.messageRetention }
+            let matching = deliveries.indices.filter { matches(deliveries[$0], message) }
+            // Without IDs, only a shared title shows that deliveries belong to one room.
+            let index = Self.choose(
+                matching, title: message.notification.title, date: message.notification.deliveredDate,
+                titleOf: { deliveries[$0].title }, dateOf: { deliveries[$0].deliveredDate }, roomOf: { deliveries[$0].title }
+            )
+            let delivery = index.map { deliveries.remove(at: $0) }
+            if delivery != nil {
+                counts.paired += 1
+                counts.unpaired = max(0, counts.unpaired - 1)
+            }
+            pruneEmitted(at: now)
             if emitted.count >= Self.maxEmitted { emitted.removeFirst() }
             emitted.append(Emitted(message: message, recordedAt: now, delivery: delivery))
             counts.emitted += 1
+            return delivery
         }
     }
 
@@ -78,37 +133,23 @@ public final class DeliveryPairing: @unchecked Sendable {
         }
     }
 
-    func recordUnpaired(_ delivery: DoorayNotification) {
-        update { now in
-            deliveries.removeAll { now.timeIntervalSince($0.deliveredDate) > Self.deliveryRetention }
-            guard !deliveries.contains(where: { $0.hasSameLocalDelivery(as: delivery) }) else { return }
-            if deliveries.count >= Self.maxDeliveries { deliveries.removeFirst() }
-            deliveries.append(delivery)
-            counts.unpaired += 1
-        }
-    }
-
-    /// Takes the waiting delivery that announced this message, if there is exactly one.
-    func claimDelivery(for message: ServerMessage) -> DoorayNotification? {
-        update { _ in
-            let matching = deliveries.indices.filter { matches(deliveries[$0], message) }
-            guard let index = Self.choose(
-                matching, title: message.notification.title, date: message.notification.deliveredDate,
-                titleOf: { deliveries[$0].title }, dateOf: { deliveries[$0].deliveredDate },
-                // Without IDs, deliveries of one room can only be recognized by a shared title.
-                roomOf: { deliveries[$0].title }
-            ) else { return nil }
-            counts.paired += 1
-            counts.unpaired = max(0, counts.unpaired - 1)
-            return deliveries.remove(at: index)
-        }
-    }
-
-    func recordRuleMiss(_ delivery: DoorayNotification) {
+    /// A waiting delivery turned out to announce a message that was kept off the board.
+    func recordExplained(_ delivery: DoorayNotification, isRuleMiss: Bool) {
         update { _ in
             deliveries.removeAll { $0.hasSameLocalDelivery(as: delivery) }
-            counts.ruleMiss += 1
+            if isRuleMiss { counts.ruleMiss += 1 }
             counts.unpaired = max(0, counts.unpaired - 1)
+        }
+    }
+
+    func isWaiting(_ delivery: DoorayNotification) -> Bool {
+        lock.withLock { deliveries.contains { $0.hasSameLocalDelivery(as: delivery) } }
+    }
+
+    /// Whether macOS announced something under this title that no shown message explains.
+    func hasWaitingDelivery(titled title: String, deliveredBy date: Date) -> Bool {
+        lock.withLock {
+            deliveries.contains { $0.deliveredDate <= date && ChannelTitleMatcher.titlesMatch($0.title, title) }
         }
     }
 
@@ -144,6 +185,35 @@ public final class DeliveryPairing: @unchecked Sendable {
             suppressed.removeAll()
             deliveries.removeAll()
         }
+    }
+
+    // Called under `lock`.
+    private func pruneEmitted(at now: Date) {
+        emitted.removeAll { now.timeIntervalSince($0.recordedAt) > Self.messageRetention }
+    }
+
+    // Called under `lock`.
+    private func announcedMessage(by delivery: DoorayNotification) -> Int? {
+        if let known = emitted.firstIndex(where: { $0.delivery?.hasSameLocalDelivery(as: delivery) == true }) { return known }
+        let matching = emitted.indices.filter { emitted[$0].delivery == nil && matches(delivery, emitted[$0].message) }
+        return Self.choose(
+            matching, title: delivery.title, date: delivery.deliveredDate,
+            titleOf: { emitted[$0].message.notification.title }, dateOf: { emitted[$0].message.notification.deliveredDate },
+            roomOf: { emitted[$0].message.notification.channelId }
+        )
+    }
+
+    // Called under `lock`.
+    private func remember(_ delivery: DoorayNotification, at now: Date) {
+        deliveries.removeAll { now.timeIntervalSince($0.deliveredDate) > Self.deliveryRetention }
+        guard !deliveries.contains(where: { $0.hasSameLocalDelivery(as: delivery) }) else { return }
+        if deliveries.count >= Self.maxDeliveries { deliveries.removeFirst() }
+        var sample = delivery
+        sample.attachment = nil
+        sample.channelId = nil
+        sample.channelIdInferredFromTitle = false
+        deliveries.append(sample)
+        counts.unpaired += 1
     }
 
     /// Direct messages have no sender prefix, so text before a colon is part of the message.

@@ -2568,7 +2568,7 @@ struct BoardEngineTests {
             mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
         }
         try #require(os.priority == .group && reply.priority == .mention)
-        try #require(reply.deliverySelection(in: [os], batch: [reply], within: 5, diagnose: true).index == 0)
+        try #require(reply.matchingDeliveryIndex(in: [os], batch: [reply]) == 0)
         try #require(engine.show(os).contains(.requestAttachmentEnrichment(notification: os, channelId: thread.channelId)))
         try #require(visible().isEmpty)
 
@@ -2623,7 +2623,7 @@ struct BoardEngineTests {
                 .filter { $0.thread == thread }
         }
         try #require(os.priority == .group && reply.priority == .mention)
-        try #require(reply.deliverySelection(in: [os], batch: [reply], within: 5, diagnose: true).index == 0)
+        try #require(reply.matchingDeliveryIndex(in: [os], batch: [reply]) == 0)
         if outcome == "locked arrival" {
             engine.setScreenLocked(true)
             for index in 0...engine.maxPendingFiltered {
@@ -5473,11 +5473,7 @@ struct BoardEngineTests {
         #expect(engine.snapshot.recentNotifications.count == 5)
         #expect(engine.snapshot.dailyHandledCount == 3)
         for reply in replies.prefix(2) {
-            let cases = [true, false].map {
-                reply.deliverySelection(in: [os], batch: replies, within: 5, diagnose: $0)
-            }
-            #expect(cases.map(\.index) == [nil, nil])
-            #expect(cases.map(\.reason) == [.ambiguous, .ambiguous])
+            #expect(reply.matchingDeliveryIndex(in: [os], batch: replies) == nil)
         }
     }
 
@@ -5505,7 +5501,7 @@ struct BoardEngineTests {
         #expect(merged.thread?.parentChannelId == "456")
     }
 
-    @Test func uploadSelectionRequiresUniqueMatchWithAndWithoutDiagnostics() {
+    @Test func uploadSelectionRequiresUniqueMatch() {
         let h = makeHarness()
         let os = makeNotif(recId: 1, title: "Example", body: "Sender: 사진을 보냈습니다.",
                            deliveredDate: h.clock.now(), channelId: "123")
@@ -5515,15 +5511,10 @@ struct BoardEngineTests {
                                sender: "Sender", deliveredDate: os.deliveredDate, isTest: false,
                                channelId: "123", thread: thread, channelSeq: Int64(index))
         }
-        for diagnose in [true, false] {
-            let forward = os.deliverySelection(in: replies, batch: [os], within: 5, diagnose: diagnose)
-            #expect(forward.index == nil && forward.reason == .ambiguous)
-            for reply in replies {
-                let reverse = reply.deliverySelection(in: [os], batch: replies, within: 5, diagnose: diagnose)
-                #expect(reverse.index == nil && reverse.reason == .ambiguous)
-                let unique = reply.deliverySelection(in: [os], batch: [reply], within: 5, diagnose: diagnose)
-                #expect(unique.index == 0 && unique.reason == nil)
-            }
+        #expect(os.matchingDeliveryIndex(in: replies, batch: [os]) == nil)
+        for reply in replies {
+            #expect(reply.matchingDeliveryIndex(in: [os], batch: replies) == nil)
+            #expect(reply.matchingDeliveryIndex(in: [os], batch: [reply]) == 0)
         }
     }
 
@@ -6851,7 +6842,7 @@ struct BoardEngineTests {
             channelLogId: "501", channelSeq: 5
         )
         try #require(first.priority == .bot && second.priority == .bot)
-        try #require(reply.deliverySelection(in: [first, second], batch: [reply], within: 5, diagnose: false).index == 1)
+        try #require(reply.matchingDeliveryIndex(in: [first, second], batch: [reply]) == 1)
         if order == "server first" { engine.show(reply) }
         engine.showBatch([first, second], bypassFilter: false)
         let card = try #require(engine.snapshot.cards.first)

@@ -127,6 +127,11 @@ struct RoomFeedHarness {
         sync.flushForTesting()
     }
 
+    func resolve(_ delivery: DoorayNotification) {
+        sync.resolve(delivery)
+        sync.flushForTesting()
+    }
+
     func releaseLogs() {
         fetcher.holdsLogs.value = false
         for respond in fetcher.heldLogs.elements { respond() }

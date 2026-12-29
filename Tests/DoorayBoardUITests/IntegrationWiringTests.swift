@@ -1,4 +1,5 @@
 import AppKit
+@testable import DoorayBoardAdapters
 import DoorayBoardCore
 @testable import DoorayBoardUI
 import XCTest
@@ -555,6 +556,144 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertTrue(panels.contains { $0.containsNotification(id: c.id) }, "C displays on the reconnected screen")
         XCTAssertTrue(panels.contains { $0.containsNotification(id: a.id) },
                       "Showing C must restore hidden unread A; displayed rooms: \(panels.compactMap { $0.notification.channelId })")
+    }
+
+    private final class EventStream: ThreadEventStreaming, @unchecked Sendable {
+        private let lock = NSLock()
+        private var receiver: (@Sendable (ThreadSocketEvent) -> Void)?
+        func start(_ receive: @escaping @Sendable (ThreadSocketEvent) -> Void) { lock.withLock { receiver = receive } }
+        func stop() { lock.withLock { receiver = nil } }
+        func send(_ event: ThreadSocketEvent) { lock.withLock { receiver }?(event) }
+    }
+
+    private final class MessengerServer: RoomDirectoryFetching, ChannelLogsFetching, @unchecked Sendable {
+        private let lock = NSLock()
+        private var rooms: [DoorayRoomSummary] = []
+        private var logs: [String: [DoorayChannelLogEntry]] = [:]
+        private var threads: [DoorayThreadChannelSummary] = []
+
+        func answer(rooms: [DoorayRoomSummary], logs: [String: [DoorayChannelLogEntry]] = [:], threads: [DoorayThreadChannelSummary]) {
+            lock.withLock { (self.rooms, self.logs, self.threads) = (rooms, logs, threads) }
+        }
+
+        func fetchRooms(
+            channelId: String?, expectedHost: String?, expectedAccountGeneration: UInt64?,
+            completion: @escaping @Sendable ([DoorayRoomSummary]?) -> Void
+        ) { completion(lock.withLock { rooms.filter { channelId == nil || $0.channelId == channelId } }) }
+
+        func fetchRecentChannelLogs(
+            channelId: String, limit: Int, roomScope: RoomRequestScope, completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
+        ) { fetchRecentChannelLogs(channelId: channelId, limit: limit, bypassLogCache: true, completion: completion) }
+
+        func fetchRecentChannelLogs(
+            channelId: String, limit: Int, bypassLogCache: Bool, completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
+        ) { completion(DoorayChannelLogsPage(entries: lock.withLock { logs[channelId] ?? [] }, hasPrev: false)) }
+
+        func fetchThreadChannels(
+            channelIds: [String], expectedHost: String?, completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void
+        ) { completion(DoorayThreadChannelsSnapshot(threads: lock.withLock { threads.filter { channelIds.contains($0.channelId) } })) }
+
+        func resolveMemberNames(
+            memberIds: Set<String>, roomScope: RoomRequestScope, completion: @escaping @Sendable ([String: String]) -> Void
+        ) { resolveMemberNames(memberIds: memberIds, completion: completion) }
+
+        func resolveMemberNames(memberIds: Set<String>, completion: @escaping @Sendable ([String: String]) -> Void) {
+            completion(["7": "홍길동"].filter { memberIds.contains($0.key) })
+        }
+    }
+
+    /// Rooms and threads recover from one connection signal, under one rule and one pairing.
+    func testReconnectRecoversRoomsAndThreadsThroughTheSamePath() throws {
+        let host = "example.dooray.com"
+        let clock = FixedClock(Date(timeIntervalSince1970: 1_796_173_200))
+        let settings = MemorySettings(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+        let engine = BoardEngine(clock: clock, calendar: FixedCalendar(), settingsStore: settings, scheduler: InlineScheduler())
+        let stream = EventStream()
+        let server = MessengerServer()
+        let context = MessengerNotificationContext()
+        let pairing = DeliveryPairing(clock: clock)
+        let threads = DoorayThreadReplyWatcher(
+            logsFetcher: server, settingsStore: settings, memberIdProvider: { nil }, activeChannelIdProvider: { nil },
+            clock: clock, calendar: FixedCalendar(), scheduler: InlineScheduler(), callbackQueue: nil, initialLowPowerMode: false,
+            eventStream: stream, apiHostProvider: { host }, accountGenerationProvider: { 1 }, notificationContext: context, pairing: pairing
+        )
+        let rooms = RoomReadSynchronizer(
+            fetcher: server, clock: clock, scheduler: InlineScheduler(), callbackQueue: nil, notificationContext: context,
+            pairing: pairing, calendar: FixedCalendar(), accountGenerationProvider: { _ in 1 }, readClockGeneration: { 0 }
+        ) { _, _, _, _, _, _, published in published(.accepted) }
+        threads.onRoomSyncSignal = { signal, tenantHost, _ in
+            rooms.handle(signal, tenantHost: tenantHost, connectedAccountGeneration: 1)
+        }
+        threads.onNotifications = { _ = engine.showBatch($0, bypassFilter: false) }
+        rooms.onNotifications = { _ = engine.showBatch($0, bypassFilter: false) }
+        threads.onDeliveryMatched = { _ = engine.correlateReply($0, with: $1) }
+        rooms.onResolved = { _ = engine.correlateReply($0, with: $1) }
+        defer { threads.stop() }
+        func settle() {
+            for _ in 0..<3 {
+                threads.flushForTesting()
+                rooms.flushForTesting()
+            }
+        }
+        func room(_ id: String, _ title: String, _ setting: MessengerNotificationRule.Setting, seq: Int64) -> DoorayRoomSummary {
+            DoorayRoomSummary(channelId: id, title: title, notification: setting, viewerId: "42", seq: seq, readSeq: 0,
+                              unreadCount: seq, updatedAt: clock.now())
+        }
+        func entry(_ channel: String, _ seq: Int64, _ text: String) -> DoorayChannelLogEntry {
+            DoorayChannelLogEntry(id: "\(channel)\(seq)", channelId: channel, seq: seq, type: 0, senderId: "7", senderName: nil,
+                                  sentAt: clock.now(), text: text, isBotMessage: false, attachment: nil)
+        }
+        func thread(_ id: String, parent: String, title: String, _ entries: [DoorayChannelLogEntry]) -> DoorayThreadChannelSummary {
+            DoorayThreadChannelSummary(
+                isFollowing: true, viewerId: "42", channelId: id, parentChannelId: parent, parentChannelTitle: title,
+                parentChannelOpponentId: nil, parentChannelLogId: nil, rootMessageText: nil, title: "주제",
+                seq: Int64(entries.count), readSeq: 0, unreadCount: entries.count, updatedAt: clock.now(), recentEntries: entries
+            )
+        }
+        func delivery(_ recId: Int64, _ title: String, _ text: String) -> DoorayNotification {
+            var item = NotificationClassifier.makeNotification(
+                recId: recId, title: title, subtitle: nil, body: "홍길동: \(text)", deliveredDate: clock.now(), isTest: false, rule: MentionRule()
+            )
+            item.tenantHost = host
+            item.roomReadAccountGeneration = 1
+            return item
+        }
+
+        server.answer(rooms: [room("101", "배포 알림", .on, seq: 0), room("102", "잡담", .off, seq: 0)],
+                      threads: [thread("201", parent: "101", title: "배포 알림", []), thread("202", parent: "102", title: "잡담", [])])
+        threads.start()
+        settle()
+        threads.seedThreadCandidates(["201", "202"], tenantHost: host)
+        stream.send(.connected(memberId: "42"))
+        settle()
+        XCTAssertTrue(engine.snapshot.recentNotifications.isEmpty)
+
+        stream.send(.disconnected)
+        settle()
+        clock.current += 60
+        // macOS announced one message of each kind while the socket was away.
+        let announced = [delivery(1, "배포 알림", "방에 쓴 글"), delivery(2, "배포 알림 | 주제", "글타래에 쓴 답글")]
+        _ = engine.showBatch(announced.map(pairing.identify), bypassFilter: false)
+        server.answer(
+            rooms: [room("101", "배포 알림", .on, seq: 2), room("102", "잡담", .off, seq: 1)],
+            logs: ["101": [entry("101", 1, "방에 쓴 글"), entry("101", 2, "방에 또 쓴 글")], "102": [entry("102", 1, "조용한 글")]],
+            threads: [
+                thread("201", parent: "101", title: "배포 알림", [entry("201", 1, "글타래에 쓴 답글"), entry("201", 2, "글타래에 또 쓴 답글")]),
+                thread("202", parent: "102", title: "잡담", [entry("202", 1, "조용한 방의 답글")]),
+            ]
+        )
+        stream.send(.connected(memberId: "42"))
+        settle()
+
+        func rows() -> [String] {
+            engine.snapshot.recentNotifications.map { "\($0.thread?.channelId ?? $0.channelId ?? "-") \($0.channelSeq ?? 0) \($0.recId)" }.sorted()
+        }
+        XCTAssertEqual(rows(), ["101 1 1", "101 2 0", "201 1 2", "201 2 0"])
+
+        // Their own notifications arrive later and add nothing.
+        let late = [delivery(3, "배포 알림", "방에 또 쓴 글"), delivery(4, "배포 알림 | 주제", "글타래에 또 쓴 답글")]
+        _ = engine.showBatch(late.map(pairing.identify), bypassFilter: false)
+        XCTAssertEqual(rows(), ["101 1 1", "101 2 3", "201 1 2", "201 2 4"])
     }
 
     func testThreadDeliveryMergesWhenOSArrivesFirst() throws {

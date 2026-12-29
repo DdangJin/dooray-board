@@ -227,6 +227,12 @@ public protocol RoomFeedPort: AnyObject {
     func resolve(_ delivery: DoorayNotification)
 }
 
+/// Recognizes macOS notifications of messages the server already supplied.
+public protocol DeliveryPairingPort: AnyObject, Sendable {
+    /// Returns the delivery with the identity of the message it announces, or unchanged if none is known yet.
+    func identify(_ delivery: DoorayNotification) -> DoorayNotification
+}
+
 public struct FocusModeObservation: Sendable {
     public let isActive: Bool
     /// Advances when an active observation ends or the first read confirms Focus is inactive.

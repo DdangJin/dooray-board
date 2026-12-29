@@ -28,6 +28,14 @@ func threadWatcherOSNotification(
     )
 }
 
+/// Hands over a macOS notification as the session coordinator does. It never names a channel.
+func deliverOSNotification(_ notification: DoorayNotification, to watcher: DoorayThreadReplyWatcher, pairing: DeliveryPairing) {
+    var delivery = notification
+    delivery.channelId = nil
+    _ = pairing.identify(delivery)
+    watcher.recordOSNotificationDelivered(notification)
+}
+
 @Suite("DoorayThreadReplyWatcher Parity & WAPI Integration", .serialized)
 struct DoorayThreadReplyWatcherTests {
     private final class StubLogsFetcher: @unchecked Sendable, ChannelLogsFetching {
@@ -201,6 +209,7 @@ struct DoorayThreadReplyWatcherTests {
         let logger = StubLogger()
         let activeChannel = LockedBox<String?>("32520001")
 
+        let pairing = DeliveryPairing(clock: clock)
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: logsFetcher,
             settingsStore: settings,
@@ -212,7 +221,8 @@ struct DoorayThreadReplyWatcherTests {
             logger: logger,
             callbackQueue: nil,
             minPollCooldown: 8,
-            initialLowPowerMode: false
+            initialLowPowerMode: false,
+            pairing: pairing
         )
         let emitted = LockedArray<DoorayNotification>()
         watcher.onNotifications = { items in
@@ -367,9 +377,9 @@ struct DoorayThreadReplyWatcherTests {
 
         // 3. Duplicate guard when OS notification already delivered for seq=5
         let seq5Time = clock.now().addingTimeInterval(5)
-        watcher.recordOSNotificationDelivered(threadWatcherOSNotification(
+        deliverOSNotification(threadWatcherOSNotification(
             threadId, title: "Monitor Alerts | KR | 메모리 읽기 에러 발생", body: "이디자인: 정상 확인했습니다", at: seq5Time
-        ))
+        ), to: watcher, pairing: pairing)
         logsFetcher.setPage(
             DoorayChannelLogsPage(
                 entries: [
@@ -663,6 +673,7 @@ struct DoorayThreadReplyWatcherTests {
         let logsFetcher = StubLogsFetcher()
         let activeChannel = LockedBox<String?>("32520001")
 
+        let pairing = DeliveryPairing(clock: clock)
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: logsFetcher,
             settingsStore: settings,
@@ -673,7 +684,8 @@ struct DoorayThreadReplyWatcherTests {
             scheduler: scheduler,
             callbackQueue: nil,
             unreadCheckDelay: 8.0,
-            initialLowPowerMode: false
+            initialLowPowerMode: false,
+            pairing: pairing
         )
         let emitted = LockedArray<DoorayNotification>()
         watcher.onNotifications = { items in
@@ -702,9 +714,9 @@ struct DoorayThreadReplyWatcherTests {
         watcher.flushForTesting()
 
         // OS delivered reply #1 at t0+2s; rapid reply #2 arrives at t0+5s with different body & attachment mention
-        watcher.recordOSNotificationDelivered(threadWatcherOSNotification(
+        deliverOSNotification(threadWatcherOSNotification(
             threadId, title: "개발방 | 스레드 시작", body: "박리드: 첫 번째 답글", at: t0.addingTimeInterval(2)
-        ))
+        ), to: watcher, pairing: pairing)
         let mentionAtt = NotificationAttachment(title: "릴리즈 태스크", text: "@김개발 리뷰 요청", titleLink: nil, colorHex: nil)
         logsFetcher.setPage(
             DoorayChannelLogsPage(
@@ -738,6 +750,7 @@ struct DoorayThreadReplyWatcherTests {
         let scheduler = FakeScheduler(clock: clock)
         let settings = InMemorySettingsStore()
         let logsFetcher = StubLogsFetcher()
+        let pairing = DeliveryPairing(clock: clock)
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: logsFetcher,
             settingsStore: settings,
@@ -751,7 +764,8 @@ struct DoorayThreadReplyWatcherTests {
             minPollCooldown: 10.0,
             safetyPollInterval: 60.0,
             threadTTL: 300.0,
-            initialLowPowerMode: false
+            initialLowPowerMode: false,
+            pairing: pairing
         )
         let emitted = LockedArray<DoorayNotification>()
         watcher.onNotifications = { items in
@@ -790,9 +804,9 @@ struct DoorayThreadReplyWatcherTests {
         #expect(scheduler.pendingCount == 1)
 
         // Short OS text from ANOTHER room ("threadA") must NOT suppress short reply ("확인") in threadB
-        watcher.recordOSNotificationDelivered(threadWatcherOSNotification(
+        deliverOSNotification(threadWatcherOSNotification(
             threadA, title: "방A", body: "확인", at: t0.addingTimeInterval(2)
-        ))
+        ), to: watcher, pairing: pairing)
         logsFetcher.setPage(
             DoorayChannelLogsPage(
                 entries: [

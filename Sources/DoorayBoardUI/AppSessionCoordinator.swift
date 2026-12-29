@@ -15,6 +15,7 @@ public final class AppSessionCoordinator {
     public let attachmentEnricher: any AttachmentEnricherPort
     public let threadReplyWatcher: (any ThreadReplyWatcherPort)?
     private let roomFeed: (any RoomFeedPort)?
+    private let deliveryPairing: (any DeliveryPairingPort)?
     public let summarizer: (any MessageSummarizerPort)?
     public let loginItemManager: (any LoginItemPort)?
     public let updater: (any AppUpdaterPort)?
@@ -62,6 +63,7 @@ public final class AppSessionCoordinator {
         attachmentEnricher: any AttachmentEnricherPort,
         threadReplyWatcher: (any ThreadReplyWatcherPort)? = nil,
         roomFeed: (any RoomFeedPort)? = nil,
+        deliveryPairing: (any DeliveryPairingPort)? = nil,
         summarizer: (any MessageSummarizerPort)? = nil,
         loginItemManager: (any LoginItemPort)? = nil,
         updater: (any AppUpdaterPort)? = nil,
@@ -80,6 +82,7 @@ public final class AppSessionCoordinator {
         self.attachmentEnricher = attachmentEnricher
         self.threadReplyWatcher = threadReplyWatcher
         self.roomFeed = roomFeed
+        self.deliveryPairing = deliveryPairing
         self.summarizer = summarizer
         self.loginItemManager = loginItemManager
         self.updater = updater
@@ -508,7 +511,8 @@ public final class AppSessionCoordinator {
         case .statusChanged(let status):
             applyEffects(engine.updateWatcherStatus(status))
             onStatusIconNeedsUpdate?()
-        case .notifications(let items):
+        case .notifications(let deliveries):
+            let items = deliveries.map { deliveryPairing?.identify($0) ?? $0 }
             applyNotificationEffects { engine.showBatch(items, bypassFilter: false) }
             guard roomFeed != nil || threadReplyWatcher != nil else { return }
             let recent = engine.snapshot.recentNotifications

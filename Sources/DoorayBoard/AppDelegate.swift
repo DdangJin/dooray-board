@@ -120,7 +120,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             eventStream: attachmentEnricher.makeThreadEventStream(),
             apiHostProvider: { deepLinkResolver.apiHost },
             accountGenerationProvider: { attachmentEnricher.observedAccountGeneration },
-            notificationContext: notificationContext,
+            notificationContext: notificationContext, pairing: pairing,
             matchesObservedViewer: { attachmentEnricher.matchesObservedThreadViewer(host: $0, memberId: $1) }
         )
         doorayLogWatcher.onThreadCandidates = { [weak threadReplyWatcher] ids, tenantHost in
@@ -208,6 +208,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             attachmentEnricher: attachmentEnricher,
             threadReplyWatcher: threadReplyWatcher,
             roomFeed: roomReadSynchronizer,
+            deliveryPairing: pairing,
             summarizer: summarizer ?? AppleIntelligenceSummarizer(logger: logger),
             loginItemManager: loginItemManager,
             updater: updater,
