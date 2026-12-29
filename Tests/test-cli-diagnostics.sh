@@ -192,11 +192,11 @@ for (connected, resolution) in [([saved, temporary], saved.name), ([temporary], 
     Probe.lines.removeAll()
     printStatus(settingsStore: store, jsonOutput: true)
     let payload = try JSONSerialization.jsonObject(with: Data(Probe.lines.joined().utf8)) as? [String: Any]
-    expect(payload?["targetDisplay"] as? String == saved.name, "legacy JSON target key shows saved display")
+    expect(payload?["targetDisplay"] as? String == saved.name, "JSON targetDisplay shows the saved display")
     expect(payload?["wapiHost"] as? String == "missing" && payload?["sessionCookie"] as? String == "missing",
            "JSON distinguishes an unconfigured host")
     expect(resolution.map { payload?["resolvedDisplay"] as? String == $0 } ?? (payload?["resolvedDisplay"] is NSNull),
-           "legacy JSON resolution key is null when saved display is disconnected")
+           "JSON resolvedDisplay shows the matched display or null when disconnected")
     expect(payload?["displayScope"] as? String == "savedSettingsOnly", "JSON identifies display lookup scope")
 }
 expect(store.load().cliDisplayOverride == temporary.name && store.load().targetDisplayName == saved.name,

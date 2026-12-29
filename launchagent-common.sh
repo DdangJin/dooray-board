@@ -42,7 +42,7 @@ launchagent_program_is_ours() {
 launchagent_is_ours() {
     local plist=$1 program_key=Program count index
     [[ $(plutil -extract Label raw -expect string -n -o - "$plist" 2>/dev/null && printf .) == "$LABEL." ]] || return 1
-    # Match launchd's precedence and the legacy login-item policy's argument checks.
+    # Program takes precedence, but malformed arguments still make the job unsafe to restore.
     if plutil -type ProgramArguments "$plist" >/dev/null 2>&1; then
         count=$(plutil -extract ProgramArguments raw -expect array -o - "$plist" 2>/dev/null) || return 1
         (( count > 0 )) || return 1
@@ -142,9 +142,9 @@ launchagent_throttle_matches() {
 
 launchagent_configuration_matches() {
     local plist=$1 spawn_type=$2
-    # Rollback accepts only the emitted schema and its legacy omissions/Program
-    # spelling. Do not treat arbitrary plist keys as restorable just because
-    # launchctl print doesn't report them. Aqua is the GUI domain queried here.
+    # Allow omitted defaults and either executable spelling, but reject unknown
+    # keys: launchctl print may omit settings that rollback would change.
+    # Aqua is the GUI domain queried here.
     plutil -convert json -o - "$plist" 2>/dev/null | /usr/bin/perl -MJSON::PP -e '
         local $/;
         my $job = eval { decode_json(<STDIN>) };
