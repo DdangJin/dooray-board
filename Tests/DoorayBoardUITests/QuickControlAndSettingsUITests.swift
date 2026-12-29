@@ -175,7 +175,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
 
         let boardState = QuickControlState(
             settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll, enableOnDeviceSummary: true),
-            watcherStatus: .watching(appId: 59, lastRecId: 100),
+            connectionStatus: .connected,
             displays: [display],
             resolvedDisplay: display,
             targetDisplayName: display.name,
@@ -402,7 +402,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
                 hiddenChannelTitles: ["숨겨진방"],
                 enableOnDeviceSummary: true
             ),
-            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            connectionStatus: .connected,
             displays: [display],
             resolvedDisplay: display,
             targetDisplayName: display.name,
@@ -498,7 +498,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
 
         let disconnectedBannerState = QuickControlState(
             settings: SettingsSnapshot(displayMode: .banner, targetDisplayName: "Missing 4K", toastDuration: 6.0),
-            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            connectionStatus: .connected,
             displays: [display],
             resolvedDisplay: nil,
             targetDisplayName: "Missing 4K",
@@ -590,7 +590,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         let motionFlag = FlagBox()
         let state = QuickControlState(
             settings: SettingsSnapshot(displayMode: .dedicatedBoard),
-            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            connectionStatus: .connected,
             displays: [display],
             resolvedDisplay: display,
             targetDisplayName: display.name,
@@ -651,7 +651,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         )
         let state = QuickControlState(
             settings: SettingsSnapshot(displayMode: .banner),
-            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            connectionStatus: .connected,
             displays: [display],
             resolvedDisplay: display,
             targetDisplayName: display.name,
@@ -734,14 +734,15 @@ final class QuickControlAndSettingsUITests: XCTestCase {
 
         // Include > 12 recent rooms + both permanent and temporary muted rooms
         let recentRooms = (1...15).map { idx in "최근대화방 \(String(format: "%02d", idx))" }
-        let state = QuickControlState(
+        var state = QuickControlState(
             settings: SettingsSnapshot(
                 displayMode: .dedicatedBoard,
                 mentionKeywords: ["@김개발"],
                 hiddenChannelTitles: ["고정숨김방"],
-                mutedUntilByTitle: ["일시음소거방": now.addingTimeInterval(3600)]
+                mutedUntilByTitle: ["일시음소거방": now.addingTimeInterval(3600)],
+                syncWithMacOSFocus: true
             ),
-            watcherStatus: .permissionDenied(rc: 23),
+            connectionStatus: .connected,
             displays: [display],
             resolvedDisplay: display,
             targetDisplayName: display.name,
@@ -760,6 +761,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             now: now,
             calendar: cal
         )
+        state.isFocusAccessDenied = true
 
         let controller = SettingsWindowController(state: state, callbacks: callbacks)
         defer { controller.close() }
@@ -800,10 +802,16 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         let tab2Texts = collectSubviews(ofType: NSTextField.self, in: tab2Root).map(\.stringValue)
         XCTAssertTrue(tab2Texts.contains(where: { $0.contains("최근대화방 15") }))
 
-        // Tab 3: FDA status + Open FDA + Open Log
+        // Tab 0: Open FDA beside Focus sync, the only feature that needs it. Tab 3: Open Log
+        let tab0Root = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 0).view)
+        let fdaButton = try XCTUnwrap(collectSubviews(ofType: NSButton.self, in: tab0Root).first {
+            $0.title.contains("전체 디스크 접근 권한")
+        })
+        XCTAssertFalse(fdaButton.isHiddenOrHasHiddenAncestor)
+        fdaButton.performClick(nil)
         let tab3Root = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 3).view)
         let tab3Buttons = collectSubviews(ofType: NSButton.self, in: tab3Root)
-        try XCTUnwrap(tab3Buttons.first(where: { $0.title.contains("전체 디스크 접근 권한") })).performClick(nil)
+        XCTAssertFalse(tab3Buttons.contains { $0.title.contains("전체 디스크 접근 권한") })
         try XCTUnwrap(tab3Buttons.first(where: { $0.title.contains("로그 파일 열기") })).performClick(nil)
         XCTAssertEqual(openedFDA, 1)
         XCTAssertEqual(openedLog, 1)
@@ -827,7 +835,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
                     "베타방": now.addingTimeInterval(7200),
                 ]
             ),
-            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            connectionStatus: .connected,
             displays: [display],
             resolvedDisplay: display,
             targetDisplayName: display.name,
@@ -905,7 +913,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
 
         let state = QuickControlState(
             settings: SettingsSnapshot(displayMode: .dedicatedBoard),
-            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            connectionStatus: .connected,
             displays: [display],
             resolvedDisplay: display,
             targetDisplayName: display.name,
@@ -1044,7 +1052,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         )
         return QuickControlState(
             settings: SettingsSnapshot(displayMode: displayMode, fontScalePercent: percent),
-            watcherStatus: .watching(appId: 59, lastRecId: 100),
+            connectionStatus: .connected,
             displays: [display],
             resolvedDisplay: display,
             targetDisplayName: display.name,

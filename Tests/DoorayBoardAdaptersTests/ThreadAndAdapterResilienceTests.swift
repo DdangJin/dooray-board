@@ -1,7 +1,6 @@
 @testable import DoorayBoardAdapters
 @testable import DoorayBoardCore
 import Foundation
-import SQLite3
 import Testing
 
 @Suite("Thread & Adapter Resilience Contract Tests", .serialized)
@@ -67,7 +66,7 @@ struct ThreadAndAdapterResilienceTests {
     }
 
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner], LateVIPFilter.allCases)
-    func lateVIPConfirmationRecoversMatchedUnreadReply(mode: DisplayMode, filter: LateVIPFilter) throws {
+    func vipParentAdmitsUnreadServerReply(mode: DisplayMode, filter: LateVIPFilter) throws {
         let stream = Events()
         let settings = MemSettings(SettingsSnapshot(
             displayMode: mode, filterMode: .dmAndMentionOnly,
@@ -92,16 +91,12 @@ struct ThreadAndAdapterResilienceTests {
                 events.append("confirmed")
             }
         }
-        h.watcher.onDeliveryMatched = { reply, id in
-            events.append("matched \(reply.channelSeq ?? 0) to \(id)")
-            for case .showBanner(let item) in engine.correlateReply(reply, with: id) {
-                shownBanners.append(item.id)
-            }
-        }
         let emitted = h.emitted
         h.watcher.onNotifications = { items in
             for item in items { emitted.append(item) }
-            engine.showBatch(items)
+            for case .showBanner(let item) in engine.showBatch(items) {
+                shownBanners.append(item.id)
+            }
         }
         h.fetcher.setThreadSnapshot(.init(threads: []))
         h.start()
@@ -110,12 +105,6 @@ struct ThreadAndAdapterResilienceTests {
 
         h.clock.advance(by: 1)
         let now = h.clock.now()
-        let os = threadWatcherOSNotification(
-            "9101", title: "개발팀 | 운영", body: "김개발: 배포 결과를 공유합니다.", at: now
-        )
-        engine.show(os)
-        try #require(engine.visibleCount == 0 && engine.snapshot.recentNotifications.isEmpty)
-        h.deliver(os)
         if filter == .read {
             engine.markThreadRead(channelId: "9101", through: 1)
         }
@@ -124,10 +113,11 @@ struct ThreadAndAdapterResilienceTests {
         stream.send(.changed(channelId: "9101"))
         h.watcher.flushForTesting()
 
-        try #require(events.elements == ["confirmed", "matched 1 to \(os.id)"])
-        #expect(emitted.elements.isEmpty)
+        try #require(events.elements == ["confirmed"])
+        let server = try #require(emitted.elements.first)
+        #expect(emitted.elements.count == 1)
         let admitted = filter == .priority || filter == .keyword
-        let expectedIDs = admitted ? [os.id] : []
+        let expectedIDs = admitted ? [server.id] : []
         let visible = mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
         #expect(visible.map(\.id) == expectedIDs)
         #expect(shownBanners.elements == (mode == .banner ? expectedIDs : []))
@@ -136,34 +126,21 @@ struct ThreadAndAdapterResilienceTests {
         if admitted {
             let delivered = try #require(history.first)
             #expect(!delivered.hasDirectMemberMention)
-            #expect(delivered.deliveredDate == now)
+            #expect(delivered.deliveredDate == now.addingTimeInterval(-0.1))
             #expect(delivered.thread?.parentRoom == "개발팀")
             #expect(delivered.channelSeq == 1)
         }
     }
 
-    enum KeywordMuteDelivery: CaseIterable {
-        case osFirstDirect, serverFirstDirect, osFirstOtherMember, serverFirstOtherMember
-    }
-
-    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], KeywordMuteDelivery.allCases)
-    func confirmedDirectMentionBypassesKeywordMuteInEitherDeliveryOrder(
-        mode: DisplayMode, delivery: KeywordMuteDelivery
-    ) throws {
-        let osFirst = delivery == .osFirstDirect || delivery == .osFirstOtherMember
-        let mentionsViewer = delivery == .osFirstDirect || delivery == .serverFirstDirect
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [true, false])
+    func confirmedDirectMentionBypassesKeywordMute(mode: DisplayMode, mentionsViewer: Bool) throws {
         let stream = Events()
         let h = WatcherHarness(stream: stream)
         defer { h.watcher.stop() }
         let settings = MemSettings(SettingsSnapshot(displayMode: mode, mutedKeywords: ["draft"]))
         let engine = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: settings, scheduler: h.scheduler)
-        let matches = LockedArray<UUID>()
         let emissions = h.emitted
         h.watcher.onThreadsConfirmed = { _ = engine.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
-        h.watcher.onDeliveryMatched = { reply, id in
-            matches.append(id)
-            _ = engine.correlateReply(reply, with: id)
-        }
         h.watcher.onNotifications = { items in
             for item in items { emissions.append(item) }
             engine.showBatch(items)
@@ -175,42 +152,31 @@ struct ThreadAndAdapterResilienceTests {
         h.watcher.flushForTesting()
         h.clock.advance(by: 1)
         let now = h.clock.now()
-        let os = threadWatcherOSNotification("9101", title: "개발팀 | 첫 댓글", body: "Sender: draft review", at: now)
         let serverDate = now.addingTimeInterval(-0.1)
         let reply = DoorayChannelLogEntry(
             id: "80", channelId: "9101", seq: 1, type: 0, senderId: "12", senderName: "Sender",
             sentAt: serverDate, text: "draft review", isBotMessage: false, attachment: nil,
             channelLogId: "80", mentionedMemberIds: mentionsViewer ? ["42"] : ["43"]
         )
-        if osFirst {
-            engine.show(os)
-            try #require(engine.visibleCount == 0 && engine.snapshot.recentNotifications.isEmpty)
-            h.deliver(os)
-        }
         h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: 1, readSeq: 0, at: now, entries: [reply],
                                                          following: !mentionsViewer, viewerId: "42"))
         stream.send(.changed(channelId: "9101"))
         h.watcher.flushForTesting()
-        if !osFirst {
-            try #require(emissions.elements.count == 1)
-            engine.show(os)
-        } else {
-            try #require(matches.elements == [os.id] && emissions.elements.isEmpty)
-        }
+        try #require(emissions.elements.count == 1)
 
         let visible = mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
         #expect(visible.map(\.priority) == (mentionsViewer ? [.mention] : []))
         #expect(engine.snapshot.recentNotifications.map(\.id) == visible.map(\.id))
         if mentionsViewer {
             let message = try #require(visible.first)
-            #expect(message.id == (osFirst ? os.id : emissions.elements.first?.id))
-            #expect(message.deliveredDate == (osFirst ? now : serverDate))
+            #expect(message.id == emissions.elements.first?.id)
+            #expect(message.deliveredDate == serverDate)
             #expect(message.channelLogId == "80" && message.channelSeq == 1)
         }
     }
 
-    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
-    func vipParentConfirmationRespectsReadWithoutServerMatch(mode: DisplayMode, alreadyRead: Bool) throws {
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func vipParentConfirmationWithoutReply(mode: DisplayMode) throws {
         let stream = Events()
         let h = WatcherHarness(stream: stream)
         defer { h.watcher.stop() }
@@ -222,7 +188,6 @@ struct ThreadAndAdapterResilienceTests {
             scheduler: h.scheduler
         )
         let confirmations = LockedArray<ThreadIdentity>()
-        let matches = LockedArray<UUID>()
         let shownBanners = LockedArray<UUID>()
         let confirmedVisibleCounts = LockedArray<Int>()
         h.watcher.onThreadsConfirmed = { threads, host, _ in
@@ -235,12 +200,6 @@ struct ThreadAndAdapterResilienceTests {
         h.watcher.onThreadRead = { id, seq, titles, cutoff, host, _ in
             engine.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff, tenantHost: host)
         }
-        h.watcher.onDeliveryMatched = { reply, id in
-            matches.append(id)
-            for case .showBanner(let item) in engine.correlateReply(reply, with: id) {
-                shownBanners.append(item.id)
-            }
-        }
         let emitted = h.emitted
         h.watcher.onNotifications = { items in
             for item in items { emitted.append(item) }
@@ -256,24 +215,16 @@ struct ThreadAndAdapterResilienceTests {
             "9101", title: "개발팀 | 운영", body: "김개발: 배포 결과를 공유합니다.", at: now
         )
         engine.show(os)
-        h.deliver(os)
         try #require(engine.visibleCount == 0 && engine.snapshot.recentNotifications.isEmpty)
 
-        // A verified detail can identify the parent without returning any reply to match.
-        let readSeq: Int64 = alreadyRead ? 1 : 0
-        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: readSeq, readSeq: readSeq, at: now, topic: "운영"))
+        // A verified detail can identify the parent without returning any reply.
+        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: 0, readSeq: 0, at: now, topic: "운영"))
         stream.send(.changed(channelId: "9101"))
         h.watcher.flushForTesting()
         let identity = ThreadIdentity(channelId: "9101", parentRoom: "개발팀", topic: "운영")
         try #require(confirmations.elements == [identity])
-        try #require(matches.elements.isEmpty && emitted.elements.isEmpty)
-        if alreadyRead {
-            #expect(confirmedVisibleCounts.elements == [0])
-            #expect(shownBanners.elements.isEmpty)
-            #expect(engine.snapshot.recentNotifications.isEmpty)
-            #expect(engine.visibleCount == 0)
-            return
-        }
+        try #require(emitted.elements.isEmpty)
+        #expect(confirmedVisibleCounts.elements == [1])
         #expect(engine.visibleCount == 1)
         #expect(engine.snapshot.recentNotifications.map(\.id) == [os.id])
         #expect(engine.snapshot.recentNotifications.first?.thread == identity)
@@ -282,19 +233,6 @@ struct ThreadAndAdapterResilienceTests {
         } else {
             #expect(engine.snapshot.cards.first?.isVIP == true)
         }
-
-        // A later correlation must update history without reopening a dismissed notification.
-        engine.dismissVisible()
-        let reply = h.entry(1, body: "배포 결과를 공유합니다.", at: now)
-        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: 1, readSeq: 0, at: now, topic: "운영", entries: [reply]))
-        stream.send(.changed(channelId: "9101"))
-        h.watcher.flushForTesting()
-        try #require(matches.elements == [os.id] && emitted.elements.isEmpty)
-        #expect(engine.visibleCount == 0)
-        #expect(engine.snapshot.recentNotifications.map(\.id) == [os.id])
-        #expect(engine.snapshot.recentNotifications.first?.deliveredDate == now)
-        #expect(engine.snapshot.recentNotifications.first?.channelSeq == 1)
-        #expect(shownBanners.elements == (mode == .banner ? [os.id] : []))
     }
 
     private struct StubCal: CalendarPort {
@@ -446,7 +384,6 @@ struct ThreadAndAdapterResilienceTests {
         let scheduler: FakeScheduler
         let readClock: ReadClock
         let fetcher = MockLogsFetcher()
-        let pairing: DeliveryPairing
         let watcher: DoorayThreadReplyWatcher
         let emitted = LockedArray<DoorayNotification>()
         let reads = LockedArray<String>()
@@ -454,7 +391,7 @@ struct ThreadAndAdapterResilienceTests {
         let logger = StubLogger()
 
         init(
-            lowPower: Bool = false, stream: (any ThreadEventStreaming)? = nil, settings: MemSettings = MemSettings(),
+            stream: (any ThreadEventStreaming)? = nil, settings: MemSettings = MemSettings(),
             apiHostProvider: (@Sendable () -> String?)? = nil,
             accountGenerationProvider: (@Sendable () -> UInt64)? = nil,
             callbackQueue: DispatchQueue? = nil,
@@ -464,14 +401,12 @@ struct ThreadAndAdapterResilienceTests {
         ) {
             scheduler = FakeScheduler(clock: schedulerClock ?? clock)
             readClock = ReadClock(clock: clock, notificationCenter: clockNotifications, elapsed: clock.elapsed)
-            pairing = DeliveryPairing(clock: clock, logger: logger)
             watcher = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil },
                 activeChannelIdProvider: activeChannelIdProvider, clock: clock, monotonicClock: clock, readClock: readClock,
                 calendar: StubCal(), scheduler: scheduler,
-                logger: logger, callbackQueue: callbackQueue, minPollCooldown: minPollCooldown, initialLowPowerMode: lowPower,
-                eventStream: stream, apiHostProvider: apiHostProvider, accountGenerationProvider: accountGenerationProvider,
-                pairing: pairing
+                logger: logger, callbackQueue: callbackQueue, minPollCooldown: minPollCooldown,
+                eventStream: stream, apiHostProvider: apiHostProvider, accountGenerationProvider: accountGenerationProvider
             )
             let emitted = self.emitted
             let reads = self.reads
@@ -497,14 +432,6 @@ struct ThreadAndAdapterResilienceTests {
         func start() {
             watcher.start()
             watcher.flushForTesting()
-        }
-
-        /// Hands over a macOS notification as the session coordinator does. It never names a channel.
-        func deliver(_ notification: DoorayNotification) {
-            var delivery = notification
-            delivery.channelId = nil
-            _ = pairing.identify(delivery)
-            watcher.recordOSNotificationDelivered(notification)
         }
 
         func poll() {
@@ -722,114 +649,6 @@ struct ThreadAndAdapterResilienceTests {
         #expect(MediaPreview.path(in: logs, for: captioned, channelId: "9101") == "/messenger/v2/api/channel/9101/file/91")
     }
 
-    enum PreviewSurface: CaseIterable { case board, banner, snoozed, dismissed }
-
-    @Test("An inferred-room photo preview cannot survive verified thread correlation",
-          arguments: PreviewSurface.allCases, [false, true])
-    func delayedPreviewAfterInferredChannelCorrection(surface: PreviewSurface, alreadyCompleted: Bool) throws {
-        let h = WatcherHarness()
-        defer { h.watcher.stop() }
-        h.setFeed(0, read: 0)
-        h.start()
-
-        let board = BoardEngine(clock: h.clock, calendar: StubCal(),
-                                settingsStore: MemSettings(SettingsSnapshot(displayMode: surface == .banner ? .banner : .dedicatedBoard)),
-                                scheduler: h.scheduler)
-        func deliveredCopy() -> DoorayNotification? {
-            switch surface {
-            case .board: board.snapshot.cards.first?.messages.first
-            case .banner: board.bannerNotifications.first
-            case .snoozed: board.snapshot.snoozedCards.first?.card.messages.first
-            case .dismissed: board.snapshot.dismissedHistory.first?.messages.first
-            }
-        }
-        let os = threadWatcherOSNotification(nil, title: "개발팀 | 첫 댓글",
-                                             body: "김개발: 사진을 보냈습니다.", at: h.clock.now())
-        let initial = board.showBatch([os])
-        try #require(!initial.contains { if case .requestAttachmentEnrichment = $0 { return true }; return false })
-        h.deliver(os)
-
-        // A read-sync title mapping can arrive after the OS sample was registered.
-        let roomA = "9102"
-        let effects = board.backfillChannelId(title: os.title, channelId: roomA).effects
-        let request = try #require(effects.compactMap { effect -> DoorayNotification? in
-            guard case let .requestAttachmentEnrichment(item, channel) = effect, channel == roomA else { return nil }
-            return item
-        }.first)
-        try #require(request.id == os.id && request.channelId == roomA && request.channelIdInferredFromTitle)
-        let logsA: [[String: Any]] = [
-            ["id": "70", "seq": 8, "channelId": roomA, "sentAt": 1_800_000_000_000,
-             "senderName": "김개발", "type": 4,
-             "file": ["id": "75", "fileName": "other-room.png", "mimeType": "image/png"]],
-        ]
-        try #require(MediaPreview.path(in: logsA, for: request, channelId: roomA)
-                     == "/messenger/v2/api/channel/9102/file/75")
-
-        let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAEAAAABAAQAAAACCEkxzAAAAEklEQVR4nGP4DwUMo4xRBukMAOPT/hD4qL4fAAAAAElFTkSuQmCC"))
-        let bytes = try #require(MediaPreview.validatedImage(png))
-        let preview = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: bytes)
-        if alreadyCompleted {
-            let metadata = NotificationAttachment(title: "other-room.png", text: nil, titleLink: nil, colorHex: nil)
-            try #require(board.applyAttachment(notificationId: request.id, channelId: roomA, attachment: metadata).applied)
-            try #require(board.applyAttachment(notificationId: request.id, channelId: roomA, attachment: preview).applied)
-            try #require(board.cachedAttachment(forNotificationId: os.id) == metadata)
-        }
-        switch surface {
-        case .snoozed:
-            board.snoozeCard(cardId: try #require(board.snapshot.cards.first?.id), duration: 120)
-        case .dismissed:
-            board.dismissCard(cardId: try #require(board.snapshot.cards.first?.id))
-        case .board, .banner: break
-        }
-
-        let matchedIDs = LockedArray<UUID>()
-        let correctedRequests = LockedArray<DoorayNotification>()
-        let roomB = "9101"
-        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
-        h.watcher.onDeliveryMatched = { reply, id in
-            for case let .requestAttachmentEnrichment(item, channel) in board.correlateReply(reply, with: id)
-                where channel == roomB {
-                correctedRequests.append(item)
-            }
-            matchedIDs.append(id)
-        }
-        let photo = DoorayChannelLogEntry(
-            id: "80", channelId: roomB, seq: 1, type: 4, senderId: "12", senderName: "김개발",
-            sentAt: h.clock.now(), text: "actual.png", isBotMessage: false,
-            attachment: nil, fileName: "actual.png", isImageFile: true, channelLogId: "80"
-        )
-        h.setFeed(1, read: 0, entries: [photo])
-        h.poll()
-        try #require(matchedIDs.elements == [os.id])
-        try #require(h.emitted.elements.isEmpty)
-        let corrected = try #require(deliveredCopy())
-        try #require(corrected.id == os.id && corrected.channelId == roomB && corrected.thread?.channelId == roomB)
-        try #require(corrected.channelSeq == 1 && corrected.cleanBody == "[사진] actual.png")
-        #expect(MediaPreview.path(in: logsA, for: corrected, channelId: roomB) == nil)
-
-        if !alreadyCompleted {
-            let result = board.applyAttachment(notificationId: request.id, channelId: roomA, attachment: preview)
-            #expect(!result.applied)
-            #expect(result.effects.isEmpty)
-        }
-        #expect(deliveredCopy()?.attachment == nil)
-        #expect(board.snapshot.recentNotifications.first?.attachment == nil)
-        #expect(board.cachedAttachment(forNotificationId: os.id) == nil)
-
-        if surface == .dismissed {
-            #expect(correctedRequests.elements.isEmpty)
-            #expect(board.restoreLastDismissed().restoredTitle == os.title)
-            #expect(board.snapshot.cards.first?.messages.first?.attachment == nil)
-        } else {
-            try #require(correctedRequests.elements.map(\.id) == [os.id])
-            let actual = NotificationAttachment(title: "actual.png", text: nil, titleLink: nil, colorHex: nil, previewData: bytes)
-            #expect(board.applyAttachment(notificationId: os.id, channelId: roomB, attachment: actual).applied)
-            #expect(deliveredCopy()?.attachment == actual)
-            #expect(board.snapshot.recentNotifications.first?.attachment == actual)
-            #expect(board.cachedAttachment(forNotificationId: os.id) == actual)
-        }
-    }
-
     @Test("An empty inferred-room completion cannot consume the verified room's pending promotion")
     func staleEmptyAttachmentDoesNotConsumeCorrectedPromotion() throws {
         let h = WatcherHarness()
@@ -864,87 +683,6 @@ struct ThreadAndAdapterResilienceTests {
         #expect(verified.applied && verified.effects.contains(.notifyPromotedToMention))
         #expect(board.snapshot.cards.first?.messages.first?.id == os.id)
         #expect(board.snapshot.cards.first?.messages.first?.attachment == mention)
-    }
-
-    enum CorrectedMentionEvidence: CaseIterable { case inferredAttachmentOnly, directMember, body, verifiedAttachment }
-
-    @Test(arguments: CorrectedMentionEvidence.allCases, [DisplayMode.dedicatedBoard, .banner])
-    func inferredRoomCorrectionRetainsOnlyValidMentionEvidence(evidence: CorrectedMentionEvidence, mode: DisplayMode) throws {
-        for filter in [FilterMode.priorityAll, .dmAndMentionOnly] {
-            try checkInferredRoomMentionCorrection(evidence: evidence, mode: mode, filter: filter)
-        }
-    }
-
-    private func checkInferredRoomMentionCorrection(
-        evidence: CorrectedMentionEvidence, mode: DisplayMode, filter: FilterMode
-    ) throws {
-        let settings = MemSettings(SettingsSnapshot(displayMode: mode, filterMode: filter, mentionKeywords: ["@담당"]))
-        let h = WatcherHarness(settings: settings)
-        defer { h.watcher.stop() }
-        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: settings, scheduler: h.scheduler)
-        let roomA = "9102"
-        let roomB = "9101"
-        let following = evidence != .directMember
-        h.fetcher.setThreadSnapshot(threadWatcherSnapshot(roomB, seq: 0, readSeq: 0, at: h.clock.now(),
-                                                         following: following, viewerId: "42"))
-        h.start()
-
-        let os = threadWatcherOSNotification(nil, title: "개발팀 | 첫 댓글",
-                                             body: "김개발: 사진을 보냈습니다.", at: h.clock.now())
-        func visible() -> [DoorayNotification] {
-            mode == .banner ? board.bannerNotifications : board.snapshot.cards.flatMap(\.messages)
-        }
-        board.show(os)
-        try #require(os.priority == .group)
-        try #require(visible().map(\.id) == (filter == .dmAndMentionOnly ? [] : [os.id]))
-        h.deliver(os)
-        let backfill = board.backfillChannelId(title: os.title, channelId: roomA)
-        let request = try #require(backfill.backfilled.first)
-        try #require(request.id == os.id && request.channelId == roomA && request.channelIdInferredFromTitle)
-
-        let stale = NotificationAttachment(title: "Other room", text: nil, titleLink: nil, colorHex: nil,
-                                           extraSearchableText: "@담당 other room")
-        let promotion = board.applyAttachment(notificationId: os.id, channelId: roomA, attachment: stale)
-        try #require(promotion.applied && promotion.effects.contains(.notifyPromotedToMention))
-        try #require(visible().map(\.priority) == [.mention])
-
-        let matched = LockedArray<UUID>()
-        let effects = LockedArray<BoardEffect>()
-        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
-        h.watcher.onDeliveryMatched = { reply, id in
-            for effect in board.correlateReply(reply, with: id) { effects.append(effect) }
-            matched.append(id)
-        }
-        let file = evidence == .body ? "@담당 actual.png" : "actual.png"
-        let verified = evidence == .verifiedAttachment
-            ? NotificationAttachment(title: nil, text: "@담당 verified room", titleLink: nil, colorHex: nil)
-            : nil
-        let photo = DoorayChannelLogEntry(
-            id: "80", channelId: roomB, seq: 1, type: 4, senderId: "12", senderName: "김개발",
-            sentAt: h.clock.now(), text: file, isBotMessage: false, attachment: verified,
-            fileName: file, isImageFile: true, channelLogId: "80",
-            mentionedMemberIds: evidence == .directMember ? ["42"] : []
-        )
-        h.fetcher.setThreadSnapshot(threadWatcherSnapshot(roomB, seq: 1, readSeq: 0, at: h.clock.now(),
-                                                         entries: [photo], following: following, viewerId: "42"))
-        h.poll()
-        try #require(matched.elements == [os.id])
-        try #require(h.emitted.elements.isEmpty)
-
-        let corrected = try #require(board.snapshot.recentNotifications.first)
-        let expectedPriority: PriorityTier = evidence == .inferredAttachmentOnly ? .group : .mention
-        #expect(corrected.id == os.id && corrected.channelId == roomB && corrected.channelSeq == 1)
-        #expect(corrected.cleanBody == "[사진] \(file)")
-        #expect(corrected.attachment == verified)
-        #expect(board.cachedAttachment(forNotificationId: os.id) == verified)
-        #expect(corrected.priority == expectedPriority)
-        let allowed = filter.allows(expectedPriority)
-        #expect(visible().map(\.id) == (allowed ? [os.id] : []))
-        #expect(visible().map(\.priority) == (allowed ? [expectedPriority] : []))
-        if mode == .banner {
-            #expect(effects.elements.contains(.dismissBanner(os.id)) == !allowed)
-        }
-        #expect(!effects.elements.contains(.notifyPromotedToMention))
     }
 
     @Test("Unfollowed threads only admit exact direct mentions, never self, unrelated names, or history")
@@ -1109,92 +847,11 @@ struct ThreadAndAdapterResilienceTests {
         #expect(correlatedBoard.snapshot.cards.flatMap(\.messages).map(\.priority) == [.mention])
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
-    func delayedAttachmentRevisionClearsAttachmentOnlyMention(mode: DisplayMode, bodyMentions: Bool) async throws {
-        try await withTempDirectoryAsync { dir in
-            let host = "attachment-revision-\(UUID().uuidString.lowercased()).example.invalid"
-            let db = dir.appendingPathComponent("Cookies").path
-            Self.makeValidCookiesSQLite(at: db, host: host, cookieValue: "synthetic")
-            let rule = MentionRule(keywords: ["@담당"])
-            let settings = MemSettings(SettingsSnapshot(displayMode: mode, filterMode: .dmAndMentionOnly,
-                                                        mentionKeywords: rule.keywords))
-            let h = WatcherHarness(settings: settings)
-            let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: settings, scheduler: h.scheduler)
-            let session = Self.makeMockSession()
-            defer { h.watcher.stop(); session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
-
-            let channel = "9101"
-            let title = "개발팀 | 첫 댓글"
-            let body = bodyMentions ? "Review the chart @담당" : "Review the chart"
-            let sent = h.clock.now()
-            let response = try JSONSerialization.data(withJSONObject: ["result": ["content": ["logs": [[
-                "id": "900", "seq": 2, "channelId": channel, "text": body, "senderName": "Grafana",
-                "sentAt": Int64(sent.timeIntervalSince1970 * 1000),
-                "attachments": [["title": "Review", "text": "Check"]]
-            ]]]]])
-            StubURLProtocol.register(host: host) { request in
-                (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, response)
-            }
-            let enricher = DoorayAttachmentEnricher(cookieDBPath: db, deepLinkResolver: StubResolver(apiHost: host),
-                                                   session: session, clock: h.clock, scheduler: h.scheduler, callbackQueue: nil)
-            let os = NotificationClassifier.makeNotification(
-                recId: 47, title: title, subtitle: nil, body: "Grafana: \(body)", deliveredDate: sent,
-                isTest: false, channelId: channel, rule: rule
-            )
-            try #require(os.mediaKind == nil)
-            let matchedReplies = LockedArray<DoorayNotification>()
-            h.watcher.onDeliveryMatched = { reply, id in
-                matchedReplies.append(reply)
-                _ = board.correlateReply(reply, with: id)
-            }
-            h.setFeed(1, read: 1)
-            h.start()
-            h.deliver(os)
-            let request = try #require(board.show(os).compactMap { effect -> (DoorayNotification, String)? in
-                guard case let .requestAttachmentEnrichment(notification, channel) = effect else { return nil }
-                return (notification, channel)
-            }.first)
-            let (responses, replyToRequest) = AsyncStream<(UUID, NotificationAttachment?)>.makeStream()
-            enricher.enrich(notification: request.0, channelId: request.1) { id, attachment in
-                replyToRequest.yield((id, attachment))
-                replyToRequest.finish()
-            }
-
-            let earlier = NotificationAttachment(title: "Review", text: "@담당 Check", titleLink: nil, colorHex: nil)
-            h.setFeed(2, read: 1, entries: [DoorayChannelLogEntry(
-                id: "900", channelId: channel, seq: 2, type: 2, senderId: nil, senderName: "Grafana",
-                sentAt: sent, text: body, isBotMessage: true, attachment: earlier
-            )])
-            h.poll()
-            func visible() -> [DoorayNotification] {
-                mode == .banner ? board.bannerNotifications : board.snapshot.cards.flatMap(\.messages)
-            }
-            let before = try #require(visible().first)
-            try #require(before.id == os.id && before.channelSeq == 2 && before.priority == .mention && before.attachment == earlier)
-            var iterator = responses.makeAsyncIterator()
-            let completion = try #require(await iterator.next())
-            let revision = try #require(completion.1)
-            try #require(revision.title == "Review" && revision.text == "Check")
-            try #require(board.applyAttachment(notificationId: completion.0, channelId: request.1, attachment: revision).applied)
-            try #require(board.snapshot.recentNotifications.first?.attachment == revision)
-            let expectedPriority: PriorityTier = bodyMentions ? .mention : .bot
-            #expect(board.snapshot.recentNotifications.first?.priority == expectedPriority)
-            #expect(visible().map(\.id) == (bodyMentions ? [os.id] : []))
-
-            board.markThreadRead(channelId: channel, through: 2)
-            #expect(visible().isEmpty)
-            board.replayNotification(id: os.id, fallbackCandidates: matchedReplies.elements)
-            #expect(visible().map(\.id) == [os.id])
-            #expect(visible().first?.attachment == revision)
-            #expect(visible().first?.priority == expectedPriority)
-        }
-    }
-
     enum QueuedReplyChange: CaseIterable {
         case unchanged, unfollowed, refollowed, disconnected, accountChanged, stopped
     }
 
-    @Test("Queued replies, recall history and OS matches honor follow changes but preserve exact mentions",
+    @Test("Queued replies and recall history honor follow changes but preserve exact mentions",
           arguments: QueuedReplyChange.allCases)
     func queuedRepliesHonorFollowChanges(change: QueuedReplyChange) {
         let callbacks = DispatchQueue(label: "thread-follow-test")
@@ -1202,10 +859,6 @@ struct ThreadAndAdapterResilienceTests {
         let account = LockedBox(UInt64(0))
         let h = WatcherHarness(stream: stream, accountGenerationProvider: { account.value }, callbackQueue: callbacks)
         defer { h.watcher.stop() }
-        let matched = LockedArray<Int64>()
-        h.watcher.onDeliveryMatched = { reply, _ in
-            if let seq = reply.channelSeq { matched.append(seq) }
-        }
         h.setFeed(1, read: 1, viewerId: "42")
         h.start()
         stream.send(.connected(memberId: "42"))
@@ -1222,13 +875,6 @@ struct ThreadAndAdapterResilienceTests {
             DoorayChannelLogEntry(id: "m\(seq)", channelId: "9101", seq: seq, type: 0, senderId: "12",
                                   senderName: "Sender", sentAt: h.clock.now(), text: "Reply \(seq)",
                                   isBotMessage: false, attachment: nil, mentionedMemberIds: seq >= 5 ? ["42"] : ["420"])
-        }
-        for reply in replies where reply.seq == 4 || reply.seq == 6 {
-            var receipt = threadWatcherOSNotification(
-                "9101", title: "개발팀 | 첫 댓글", body: "Sender: \(reply.text)", at: reply.sentAt, recId: reply.seq
-            )
-            receipt.roomReadAccountGeneration = account.value
-            h.deliver(receipt)
         }
         h.setFeed(6, read: 1, entries: replies, viewerId: "42")
         stream.send(.changed(channelId: "9101", seq: 6))
@@ -1252,22 +898,19 @@ struct ThreadAndAdapterResilienceTests {
         callbacks.resume()
         callbacks.sync {}
 
-        let delivered: [Int64]
-        let correlated: [Int64]
-        switch change {
-        case .unchanged, .disconnected: (delivered, correlated) = ([2, 3, 5], [4, 6])
-        case .unfollowed: (delivered, correlated) = ([2, 5], [6])
-        case .refollowed: (delivered, correlated) = ([2, 5, 7], [6])
-        case .accountChanged, .stopped: (delivered, correlated) = ([2], [])
+        let delivered: [Int64] = switch change {
+        case .unchanged, .disconnected: [2, 3, 4, 5, 6]
+        case .unfollowed: [2, 5, 6]
+        case .refollowed: [2, 5, 6, 7]
+        case .accountChanged, .stopped: [2]
         }
         #expect(h.emitted.elements.compactMap(\.channelSeq) == delivered)
         #expect(h.emitted.elements.filter(\.hasDirectMemberMention).compactMap(\.channelSeq) ==
-                (change == .accountChanged || change == .stopped ? [] : [5]))
-        #expect(matched.elements == correlated)
+                (change == .accountChanged || change == .stopped ? [] : [5, 6]))
         let history = h.watcher.recentNotifications
         #expect(history.compactMap(\.channelSeq).sorted() == (change == .accountChanged ? [] : delivered))
         if change == .refollowed {
-            #expect(history.map { $0.thread?.topic } == ["Updated topic", "Updated topic", "Updated topic"])
+            #expect(history.map { $0.thread?.topic } == Array(repeating: "Updated topic", count: 4))
         }
     }
 
@@ -1426,8 +1069,8 @@ struct ThreadAndAdapterResilienceTests {
     }
 
     @Test("A pending keyword match distinguishes a legacy room hint from an actual read",
-          arguments: [false, true], LegacyHintEvidence.allCases)
-    func pendingKeywordMatchReadEvidence(osFirst: Bool, evidence: LegacyHintEvidence) throws {
+          arguments: [DisplayMode.dedicatedBoard, .banner], LegacyHintEvidence.allCases)
+    func pendingKeywordMatchReadEvidence(mode: DisplayMode, evidence: LegacyHintEvidence) throws {
         try withTempDirectory { dir in
             let path = dir.appendingPathComponent("log.log")
             try Data().write(to: path)
@@ -1446,18 +1089,13 @@ struct ThreadAndAdapterResilienceTests {
                 return .init(generation: generation, discriminator: "account-\(generation)", session: .confirmed(generation))
             })
             let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(SettingsSnapshot(
-                displayMode: osFirst ? .dedicatedBoard : .banner, mutedKeywords: ["draft"]
+                displayMode: mode, mutedKeywords: ["draft"]
             )), scheduler: h.scheduler, readSyncWatcher: logs)
             let channel = "9101"
             let title = "개발팀 | 첫 댓글"
-            let matches = LockedArray<UUID>()
             let emissions = h.emitted
             let wholeReads = LockedArray<Date>()
             let threadReads = h.reads
-            replies.onDeliveryMatched = { reply, id in
-                matches.append(id)
-                _ = board.correlateReply(reply, with: id)
-            }
             replies.onThreadsConfirmed = { board.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
             replies.onNotifications = { items in
                 items.forEach(emissions.append)
@@ -1544,20 +1182,9 @@ struct ThreadAndAdapterResilienceTests {
                                                  tenantHost: host, accountGeneration: 2))
             }
             if h.clock.now() < osDate { h.clock.advance(by: osDate.timeIntervalSince(h.clock.now())) }
-            var os = threadWatcherOSNotification(channel, title: title, body: "Sender: draft review", at: osDate)
-            os.tenantHost = host
-            os.roomReadAccountGeneration = account.value
-            if osFirst {
-                board.show(os)
-                h.deliver(os)
-                replies.flushForTesting()
-                try #require(board.visibleCount == 0 && !board.snapshot.recentNotifications.contains { $0.id == os.id })
-            }
 
             let viewer = account.value == 1 ? "42" : "43"
-            // For the OS-first all-read control, the server reply is outside its exact cutoff,
-            // but the OS receipt is within the delivery grace window.
-            let serverDate = hintAt.addingTimeInterval(evidence == .allRead && !osFirst ? -0.1 : 0.2)
+            let serverDate = hintAt.addingTimeInterval(evidence == .allRead ? -0.1 : 0.2)
             let reply = DoorayChannelLogEntry(
                 id: "80", channelId: channel, seq: 1, type: 0, senderId: "12", senderName: "Sender",
                 sentAt: serverDate, text: "draft review", isBotMessage: false, attachment: nil,
@@ -1569,23 +1196,21 @@ struct ThreadAndAdapterResilienceTests {
             ))
             stream.send(.changed(channelId: channel))
             replies.flushForTesting()
-            if !osFirst { board.show(os) }
 
-            let visible = osFirst ? board.snapshot.cards.flatMap(\.messages) : board.bannerNotifications
+            func shown() -> [DoorayNotification] {
+                mode == .banner ? board.bannerNotifications : board.snapshot.cards.flatMap(\.messages)
+            }
+            let visible = shown()
             let unread = evidence == .channelHint || evidence == .previousAccount
             #expect(visible.map(\.priority) == (unread ? [.mention] : []))
             #expect(board.snapshot.recentNotifications.filter { $0.conversationChannelId == channel }.map(\.id) == visible.map(\.id))
             if evidence == .threadReceipt {
-                #expect(threadReads.elements == (osFirst ? [channel] : []))
+                #expect(threadReads.elements.isEmpty)
             }
-            if osFirst && evidence != .threadReceipt {
-                #expect(matches.elements == [os.id] && emissions.elements.isEmpty)
-            } else {
-                #expect(matches.elements.isEmpty && emissions.elements.count == (unread ? 1 : 0))
-            }
+            #expect(emissions.elements.count == (unread ? 1 : 0))
             if unread, let message = visible.first {
-                #expect(message.id == (osFirst ? os.id : emissions.elements.first?.id))
-                #expect(message.deliveredDate == (osFirst ? osDate : serverDate))
+                #expect(message.id == emissions.elements.first?.id)
+                #expect(message.deliveredDate == serverDate)
                 #expect(message.channelLogId == "80" && message.channelSeq == 1)
             }
 
@@ -1596,7 +1221,7 @@ struct ThreadAndAdapterResilienceTests {
                 unsequenced.tenantHost = host
                 unsequenced.roomReadAccountGeneration = account.value
                 board.show(unsequenced)
-                let laterVisible = osFirst ? board.snapshot.cards.flatMap(\.messages) : board.bannerNotifications
+                let laterVisible = shown()
                 #expect(laterVisible.contains { $0.id == unsequenced.id } == (evidence == .channelHint))
                 #expect(board.snapshot.recentNotifications.first { $0.id == unsequenced.id }?.thread?.channelId == channel)
             }
@@ -1608,7 +1233,7 @@ struct ThreadAndAdapterResilienceTests {
                 simulated.tenantHost = host
                 simulated.roomReadAccountGeneration = account.value
                 board.show(simulated)
-                let laterVisible = osFirst ? board.snapshot.cards.flatMap(\.messages) : board.bannerNotifications
+                let laterVisible = shown()
                 #expect(!laterVisible.contains { $0.id == simulated.id })
                 #expect(board.snapshot.recentNotifications.first { $0.id == simulated.id }?.thread?.channelId == channel)
             }
@@ -1801,7 +1426,6 @@ struct ThreadAndAdapterResilienceTests {
         var verified = threadWatcherOSNotification("9101", title: "개발팀 | 운영", body: "확인된 답글", at: h.clock.now(), recId: 2)
         verified.channelSeq = 5
         board.showBatch([os, verified], bypassFilter: false)
-        h.deliver(os)
         h.watcher.flushForTesting()
         try #require(Set(board.snapshot.cards.flatMap(\.messages).map(\.id)) == [os.id, verified.id])
 
@@ -1856,7 +1480,6 @@ struct ThreadAndAdapterResilienceTests {
             board.markThreadRead(channelId: id, through: seq, knownTitles: titles,
                                  unsequencedThrough: cutoff, tenantHost: tenantHost)
         }
-        h.watcher.onDeliveryMatched = { _ = board.correlateReply($0, with: $1) }
         h.watcher.onNotifications = { board.showBatch($0, bypassFilter: false) }
 
         let firstID = "9101"
@@ -1877,19 +1500,16 @@ struct ThreadAndAdapterResilienceTests {
 
         h.clock.advance(by: 1)
         let at = h.clock.now()
-        let unresolvedBody = "아직 남은 답글"
         func os(_ id: String?, title: String, body: String, recId: Int64) -> DoorayNotification {
             var item = threadWatcherOSNotification(id, title: title, body: body, at: at, recId: recId)
             item.tenantHost = host
             return item
         }
-        let unresolved = os(nil, title: title, body: "김개발: \(unresolvedBody)", recId: 1)
+        let unresolved = os(nil, title: title, body: "김개발: 아직 남은 답글", recId: 1)
         let first = os(firstID, title: title, body: "첫 글타래의 답글", recId: 2)
         let second = os(secondID, title: "개발팀 | \(secondTopic)", body: "둘째 글타래의 답글", recId: 3)
         func visible() -> [DoorayNotification] { board.snapshot.cards.flatMap(\.messages) }
         board.showBatch([unresolved, first, second], bypassFilter: false)
-        for item in [unresolved, first, second] { h.deliver(item) }
-        h.watcher.flushForTesting()
         try #require(Set(visible().map(\.id)) == [unresolved.id, first.id, second.id])
         try #require(visible().first(where: { $0.id == unresolved.id })?.channelId == nil)
 
@@ -1899,50 +1519,6 @@ struct ThreadAndAdapterResilienceTests {
         h.watcher.flushForTesting()
         #expect(Set(visible().map(\.id)) == (sharedTitle ? [unresolved.id, second.id] : [second.id]))
         #expect(board.snapshot.dailyHandledCount == (sharedTitle ? 1 : 2))
-
-        if sharedTitle {
-            let reply = h.entry(4, channel: secondID, body: unresolvedBody, at: at)
-            h.fetcher.setThreadSnapshot(threadWatcherSnapshot(secondID, seq: 4, readSeq: 3,
-                                                              at: at, topic: secondTopic, entries: [reply]))
-            stream.send(.changed(channelId: secondID, seq: 4))
-            h.watcher.flushForTesting()
-            #expect(visible().first(where: { $0.id == unresolved.id })?.channelId == secondID)
-        }
-    }
-
-    @Test("First thread detail retires an OS card only if remotely read through the tail",
-          arguments: [Int64(4), Int64(5)])
-    func firstThreadDetailReconcilesOSRead(readSeq: Int64) {
-        let h = WatcherHarness()
-        defer { h.watcher.stop() }
-        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
-        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
-        h.watcher.onThreadReadThrough = { id, seq, host, _ in _ = board.markThreadRead(channelId: id, through: seq, tenantHost: host) }
-        let fullReads = h.reads
-        h.watcher.onThreadRead = { id, seq, titles, cutoff, host, _ in
-            fullReads.append(id)
-            _ = board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff, tenantHost: host)
-        }
-        h.fetcher.setThreadSnapshot(.init(threads: []))
-        h.start()
-        let target = threadWatcherOSNotification("9101", title: "개발팀 | 첫 댓글", body: "확인 요청", at: h.clock.now())
-        let other = threadWatcherOSNotification("9102", title: "운영팀 | 점검", body: "아직 안 읽은 답글",
-                                               at: h.clock.now(), recId: 2)
-        board.showBatch([target, other], bypassFilter: false)
-        h.deliver(target)
-        h.deliver(other)
-        #expect(board.snapshot.cards.flatMap(\.messages).compactMap(\.channelId).sorted() == ["9101", "9102"])
-
-        let unread = threadWatcherSnapshot("9102", seq: 2, readSeq: 1, at: h.clock.now(), parent: "운영팀", topic: "점검")
-        let detail = threadWatcherSnapshot("9101", seq: 5, readSeq: readSeq, at: h.clock.now())
-        h.fetcher.setThreadSnapshot(.init(threads: detail.threads + unread.threads))
-        let before = h.fetcher.feedPollCount()
-        h.poll()
-        h.poll()
-        #expect(h.fetcher.feedPollCount() == before + 2)
-        #expect(fullReads.elements == (readSeq == 5 ? ["9101"] : []))
-        #expect(board.snapshot.cards.flatMap(\.messages).compactMap(\.channelId).sorted()
-                == (readSeq == 5 ? ["9102"] : ["9101", "9102"]))
     }
 
     @Test("HTTP thread sequences must be integral before clearing or delivering a reply",
@@ -2063,7 +1639,6 @@ struct ThreadAndAdapterResilienceTests {
         h.scheduler.advance(by: 0.5)
         let new = threadWatcherOSNotification("9101", title: title, body: "새 답글", at: h.clock.now(), recId: 2)
         board.showBatch([new], bypassFilter: false)
-        h.deliver(new)
         h.fetcher.resolveFeed()
         h.watcher.flushForTesting()
 
@@ -2465,7 +2040,7 @@ struct ThreadAndAdapterResilienceTests {
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed),
                 settingsStore: MemSettings(), memberIdProvider: { nil }, activeChannelIdProvider: { nil },
-                clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: nil, initialLowPowerMode: false, eventStream: stream
+                clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: nil, eventStream: stream
             )
             defer { watcher.stop(); completed.finish() }
 
@@ -2552,7 +2127,7 @@ struct ThreadAndAdapterResilienceTests {
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed),
                 settingsStore: MemSettings(), memberIdProvider: { nil }, activeChannelIdProvider: { nil },
-                clock: clock, monotonicClock: clock, scheduler: scheduler, logger: logger, callbackQueue: nil, initialLowPowerMode: false,
+                clock: clock, monotonicClock: clock, scheduler: scheduler, logger: logger, callbackQueue: nil,
                 eventStream: stream
             )
             defer { watcher.stop(); completed.finish() }
@@ -2681,7 +2256,7 @@ struct ThreadAndAdapterResilienceTests {
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: MemSettings(), memberIdProvider: { nil },
                 activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock, calendar: StubCal(), scheduler: scheduler,
-                callbackQueue: nil, unreadCheckDelay: 1, minPollCooldown: 0, initialLowPowerMode: false
+                callbackQueue: nil, unreadCheckDelay: 1, minPollCooldown: 0
             )
             defer { watcher.stop(); completed.finish() }
             watcher.onNotifications = { emitted.append(contentsOf: $0) }
@@ -2709,9 +2284,8 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
-    @Test("An unrelated OS delivery does not satisfy disconnected thread polling",
-          arguments: ["none", "unrelated", "title-inferred", "matching"])
-    func unreadDemandNeedsThreadEvidence(osDelivery: String) {
+    @Test("An unread count increase while disconnected polls the thread feed")
+    func unreadDemandPollsThreadFeed() {
         let h = WatcherHarness()
         defer { h.watcher.stop() }
         h.setFeed(1, read: 1)
@@ -2720,26 +2294,10 @@ struct ThreadAndAdapterResilienceTests {
         h.setFeed(2, read: 1, entries: [h.entry(2, body: "Thread reply")])
         h.watcher.recordUnreadCountIncreased(activeChannelId: nil)
         h.watcher.flushForTesting()
-        if osDelivery != "none" {
-            let matching = osDelivery == "matching"
-            var os = threadWatcherOSNotification(
-                matching || osDelivery == "title-inferred" ? "9101" : "9200",
-                title: osDelivery == "title-inferred" ? "Ordinary room" : "Thread",
-                body: matching || osDelivery == "unrelated" ? "Thread reply" : "Unrelated message", at: h.clock.now()
-            )
-            if matching { os.channelSeq = 2 }
-            os.channelIdInferredFromTitle = osDelivery == "title-inferred"
-            h.deliver(os)
-            h.watcher.flushForTesting()
-        }
+        #expect(h.fetcher.feedPollCount() == 1)
         h.scheduler.advance(by: 8, drain: h.watcher.flushForTesting)
-        if osDelivery != "matching" {
-            #expect(h.fetcher.feedPollCount() == 2)
-            #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
-        } else {
-            #expect(h.fetcher.feedPollCount() == 1)
-            #expect(h.emitted.isEmpty)
-        }
+        #expect(h.fetcher.feedPollCount() == 2)
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
     }
 
     @Test("Disconnected recovery from partial startup detail only delivers post-start replies")
@@ -2861,7 +2419,7 @@ struct ThreadAndAdapterResilienceTests {
     }
 
     enum QueuedReadTransition: CaseIterable {
-        case connected, disconnected, lowPower, reconnected
+        case connected, disconnected, reconnected
     }
 
     @Test("Only live socket reads and independently verified detail reads retire queued replies",
@@ -2900,8 +2458,6 @@ struct ThreadAndAdapterResilienceTests {
         switch transition {
         case .connected:
             break
-        case .lowPower:
-            h.watcher.setLowPowerMode(true)
         case .disconnected, .reconnected:
             stream.send(.disconnected)
         }
@@ -2927,10 +2483,6 @@ struct ThreadAndAdapterResilienceTests {
             #expect(visibleSequences() == [5, 6])
 
             h.setFeed(6, read: 5)
-            if transition == .lowPower {
-                h.watcher.setLowPowerMode(false)
-                h.watcher.flushForTesting()
-            }
             if transition != .reconnected {
                 stream.send(.connected(memberId: "42"))
                 h.watcher.flushForTesting()
@@ -3193,36 +2745,13 @@ struct ThreadAndAdapterResilienceTests {
             h.watcher.onThreadRead = { id, seq, titles, cutoff, host, _ in
                 board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff, tenantHost: host)
             }
-            let dbPath = dir.appendingPathComponent("db").path
-            withTempSQLiteDB(at: dbPath) { db in
-                execSQLite(db, "CREATE TABLE app (app_id INTEGER PRIMARY KEY, identifier TEXT);")
-                execSQLite(db, "CREATE TABLE record (rec_id INTEGER PRIMARY KEY, app_id INTEGER, delivered_date REAL, data BLOB);")
-                execSQLite(db, "INSERT INTO app VALUES (1, 'com.dooray.messenger');")
-            }
-            let osWatcher = UserNotedWatcher(
-                dbDirPath: dir.path, clock: h.clock, scheduler: h.scheduler, callbackQueue: nil,
-                apiHostProvider: { resolver.apiHost }
-            )
-            let osItems = LockedArray<DoorayNotification>()
-            osWatcher.onEvent = { [threadWatcher = h.watcher] event in
-                guard case .notifications(let items) = event else { return }
-                for var item in items {
-                    item.channelId = channel
-                    board.show(item)
-                    threadWatcher.recordOSNotificationDelivered(item)
-                    osItems.append(item)
-                }
-            }
-            osWatcher.pollOnceForTesting()
-            func publishOS(_ recId: Int64, title: String) throws -> DoorayNotification {
+            func publishOS(_ recId: Int64, title: String) -> DoorayNotification {
                 h.clock.advance(by: 1)
-                withTempSQLiteDB(at: dbPath) { db in
-                    insertTestRecord(db, recId: recId, appId: 1, deliveredDate: h.clock.now(),
-                                     data: makeNotifPlist(title: title, subtitle: "", body: "Sender: OS only"))
-                }
-                osWatcher.pollOnceForTesting()
-                h.watcher.flushForTesting()
-                return try #require(osItems.elements.last(where: { $0.recId == recId }))
+                var item = threadWatcherOSNotification(channel, title: title, body: "Sender: OS only", at: h.clock.now(), recId: recId)
+                item.tenantHost = resolver.apiHost
+                item.tenantDiscriminator = item.tenantHost.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
+                board.show(item)
+                return item
             }
             func visibleIDs() -> Set<UUID> { Set(board.snapshot.cards.flatMap(\.messages).map(\.id)) }
             func publish(_ seq: Int64, read: Int64, body: String) throws -> DoorayNotification {
@@ -3246,7 +2775,7 @@ struct ThreadAndAdapterResilienceTests {
             board.replayNotification(id: alphaRead.id)
             #expect(visibleIDs() == [alphaRead.id], "Explicit replay restores a read reply")
             let alphaUnread = try publish(2, read: 1, body: "alpha unread")
-            let alphaOS = try publishOS(1, title: alphaUnread.title)
+            let alphaOS = publishOS(1, title: alphaUnread.title)
 
             try selectTenant("beta.dooray.com")
             stream.send(.disconnected) // The old socket callback notices the changed host.
@@ -3256,11 +2785,7 @@ struct ThreadAndAdapterResilienceTests {
             let betaFirst = try publish(1, read: 0, body: "beta first")
             #expect(visibleIDs().contains(betaFirst.id), "Alpha's cursor must not suppress a new Beta reply")
             let betaNext = try publish(2, read: 0, body: "beta next")
-            // Only receipts arriving after the OS watcher observes the switch are attributable to Beta.
-            osWatcher.pollOnceForTesting()
-            let betaOS = try publishOS(2, title: betaNext.title)
-            #expect(betaOS.tenantHost == "beta.dooray.com")
-            #expect(!betaOS.hasUnverifiedTenantOrigin)
+            let betaOS = publishOS(2, title: betaNext.title)
             #expect(visibleIDs() == [alphaRead.id, alphaUnread.id, alphaOS.id, betaFirst.id, betaNext.id, betaOS.id],
                     "Reused server message identities must remain distinct")
 
@@ -3452,7 +2977,7 @@ struct ThreadAndAdapterResilienceTests {
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed, namesCompleted: namesCompleted),
                 settingsStore: MemSettings(), memberIdProvider: { nil }, activeChannelIdProvider: { nil },
-                clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: callbackQueue, initialLowPowerMode: false,
+                clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: callbackQueue,
                 eventStream: stream, apiHostProvider: { resolver.apiHost },
                 accountGenerationProvider: { enricher.observedAccountGeneration },
                 matchesObservedViewer: { enricher.matchesObservedThreadViewer(host: $0, memberId: $1) }
@@ -3601,7 +3126,7 @@ struct ThreadAndAdapterResilienceTests {
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed),
                 settingsStore: settings, memberIdProvider: { nil }, activeChannelIdProvider: { nil },
-                clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: callbacks, initialLowPowerMode: false,
+                clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: callbacks,
                 eventStream: Events(), apiHostProvider: { resolver.apiHost },
                 accountGenerationProvider: { enricher.observedAccountGeneration },
                 matchesObservedViewer: { enricher.matchesObservedThreadViewer(host: $0, memberId: $1) }
@@ -3885,138 +3410,19 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.reads.elements == ["9101"])
     }
 
-    @Test("Duplicate suppression needs the same sender, full body and conversation, with one near OS sample per reply")
-    func dedupOnlyMatchingDelivery() {
-        let h = WatcherHarness()
-        defer { h.watcher.stop() }
-        h.setFeed(0, read: 0)
-        h.start()
-        let time = h.clock.now()
-        let body = "긴 본문이어도 다른 대화방 메시지"
-        let title = "개발팀 | 첫 댓글"
-        let matches = LockedArray<(Int64?, UUID)>()
-        h.watcher.onDeliveryMatched = { reply, osID in matches.append((reply.channelSeq, osID)) }
-        let os = [
-            threadWatcherOSNotification("9101", title: title, body: "김개발: 확인", at: time),
-            threadWatcherOSNotification("9101", title: title, body: "김개발: 네", at: time, recId: 2),
-            threadWatcherOSNotification(nil, title: "다른 대화방", body: body, at: time, recId: 3),
-            threadWatcherOSNotification("9101", title: title, body: "넵", at: time, recId: 4),
-        ]
-        for item in os { h.deliver(item) }
-        h.setFeed(7, read: 0, entries: [
-            h.entry(1, body: "확인"),
-            h.entry(2, body: "확인 부탁드립니다"),
-            h.entry(3, sender: "이개발", body: "네"),
-            h.entry(4, body: "네"),
-            h.entry(5, body: body),
-            h.entry(6, body: "넵", at: time.addingTimeInterval(1)),
-            h.entry(7, sender: "이개발", body: "넵", at: time.addingTimeInterval(2)),
-        ])
-        h.poll()
-        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2, 3, 5, 7])
-        #expect(h.watcher.recentNotifications.compactMap(\.channelSeq).sorted() == [2, 3, 5, 7])
-        #expect(matches.elements.compactMap(\.0) == [1, 4, 6])
-        #expect(matches.elements.map(\.1) == [os[0].id, os[1].id, os[3].id])
-    }
-
-    @Test("One anonymous OS photo announces only one of two server photos")
-    func anonymousPhotoAnnouncesOneUpload() {
-        let h = WatcherHarness()
-        defer { h.watcher.stop() }
-        h.setFeed(0, read: 0)
-        h.start()
-        let time = h.clock.now()
-        let matched = LockedArray<UUID>()
-        h.watcher.onDeliveryMatched = { _, id in matched.append(id) }
-        h.deliver(threadWatcherOSNotification(
-            "9101", title: "개발팀 | 첫 댓글", body: "김개발: 사진을 보냈습니다.", at: time
-        ))
-        h.setFeed(2, read: 0, entries: [
-            h.entry(1, body: "[사진] first.png"),
-            h.entry(2, body: "[사진] second.png", at: time.addingTimeInterval(1)),
-        ])
-        h.poll()
-        #expect(matched.elements.count == 1)
-        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
-    }
-
-    @Test("OS-first file notices match one upload each without swallowing a second nearby upload")
-    func attachmentNoticeIsConsumedOnce() {
-        let h = WatcherHarness()
-        defer { h.watcher.stop() }
-        h.setFeed(0, read: 0)
-        h.start()
-        let time = h.clock.now()
-        let matches = LockedArray<Int64?>()
-        h.watcher.onDeliveryMatched = { reply, _ in matches.append(reply.channelSeq) }
-        let os = threadWatcherOSNotification("9101", title: "개발팀 | 첫 댓글", body: "김개발: [파일] first.csv", at: time)
-        h.deliver(os)
-        func file(_ seq: Int64, _ name: String) -> DoorayChannelLogEntry {
-            DoorayChannelLogEntry(id: "m\(seq)", channelId: "9101", seq: seq, type: 4, senderId: "12",
-                                  senderName: "김개발", sentAt: time.addingTimeInterval(Double(seq) / 10),
-                                  text: name, isBotMessage: false, attachment: nil, fileName: name)
-        }
-        h.setFeed(2, read: 0, entries: [file(1, "second.csv"), file(2, "first.csv")])
-        h.poll()
-        #expect(matches.elements == [2])
-        #expect(h.emitted.elements.map(\.cleanBody) == ["[파일] second.csv"])
-    }
-
-    @Test("Low power read-only feeds leave unread ranges for the next normal poll")
-    func lowPowerDoesNotAdvanceUnreadCursor() {
-        let h = WatcherHarness()
-        defer { h.watcher.stop() }
-        h.setFeed(5, read: 5, entries: [h.entry(5)])
-        h.start()
-        #expect(h.emitted.elements.isEmpty)
-        h.watcher.setLowPowerMode(true)
-        h.setFeed(6, read: 5, entries: [h.entry(6)])
-        h.poll()
-        #expect(h.emitted.elements.isEmpty)
-        h.watcher.setLowPowerMode(false)
-        h.watcher.flushForTesting()
-        h.poll()
-        #expect(h.emitted.elements.compactMap(\.channelSeq) == [6])
-    }
-
-    @Test("Leaving low power during a read-only request schedules one normal follow-up")
-    func lowPowerExitWhileFeedInFlight() {
-        let h = WatcherHarness()
-        defer { h.watcher.stop() }
-        h.setFeed(5, read: 5)
-        h.start()
-        h.watcher.setLowPowerMode(true)
-        h.fetcher.deferFeed(true)
-        h.setFeed(6, read: 5, entries: [h.entry(6)])
-        h.poll()
-        h.poll() // The normal follow-up must also satisfy the pending overview read.
-        #expect(h.fetcher.feedPollCount() == 2)
-        h.watcher.setLowPowerMode(false)
-        h.watcher.flushForTesting()
-        #expect(h.fetcher.feedPollCount() == 2)
-        h.fetcher.deferFeed(false)
-        h.fetcher.resolveFeed()
-        h.watcher.flushForTesting()
-        #expect(h.fetcher.feedPollCount() == 3)
-        #expect(h.emitted.elements.compactMap(\.channelSeq) == [6])
-    }
-
-    @Test("A pending overview read still clears a read thread when low power ends during pause")
-    func overviewReadSurvivesPausedLowPowerExit() throws {
+    @Test("A pending overview read still clears a read thread after a request that began before it during pause")
+    func overviewReadSurvivesHeldRequestWhilePaused() throws {
         let settings = MemSettings()
         let h = WatcherHarness(settings: settings)
         defer { h.watcher.stop() }
         h.setFeed(5, read: 4)
         h.start()
         settings.update { $0.isPaused = true }
-        h.watcher.setLowPowerMode(true)
         h.fetcher.deferFeed(true)
         h.poll()
         h.poll()
         try #require(h.fetcher.feedPollCount() == 2)
 
-        h.watcher.setLowPowerMode(false)
-        h.watcher.flushForTesting()
         // The held request saw the old cursor; only the follow-up can report the read.
         h.fetcher.resolveFeed()
         h.watcher.flushForTesting()
@@ -4031,13 +3437,14 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.isEmpty)
     }
 
-    @Test("Overlapping overview read demands coalesce without consuming unread replies in low power")
+    @Test("Overlapping overview read demands coalesce without consuming unread replies while paused")
     func overviewReadDemandWhileFeedInFlight() {
-        let h = WatcherHarness()
+        let settings = MemSettings()
+        let h = WatcherHarness(settings: settings)
         defer { h.watcher.stop() }
         h.setFeed(5, read: 5)
         h.start()
-        h.watcher.setLowPowerMode(true)
+        settings.update { $0.isPaused = true }
         h.fetcher.deferFeed(true)
         h.setFeed(7, read: 5, entries: [h.entry(6), h.entry(7)])
         h.poll()
@@ -4060,18 +3467,19 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.reads.elements.isEmpty)
         #expect(h.emitted.elements.isEmpty)
 
-        h.watcher.setLowPowerMode(false)
-        h.watcher.flushForTesting()
+        settings.update { $0.isPaused = false }
+        h.poll()
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [7])
     }
 
     @Test("A debounced overview read waits for display wake and does not retry on failure")
     func overviewReadDemandWhileDisplaySleeps() {
-        let h = WatcherHarness()
+        let settings = MemSettings()
+        let h = WatcherHarness(settings: settings)
         defer { h.watcher.stop() }
         h.setFeed(5, read: 5)
         h.start()
-        h.watcher.setLowPowerMode(true)
+        settings.update { $0.isPaused = true }
         h.watcher.recordThreadsOverviewUnreadDecreased()
         h.watcher.setDisplaySleeping(true)
         h.watcher.flushForTesting()
@@ -4109,27 +3517,9 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [7])
     }
 
-    @Test("A read-only first feed defers startup arrivals but never replays past replies")
-    func lowPowerStartupSkipsPreStartHistory() {
-        let h = WatcherHarness(lowPower: true)
-        defer { h.watcher.stop() }
-        h.start()
-        let initial = h.clock.now()
-        h.setFeed(2, read: 0, entries: [
-            h.entry(1, at: initial.addingTimeInterval(-1)),
-            h.entry(2, at: initial.addingTimeInterval(1)),
-        ])
-        h.poll()
-        #expect(h.emitted.elements.isEmpty)
-        h.watcher.setLowPowerMode(false)
-        h.watcher.flushForTesting()
-        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
-        #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == [2, 1])
-    }
-
-    @Test("A reply exactly at watcher startup is history in either power mode", arguments: [true, false])
-    func startupEqualityRespectsHistory(lowPower: Bool) {
-        let h = WatcherHarness(lowPower: lowPower)
+    @Test("A reply exactly at watcher startup is history")
+    func startupEqualityRespectsHistory() {
+        let h = WatcherHarness()
         defer { h.watcher.stop() }
         let startedAt = h.clock.now()
         h.setFeed(2, read: 0, entries: [
@@ -4138,20 +3528,15 @@ struct ThreadAndAdapterResilienceTests {
         ])
         h.watcher.seedThreadCandidates(["9101"])
         h.start()
-        if lowPower {
-            h.poll()
-            #expect(h.emitted.isEmpty)
-            h.watcher.setLowPowerMode(false)
-            h.watcher.flushForTesting()
-        }
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
     }
 
-    @Test("Cold low-power startup delivers a known thread's new unread reply without an overview event")
-    func lowPowerStartupWithoutOverviewDeliversNewReply() throws {
+    @Test("Cold startup with the display asleep delivers a known thread's new unread reply on wake, without an overview event")
+    func sleepingStartupWithoutOverviewDeliversNewReply() throws {
         let stream = Events()
-        let h = WatcherHarness(lowPower: true, stream: stream)
+        let h = WatcherHarness(stream: stream)
         defer { h.watcher.stop() }
+        h.watcher.setDisplaySleeping(true)
         h.start()
         let startedAt = h.clock.now()
         h.watcher.seedThreadCandidates(["9101"])
@@ -4164,7 +3549,7 @@ struct ThreadAndAdapterResilienceTests {
         try #require(h.fetcher.requestedChannels.elements.isEmpty)
         #expect(h.emitted.elements.isEmpty)
 
-        h.watcher.setLowPowerMode(false)
+        h.watcher.setDisplaySleeping(false)
         h.watcher.flushForTesting()
         try #require(h.fetcher.requestedChannels.elements == [["9101"]])
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
@@ -4977,8 +4362,7 @@ struct ThreadAndAdapterResilienceTests {
             callbackQueue: nil,
             unreadCheckDelay: 1.0,
             minPollCooldown: 1.0,
-            safetyPollInterval: 60.0,
-            initialLowPowerMode: false
+            safetyPollInterval: 60.0
         )
         let emitted = LockedArray<DoorayNotification>()
         let readEvents = LockedArray<(String, Set<String>)>()
@@ -5028,8 +4412,8 @@ struct ThreadAndAdapterResilienceTests {
         #expect(readEvents.elements.contains(where: { $0.0 == threadId }))
     }
 
-    @Test("Thread watcher self-heals from offline baseline, low-power startup, and 0-thread baseline")
-    func threadWatcherThreeStallRecoveriesAndLowPowerReadSync() {
+    @Test("Thread watcher self-heals from offline baseline and 0-thread baseline, and syncs reads while paused")
+    func threadWatcherStallRecoveriesAndPausedReadSync() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
 
         // 1. Offline baseline -> recovers on safety timer and catches subsequent reply
@@ -5049,8 +4433,7 @@ struct ThreadAndAdapterResilienceTests {
                 callbackQueue: nil,
                 unreadCheckDelay: 1.0,
                 minPollCooldown: 1.0,
-                safetyPollInterval: 60.0,
-                initialLowPowerMode: false
+                safetyPollInterval: 60.0
             )
             let emitted = LockedArray<DoorayNotification>()
             watcher.onNotifications = { for item in $0 { emitted.append(item) } }
@@ -5110,7 +4493,7 @@ struct ThreadAndAdapterResilienceTests {
             #expect(emitted.elements.contains(where: { $0.cleanBody == "복구 완료!" }))
         }
 
-        // 2. Starts in Low Power Mode -> disabling Low Power baselines immediately & supports read-sync while paused
+        // 2. Startup baselines immediately & supports read-sync while paused
         do {
             let clock = FakeClock(initialDate: now)
             let scheduler = FakeScheduler(clock: clock)
@@ -5139,8 +4522,7 @@ struct ThreadAndAdapterResilienceTests {
                 callbackQueue: nil,
                 unreadCheckDelay: 1.0,
                 minPollCooldown: 1.0,
-                safetyPollInterval: 60.0,
-                initialLowPowerMode: true
+                safetyPollInterval: 60.0
             )
             let readEvents = LockedArray<String>()
             watcher.onThreadRead = { chId, _, _, _, _, _ in readEvents.append(chId) }
@@ -5148,14 +4530,10 @@ struct ThreadAndAdapterResilienceTests {
             defer { watcher.stop() }
             watcher.flushForTesting()
 
-            // Exiting Low Power Mode triggers baseline without requiring display wake
-            watcher.setLowPowerMode(false)
-            watcher.flushForTesting()
             #expect(watcher.trackedThreadIdsForTesting == ["9002"])
 
-            // Even if paused + low power returns, overview read-sync MUST still dismiss read threads
+            // Even if paused, overview read-sync MUST still dismiss read threads
             settings.update { $0.isPaused = true }
-            watcher.setLowPowerMode(true)
             fetcher.setThreadSnapshot(
                 DoorayThreadChannelsSnapshot(threads: [
                     DoorayThreadChannelSummary(
@@ -5174,7 +4552,7 @@ struct ThreadAndAdapterResilienceTests {
             #expect(readEvents.elements.contains("9002"))
         }
 
-        // 3. Baseline succeeds with 0 threads -> later unreadCountIncreased(delta: 2) + 1 OS alert still polls feed and catches brand-new thread
+        // 3. Baseline succeeds with 0 threads -> later unreadCountIncreased(delta: 2) still polls feed and catches brand-new thread
         do {
             let clock = FakeClock(initialDate: now)
             let scheduler = FakeScheduler(clock: clock)
@@ -5191,8 +4569,7 @@ struct ThreadAndAdapterResilienceTests {
                 callbackQueue: nil,
                 unreadCheckDelay: 1.0,
                 minPollCooldown: 1.0,
-                safetyPollInterval: 60.0,
-                initialLowPowerMode: false
+                safetyPollInterval: 60.0
             )
             let emitted = LockedArray<DoorayNotification>()
             watcher.onNotifications = { for item in $0 { emitted.append(item) } }
@@ -5218,21 +4595,16 @@ struct ThreadAndAdapterResilienceTests {
                     )
                 ])
             )
-            // Jump +2 in unread count, covered by only 1 OS alert
             watcher.recordUnreadCountIncreased(delta: 2, activeChannelId: nil)
             watcher.flushForTesting()
-            watcher.recordOSNotificationDelivered(threadWatcherOSNotification(
-                "other-ch", title: "일반방", body: "일반 메시지", at: clock.now()
-            ))
             scheduler.advance(by: 1.5)
             watcher.flushForTesting()
             #expect(emitted.elements.contains(where: { $0.channelId == "9003" }))
         }
     }
 
-    @Test("Short OS replies with or without a sender deduplicate against recovered replies; media and titles stay intact",
-          arguments: ["넵", "김개발: 넵"])
-    func osDedupShortAndMediaAndSafeTitle(osBody: String) {
+    @Test("Recovered replies arrive with their media and thread title; a thread without names still gets a thread title")
+    func recoveredRepliesKeepMediaAndSafeTitle() {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
         let scheduler = FakeScheduler(clock: clock)
         let fetcher = MockLogsFetcher()
@@ -5247,7 +4619,6 @@ struct ThreadAndAdapterResilienceTests {
                 )
             ])
         )
-        let pairing = DeliveryPairing(clock: clock)
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: fetcher,
             settingsStore: MemSettings(),
@@ -5259,26 +4630,15 @@ struct ThreadAndAdapterResilienceTests {
             callbackQueue: nil,
             unreadCheckDelay: 1.0,
             minPollCooldown: 1.0,
-            safetyPollInterval: 60.0,
-            initialLowPowerMode: false,
-            pairing: pairing
+            safetyPollInterval: 60.0
         )
         let emitted = LockedArray<DoorayNotification>()
-        let matched = LockedArray<(reply: DoorayNotification, osID: UUID)>()
         watcher.onNotifications = { for item in $0 { emitted.append(item) } }
-        watcher.onDeliveryMatched = { reply, osID in matched.append((reply, osID)) }
         watcher.start()
         defer { watcher.stop() }
         watcher.flushForTesting()
 
-        // usernoted delivered a short reply and a photo without a channel ID.
         let t1 = clock.now().addingTimeInterval(2.0)
-        let osReply = threadWatcherOSNotification(nil, title: "[팀] 개발 | 명시적 스레드 제목", body: osBody, at: t1)
-        deliverOSNotification(osReply, to: watcher, pairing: pairing)
-        deliverOSNotification(threadWatcherOSNotification(
-            nil, title: "[팀] 개발 | 명시적 스레드 제목", body: "사진을 보냈습니다.", at: t1.addingTimeInterval(0.5), recId: 2
-        ), to: watcher, pairing: pairing)
-        watcher.flushForTesting()
 
         // Backfill scenario (seq jumped by 3 with incomplete recentEntries -> triggers fetchRecentChannelLogs)
         fetcher.setPage(
@@ -5322,13 +4682,11 @@ struct ThreadAndAdapterResilienceTests {
         scheduler.advance(by: 60.0)
         watcher.flushForTesting()
 
-        let matchedReplies = matched.elements.filter { $0.osID == osReply.id }
-        #expect(matchedReplies.map { $0.reply.cleanBody } == ["넵"])
-        #expect(matchedReplies.map { $0.reply.channelSeq } == [2])
-        #expect(matchedReplies.map { $0.reply.channelLogId } == ["m2"])
-        #expect(emitted.elements.count == 1)
-        #expect(emitted.elements.first?.cleanBody == "추가 코멘트")
-        #expect(emitted.elements.first?.title == "[팀] 개발 | 명시적 스레드 제목")
+        // The reply embedded in the detail arrives before those read from the log.
+        #expect(emitted.elements.map(\.channelSeq) == [4, 2, 3])
+        #expect(emitted.elements.map(\.cleanBody) == ["추가 코멘트", "넵", "[사진] shot.png"])
+        #expect(emitted.elements.map(\.channelLogId) == [nil, "m2", nil])
+        #expect(emitted.elements.map(\.title) == Array(repeating: "[팀] 개발 | 명시적 스레드 제목", count: 3))
 
         // Fallback title with empty parent & empty root must emit a valid thread title (" | ") so senderless reply never becomes P1 .dm
         let t2 = clock.now().addingTimeInterval(65.0)
@@ -5503,45 +4861,9 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
-    @Test("UserNotedWatcher schedules prompt retry on SQLITE_BUSY and FocusModeWatcher respects setSyncEnabled")
-    func userNotedBusyRetryAndFocusSyncToggle() throws {
+    @Test("FocusModeWatcher respects setSyncEnabled")
+    func focusSyncToggle() throws {
         try withTempDirectory { dir in
-            let dbURL = dir.appendingPathComponent("db")
-            withTempSQLiteDB(at: dbURL.path) { db in
-                execSQLite(db, "CREATE TABLE app (app_id INTEGER PRIMARY KEY, identifier TEXT);")
-                execSQLite(db, "CREATE TABLE record (rec_id INTEGER PRIMARY KEY, app_id INTEGER, delivered_date REAL, data BLOB);")
-                execSQLite(db, "INSERT INTO app VALUES (1, 'com.dooray.messenger');")
-            }
-
-            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
-            let scheduler = FakeScheduler(clock: clock)
-
-            // Hold an EXCLUSIVE lock via a second connection while watcher starts
-            var lockDb: OpaquePointer?
-            sqlite3_open_v2(dbURL.path, &lockDb, SQLITE_OPEN_READWRITE, nil)
-            execSQLite(lockDb!, "BEGIN EXCLUSIVE;")
-
-            let watcher = UserNotedWatcher(
-                dbDirPath: dir.path,
-                clock: clock,
-                scheduler: scheduler,
-                callbackQueue: nil,
-                busyTimeoutMs: 5
-            )
-            watcher.start()
-            watcher.syncForTesting()
-            // Because DB was SQLITE_BUSY, watcher should schedule a prompt 0.5s retry rather than waiting 15s
-            execSQLite(lockDb!, "COMMIT;")
-            sqlite3_close(lockDb)
-            scheduler.advance(by: 0.6)
-            watcher.syncForTesting()
-            if case .watching(let appId, _) = watcher.currentStatus {
-                #expect(appId == 1)
-            } else {
-                Issue.record("Expected watcher to recover within 0.6s after SQLITE_BUSY, got \(watcher.currentStatus)")
-            }
-            watcher.stop()
-
             // FocusModeWatcher setSyncEnabled(false) stops 30s fallback polling timer when assertions dir doesn't exist
             let missingDir = dir.appendingPathComponent("missing-dnd-dir")
             let missingAssertions = missingDir.appendingPathComponent("assertions.json").path

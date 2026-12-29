@@ -45,7 +45,7 @@ public protocol SettingsStorePort: Sendable {
 public enum MemoryOperation: String, Sendable {
     case aiPrewarm, aiPrompt, aiSessionCreate, aiInference, aiCompactPrompt, aiCompactInference
     case imageDownload, imageDecode
-    case notificationDB, threadDetailRequest, channelLogsRequest, memberRequest, socketAuthorization, wapiParse
+    case threadDetailRequest, channelLogsRequest, memberRequest, socketAuthorization, wapiParse
     case boardOpenFollowUp, boardCloseFollowUp, boardRelayoutFollowUp
     case boardOpen, boardRender, boardClose, bannerShow, bannerUpdate, bannerClose
     case boardFullScreenSettle, boardWindowSettle
@@ -60,29 +60,11 @@ public extension LoggerPort {
     func beginMemoryMeasurement(_ operation: MemoryOperation) -> (@Sendable () -> Void)? { nil }
 }
 
-// MARK: - OS Watcher & Integration Ports
+// MARK: - Server & Integration Ports
 
-public enum NotificationFeedEvent: Equatable, Sendable {
-    case notifications([DoorayNotification])
-    case statusChanged(WatcherStatus)
-}
-
-public protocol NotificationWatcherPort: AnyObject {
-    var currentStatus: WatcherStatus { get }
-    var latestNotification: DoorayNotification? { get }
-    var recentNotifications: [DoorayNotification] { get }
-    var onEvent: (@Sendable (NotificationFeedEvent) -> Void)? { get set }
-
-    func start()
-    func stop()
-    func setDisplaySleeping(_ sleeping: Bool)
-    func setLowPowerMode(_ enabled: Bool)
-}
-
-public extension NotificationWatcherPort {
-    var recentNotifications: [DoorayNotification] {
-        latestNotification.map { [$0] } ?? []
-    }
+public protocol ConnectionStatusPort: AnyObject, Sendable {
+    var currentStatus: ServerConnectionStatus { get }
+    var onStatusChanged: (@Sendable (ServerConnectionStatus) -> Void)? { get set }
 }
 
 public struct ChannelTransitionRecord: Equatable, Sendable {
@@ -120,7 +102,6 @@ public protocol ThreadReplyWatcherPort: AnyObject {
     var recentNotifications: [DoorayNotification] { get }
     var onNotifications: (@Sendable ([DoorayNotification]) -> Void)? { get set }
     var onThreadsConfirmed: (@Sendable (_ threads: [ThreadIdentity], _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
-    var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)? { get set }
     var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
     var onMessageChange: (@Sendable (_ change: MessageChange, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
     var onThreadReadThrough: (@Sendable (_ channelId: String, _ seq: Int64, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
@@ -128,13 +109,11 @@ public protocol ThreadReplyWatcherPort: AnyObject {
     func start()
     func stop()
     func setDisplaySleeping(_ sleeping: Bool)
-    func setLowPowerMode(_ enabled: Bool)
     func seedRecentTransitions(_ transitions: [ChannelTransitionRecord], activeChannelId: String?)
     func recordChannelTransition(_ transition: ChannelTransitionRecord, activeChannelId: String?)
     func recordUnreadCountIncreased(activeChannelId: String?)
     func recordUnreadCountIncreased(delta: Int, activeChannelId: String?)
     func recordThreadsOverviewUnreadDecreased()
-    func recordOSNotificationDelivered(_ notification: DoorayNotification)
     func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?, accountGeneration: UInt64?,
                            originatingClockGeneration: UInt64?)
     func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?, originatingClockGeneration: UInt64?)
@@ -217,20 +196,13 @@ public extension ReadSyncWatcherPort {
     var ownsTitleMappingCache: Bool { false }
 }
 
-/// Supplies the messages of ordinary rooms, and the message behind an OS delivery that carries no room ID.
+/// Supplies the messages of ordinary rooms.
 public protocol RoomFeedPort: AnyObject {
+    /// The latest messages, including those from before the app started.
+    var recentNotifications: [DoorayNotification] { get }
     /// Receives new messages as the server recorded them.
     var onNotifications: (@Sendable ([DoorayNotification]) -> Void)? { get set }
-    /// Receives the message as the server recorded it, and the ID of the delivery it identifies.
-    var onResolved: (@Sendable (DoorayNotification, UUID) -> Void)? { get set }
     var onMessageChange: (@Sendable (_ change: MessageChange, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
-    func resolve(_ delivery: DoorayNotification)
-}
-
-/// Recognizes macOS notifications of messages the server already supplied.
-public protocol DeliveryPairingPort: AnyObject, Sendable {
-    /// Returns the delivery with the identity of the message it announces, or unchanged if none is known yet.
-    func identify(_ delivery: DoorayNotification) -> DoorayNotification
 }
 
 public struct FocusModeObservation: Sendable {
@@ -247,6 +219,8 @@ public struct FocusModeObservation: Sendable {
 public protocol FocusModeWatcherPort: AnyObject {
     var focusObservation: FocusModeObservation { get }
     var onFocusStateChanged: (@Sendable (Bool) -> Void)? { get set }
+    /// Whether macOS keeps the Focus state from this app.
+    var isAccessDenied: Bool { get }
 
     /// Takes the initial snapshot before returning; change callbacks may arrive later.
     func start()
@@ -261,6 +235,7 @@ public protocol FocusModeWatcherPort: AnyObject {
 
 public extension FocusModeWatcherPort {
     var isFocusActive: Bool { focusObservation.isActive }
+    var isAccessDenied: Bool { false }
 
     func checkIfChanged() {
         checkNow()

@@ -51,37 +51,6 @@ func execSQLite(_ db: OpaquePointer, _ sql: String) {
     _ = sqlite3_exec(db, sql, nil, nil, nil)
 }
 
-func makeNotifPlist(title: String, subtitle: String, body: String) -> Data {
-    let payload: [String: Any] = [
-        "req": [
-            "titl": title,
-            "subt": subtitle,
-            "body": body,
-        ],
-    ]
-    return (try? PropertyListSerialization.data(fromPropertyList: payload, format: .binary, options: 0)) ?? Data()
-}
-
-func insertTestRecord(
-    _ db: OpaquePointer,
-    recId: Int64,
-    appId: Int64,
-    deliveredDate: Date,
-    data: Data
-) {
-    let sql = "INSERT INTO record (rec_id, app_id, delivered_date, data) VALUES (?, ?, ?, ?)"
-    var stmt: OpaquePointer?
-    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
-    defer { sqlite3_finalize(stmt) }
-    sqlite3_bind_int64(stmt, 1, recId)
-    sqlite3_bind_int64(stmt, 2, appId)
-    sqlite3_bind_double(stmt, 3, deliveredDate.timeIntervalSinceReferenceDate)
-    _ = data.withUnsafeBytes { rawBuf in
-        sqlite3_bind_blob(stmt, 4, rawBuf.baseAddress, Int32(data.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-    }
-    _ = sqlite3_step(stmt)
-}
-
 final class FakeClock: @unchecked Sendable, ClockPort, MonotonicClockPort {
     private let lock = NSLock()
     private var currentDate: Date

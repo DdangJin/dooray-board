@@ -31,7 +31,7 @@ extension AppDelegate {
         let settings = settingsStore.load()
         let viewState = StatusIconPresenter.build(
             settings: settings,
-            watcherStatus: snapshot.watcherStatus,
+            connectionStatus: snapshot.connectionStatus,
             visibleCount: engine.visibleStatusCount,
             visibleHighPriorityCount: engine.visibleHighPriorityCount,
             pausedArrivalCount: snapshot.pausedArrivalCount,

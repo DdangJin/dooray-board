@@ -11,7 +11,7 @@ trap 'rm -rf -- "$work"' EXIT
 # Exercise the command-line entry point with no AppKit, live notification center,
 # process lookup, default preferences, or host probes. Exit returns to the harness.
 {
-    printf '%s\n' 'import DoorayBoardCore' 'import Foundation' 'import Darwin' 'import SQLite3'
+    printf '%s\n' 'import DoorayBoardCore' 'import Foundation' 'import Darwin'
     awk '/^@MainActor$/ { actor = $0; next }
         /^private func printStatus\(/ { print actor; emit = 1 }
         emit && /^@main$/ { exit }
@@ -47,11 +47,6 @@ final class UserDefaultsSettingsStore: SettingsStorePort, @unchecked Sendable {
 }
 struct FixtureClock: ClockPort { func now() -> Date { Date(timeIntervalSince1970: 1_700_000_000) } }
 struct FixtureCalendar: CalendarPort { let calendar = Calendar(identifier: .gregorian) }
-struct IdleScheduler: SchedulerPort, SchedulerToken {
-    func scheduleOnce(after _: TimeInterval, action _: @escaping @Sendable () -> Void) -> any SchedulerToken { self }
-    func scheduleRepeating(interval _: TimeInterval, action _: @escaping @Sendable () -> Void) -> any SchedulerToken { self }
-    func cancel() {}
-}
 @MainActor func NSHomeDirectory() -> String { Probe.profile }
 struct FocusModeWatcher {
     enum State { case active, inactive }
@@ -167,59 +162,6 @@ let saved = DisplayDescriptor(displayId: 1, name: "Saved A", frame: bounds, visi
 let temporary = DisplayDescriptor(displayId: 2, name: "Override B", frame: bounds, visibleFrame: bounds, isPrimary: false)
 let settings = SettingsSnapshot(targetDisplayName: saved.name, targetDisplayId: saved.displayId, cliDisplayOverride: display)
 let store = UserDefaultsSettingsStore(saved: settings)
-
-do {
-    let profile = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("sqlite-status")
-    let db = profile.appendingPathComponent(AppConstants.userNotedDBRelativePath)
-    let directory = db.deletingLastPathComponent()
-    let files = FileManager.default
-    try files.createDirectory(at: directory, withIntermediateDirectories: true)
-
-    let previousProfile = Probe.profile
-    Probe.profile = profile.path
-    defer { Probe.profile = previousProfile }
-
-    @MainActor func checkSQLiteStatus(_ scenario: String, expected: String) throws {
-        for flags in [["--status"], ["--status", "--json"]] {
-            let status = try parse(flags).get()
-            Probe.lines.removeAll()
-            printStatus(settingsStore: store, jsonOutput: status.jsonOutput)
-            let reported: String?
-            if status.jsonOutput {
-                let payload = try JSONSerialization.jsonObject(with: Data(Probe.lines.joined().utf8)) as? [String: Any]
-                reported = payload?["usernotedReadOnly"] as? String
-            } else {
-                let prefix = "usernotedReadOnly: "
-                reported = Probe.lines.first(where: { $0.hasPrefix(prefix) }).map { String($0.dropFirst(prefix.count)) }
-            }
-            expect(reported == expected, "\(scenario): \(flags.joined(separator: " ")) reported \(reported ?? "missing"), expected \(expected)")
-        }
-    }
-
-    try checkSQLiteStatus("missing DB", expected: "error(rc=\(ENOENT))")
-    expect(try files.contentsOfDirectory(atPath: directory.path).isEmpty, "status must not create a missing DB")
-
-    let malformed = Data(repeating: 0x61, count: 4096)
-    try malformed.write(to: db)
-    try checkSQLiteStatus("malformed DB", expected: "error(rc=\(SQLITE_NOTADB))")
-    expect(try Data(contentsOf: db) == malformed, "status must not rewrite malformed bytes")
-    try files.removeItem(at: db)
-
-    do {
-        var handle: OpaquePointer?
-        let openRC = sqlite3_open(db.path, &handle)
-        defer { sqlite3_close(handle) }
-        guard openRC == SQLITE_OK,
-              sqlite3_exec(handle, "CREATE TABLE fixture (id INTEGER PRIMARY KEY)", nil, nil, nil) == SQLITE_OK else {
-            fatalError("could not create synthetic SQLite database")
-        }
-    }
-    let valid = try Data(contentsOf: db)
-    try checkSQLiteStatus("valid DB", expected: "ok")
-    expect(try Data(contentsOf: db) == valid, "status must not rewrite a valid DB")
-    expect(try files.contentsOfDirectory(atPath: directory.path) == [db.lastPathComponent],
-           "status must leave only the original DB")
-}
 
 for (connected, resolution) in [([saved, temporary], saved.name), ([temporary], nil)] {
     ScreenBridge.connected = connected
@@ -349,82 +291,7 @@ for (name, connected, credential) in displayCases {
     expect(store.load().targetDisplayName == name, "status does not change the configured name")
 }
 DoorayDeepLinkResolver.configuredHost = nil
-func roomless(_ id: Int64, body: String = "Synthetic content") -> DoorayNotification {
-    DoorayNotification(recId: id, title: "Room \(id)", subtitle: nil, body: body,
-                       priority: .group, deliveredDate: FixtureClock().now(), isTest: false)
-}
-
-func presented(_ item: DoorayNotification, in effects: [BoardEffect]) -> Bool {
-    effects.contains { effect in
-        if case let .showBanner(banner) = effect { return banner.id == item.id }
-        return false
-    }
-}
-
-@MainActor func checkDeliveryCounts(_ scenario: String, mode: DisplayMode,
-                                    exercise: (BoardEngine, DoorayNotification) -> Void,
-                                    expected: Int) throws {
-    let profile = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent(scenario)
-    Probe.profile = profile.path
-    NSRunningApplication.running = [.init(processIdentifier: 55, bundleURL: installationURL)]
-    let log = profile.appendingPathComponent(AppConstants.appLogFileRelativePath)
-    try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let logger = ConsoleLogger(filePath: log.path, launchContext: fixtureLaunch(pid: 55))
-    let store = UserDefaultsSettingsStore(saved: SettingsSnapshot(displayMode: mode, mutedKeywords: ["muted-probe"]))
-    func makeEngine() -> BoardEngine {
-        BoardEngine(clock: FixtureClock(), calendar: FixtureCalendar(), settingsStore: store,
-                    scheduler: IdleScheduler(), logger: logger)
-    }
-    let prior = roomless(91)
-    logger.log("app", "started", fields: ["pid": .number(-2)])
-    makeEngine().show(prior)
-    logger.log("app", "started", fields: ["pid": .number(55)])
-    exercise(makeEngine(), prior)
-    logger.flush()
-    for flags in [["--status"], ["--status", "--json"]] {
-        let status = try parse(flags).get()
-        Probe.lines.removeAll()
-        printStatus(settingsStore: store, jsonOutput: status.jsonOutput)
-        if status.jsonOutput {
-            let data = Data(Probe.lines.joined().utf8)
-            let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-            expect(payload?["deliveriesWithoutRoom"] as? [String: Int] ==
-                   ["unknownTitle": expected, "sharedTitle": 0, "unverifiedTitle": 0], "\(scenario): JSON delivery counts")
-        } else {
-            expect(Probe.lines.contains("deliveriesWithoutRoom: unknownTitle=\(expected) sharedTitle=0 unverifiedTitle=0"),
-                   "\(scenario): text delivery counts (\(Probe.lines.first { $0.hasPrefix("deliveriesWithoutRoom:") } ?? "missing"))")
-        }
-    }
-}
-
-try checkDeliveryCounts("mixed-mode", mode: .dedicatedBoard, exercise: { engine, _ in
-    let boardItem = roomless(1)
-    let bannerItem = roomless(2)
-    engine.show(boardItem)
-    expect(engine.snapshot.isNotificationVisible(boardItem), "mixed-mode: board delivery admitted")
-    engine.setDisplayMode(.banner)
-    expect(presented(bannerItem, in: engine.show(bannerItem)), "mixed-mode: banner delivery admitted")
-    engine.setDisplayMode(.dedicatedBoard)
-    expect(engine.snapshot.isNotificationVisible(bannerItem), "mixed-mode: banner transferred to board")
-    engine.markAllRead()
-    let filtered = roomless(3, body: "muted-probe")
-    engine.show(filtered)
-    expect(!engine.snapshot.isNotificationVisible(filtered), "mixed-mode: muted receipt filtered")
-}, expected: 2)
-
-for mode in [DisplayMode.dedicatedBoard, .banner] {
-    try checkDeliveryCounts("replay-\(mode.rawValue)", mode: mode, exercise: { engine, prior in
-        let current = roomless(1)
-        engine.show(current)
-        engine.dismissVisible()
-        for item in [current, prior] {
-            let effects = engine.replayNotification(id: item.id, fallbackCandidates: [prior])
-            expect(mode == .banner ? presented(item, in: effects) : engine.snapshot.isNotificationVisible(item),
-                   "replay: receipt \(item.recId) presented without new delivery")
-        }
-    }, expected: 1)
-}
-
+NSRunningApplication.running = [.init(processIdentifier: 55, bundleURL: installationURL)]
 let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
 let messengerLog = home.appendingPathComponent(AppConstants.doorayLogFileRelativePath)
 try FileManager.default.createDirectory(at: messengerLog.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -453,32 +320,31 @@ for source in [ReadSyncSource.stopped, .messengerLog] {
 }
 
 // Cross the status read budget without approaching the logger's rotation limit.
-NSRunningApplication.running = [.init(processIdentifier: 55, bundleURL: installationURL)]
-@MainActor func checkReadiness(_ source: ReadSyncSource, _ scenario: String, watcherVisible: Bool) throws {
+@MainActor func checkReadiness(_ source: ReadSyncSource, _ scenario: String, statusVisible: Bool) throws {
     for json in [false, true] {
         Probe.lines.removeAll()
         printStatus(settingsStore: store, jsonOutput: json)
         if json {
             let status = try JSONSerialization.jsonObject(with: Data(Probe.lines.joined().utf8)) as? [String: Any]
             expect(status?["readSync"] as? String == source.rawValue, "\(scenario): JSON reports recorded readiness")
-            let watcher = status?["lastWatcherStatus"] as? String
-            expect((watcher?.hasSuffix("event=status state=watching") == true) == watcherVisible,
+            let connection = status?["lastConnectionStatus"] as? String
+            expect((connection?.hasSuffix("event=status state=connected") == true) == statusVisible,
                    "\(scenario): JSON does not expand the ordinary log read budget")
         } else {
             expect(Probe.lines.contains { $0.hasPrefix("readSync: \(source.rawValue) (messengerLog=present)") },
                    "\(scenario): text reports recorded readiness")
-            expect(Probe.lines.contains { $0.hasPrefix("lastWatcherStatus:") && $0.hasSuffix("event=status state=watching") }
-                   == watcherVisible, "\(scenario): text does not expand the ordinary log read budget")
+            expect(Probe.lines.contains { $0.hasPrefix("lastConnectionStatus:") && $0.hasSuffix("event=status state=connected") }
+                   == statusVisible, "\(scenario): text does not expand the ordinary log read budget")
         }
     }
 }
 
 readinessLogger.log("app", "started", fields: ["pid": .number(55)])
-readinessLogger.log("watcher", "status", fields: ["state": "watching"])
+readinessLogger.log("connection", "status", fields: ["state": "connected"])
 readinessLogger.log(ReadSyncReadiness.server.record(true))
 readinessLogger.log(messengerLogReady)
 readinessLogger.flush()
-try checkReadiness(.serverAndMessengerLog, "before the log budget", watcherVisible: true)
+try checkReadiness(.serverAndMessengerLog, "before the log budget", statusVisible: true)
 
 let fields = Dictionary(uniqueKeysWithValues: (0..<20).map { ("count\($0)", LogValue.number(Int64.max)) })
 let ordinaryEvent = LogEvent("board", "renderRequested", fields: fields)
@@ -494,21 +360,21 @@ let ordinaryEvent = LogEvent("board", "renderRequested", fields: fields)
 }
 
 try fillLogBeyondDiagnosticBudget()
-try checkReadiness(.serverAndMessengerLog, "after ordinary records age out", watcherVisible: false)
+try checkReadiness(.serverAndMessengerLog, "after ordinary records age out", statusVisible: false)
 readinessLogger.log(ReadSyncReadiness.server.record(false))
 try fillLogBeyondDiagnosticBudget()
-try checkReadiness(.messengerLog, "after server readiness is withdrawn", watcherVisible: false)
+try checkReadiness(.messengerLog, "after server readiness is withdrawn", statusVisible: false)
 
 let rotatedLog = messengerLog.appendingPathExtension("old")
 try FileManager.default.moveItem(at: messengerLog, to: rotatedLog)
 try Data("synthetic old record".utf8).write(to: messengerLog)
-try checkReadiness(.stopped, "replacement before the watcher polls", watcherVisible: false)
+try checkReadiness(.stopped, "replacement before the watcher polls", statusVisible: false)
 try FileManager.default.removeItem(at: messengerLog)
 try FileManager.default.moveItem(at: rotatedLog, to: messengerLog)
-try checkReadiness(.messengerLog, "original readable file", watcherVisible: false)
+try checkReadiness(.messengerLog, "original readable file", statusVisible: false)
 
 NSRunningApplication.running = [.init(processIdentifier: 56, bundleURL: installationURL)]
-try checkReadiness(.stopped, "previous run", watcherVisible: false)
+try checkReadiness(.stopped, "previous run", statusVisible: false)
 
 exit(Probe.failures == 0 ? 0 : 1)
 SWIFT
@@ -521,5 +387,5 @@ swiftc -j 2 -swift-version 6 -warnings-as-errors -whole-module-optimization -pac
 swiftc -j 2 -swift-version 6 -warnings-as-errors -package-name DoorayBoard -I "$work" \
     "$work/main.swift" Sources/DoorayBoard/CLIOptions.swift Sources/DoorayBoardAdapters/ConsoleLogger.swift \
     Sources/DoorayBoardAdapters/SystemClock.swift Sources/DoorayBoardAdapters/OperationMemoryMeter.swift \
-    Sources/DoorayBoardAdapters/ReadOnlySQLiteProbe.swift "$work/libDoorayBoardCore.a" -lsqlite3 -o "$work/cli-probe"
+    "$work/libDoorayBoardCore.a" -o "$work/cli-probe"
 "$work/cli-probe" "$work/profiles"

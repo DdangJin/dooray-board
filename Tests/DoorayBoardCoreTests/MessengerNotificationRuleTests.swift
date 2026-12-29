@@ -44,8 +44,14 @@ struct MessengerNotificationRuleTests {
         #expect(suppression(mention, in: .thread(isFollowing: true, parentNotification: .off)) == .roomOff)
     }
 
-    @Test func unreadSettingsCountAsOn() {
-        #expect(suppression(in: .room(notification: .unknown), account: nil) == nil)
+    @Test func withoutARoomsSettingOnlyDirectMessagesAndMentionsAreShown() {
+        #expect(suppression(in: .room(notification: .unknown), account: nil) == .settingUnknown)
+        #expect(suppression(in: .room(notification: .unknown, isDirect: true), account: nil) == nil)
+        #expect(suppression(.init(mentionsViewer: true), in: .room(notification: .unknown), account: nil) == nil)
+        #expect(suppression(in: .room(notification: .off, isDirect: true)) == .roomOff)
+    }
+
+    @Test func otherUnreadSettingsCountAsOn() {
         #expect(suppression(account: .init(desktopNotifications: .unknown)) == nil)
         #expect(suppression(in: .thread(isFollowing: true, parentNotification: .unknown)) == nil)
     }

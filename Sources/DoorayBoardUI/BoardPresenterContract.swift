@@ -101,8 +101,8 @@ public struct BoardHeaderViewState: Equatable, Sendable {
     public let highPriorityText: String?
     public let compactness: HeaderLayoutCompactness
     public let isUltraNarrow: Bool
-    public let watcherStatusText: String
-    public let isPermissionWarning: Bool
+    public let connectionStatusText: String
+    public let isConnectionWarning: Bool
     public let pauseStatusText: String?
     public let undoTitle: String?
     public let snoozedCount: Int
@@ -112,7 +112,7 @@ public struct BoardHeaderViewState: Equatable, Sendable {
         roomCount: Int,
         highPriorityCount: Int,
         boardWidth: Double,
-        watcherStatus: WatcherStatus,
+        connectionStatus: ServerConnectionStatus,
         pauseStatusText: String?,
         undoTitle: String?,
         snoozedCount: Int,
@@ -122,8 +122,8 @@ public struct BoardHeaderViewState: Equatable, Sendable {
         self.highPriorityText = highPriorityCount > 0 ? "중요 \(highPriorityCount)건" : nil
         self.compactness = HeaderLayoutCompactness.forWidth(boardWidth)
         self.isUltraNarrow = boardWidth < 760
-        self.watcherStatusText = watcherStatus.menuDescription
-        self.isPermissionWarning = watcherStatus.isPermissionDenied
+        self.connectionStatusText = connectionStatus.menuDescription
+        self.isConnectionWarning = connectionStatus.needsAttention
         self.pauseStatusText = pauseStatusText
         self.undoTitle = undoTitle
         self.snoozedCount = snoozedCount

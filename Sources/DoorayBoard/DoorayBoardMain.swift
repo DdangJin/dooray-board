@@ -56,7 +56,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     let launches = running.compactMap { ConsoleLogger.LaunchContext.capture(pid: $0.processIdentifier) }
     let run = ConsoleLogger.currentRun(at: appLogPath, launches: launches)
     let latest = run.latestEvents
-    let lastWatcherLine = latest["watcher"] ?? "(no watcher status logged yet)"
+    let connectionLine = latest["connection"] ?? "(no connection status logged yet)"
     let lastThreadWatcherLine = latest["thread-watcher"] ?? "(no thread-watcher activity logged yet)"
     let lastThreadSocketLine = latest["thread-socket"] ?? "(no thread socket status logged yet)"
     let lastThreadSocketReceive = latest["thread-socket-rx"] ?? "(no socket event logged yet)"
@@ -66,21 +66,6 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     let messengerLogExists = FileManager.default.fileExists(atPath: messengerLogPath)
     let readSync = run.readSyncSource(isRunning: !running.isEmpty, messengerLogPath: messengerLogPath)
     let roomDirectory = RoomDirectoryCounts(latestDirectoryEvent: latest["read-sync"])
-    let roomless = run.fieldCounts(category: "board", "toast", event: "accepted", field: "room")
-    let unknownTitleCount = roomless["unknownTitle", default: 0]
-    let sharedTitleCount = roomless["sharedTitle", default: 0]
-    let unverifiedTitleCount = roomless["unverifiedTitle", default: 0]
-
-    let userNotedPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.userNotedDBRelativePath)
-    let userNotedProbe = ReadOnlySQLiteProbe.canOpenReadOnly(at: userNotedPath)
-    let userNotedStatus: String = {
-        switch userNotedProbe {
-        case .ok: return "ok"
-        case .permissionDenied(let rc): return "permissionDenied(rc=\(rc))"
-        case .error(let rc): return "error(rc=\(rc))"
-        }
-    }()
-
     let pauseLabel = settings.isEffectivelyPaused(at: now, calendar: cal)
         ? (settings.pauseStatusText(at: now, calendar: cal) ?? "paused")
         : "active"
@@ -147,16 +132,12 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "sessionCookie": hasSessionCookie ? "present" : "missing",
             "launchAtLogin": loginManager.status.rawValue,
             "legacyLaunchAgent": loginManager.legacyLaunchAgentPath != nil,
-            "usernotedReadOnly": userNotedStatus,
             "readSync": readSync.rawValue,
             "messengerLog": messengerLogExists ? "present" : "missing",
             "roomDirectory": roomDirectory.map {
                 ["rooms": $0.rooms, "untitledRooms": $0.untitledRooms, "unnamedDirect": $0.unnamedDirect] as Any
             } ?? NSNull(),
-            "deliveriesWithoutRoom": [
-                "unknownTitle": unknownTitleCount, "sharedTitle": sharedTitleCount, "unverifiedTitle": unverifiedTitleCount,
-            ],
-            "lastWatcherStatus": lastWatcherLine,
+            "lastConnectionStatus": connectionLine,
             "lastThreadWatcherStatus": lastThreadWatcherLine,
             "lastThreadSocketStatus": lastThreadSocketLine,
             "lastThreadSocketReceive": lastThreadSocketReceive,
@@ -208,14 +189,12 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("wapiHost: \(deepLinkHost ?? "missing")")
     print("sessionCookie: \(hasSessionCookie ? "present" : "missing")")
     print("launchAtLogin: \(loginManager.status.rawValue) (legacyLaunchAgent=\(loginManager.legacyLaunchAgentPath != nil))")
-    print("usernotedReadOnly: \(userNotedStatus)")
     print("readSync: \(readSync.rawValue) (messengerLog=\(messengerLogExists ? "present" : "missing"))"
         + (readSync == .stopped ? " · 읽은 대화방의 카드가 자동으로 정리되지 않습니다" : ""))
     print("roomDirectory: " + (roomDirectory.map {
         "rooms=\($0.rooms) untitledRooms=\($0.untitledRooms) unnamedDirect=\($0.unnamedDirect)"
     } ?? "(no room list logged yet)"))
-    print("deliveriesWithoutRoom: unknownTitle=\(unknownTitleCount) sharedTitle=\(sharedTitleCount) unverifiedTitle=\(unverifiedTitleCount)")
-    print("lastWatcherStatus: \(lastWatcherLine)")
+    print("lastConnectionStatus: \(connectionLine)")
     print("lastThreadWatcherStatus: \(lastThreadWatcherLine)")
     print("lastThreadSocketStatus: \(lastThreadSocketLine)")
     print("lastThreadSocketReceive: \(lastThreadSocketReceive)")

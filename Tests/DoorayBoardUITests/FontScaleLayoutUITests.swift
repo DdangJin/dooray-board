@@ -319,7 +319,7 @@ final class FontScaleLayoutUITests: XCTestCase {
 
     func testStandbyClockLooksLikeSystemLabel() throws {
         let standby = BoardStandbyView(
-            watcherStatus: .watching(appId: 1, lastRecId: 1),
+            connectionStatus: .connected,
             snoozedCards: [],
             settings: SettingsSnapshot(fontScalePercent: FontScale.maxPercent),
             dailySummary: nil,
@@ -394,7 +394,7 @@ final class FontScaleLayoutUITests: XCTestCase {
             )
             return QuickControlState(
                 settings: SettingsSnapshot(fontScalePercent: percent),
-                watcherStatus: .watching(appId: 59, lastRecId: 10),
+                connectionStatus: .connected,
                 displays: [display],
                 resolvedDisplay: display,
                 targetDisplayName: display.name,

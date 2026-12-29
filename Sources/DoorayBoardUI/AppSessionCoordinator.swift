@@ -9,13 +9,12 @@ public final class AppSessionCoordinator {
     public let calendar: any CalendarPort
     public let logger: (any LoggerPort)?
     public let workspace: any WorkspacePort
-    public let watcher: any NotificationWatcherPort
+    public let connectionStatus: any ConnectionStatusPort
     public let doorayLogWatcher: any ReadSyncWatcherPort
     public let focusWatcher: any FocusModeWatcherPort
     public let attachmentEnricher: any AttachmentEnricherPort
     public let threadReplyWatcher: (any ThreadReplyWatcherPort)?
     private let roomFeed: (any RoomFeedPort)?
-    private let deliveryPairing: (any DeliveryPairingPort)?
     public let summarizer: (any MessageSummarizerPort)?
     public let loginItemManager: (any LoginItemPort)?
     public let updater: (any AppUpdaterPort)?
@@ -57,13 +56,12 @@ public final class AppSessionCoordinator {
         calendar: any CalendarPort,
         logger: (any LoggerPort)?,
         workspace: any WorkspacePort,
-        watcher: any NotificationWatcherPort,
+        connectionStatus: any ConnectionStatusPort,
         doorayLogWatcher: any ReadSyncWatcherPort,
         focusWatcher: any FocusModeWatcherPort,
         attachmentEnricher: any AttachmentEnricherPort,
         threadReplyWatcher: (any ThreadReplyWatcherPort)? = nil,
         roomFeed: (any RoomFeedPort)? = nil,
-        deliveryPairing: (any DeliveryPairingPort)? = nil,
         summarizer: (any MessageSummarizerPort)? = nil,
         loginItemManager: (any LoginItemPort)? = nil,
         updater: (any AppUpdaterPort)? = nil,
@@ -76,13 +74,12 @@ public final class AppSessionCoordinator {
         self.calendar = calendar
         self.logger = logger
         self.workspace = workspace
-        self.watcher = watcher
+        self.connectionStatus = connectionStatus
         self.doorayLogWatcher = doorayLogWatcher
         self.focusWatcher = focusWatcher
         self.attachmentEnricher = attachmentEnricher
         self.threadReplyWatcher = threadReplyWatcher
         self.roomFeed = roomFeed
-        self.deliveryPairing = deliveryPairing
         self.summarizer = summarizer
         self.loginItemManager = loginItemManager
         self.updater = updater
@@ -216,9 +213,7 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onOpenSettingsMenu = { [weak self] anchor in
             self?.onOpenSettingsMenu?(anchor)
         }
-        overlayCoordinator.onOpenFullDiskAccess = { [weak self] in
-            self?.openFullDiskAccessSettings()
-        }
+        overlayCoordinator.onOpenMessenger = { [workspace] in _ = workspace.activateDoorayMessenger() }
         overlayCoordinator.onTogglePause = { [weak self] in
             self?.togglePause()
         }
@@ -257,11 +252,10 @@ public final class AppSessionCoordinator {
             self?.dismissVisible(includePinned: includePinned)
         }
 
-        watcher.onEvent = { [weak self] event in
-            Self.dispatchToMain { [weak self] in
-                self?.handleWatcherEvent(event)
-            }
+        connectionStatus.onStatusChanged = { [weak self] _ in
+            Self.dispatchToMain { [weak self] in self?.refreshConnectionStatus() }
         }
+        refreshConnectionStatus()
 
         doorayLogWatcher.onEvent = { [weak self] event in
             Self.dispatchToMain { [weak self] in
@@ -282,18 +276,6 @@ public final class AppSessionCoordinator {
             }
         }
 
-        threadReplyWatcher?.onDeliveryMatched = { [weak self] reply, id in
-            Self.dispatchToMain { [weak self] in
-                guard let self else { return }
-                self.applyNotificationEffects { self.engine.correlateReply(reply, with: id) }
-            }
-        }
-        roomFeed?.onResolved = { [weak self] message, id in
-            Self.dispatchToMain { [weak self] in
-                guard let self else { return }
-                self.applyNotificationEffects { self.engine.correlateReply(message, with: id) }
-            }
-        }
         threadReplyWatcher?.onThreadsConfirmed = { [weak self] threads, tenantHost, accountGeneration in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
@@ -506,33 +488,9 @@ public final class AppSessionCoordinator {
 
     // MARK: - Event Handlers
 
-    public func handleWatcherEvent(_ event: NotificationFeedEvent) {
-        switch event {
-        case .statusChanged(let status):
-            applyEffects(engine.updateWatcherStatus(status))
-            onStatusIconNeedsUpdate?()
-        case .notifications(let deliveries):
-            let items = deliveries.map { deliveryPairing?.identify($0) ?? $0 }
-            applyNotificationEffects { engine.showBatch(items, bypassFilter: false) }
-            guard roomFeed != nil || threadReplyWatcher != nil else { return }
-            let recent = engine.snapshot.recentNotifications
-            for var item in items where !item.hasUnverifiedTenantOrigin {
-                item.queuedMentionClassification = nil
-                if item.channelIdInferredFromTitle {
-                    item.channelId = nil
-                    item.channelIdInferredFromTitle = false
-                }
-                // A server-first delivery may have already supplied verified identity.
-                if item.recId > 0, let merged = recent.first(where: { $0.hasSameOSRecord(as: item) }),
-                   !merged.channelIdInferredFromTitle, merged.channelSeq != nil || merged.channelLogId != nil {
-                    item.channelSeq = merged.channelSeq
-                    item.channelLogId = merged.channelLogId
-                    item.channelId = merged.channelId
-                }
-                if item.channelId == nil, item.thread == nil { roomFeed?.resolve(item) }
-                threadReplyWatcher?.recordOSNotificationDelivered(item)
-            }
-        }
+    // Callbacks can arrive out of order, so read the status instead of trusting the one they carry.
+    private func refreshConnectionStatus() {
+        applyEffects(engine.updateConnectionStatus(connectionStatus.currentStatus), refreshStatus: true)
     }
 
     public func handleReadSyncEvent(_ event: ReadSyncEvent) {
@@ -661,7 +619,6 @@ public final class AppSessionCoordinator {
     }
 
     public func handleDisplaySleeping() {
-        watcher.setDisplaySleeping(true)
         doorayLogWatcher.setDisplaySleeping(true)
         threadReplyWatcher?.setDisplaySleeping(true)
         focusWatcher.setDisplaySleeping(true)
@@ -670,7 +627,6 @@ public final class AppSessionCoordinator {
     }
 
     public func handleDisplayOrSystemWake() {
-        watcher.setDisplaySleeping(false)
         doorayLogWatcher.setDisplaySleeping(false)
         threadReplyWatcher?.setDisplaySleeping(false)
         focusWatcher.setDisplaySleeping(false)
@@ -727,9 +683,7 @@ public final class AppSessionCoordinator {
     }
 
     public func handleLowPowerModeChanged(_ isLowPower: Bool) {
-        watcher.setLowPowerMode(isLowPower)
         doorayLogWatcher.setLowPowerMode(isLowPower)
-        threadReplyWatcher?.setLowPowerMode(isLowPower)
         overlayCoordinator.refreshAppearance()
         if !isLowPower {
             prewarmSummarizerIfEligible()
@@ -794,7 +748,7 @@ public final class AppSessionCoordinator {
         threadReplyWatcher?.purgeCachesOnMemoryPressure(critical: critical)
         summarizer?.purgeCachesOnMemoryPressure(critical: critical)
         applyEffects(engine.purgeCachesOnMemoryPressure(
-            critical: critical, retainingAttachmentsFor: critical ? Set(watcherFallbackCandidates.lazy.map(\.id)) : []
+            critical: critical, retainingAttachmentsFor: critical ? Set(recentServerMessages.lazy.map(\.id)) : []
         ))
         if critical { onStatusIconNeedsUpdate?() }
         logger?.log("app", "memoryPressureHandled", level: .warning, fields: ["critical": .bool(critical)])
@@ -897,28 +851,21 @@ public final class AppSessionCoordinator {
         applyAdmissionEffects(engine.show(item, bypassFilter: true))
     }
 
-    private var watcherFallbackCandidates: [DoorayNotification] {
-        var items = watcher.recentNotifications
-        if let latest = watcher.latestNotification,
-           !items.contains(where: { $0.hasSameLocalDelivery(as: latest) }) {
-            items.insert(latest, at: 0)
-        }
-        if let threadItems = threadReplyWatcher?.recentNotifications {
-            items.append(contentsOf: threadItems)
-        }
-        return items
+    /// What the server supplied most recently, for recall of messages the board never showed.
+    private var recentServerMessages: [DoorayNotification] {
+        (roomFeed?.recentNotifications ?? []) + (threadReplyWatcher?.recentNotifications ?? [])
     }
 
     public func replayLatest() {
         withObservedFocus {
-            let effects = engine.replayLatest(fallbackCandidates: watcherFallbackCandidates)
+            let effects = engine.replayLatest(fallbackCandidates: recentServerMessages)
             if !effects.isEmpty { applyEffects(effects, refreshStatus: true) }
         }
     }
 
     public func replayNotification(id: UUID) {
         withObservedFocus {
-            let effects = engine.replayNotification(id: id, fallbackCandidates: watcherFallbackCandidates)
+            let effects = engine.replayNotification(id: id, fallbackCandidates: recentServerMessages)
             guard !effects.isEmpty else { return }
             if let bannerID = effects.lazy.compactMap({ effect -> UUID? in
                 guard case .showBanner(let item) = effect, item.containsReceipt(id: id) else { return nil }
@@ -932,27 +879,27 @@ public final class AppSessionCoordinator {
 
     public func replayAllDisappeared(maxCount: Int? = nil) {
         withObservedFocus {
-            let effects = engine.replayAllDisappeared(maxCount: maxCount, fallbackCandidates: watcherFallbackCandidates)
+            let effects = engine.replayAllDisappeared(maxCount: maxCount, fallbackCandidates: recentServerMessages)
             if !effects.isEmpty { applyEffects(effects, refreshStatus: true) }
         }
     }
 
     func recentHistoryForControls() -> (items: [RecentNotificationMenuItem], bannerReplayAllCount: Int) {
         engine.recentHistoryForControls(
-            fallbackCandidates: watcherFallbackCandidates, presentedBanners: overlayCoordinator.presentedBannerDeliveries,
+            fallbackCandidates: recentServerMessages, presentedBanners: overlayCoordinator.presentedBannerDeliveries,
             isBoardPresented: overlayCoordinator.isBoardPresented
         )
     }
 
     public func recentNotificationMenuItems() -> [RecentNotificationMenuItem] {
         engine.recentHistory(
-            fallbackCandidates: watcherFallbackCandidates, presentedBanners: overlayCoordinator.presentedBannerDeliveries,
+            fallbackCandidates: recentServerMessages, presentedBanners: overlayCoordinator.presentedBannerDeliveries,
             isBoardPresented: overlayCoordinator.isBoardPresented
         )
     }
 
     public func nextReplayableTitle() -> String? {
-        engine.nextDisappearedReplayCandidate(fallbackCandidates: watcherFallbackCandidates)?.title
+        engine.nextDisappearedReplayCandidate(fallbackCandidates: recentServerMessages)?.title
     }
 
     public func undoOrRecallLastDisappeared() {

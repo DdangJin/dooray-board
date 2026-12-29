@@ -17,10 +17,11 @@ struct RoomReadSynchronizerTests {
         let directory = LockedBox<[DoorayRoomSummary]?>([])
         let details = LockedBox<[String: DoorayRoomSummary]>([:])
         let pages = LockedBox<[String: DoorayChannelLogsPage]>([:])
-        /// Returned instead of `pages` when more than 100 rows are requested.
-        let widePages = LockedBox<[String: DoorayChannelLogsPage]>([:])
         let names = LockedBox<[String: String]>([:])
         let threads = LockedBox<[DoorayThreadChannelSummary]>([])
+        let hasUnreadThreads = LockedBox(false)
+        /// Desktop notifications are off, so the message feed asks for no log of its own.
+        let account = LockedBox<MessengerNotificationRule.Account?>(.init(desktopNotifications: .off))
         let requests = LockedArray<String>()
         let logRequests = LockedArray<String>()
         let logLimits = LockedArray<Int>()
@@ -66,7 +67,7 @@ struct RoomReadSynchronizerTests {
         ) {
             logRequests.append(channelId)
             logLimits.append(limit)
-            let page = (limit > 100 ? widePages.value[channelId] : nil) ?? pages.value[channelId]
+            let page = pages.value[channelId]
             if heldLogRoom.value == channelId {
                 heldLog.withLock { $0 = { completion(page) } }
             } else {
@@ -78,6 +79,16 @@ struct RoomReadSynchronizerTests {
             channelIds: [String], expectedHost: String?, completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void
         ) {
             completion(DoorayThreadChannelsSnapshot(threads: threads.value.filter { channelIds.contains($0.channelId) }))
+        }
+
+        func fetchHasUnreadThreads(roomScope: RoomRequestScope, completion: @escaping @Sendable (Bool) -> Void) {
+            completion(hasUnreadThreads.value)
+        }
+
+        func fetchNotificationAccount(
+            roomScope: RoomRequestScope, completion: @escaping @Sendable (MessengerNotificationRule.Account?) -> Void
+        ) {
+            completion(account.value)
         }
 
         func resolveMemberNames(
@@ -98,8 +109,6 @@ struct RoomReadSynchronizerTests {
         let fetcher = StubFetcher()
         let applied = LockedArray<ServerRoom>()
         let completeLists = LockedArray<Bool>()
-        let identified = LockedArray<DoorayNotification>()
-        let identifiedDeliveries = LockedArray<UUID>()
         let order = LockedArray<String>()
         let logger = StubLogger()
         let accountGeneration = LockedBox(UInt64(0))
@@ -117,7 +126,7 @@ struct RoomReadSynchronizerTests {
         ) {
             self.clock = clock
             self.scheduler = scheduler ?? FakeScheduler(clock: clock)
-            let (applied, completeLists, identified, identifiedDeliveries, order) = (applied, completeLists, identified, identifiedDeliveries, order)
+            let (applied, completeLists, order) = (applied, completeLists, order)
             sync = RoomReadSynchronizer(
                 fetcher: fetcher, clock: clock, scheduler: self.scheduler, logger: logger, callbackQueue: callbackQueue,
                 directoryWatcher: directoryWatcher, accountGenerationProvider: { [accountGeneration] host in
@@ -133,11 +142,6 @@ struct RoomReadSynchronizerTests {
                 order.append(contentsOf: rooms.map { "read \($0.receipt.channelId)" })
                 publish(rooms, update, clockGeneration, published)
             }
-            sync.onResolved = { message, delivery in
-                identified.append(message)
-                identifiedDeliveries.append(delivery)
-                order.append("identified \(message.channelId ?? "-")")
-            }
         }
 
         func delivery(_ recId: Int64, _ title: String, _ body: String, at date: Date) -> DoorayNotification {
@@ -147,11 +151,6 @@ struct RoomReadSynchronizerTests {
             item.tenantHost = RoomReadSynchronizerTests.host
             item.roomReadAccountGeneration = accountGeneration.value
             return item
-        }
-
-        func resolve(_ item: DoorayNotification) {
-            sync.resolve(item)
-            sync.flushForTesting()
         }
 
         func advance(by interval: TimeInterval) {
@@ -2160,11 +2159,6 @@ struct RoomReadSynchronizerTests {
                     watcher.syncForTesting()
                 }
             )
-            h.sync.onResolved = { message, id in
-                h.identified.append(message)
-                h.identifiedDeliveries.append(id)
-                _ = board.correlateReply(message, with: id)
-            }
             // More rooms than can be checked without evidence that narrows them.
             h.fetcher.directory.value = [
                 h.room("101", opponent: "901", seq: 9, read: 4), h.room("201", title: "서버 도구", seq: 9, read: 4),
@@ -2208,9 +2202,7 @@ struct RoomReadSynchronizerTests {
             h.fetcher.pages.value = ["201": page(), "202": page()]
             let delivery = h.delivery(1, title, "김개발: 지운 메시지", at: at)
             _ = board.showBatch([delivery], bypassFilter: true)
-            h.resolve(delivery)
             h.scheduler.advance(by: 60, drain: flush)
-            #expect(h.identified.elements.isEmpty)
 
             let opens = kind == .unique || kind == .threadUnderRoom
             let actions = board.activateNotification(notificationId: delivery.id)
@@ -2255,9 +2247,9 @@ struct RoomReadSynchronizerTests {
         }
     }
 
-    @Test("A thread delivery received while disconnected is traced through its parent room",
+    @Test("A thread that changed while disconnected is traced through its parent room",
           arguments: ["recent", "older", "failed", "directParent"])
-    func threadDeliveryIsTracedThroughParent(scenario: String) throws {
+    func missedThreadIsTracedThroughParent(scenario: String) throws {
         try withBoard { h, _, flush in
             let candidates = LockedArray<String>()
             h.sync.onThreadCandidates = { ids, host in
@@ -2275,19 +2267,24 @@ struct RoomReadSynchronizerTests {
             var other = wireEntry(6, room: parent, sender: "902", at: at.addingTimeInterval(-3_000), text: "다른 글")
             other.threadChannelId = "881"
             other.threadUpdatedAt = at.addingTimeInterval(-600)
-            if scenario != "failed" { h.fetcher.pages.value = [parent: page(root, other)] }
-            h.resolve(h.delivery(1, "\(scenario == "directParent" ? "홍길동" : "서버 도구") | 점검 일정", "김개발: 답글입니다", at: at))
+            let rooms = try #require(h.fetcher.directory.value).map(\.channelId)
+            h.fetcher.pages.value = rooms.reduce(into: [:]) { $0[$1] = page() }
+            h.fetcher.pages.value[parent] = scenario == "failed" ? nil : page(root, other)
+            h.fetcher.hasUnreadThreads.value = true
             h.scheduler.advance(by: 60, drain: flush)
             #expect(h.fetcher.logRequests.elements.isEmpty)
 
             h.send(.connected)
-            #expect(h.fetcher.logRequests.elements == [parent])
+            #expect(Set(h.fetcher.logRequests.elements) == Set(rooms))
             if scenario == "failed" {
-                h.fetcher.pages.value = [parent: page(root, other)]
-                h.scheduler.advance(by: 6, drain: flush)
+                // The next room list searches the gap again.
+                #expect(candidates.elements.isEmpty)
+                h.fetcher.pages.value[parent] = page(root, other)
+                h.send(.settingsChanged)
             }
             #expect(candidates.elements == (scenario == "older" ? [] : ["880"]))
             let requests = h.fetcher.logRequests.elements.count
+            h.send(.settingsChanged)
             h.scheduler.advance(by: 60, drain: flush)
             #expect(h.fetcher.logRequests.elements.count == requests)
         }
@@ -2356,30 +2353,6 @@ struct RoomReadSynchronizerTests {
         }
     }
 
-    @Test("A long parent room is searched further only when its recent messages hold no thread", arguments: [false, true])
-    func threadTraceWidens(isRecent: Bool) throws {
-        try withBoard { h, _, flush in
-            let candidates = LockedArray<String>()
-            h.sync.onThreadCandidates = { ids, _ in candidates.append(contentsOf: ids) }
-            h.send(.connected)
-            h.scheduler.advance(by: 60, drain: flush)
-            h.send(.disconnected)
-            let at = h.clock.now()
-            var root = wireEntry(5, room: "201", sender: "902", at: at.addingTimeInterval(-86_400), text: "점검 일정")
-            root.threadChannelId = "880"
-            root.threadUpdatedAt = at
-            let recent = wireEntry(900, room: "201", sender: "902", at: at.addingTimeInterval(-60), text: "다른 글")
-            h.fetcher.pages.value = ["201": page(hasPrev: true, isRecent ? root : recent)]
-            h.fetcher.widePages.value = ["201": page(root, recent)]
-            h.resolve(h.delivery(1, "서버 도구 | 점검 일정", "김개발: 답글입니다", at: at))
-            h.scheduler.advance(by: 60, drain: flush)
-            h.send(.connected)
-            h.scheduler.advance(by: 60, drain: flush)
-            #expect(candidates.elements == ["880"])
-            #expect(h.fetcher.logLimits.elements == (isRecent ? [100] : [100, 1_000]))
-        }
-    }
-
     @Test("A thread started while disconnected gets its own card, link and read position after reconnecting")
     func threadStartedDuringSocketGap() throws {
         final class Stream: ThreadEventStreaming, @unchecked Sendable {
@@ -2389,17 +2362,15 @@ struct RoomReadSynchronizerTests {
         }
         try withBoard { h, board, flush in
             let stream = Stream()
-            let pairing = DeliveryPairing(clock: h.clock)
             let threads = DoorayThreadReplyWatcher(
                 logsFetcher: h.fetcher, settingsStore: InMemorySettingsStore(initial: SettingsSnapshot()),
                 memberIdProvider: { nil }, activeChannelIdProvider: { nil }, clock: h.clock, monotonicClock: h.clock,
-                scheduler: h.scheduler, callbackQueue: nil, initialLowPowerMode: false,
-                eventStream: stream, apiHostProvider: { Self.host }, accountGenerationProvider: { 0 }, pairing: pairing
+                scheduler: h.scheduler, callbackQueue: nil,
+                eventStream: stream, apiHostProvider: { Self.host }, accountGenerationProvider: { 0 }
             )
             defer { threads.stop() }
             threads.onRoomSyncSignal = { signal, host, _ in h.sync.handle(signal, tenantHost: host, connectedAccountGeneration: 0) }
             threads.onNotifications = { _ = board.showBatch($0, bypassFilter: false) }
-            threads.onDeliveryMatched = { _ = board.correlateReply($0, with: $1) }
             threads.onThreadReadThrough = { id, seq, host, generation in
                 board.markThreadRead(channelId: id, through: seq, tenantHost: host, accountGeneration: generation)
             }
@@ -2418,9 +2389,6 @@ struct RoomReadSynchronizerTests {
             send(.disconnected)
 
             let at = h.clock.now()
-            let delivery = h.delivery(1, "서버 도구 | 점검 일정", "김개발: 답글입니다", at: at)
-            _ = board.showBatch([pairing.identify(delivery)], bypassFilter: false)
-            h.resolve(delivery)
             h.scheduler.advance(by: 30, drain: settle)
             var root = wireEntry(5, room: "201", sender: "902", at: at.addingTimeInterval(-60), text: "점검 일정")
             root.threadChannelId = "880"
@@ -2432,25 +2400,23 @@ struct RoomReadSynchronizerTests {
                 seq: 1, readSeq: 0, unreadCount: 1, updatedAt: at,
                 recentEntries: [wireEntry(1, room: "880", sender: "902", at: at, text: "답글입니다")]
             )]
-            let before = try #require(board.snapshot.cards.first)
-            #expect(before.thread == nil)
-            #expect(board.activateCard(cardId: before.id).contains(.executeActivation(.openDeepLink(RoomLinks.url("201")))))
+            h.fetcher.hasUnreadThreads.value = true
+            #expect(board.snapshot.cards.isEmpty)
 
             send(.connected(memberId: "7"))
             #expect(board.snapshot.cards.count == 1)
             let card = try #require(board.snapshot.cards.first)
             #expect(card.thread?.channelId == "880")
-            #expect(card.messages.map(\.recId) == [1] && card.messages.first?.channelSeq == 1)
+            #expect(card.messages.map(\.cleanBody) == ["답글입니다"] && card.messages.first?.channelSeq == 1)
             #expect(board.activateCard(cardId: card.id).contains(.executeActivation(.openDeepLink(RoomLinks.url("880")))))
             send(.read(channelId: "880", through: 1))
             #expect(board.snapshot.cards.isEmpty)
         }
     }
 
-    @Test("An app message is identified in whichever language Messenger announced it", arguments: ["ko", "ja", "en", "fr"])
-    func translatedAppMessage(language: String) async throws {
-        let h = Harness()
-        let at = h.clock.now()
+    @Test("An app message is read in the user's language, and keeps every text Messenger could announce it with")
+    func translatedAppMessage() async throws {
+        let at = FakeClock().now()
         let texts = ["en": "Kim wrote the report.", "ja": "Kimがレポートを作成しました。", "ko": "Kim 님이 보고서를 작성하였습니다."]
         let row = """
             {"seq":8,"sentAt":\(Int64(at.timeIntervalSince1970 * 1000)),"type":6,"senderId":"777","text":"\(texts["en"]!)",
@@ -2467,12 +2433,7 @@ struct RoomReadSynchronizerTests {
             #expect(page.entries.first?.text == texts["en"])
         }
 
-        let delivery = h.delivery(1, "서버 도구", "배포 도우미: \(texts[language] ?? "Kim a rédigé le rapport.")", at: at)
-        let message = DeliveryPairing.ServerMessage(notification: ServerMessageFactory.notification(
-            for: entry, title: "서버 도구", thread: nil, isDirect: false, viewerId: nil, sender: "배포 도우미", mentionRule: MentionRule(),
-            scope: .init(tenantHost: Self.host, accountGeneration: 0, tenantDiscriminator: nil)
-        ), alternateBodies: entry.translations, isDirect: false)
-        #expect(DeliveryPairing(clock: h.clock).matches(delivery, message) == (language != "fr"))
+        #expect(Set(entry.translations + [entry.text]) == Set(texts.values))
     }
 
     @Test("A queued room result cannot adopt a different confirmed account on the same host")
@@ -2546,7 +2507,7 @@ struct RoomReadSynchronizerTests {
     }
 
     @Test("Only the current connection and credentials can publish queued room evidence",
-          arguments: [false, true], ["unchanged", "disconnect", "lowPower", "reconnect", "partial", "credentials"])
+          arguments: [false, true], ["unchanged", "disconnect", "displaySleep", "reconnect", "partial", "credentials"])
     func queuedRoomEvidenceKeepsItsConnection(holdDelivery: Bool, transition: String) throws {
         try withTempDirectory { dir in
             final class Stream: ThreadEventStreaming, @unchecked Sendable {
@@ -2591,7 +2552,7 @@ struct RoomReadSynchronizerTests {
             let stream = Stream()
             let thread = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil }, activeChannelIdProvider: { nil },
-                clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: nil, initialLowPowerMode: false,
+                clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: nil,
                 eventStream: stream, apiHostProvider: { Self.host }
             )
             thread.onRoomSyncSignal = { signal, host, _ in
@@ -2650,8 +2611,8 @@ struct RoomReadSynchronizerTests {
             case "credentials":
                 // The observed account is still the same, but its current session has not been confirmed.
                 confirmedAccount.value = nil
-            case "lowPower":
-                thread.setLowPowerMode(true)
+            case "displaySleep":
+                thread.setDisplaySleeping(true)
                 thread.flushForTesting()
                 sync.flushForTesting()
             case "disconnect", "reconnect", "partial":
@@ -2694,11 +2655,11 @@ struct RoomReadSynchronizerTests {
                                        tenantHost: Self.host, accountGeneration: 0))
             #expect(fetcher.requests.elements == (transition == "reconnect" ? ["all", "101", "all", "101"] : ["all", "101"]))
 
-            if transition == "lowPower" || transition == "disconnect" || transition == "credentials" || partial {
+            if transition == "displaySleep" || transition == "disconnect" || transition == "credentials" || partial {
                 confirmedAccount.value = 0
                 fetcher.directory.value = [room]
-                if transition == "lowPower" {
-                    thread.setLowPowerMode(false)
+                if transition == "displaySleep" {
+                    thread.setDisplaySleeping(false)
                     thread.flushForTesting()
                 }
                 send(.connected(memberId: "42"))
@@ -2735,7 +2696,7 @@ struct RoomReadSynchronizerTests {
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: StubFetcher(), settingsStore: InMemorySettingsStore(initial: SettingsSnapshot()),
             memberIdProvider: { nil }, activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock,
-            scheduler: FakeScheduler(clock: clock), callbackQueue: nil, initialLowPowerMode: false,
+            scheduler: FakeScheduler(clock: clock), callbackQueue: nil,
             eventStream: stream, apiHostProvider: { Self.host }
         )
         let signals = LockedArray<RoomSyncSignal>()

@@ -62,6 +62,17 @@ extension MessengerNotificationRule.Setting {
     }
 }
 
+extension MessengerNotificationRule.ContentVisibility {
+    init(wireValue: String?) {
+        self = switch wireValue {
+        case nil, "ALL": .everything
+        case "SENDER": .senderOnly
+        // An unknown restriction must not reveal more than the user allowed.
+        default: .nothing
+        }
+    }
+}
+
 extension MessengerNotificationRule.Message {
     init(_ entry: DoorayChannelLogEntry, viewerId: String?) {
         self.init(
@@ -82,7 +93,7 @@ extension MessengerNotificationRule.Account {
         }
         self.init(
             desktopNotifications: .init(wireValue: value(of: "notification")),
-            showsContent: value(of: "notificationRange").map { $0 == "ALL" } ?? true
+            contentVisibility: .init(wireValue: value(of: "notificationRange"))
         )
     }
 }

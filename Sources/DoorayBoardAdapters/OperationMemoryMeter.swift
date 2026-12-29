@@ -149,7 +149,7 @@ final class OperationMemoryMeter: @unchecked Sendable {
 
     private func logVolume(_ interval: Interval, before: Reading, after: Reading, end: UInt64) -> Int? {
         switch interval.operation {
-        case .notificationDB, .threadDetailRequest, .channelLogsRequest, .memberRequest, .socketAuthorization, .wapiParse:
+        case .threadDetailRequest, .channelLogsRequest, .memberRequest, .socketAuthorization, .wapiParse:
             break
         default: return 0
         }

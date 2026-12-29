@@ -14,7 +14,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     let logger: ConsoleLogger
     let workspace: any WorkspacePort
     let deepLinkResolver: DoorayDeepLinkResolver
-    let watcher: UserNotedWatcher
     let doorayLogWatcher: DoorayLogWatcher
     let focusWatcher: FocusModeWatcher
     let attachmentEnricher: DoorayAttachmentEnricher
@@ -86,13 +85,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             mentionNormalizer: { DoorayTextNormalizer.normalizeMentions($0) },
             isBotLike: { NotificationClassifier.isBotLike(title: $0.title, parsedSender: $0.sender, rawBody: $0.cleanBody, isThread: $0.isThread) }
         )
-        let watcher = UserNotedWatcher(
-            clock: clock,
-            logger: logger,
-            settingsStore: settingsStore,
-            apiHostProvider: { deepLinkResolver.apiHost },
-            accountGenerationProvider: { attachmentEnricher.observedAccountGeneration }
-        )
         let focusWatcher = FocusModeWatcher(clock: clock, logger: logger)
         let doorayLogWatcher = DoorayLogWatcher(
             clock: clock,
@@ -103,7 +95,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             accountScopeProvider: { attachmentEnricher.observedLogAccount(forHost: $0) }
         )
         let notificationContext = MessengerNotificationContext()
-        let pairing = DeliveryPairing(clock: clock, logger: logger)
+        let connectionMonitor = ServerConnectionMonitor(logger: logger)
         let threadReplyWatcher = DoorayThreadReplyWatcher(
             logsFetcher: attachmentEnricher,
             settingsStore: settingsStore,
@@ -120,7 +112,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             eventStream: attachmentEnricher.makeThreadEventStream(),
             apiHostProvider: { deepLinkResolver.apiHost },
             accountGenerationProvider: { attachmentEnricher.observedAccountGeneration },
-            notificationContext: notificationContext, pairing: pairing,
+            notificationContext: notificationContext, connectionMonitor: connectionMonitor,
+            hasSession: { attachmentEnricher.hasUsableSession(forHost: $0) },
             matchesObservedViewer: { attachmentEnricher.matchesObservedThreadViewer(host: $0, memberId: $1) }
         )
         doorayLogWatcher.onThreadCandidates = { [weak threadReplyWatcher] ids, tenantHost in
@@ -131,7 +124,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         let roomReadSynchronizer = RoomReadSynchronizer(
             fetcher: attachmentEnricher, clock: clock, logger: logger, directoryWatcher: doorayLogWatcher,
-            notificationContext: notificationContext, pairing: pairing, calendar: calendar,
+            notificationContext: notificationContext, connectionMonitor: connectionMonitor, calendar: calendar,
             accountGenerationProvider: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: $0) },
             readClockGeneration: { doorayLogWatcher.captureReadClockGeneration() }
         ) { [weak doorayLogWatcher] rooms, update, tenantHost, accountGeneration, clockGeneration, isCurrent, published in
@@ -202,13 +195,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             calendar: calendar,
             logger: logger,
             workspace: workspace,
-            watcher: watcher,
+            connectionStatus: connectionMonitor,
             doorayLogWatcher: doorayLogWatcher,
             focusWatcher: focusWatcher,
             attachmentEnricher: attachmentEnricher,
             threadReplyWatcher: threadReplyWatcher,
             roomFeed: roomReadSynchronizer,
-            deliveryPairing: pairing,
             summarizer: summarizer ?? AppleIntelligenceSummarizer(logger: logger),
             loginItemManager: loginItemManager,
             updater: updater,
@@ -224,7 +216,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.logger = logger
         self.workspace = workspace
         self.deepLinkResolver = deepLinkResolver
-        self.watcher = watcher
         self.doorayLogWatcher = doorayLogWatcher
         self.focusWatcher = focusWatcher
         self.attachmentEnricher = attachmentEnricher
@@ -367,10 +358,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         scheduleMaintenanceTimer()
 
         let initialLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        watcher.setLowPowerMode(initialLowPower)
         doorayLogWatcher.setLowPowerMode(initialLowPower)
-        threadReplyWatcher.setLowPowerMode(initialLowPower)
-        watcher.start()
         doorayLogWatcher.start()
         threadReplyWatcher.start()
 
@@ -415,7 +403,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         quickControlPanel?.dismiss()
         settingsWindowController?.close()
-        watcher.stop()
         doorayLogWatcher.stop()
         threadReplyWatcher.stop()
         focusWatcher.stop()

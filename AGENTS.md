@@ -6,7 +6,7 @@
 
 ## Non-Negotiable Rules
 1. Never steal focus: panels are `NSPanel` `.nonactivatingPanel`, `canBecomeKey/Main = false`, shown via `orderFrontRegardless()`; never `makeKeyAndOrderFront` in `Sources/` or `NSApp.activate` in `Sources/DoorayBoardUI/`.
-2. `usernoted`, Dooray logs, and Cookies are **read-only** (`SQLITE_OPEN_READONLY`; cookies via in-memory `:memory:` backup, zero temp files). Never log or persist the `SESSION` cookie. Never bypass Full Disk Access (TCC).
+2. Messages come only from the Dooray server; never read macOS notifications or identify a message by its title or text. Dooray logs and Cookies are **read-only** (`SQLITE_OPEN_READONLY`; cookies via in-memory `:memory:` backup, zero temp files). Never log or persist the `SESSION` cookie. Never bypass Full Disk Access (TCC); only Focus sync needs it.
 3. Respect module boundaries: `DoorayBoardCore` stays pure Foundation (no `AppKit`, `Carbon`, `SQLite3`, `SwiftUI`, `UserDefaults.standard`, `Date()`, `RunLoop`, or `Preferences.shared`); `DoorayBoardUI` never imports `DoorayBoardAdapters` or `SQLite3`; build via SwiftPM (`swift build -c release -Xswiftc -warnings-as-errors`).
 4. No PII or internal domains in the repo; never run the scripts with `sudo`.
 5. Korean UI copy: always use natural counters — `"대화방 N개"`, `"BOT N건"`, `"중요 N건"`, `"숨긴 대화방 관리"` (never abbreviate room counts with a bare `"방"` suffix).
@@ -25,7 +25,7 @@
 
 ## Modules (`Sources/`)
 - `DoorayBoardCore`: `DomainModels`, `MessageRevision`, `SettingsSchema`, `Ports`, `RoomReadSync`, `MessengerNotificationRule`, `ParsingAndClassification`, `TriageAndSummary`, `LoginItemPolicy`, `AppUpdatePolicy`, `BoardEngineContract`, `BoardEngine` (`+Snooze`, `+Enrichment`, `+Revision`, `+ReadSyncAndFilter`, `+Lifecycle`, `+Helpers`)
-- `DoorayBoardAdapters`: `SystemClock`, `StatSnapshot`, `SystemLoad`, `ReadOnlySQLiteProbe`, `UserDefaultsSettingsStore`, `UserNotedWatcher`, `DoorayLogWatcher`, `RoomReadSynchronizer`, `RecentOriginals`, `MessengerNotificationContext`, `RoomMessageFeed`, `ServerMessageFactory`, `DeliveryPairing`, `DoorayDeepLinkResolver`, `FocusModeWatcher`, `GlobalHotKeyManager`, `DoorayAttachmentEnricher`, `DoorayThreadReplyWatcher`, `AppleIntelligenceSummarizer`, `ServiceManagementLoginItemManager`, `GitHubReleaseUpdater`, `MacWorkspaceAdapter`
+- `DoorayBoardAdapters`: `SystemClock`, `StatSnapshot`, `SystemLoad`, `UserDefaultsSettingsStore`, `DoorayLogWatcher`, `RoomReadSynchronizer`, `RecentOriginals`, `MessengerNotificationContext`, `RoomMessageFeed`, `ServerMessageFactory`, `ServerConnectionMonitor`, `DoorayDeepLinkResolver`, `FocusModeWatcher`, `GlobalHotKeyManager`, `DoorayAttachmentEnricher`, `DoorayThreadReplyWatcher`, `AppleIntelligenceSummarizer`, `ServiceManagementLoginItemManager`, `GitHubReleaseUpdater`, `MacWorkspaceAdapter`
 - `DoorayBoardUI`: `DesignTokens`, `AppKitBridge`, `BoardPresenterContract`, `Presenters`, `StatusIconPresenter`, `InteractiveControls`, `BannerCardView`, `BannerPanel`, `BoardCardView`, `BoardHeaderView`, `BoardStandbyView`, `BotTickerBarView`, `DedicatedBoardPanel`, `QuickControlPanel`, `SettingsWindowController`, `OverlayCoordinator`, `AppSessionCoordinator` (`+ControlSurfaces`)
 - `DoorayBoard` (executable): `CLIOptions`, `SingleInstanceLock`, `AppDelegate` (`+Menu`, `+Actions`), `DoorayBoardMain`
 - `DoorayBoardScreenshots` (executable): standalone PNG/iconset generator (`DoorayBoardScreenshotsMain.swift`)

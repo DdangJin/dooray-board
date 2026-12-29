@@ -144,9 +144,13 @@ struct CLIAndLockIntegrationTests {
 
         let status = try Self.runCLI(arguments: ["--status"])
         #expect(status.status == 0)
-        for field in ["displayStyle:", "targetDisplay:", "usernotedReadOnly:"] {
+        for field in ["displayStyle:", "targetDisplay:", "lastConnectionStatus:"] {
             let hasField = status.stdout.contains(field)
             #expect(hasField, "Missing field \(field)")
+        }
+        for field in ["usernotedReadOnly:", "deliveriesWithoutRoom:", "lastWatcherStatus:"] {
+            let hasField = status.stdout.contains(field)
+            #expect(!hasField, "Removed field \(field)")
         }
         let hasSessionValue = status.stdout.contains("SESSION=")
         #expect(!hasSessionValue)

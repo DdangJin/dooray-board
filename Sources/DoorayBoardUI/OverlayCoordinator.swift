@@ -104,7 +104,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onToggleBoardWindowAlwaysOnTop: (() -> Void)?
     public var onPromptCustomDisplay: (() -> Void)?
     public var onOpenSettingsMenu: ((NSView) -> Void)?
-    public var onOpenFullDiskAccess: (() -> Void)?
+    public var onOpenMessenger: (() -> Void)?
     public var onTogglePause: (() -> Void)?
     public var onPauseDuration: ((Int) -> Void)?
     public var onTogglePrivacyMode: (() -> Void)?
@@ -655,7 +655,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onToggleBoardWindowAlwaysOnTop = { [weak self] in self?.onToggleBoardWindowAlwaysOnTop?() }
         panel.onPromptCustomDisplay = { [weak self] in self?.onPromptCustomDisplay?() }
         panel.onOpenSettingsMenu = { [weak self] anchor in self?.onOpenSettingsMenu?(anchor) }
-        panel.onOpenFullDiskAccess = { [weak self] in self?.onOpenFullDiskAccess?() }
+        panel.onOpenMessenger = { [weak self] in self?.onOpenMessenger?() }
         panel.onTogglePause = { [weak self] in self?.onTogglePause?() }
         panel.onPauseDuration = { [weak self] mins in self?.onPauseDuration?(mins) }
         panel.onTogglePrivacyMode = { [weak self] in self?.onTogglePrivacyMode?() }

@@ -125,7 +125,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
         )
         let fiveCards = (0..<5).map(makeCard)
         portraitPanel.update(
-            snapshot: BoardSnapshot(cards: fiveCards, watcherStatus: .watching(appId: 1, lastRecId: 10)),
+            snapshot: BoardSnapshot(cards: fiveCards, connectionStatus: .connected),
             settings: settings,
             highlightedCardId: nil,
             pulseHighPriority: false
@@ -148,7 +148,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
             nowProvider: { now }
         )
         ultraPanel.update(
-            snapshot: BoardSnapshot(cards: [makeCard(0)], watcherStatus: .watching(appId: 1, lastRecId: 10)),
+            snapshot: BoardSnapshot(cards: [makeCard(0)], connectionStatus: .connected),
             settings: settings,
             highlightedCardId: nil,
             pulseHighPriority: false
@@ -159,7 +159,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
         let twelveCards = (0..<12).map(makeCard)
         settings.filterMode = .priorityAll
         ultraPanel.update(
-            snapshot: BoardSnapshot(cards: twelveCards, watcherStatus: .watching(appId: 1, lastRecId: 20)),
+            snapshot: BoardSnapshot(cards: twelveCards, connectionStatus: .connected),
             settings: settings,
             highlightedCardId: nil,
             pulseHighPriority: false
@@ -254,7 +254,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
         header.update(
             cards: [card],
             snoozedCards: [],
-            watcherStatus: .watching(appId: 1, lastRecId: 10),
+            connectionStatus: .connected,
             undoTitle: nil,
             settings: settings,
             targetDisplayTitle: "Main",
@@ -280,7 +280,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
         settings.filterMode = .dmAndMentionOnly
         settings.fontScalePercent = 130
         let standby = BoardStandbyView(
-            watcherStatus: .watching(appId: 1, lastRecId: 10),
+            connectionStatus: .connected,
             snoozedCards: [],
             settings: settings,
             dailySummary: nil,
@@ -331,7 +331,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
                 hiddenChannelTitles: ["숨김방"],
                 vipChannelTitles: ["중요VIP방"]
             ),
-            watcherStatus: .watching(appId: 1, lastRecId: 1),
+            connectionStatus: .connected,
             displays: [display],
             resolvedDisplay: display,
             targetDisplayName: "Main",

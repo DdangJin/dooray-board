@@ -132,7 +132,7 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
 
         let state = QuickControlState(
             settings: settings,
-            watcherStatus: .watching(appId: 1, lastRecId: 10),
+            connectionStatus: .connected,
             displays: [
                 DisplayDescriptor(
                     displayId: 1,
@@ -187,7 +187,7 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
         header.update(
             cards: [],
             snoozedCards: [],
-            watcherStatus: .watching(appId: 1, lastRecId: 1),
+            connectionStatus: .connected,
             undoTitle: nil,
             settings: SettingsSnapshot(displayMode: .dedicatedBoard),
             targetDisplayTitle: "LG UltraFine Display",
@@ -216,7 +216,7 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
         settings.filterMode = .humanOnly
 
         let standby = BoardStandbyView(
-            watcherStatus: .watching(appId: 1, lastRecId: 1),
+            connectionStatus: .connected,
             snoozedCards: [snoozed],
             settings: settings,
             dailySummary: nil,
@@ -259,7 +259,7 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
             mentionMatcher: MentionHighlighter()
         )
         panel960.update(
-            snapshot: BoardSnapshot(cards: cards, watcherStatus: .watching(appId: 1, lastRecId: 8)),
+            snapshot: BoardSnapshot(cards: cards, connectionStatus: .connected),
             settings: SettingsSnapshot(displayMode: .dedicatedBoard),
             highlightedCardId: nil,
             pulseHighPriority: false
@@ -273,7 +273,7 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
             mentionMatcher: MentionHighlighter()
         )
         panel1140.update(
-            snapshot: BoardSnapshot(cards: cards, watcherStatus: .watching(appId: 1, lastRecId: 8)),
+            snapshot: BoardSnapshot(cards: cards, connectionStatus: .connected),
             settings: SettingsSnapshot(displayMode: .dedicatedBoard),
             highlightedCardId: nil,
             pulseHighPriority: false
@@ -287,7 +287,7 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
             mentionMatcher: MentionHighlighter()
         )
         ultra3.update(
-            snapshot: BoardSnapshot(cards: Array(cards.prefix(3)), watcherStatus: .watching(appId: 1, lastRecId: 3)),
+            snapshot: BoardSnapshot(cards: Array(cards.prefix(3)), connectionStatus: .connected),
             settings: SettingsSnapshot(displayMode: .dedicatedBoard),
             highlightedCardId: nil,
             pulseHighPriority: false
@@ -307,7 +307,7 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
 
         let viewState = StatusIconPresenter.build(
             settings: SettingsSnapshot(),
-            watcherStatus: .permissionDenied(rc: 23),
+            connectionStatus: .signedOut,
             visibleCount: 0,
             visibleHighPriorityCount: 0,
             now: Date(),

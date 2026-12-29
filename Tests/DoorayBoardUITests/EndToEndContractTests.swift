@@ -20,7 +20,7 @@ final class EndToEndContractTests: XCTestCase {
             recId: 2, title: "Example", subtitle: nil, body: "Question",
             priority: .dm, deliveredDate: h.clock.now().addingTimeInterval(1), isTest: false, channelId: "220"
         )
-        h.coordinator.handleWatcherEvent(.notifications([mention, dm]))
+        h.roomFeed.deliver([mention, dm])
         XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.priority), [.mention, .dm])
 
         h.coordinator.handleHotKeyAction(.openTopPriorityRoom)
@@ -44,7 +44,7 @@ final class EndToEndContractTests: XCTestCase {
                 deliveredDate: now, isTest: false, channelId: String(room)
             )
         }
-        h.coordinator.handleWatcherEvent(.notifications([human] + bots))
+        h.roomFeed.deliver([human] + bots)
         let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
         let ticker = try XCTUnwrap(panel.botTickerViewForTesting)
         panel.contentView?.layoutSubtreeIfNeeded()
@@ -188,7 +188,7 @@ final class EndToEndContractTests: XCTestCase {
             )
         }
         let oldest = try XCTUnwrap(messages.first)
-        h.coordinator.handleWatcherEvent(.notifications(messages))
+        h.roomFeed.deliver(messages)
 
         let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
         let cardView = try XCTUnwrap(panel.cardViewsForTesting.first)
@@ -301,15 +301,24 @@ final class EndToEndContractTests: XCTestCase {
         }
     }
 
-    private final class FakeNotificationWatcher: @unchecked Sendable, NotificationWatcherPort {
-        var currentStatus: WatcherStatus = .watching(appId: 59, lastRecId: 1)
-        var latestNotification: DoorayNotification?
+    private final class FakeConnectionStatus: @unchecked Sendable, ConnectionStatusPort {
+        var currentStatus: ServerConnectionStatus = .connected
+        var onStatusChanged: (@Sendable (ServerConnectionStatus) -> Void)?
+
+        func report(_ status: ServerConnectionStatus) {
+            currentStatus = status
+            onStatusChanged?(status)
+        }
+    }
+
+    private final class FakeRoomFeed: @unchecked Sendable, RoomFeedPort {
         var recentNotifications: [DoorayNotification] = []
-        var onEvent: (@Sendable (NotificationFeedEvent) -> Void)?
-        func start() {}
-        func stop() {}
-        func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
-        func setLowPowerMode(_ enabled: Bool) { _ = enabled }
+        var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
+        var onMessageChange: (@Sendable (MessageChange, String?, UInt64?) -> Void)?
+
+        func deliver(_ items: [DoorayNotification]) {
+            onNotifications?(items)
+        }
     }
 
     private final class FakeReadSyncWatcher: @unchecked Sendable, ReadSyncWatcherPort {
@@ -373,11 +382,9 @@ final class EndToEndContractTests: XCTestCase {
         var onThreadRead: (@Sendable (String, Int64, Set<String>, Date, String?, UInt64?) -> Void)?
         var onThreadReadThrough: (@Sendable (String, Int64, String?, UInt64?) -> Void)?
         var onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?, UInt64?) -> Void)?
-        var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
         func start() {}
         func stop() {}
         func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
-        func setLowPowerMode(_ enabled: Bool) { _ = enabled }
         func seedRecentTransitions(_ transitions: [ChannelTransitionRecord], activeChannelId: String?) {
             _ = (transitions, activeChannelId)
         }
@@ -387,7 +394,6 @@ final class EndToEndContractTests: XCTestCase {
         func recordUnreadCountIncreased(activeChannelId: String?) { _ = activeChannelId }
         func recordUnreadCountIncreased(delta: Int, activeChannelId: String?) { _ = (delta, activeChannelId) }
         func recordThreadsOverviewUnreadDecreased() {}
-        func recordOSNotificationDelivered(_ notification: DoorayNotification) { _ = notification }
         func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?, accountGeneration: UInt64?,
                                originatingClockGeneration: UInt64?) {}
         func purgeCachesOnMemoryPressure(critical: Bool) { _ = critical }
@@ -468,7 +474,8 @@ final class EndToEndContractTests: XCTestCase {
         let clock: FixedClock
         let calendar: FixedCalendar
         let settings: MemorySettings
-        let watcher: FakeNotificationWatcher
+        let connection: FakeConnectionStatus
+        let roomFeed: FakeRoomFeed
         let readSyncWatcher: FakeReadSyncWatcher
         let focusWatcher: FakeFocusWatcher
         let threadReplyWatcher: FakeThreadReplyWatcher
@@ -503,7 +510,8 @@ final class EndToEndContractTests: XCTestCase {
             targetDisplayId: 1,
             toastDuration: 6.0
         ))
-        let watcher = FakeNotificationWatcher()
+        let connection = FakeConnectionStatus()
+        let roomFeed = FakeRoomFeed()
         let readSync = FakeReadSyncWatcher()
         let focus = FakeFocusWatcher()
         let enricher = FakeAttachmentEnricher()
@@ -537,11 +545,12 @@ final class EndToEndContractTests: XCTestCase {
             calendar: cal,
             logger: nil,
             workspace: workspace,
-            watcher: watcher,
+            connectionStatus: connection,
             doorayLogWatcher: readSync,
             focusWatcher: focus,
             attachmentEnricher: enricher,
             threadReplyWatcher: threadReplyWatcher,
+            roomFeed: roomFeed,
             summarizer: summarizer,
             loginItemManager: loginItem,
             updater: updater,
@@ -554,7 +563,8 @@ final class EndToEndContractTests: XCTestCase {
             clock: clock,
             calendar: cal,
             settings: settings,
-            watcher: watcher,
+            connection: connection,
+            roomFeed: roomFeed,
             readSyncWatcher: readSync,
             focusWatcher: focus,
             threadReplyWatcher: threadReplyWatcher,
@@ -610,7 +620,7 @@ final class EndToEndContractTests: XCTestCase {
         header.update(
             cards: [],
             snoozedCards: [],
-            watcherStatus: .watching(appId: 59, lastRecId: 1),
+            connectionStatus: .connected,
             undoTitle: "인프라방 | 배포 안건",
             recallTitle: nil,
             settings: settings,
@@ -631,7 +641,7 @@ final class EndToEndContractTests: XCTestCase {
         header.update(
             cards: [],
             snoozedCards: [],
-            watcherStatus: .watching(appId: 59, lastRecId: 1),
+            connectionStatus: .connected,
             undoTitle: nil,
             recallTitle: nil,
             settings: filteredSettings,
@@ -651,7 +661,7 @@ final class EndToEndContractTests: XCTestCase {
         )
         let qcState = QuickControlState(
             settings: filteredSettings,
-            watcherStatus: .watching(appId: 59, lastRecId: 2),
+            connectionStatus: .connected,
             displays: [h.display],
             resolvedDisplay: h.display,
             targetDisplayName: h.display.name,
@@ -743,7 +753,7 @@ final class EndToEndContractTests: XCTestCase {
                 isTest: false,
                 rule: h.settings.load().mentionRule
             )
-            h.coordinator.handleWatcherEvent(.notifications([message]))
+            h.roomFeed.deliver([message])
             let original = try XCTUnwrap(h.engine.snapshot.cards.first)
             XCTAssertFalse(original.isThread)
             XCTAssertFalse(original.isVIP)
@@ -778,7 +788,7 @@ final class EndToEndContractTests: XCTestCase {
                 channelId: "regular-room",
                 rule: h.settings.load().mentionRule
             )
-            h.coordinator.handleWatcherEvent(.notifications([other]))
+            h.roomFeed.deliver([other])
             let distinct = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == other.channelId })
             XCTAssertEqual(h.engine.snapshot.cards.count, 2)
             XCTAssertFalse(distinct.isThread)
@@ -892,12 +902,11 @@ final class EndToEndContractTests: XCTestCase {
     func testGroupedBannerCountsMessagesButPriorityJumpCountsDestinations() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
         defer { h.overlay.stop() }
-        let watcherStatus = WatcherStatus.watching(appId: 59, lastRecId: 3)
-        h.watcher.onEvent?(.statusChanged(watcherStatus))
+        h.connection.report(.connected)
         let messageCount = 3
         let highPriorityCount = 2
         let now = h.clock.now()
-        h.coordinator.handleWatcherEvent(.notifications([
+        h.roomFeed.deliver([
             DoorayNotification(
                 recId: 1, title: "지수", subtitle: nil, body: "첫 번째",
                 priority: .dm, deliveredDate: now, isTest: false, channelId: "11"
@@ -910,7 +919,7 @@ final class EndToEndContractTests: XCTestCase {
                 recId: 3, title: "개발팀", subtitle: nil, body: "동현: 확인",
                 priority: .group, deliveredDate: now.addingTimeInterval(2), isTest: false, channelId: "22"
             )
-        ]))
+        ])
         XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map { $0.groupedNotifications.count }.sorted(), [1, 2])
 
         let state = h.coordinator.buildQuickControlState(displays: [h.display])
@@ -927,7 +936,7 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertTrue(labels.contains { $0.hasPrefix("중요 알림 바로 이동 · 대화방 1개") })
 
         let status = StatusIconPresenter.build(
-            settings: state.settings, watcherStatus: watcherStatus,
+            settings: state.settings, connectionStatus: state.connectionStatus,
             visibleCount: state.visibleCount, visibleHighPriorityCount: h.engine.visibleHighPriorityCount,
             pausedArrivalCount: 0, now: now, calendar: h.calendar.calendar
         )
@@ -953,7 +962,7 @@ final class EndToEndContractTests: XCTestCase {
                 )
                 notification.tenantHost = "example.dooray.com"
                 notification.roomReadAccountGeneration = 1
-                h.coordinator.handleWatcherEvent(.notifications([notification]))
+                h.roomFeed.deliver([notification])
                 let panel = showShortcutPanel(h, recent: recent)
                 defer { panel.dismiss() }
                 let retained = try shortcutRow(in: panel, recent: recent)
@@ -1002,7 +1011,7 @@ final class EndToEndContractTests: XCTestCase {
             notification.channelIdInferredFromTitle = true
             notification.tenantHost = "example.dooray.com"
             notification.roomReadAccountGeneration = 1
-            h.coordinator.handleWatcherEvent(.notifications([notification]))
+            h.roomFeed.deliver([notification])
             let panel = showShortcutPanel(h, recent: recent)
             defer { panel.dismiss() }
             let retained = try shortcutRow(in: panel, recent: recent)
@@ -1018,7 +1027,7 @@ final class EndToEndContractTests: XCTestCase {
             )
             correlated.tenantHost = notification.tenantHost
             correlated.roomReadAccountGeneration = 1
-            try XCTUnwrap(h.threadReplyWatcher.onDeliveryMatched)(correlated, notification.id)
+            h.roomFeed.deliver([correlated])
             XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.first?.notification.id, notification.id)
             XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.first?.notification.channelId, "43")
             panel.update(state: h.coordinator.buildQuickControlState(displays: [h.display]))
@@ -1042,7 +1051,7 @@ final class EndToEndContractTests: XCTestCase {
                 recId: 1, title: "Shortcut Room", subtitle: nil, body: "Review", priority: .dm,
                 deliveredDate: h.clock.now(), isTest: false, channelId: "42"
             )
-            h.coordinator.handleWatcherEvent(.notifications([notification]))
+            h.roomFeed.deliver([notification])
             let panel = showShortcutPanel(h, recent: recent)
             defer { panel.dismiss() }
             let retained = try shortcutRow(in: panel, recent: recent)
@@ -1128,7 +1137,7 @@ final class EndToEndContractTests: XCTestCase {
             )
             retained.tenantHost = "example.dooray.com"
             retained.roomReadAccountGeneration = 1
-            h.coordinator.handleWatcherEvent(.notifications([retained]))
+            h.roomFeed.deliver([retained])
             XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [retained.id])
 
             h.coordinator.selectDisplayMode(.banner)
@@ -1152,7 +1161,7 @@ final class EndToEndContractTests: XCTestCase {
             )
             banner.tenantHost = retained.tenantHost
             banner.roomReadAccountGeneration = sameGeneration ? 1 : 2
-            h.coordinator.handleWatcherEvent(.notifications([banner]))
+            h.roomFeed.deliver([banner])
             XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [retained.id])
             XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.id), [banner.id])
 
@@ -1180,7 +1189,7 @@ final class EndToEndContractTests: XCTestCase {
             priority: .dm, deliveredDate: h.clock.now().addingTimeInterval(-1), isTest: false
         )
         retained.hasUnverifiedTenantOrigin = true
-        h.coordinator.handleWatcherEvent(.notifications([retained]))
+        h.roomFeed.deliver([retained])
         XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [retained.id])
         h.coordinator.selectDisplayMode(.banner)
 
@@ -1194,7 +1203,7 @@ final class EndToEndContractTests: XCTestCase {
             priority: .dm, deliveredDate: h.clock.now().addingTimeInterval(1), isTest: false
         )
         second.hasUnverifiedTenantOrigin = true
-        h.coordinator.handleWatcherEvent(.notifications([first, second]))
+        h.roomFeed.deliver([first, second])
         XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.id), [first.id, second.id])
 
         let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
@@ -1227,7 +1236,7 @@ final class EndToEndContractTests: XCTestCase {
                 priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "\(room)"
             )
         }
-        h.coordinator.handleWatcherEvent(.notifications(residents))
+        h.roomFeed.deliver(residents)
         let residentIDs = Set(h.engine.snapshot.cards.map(\.id))
         XCTAssertEqual(residentIDs.count, residents.count)
         for id in residentIDs { h.engine.togglePin(cardId: id) }
@@ -1237,7 +1246,7 @@ final class EndToEndContractTests: XCTestCase {
             recId: 131, title: "Waiting", subtitle: nil, body: "New DM",
             priority: .dm, deliveredDate: h.clock.now(), isTest: false, channelId: "41"
         )
-        h.coordinator.handleWatcherEvent(.notifications([waiting]))
+        h.roomFeed.deliver([waiting])
         h.coordinator.selectDisplayMode(.dedicatedBoard)
 
         let coordinator = h.coordinator
@@ -1292,7 +1301,7 @@ final class EndToEndContractTests: XCTestCase {
                 recId: Int64(receipt), title: title, subtitle: nil, body: body, priority: priority,
                 deliveredDate: h.clock.now().addingTimeInterval(Double(offset)), isTest: false, channelId: "\(room)"
             )
-            h.coordinator.handleWatcherEvent(.notifications([item]))
+            h.roomFeed.deliver([item])
             return item
         }
 
@@ -1303,7 +1312,7 @@ final class EndToEndContractTests: XCTestCase {
                 priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "\(room)"
             )
         }
-        h.coordinator.handleWatcherEvent(.notifications(residents))
+        h.roomFeed.deliver(residents)
         let residentCards = h.engine.snapshot.cards
         XCTAssertEqual(Set(residentCards.flatMap(\.messages).map(\.id)), Set(residents.map(\.id)))
         XCTAssertEqual(h.engine.visibleHighPriorityCount, 0)
@@ -1375,7 +1384,7 @@ final class EndToEndContractTests: XCTestCase {
         }
 
         func addMessage(_ receipt: Int, room: Int) {
-            h.coordinator.handleWatcherEvent(.notifications([message(receipt, room: room)]))
+            h.roomFeed.deliver([message(receipt, room: room)])
         }
 
         func checkRoomLabels(total: Int, file: StaticString = #filePath, line: UInt = #line) throws {
@@ -1389,8 +1398,8 @@ final class EndToEndContractTests: XCTestCase {
             XCTAssertEqual(panel.highPriorityRowLabelsListForTesting.count, 3, file: file, line: line)
         }
 
-        h.coordinator.handleWatcherEvent(.statusChanged(.watching(appId: 59, lastRecId: 1)))
-        h.coordinator.handleWatcherEvent(.notifications((1...8).map { message($0, room: $0) }))
+        h.connection.report(.connected)
+        h.roomFeed.deliver((1...8).map { message($0, room: $0) })
         panel.show(
             anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
             state: h.coordinator.buildQuickControlState(displays: [h.display]),
@@ -1429,7 +1438,7 @@ final class EndToEndContractTests: XCTestCase {
             recId: 11, title: room, subtitle: nil, body: "Example message",
             deliveredDate: h.clock.now(), isTest: false, channelId: "51"
         )
-        h.coordinator.handleWatcherEvent(.notifications([item]))
+        h.roomFeed.deliver([item])
         let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
         defer { panel.dismiss() }
         func labels(in view: NSView?) -> [String] {
@@ -1475,7 +1484,7 @@ final class EndToEndContractTests: XCTestCase {
         defer { h.overlay.stop() }
         let item = DoorayNotification(recId: 11, title: "Room", subtitle: nil, body: "Private text",
                                       deliveredDate: h.clock.now(), isTest: false, channelId: "51")
-        h.coordinator.handleWatcherEvent(.notifications([item]))
+        h.roomFeed.deliver([item])
         let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
         XCTAssertEqual(panel.bodyTextForTesting, item.cleanBody)
         h.coordinator.toggleHideFromScreenSharing()
@@ -1502,7 +1511,7 @@ final class EndToEndContractTests: XCTestCase {
             recId: 2, title: candidate.title, subtitle: nil, body: "Different conversation",
             deliveredDate: h.clock.now().addingTimeInterval(1), isTest: false
         )
-        h.coordinator.handleWatcherEvent(.notifications([candidate, unmapped]))
+        h.roomFeed.deliver([candidate, unmapped])
         XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map { $0.groupedNotifications.map(\.recId) }, [[1, 2]])
 
         h.threadReplyWatcher.onThreadsConfirmed?([thread], nil, nil)
@@ -1535,7 +1544,7 @@ final class EndToEndContractTests: XCTestCase {
             channelId: thread.channelId,
             rule: MentionRule()
         )
-        h.coordinator.handleWatcherEvent(.notifications([message]))
+        h.roomFeed.deliver([message])
         let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
         XCTAssertEqual(banner.titleTextForTesting, title)
         XCTAssertFalse(banner.isThreadBadgeVisibleForTesting)
@@ -1583,9 +1592,8 @@ final class EndToEndContractTests: XCTestCase {
             guard let coordinator, let panel, panel.isVisible else { return }
             panel.update(state: coordinator.buildQuickControlState(displays: displays))
         }
-        let watcherStatus = WatcherStatus.watching(appId: 59, lastRecId: 812)
-        h.watcher.onEvent?(.statusChanged(watcherStatus))
-        h.watcher.onEvent?(.notifications([os]))
+        h.connection.report(.connected)
+        h.roomFeed.deliver([os])
         h.threadReplyWatcher.onThreadsConfirmed?([thread], nil, nil)
         let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
         XCTAssertEqual(banner.notification.thread, thread)
@@ -1607,8 +1615,7 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertTrue(panel.isVisible)
         XCTAssertEqual(try renderedRow(), "팀 · 배포 — 완료")
 
-        let match = try XCTUnwrap(h.threadReplyWatcher.onDeliveryMatched)
-        match(server, os.id)
+        h.threadReplyWatcher.onNotifications?([server])
         XCTAssertEqual(h.overlay.activeBannerCount, 1)
         XCTAssertEqual(banner.notification.sender, "지수")
         XCTAssertEqual(coordinator.recentNotificationMenuItems().map(\.id), [os.id])
@@ -1616,9 +1623,9 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertTrue(panel.isVisible)
         XCTAssertEqual(try renderedRow(), "팀 · 배포 — 지수: 완료")
 
-        // Repeating the same watcher status on the same panel separates missing
+        // Repeating the same connection status on the same panel separates missing
         // invalidation from a formatter or panel render-key defect.
-        h.watcher.onEvent?(.statusChanged(watcherStatus))
+        h.connection.report(.connected)
         XCTAssertTrue(panel.isVisible)
         XCTAssertEqual(try renderedRow(), "팀 · 배포 — 지수: 완료")
     }
@@ -1643,7 +1650,7 @@ final class EndToEndContractTests: XCTestCase {
             channelId: thread.channelId,
             rule: MentionRule()
         )
-        h.coordinator.handleWatcherEvent(.notifications([message]))
+        h.roomFeed.deliver([message])
         let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
         XCTAssertEqual(banner.titleTextForTesting, title)
         XCTAssertFalse(banner.isThreadBadgeVisibleForTesting)
@@ -1676,7 +1683,7 @@ final class EndToEndContractTests: XCTestCase {
             sender: "Example Bot", priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "102",
             attachment: NotificationAttachment(title: "Report", text: nil, titleLink: oldURL.absoluteString, colorHex: nil)
         )
-        h.coordinator.handleWatcherEvent(.notifications([human, bot]))
+        h.roomFeed.deliver([human, bot])
         let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
         let ticker = try XCTUnwrap(panel.botTickerViewForTesting)
 
@@ -1736,7 +1743,7 @@ final class EndToEndContractTests: XCTestCase {
                 recId: 3, title: bot.title, subtitle: nil, body: "New status",
                 sender: bot.sender, priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "103"
             )
-            h.coordinator.handleWatcherEvent(.notifications([nextBot]))
+            h.roomFeed.deliver([nextBot])
             let nextCard = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == nextBot.channelId })
             XCTAssertNotEqual(nextCard.id, liveCard.id)
             try send(pin)
@@ -1809,7 +1816,7 @@ final class EndToEndContractTests: XCTestCase {
                 priority: isTicker ? .bot : .group, deliveredDate: h.clock.now(), isTest: false,
                 channelId: "102", thread: thread
             )
-            h.coordinator.handleWatcherEvent(.notifications([human, message]))
+            h.roomFeed.deliver([human, message])
             if !isTicker {
                 let card = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == "102" })
                 h.coordinator.applyEffects(h.engine.snoozeCard(cardId: card.id, duration: 1800))
@@ -2147,7 +2154,7 @@ final class EndToEndContractTests: XCTestCase {
     private func replayControlState(for delegate: AppDelegate, display: DisplayDescriptor) -> QuickControlState {
         // Use the real receipt projection without querying system login-item state.
         QuickControlState(
-            settings: delegate.settingsStore.load(), watcherStatus: delegate.engine.snapshot.watcherStatus,
+            settings: delegate.settingsStore.load(), connectionStatus: delegate.engine.snapshot.connectionStatus,
             displays: [display], resolvedDisplay: display, targetDisplayName: display.name,
             highPriorityItems: [], recentItems: delegate.sessionCoordinator.recentNotificationMenuItems(),
             dismissedHistory: [], snoozedCards: [], recentTitles: [], visibleCount: delegate.engine.visibleCount,
@@ -2231,7 +2238,7 @@ final class EndToEndContractTests: XCTestCase {
 
         let iconState = StatusIconPresenter.build(
             settings: privSettings,
-            watcherStatus: .watching(appId: 59, lastRecId: 101),
+            connectionStatus: .connected,
             visibleCount: 1,
             visibleHighPriorityCount: 1,
             pausedArrivalCount: 0,
@@ -2259,7 +2266,7 @@ final class EndToEndContractTests: XCTestCase {
         header.update(
             cards: [card],
             snoozedCards: [SnoozedCard(card: card, wakeAt: now.addingTimeInterval(1800))],
-            watcherStatus: .watching(appId: 59, lastRecId: 101),
+            connectionStatus: .connected,
             undoTitle: threadTitle,
             recallTitle: nil,
             settings: privSettings,
@@ -2288,7 +2295,7 @@ final class EndToEndContractTests: XCTestCase {
                 cards: [card],
                 snoozedCards: [],
                 dismissedHistory: [card],
-                watcherStatus: .watching(appId: 59, lastRecId: 101),
+                connectionStatus: .connected,
                 displayMode: .dedicatedBoard
             ),
             settings: privSettings
@@ -2302,7 +2309,7 @@ final class EndToEndContractTests: XCTestCase {
 
         let qcState = QuickControlState(
             settings: privSettings,
-            watcherStatus: .watching(appId: 59, lastRecId: 101),
+            connectionStatus: .connected,
             displays: [h.display],
             resolvedDisplay: h.display,
             targetDisplayName: h.display.name,
@@ -2336,7 +2343,7 @@ final class EndToEndContractTests: XCTestCase {
         privSettings.hideFromScreenSharing = false
         qc.update(state: QuickControlState(
             settings: privSettings,
-            watcherStatus: .watching(appId: 59, lastRecId: 101),
+            connectionStatus: .connected,
             displays: [h.display],
             resolvedDisplay: h.display,
             targetDisplayName: h.display.name,
@@ -2445,7 +2452,7 @@ final class EndToEndContractTests: XCTestCase {
         }
         let state25 = QuickControlState(
             settings: h.settings.load(),
-            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            connectionStatus: .connected,
             displays: [h.display],
             resolvedDisplay: h.display,
             targetDisplayName: h.display.name,
@@ -2483,7 +2490,7 @@ final class EndToEndContractTests: XCTestCase {
             rule: h.settings.load().mentionRule
         )
         h.settings.update { $0.doorayMemberId = "123456"; $0.useDeepLinkOnCardClick = true }
-        coordinator.handleWatcherEvent(.notifications([activeMsg]))
+        h.roomFeed.deliver([activeMsg])
         let openedBefore = h.workspace.openedURLs.count
         qc.update(state: coordinator.buildQuickControlState(displays: [h.display]))
         let visibleRow = try shortcutRow(in: qc, recent: true)
@@ -2610,7 +2617,7 @@ final class EndToEndContractTests: XCTestCase {
             recId: 2, title: secondTitle, subtitle: nil, body: "Another reply",
             deliveredDate: h.clock.now(), isTest: false, channelId: secondThread.channelId, thread: secondThread
         )
-        h.coordinator.handleWatcherEvent(.notifications([notification, secondNotification]))
+        h.roomFeed.deliver([notification, secondNotification])
         let refreshState = { h.coordinator.buildQuickControlState(displays: [h.display]) }
         let controller = SettingsWindowController(
             state: refreshState(), callbacks: h.coordinator.buildSettingsWindowCallbacks()
@@ -2674,10 +2681,10 @@ final class EndToEndContractTests: XCTestCase {
         defer { h.overlay.stop() }
         for (recId, id, title, topic) in [(1, "100", first, "private topic"), (2, "101", other, "second topic")] {
             let thread = ThreadIdentity(channelId: id, parentRoom: "Room", topic: topic)
-            h.coordinator.handleWatcherEvent(.notifications([DoorayNotification(
+            h.roomFeed.deliver([DoorayNotification(
                 recId: Int64(recId), title: title, subtitle: nil, body: "Example reply",
                 deliveredDate: now, isTest: false, channelId: id, thread: thread
-            )]))
+            )])
         }
         _ = h.engine.muteRoom(.conversation("100"))
         _ = h.engine.muteRoom(.conversation("101"), duration: expiry.timeIntervalSince(now))
@@ -2830,7 +2837,7 @@ final class EndToEndContractTests: XCTestCase {
         panel.update(
             snapshot: BoardSnapshot(
                 cards: [ChannelCard(id: cardId, channelId: "c-shared", title: "기존대화방", messages: [oldMsg])],
-                watcherStatus: .watching(appId: 59, lastRecId: 50),
+                connectionStatus: .connected,
                 displayMode: .dedicatedBoard
             ),
             settings: settings
@@ -2850,7 +2857,7 @@ final class EndToEndContractTests: XCTestCase {
         panel.update(
             snapshot: BoardSnapshot(
                 cards: [ChannelCard(id: cardId, channelId: "c-shared", title: "변경된대화방", messages: [updatedMsg])],
-                watcherStatus: .watching(appId: 59, lastRecId: 50),
+                connectionStatus: .connected,
                 displayMode: .dedicatedBoard
             ),
             settings: settings
@@ -2898,7 +2905,7 @@ final class EndToEndContractTests: XCTestCase {
         let qc = QuickControlPanel(callbacks: QuickControlCallbacks())
         let state = QuickControlState(
             settings: settings,
-            watcherStatus: .watching(appId: 59, lastRecId: 51),
+            connectionStatus: .connected,
             displays: [],
             resolvedDisplay: nil,
             targetDisplayName: "Main",
@@ -2943,6 +2950,7 @@ final class EndToEndContractTests: XCTestCase {
             enableOnDeviceSummary: true
         ))
         let focus = FakeFocusWatcher()
+        let feed = FakeRoomFeed()
         focus.focusObservation = FocusModeObservation(isActive: true, deactivationCount: 0)
         let summarizer = FakeMessageSummarizer()
         summarizer.isThrottled = true
@@ -2971,11 +2979,12 @@ final class EndToEndContractTests: XCTestCase {
             calendar: cal,
             logger: nil,
             workspace: FakeWorkspace(),
-            watcher: FakeNotificationWatcher(),
+            connectionStatus: FakeConnectionStatus(),
             doorayLogWatcher: FakeReadSyncWatcher(),
             focusWatcher: focus,
             attachmentEnricher: FakeAttachmentEnricher(),
             threadReplyWatcher: FakeThreadReplyWatcher(),
+            roomFeed: feed,
             summarizer: summarizer,
             loginItemManager: FakeLoginItemManager(),
             updater: FakeAppUpdater(),
@@ -2994,21 +3003,19 @@ final class EndToEndContractTests: XCTestCase {
         // Reset focus pause and deliver 3 messages under throttled summarizer
         coordinator.resumePause()
         for i in 1...3 {
-            coordinator.handleWatcherEvent(
-                .notifications([
-                    DoorayNotification(
-                        recId: Int64(i),
-                        title: "일반개발방",
-                        subtitle: nil,
-                        body: "충분히 긴 메시지 내용입니다 \(i)",
-                        sender: "동료\(i)",
-                        priority: .group,
-                        deliveredDate: now.addingTimeInterval(Double(i)),
-                        isTest: false,
-                        channelId: "ch-throttle"
-                    )
-                ])
-            )
+            feed.deliver([
+                DoorayNotification(
+                    recId: Int64(i),
+                    title: "일반개발방",
+                    subtitle: nil,
+                    body: "충분히 긴 메시지 내용입니다 \(i)",
+                    sender: "동료\(i)",
+                    priority: .group,
+                    deliveredDate: now.addingTimeInterval(Double(i)),
+                    isTest: false,
+                    channelId: "ch-throttle"
+                )
+            ])
         }
         XCTAssertTrue(summarizer.calls.isEmpty)
         XCTAssertFalse(engine.snapshot.cards.first?.isSummarizing ?? true)

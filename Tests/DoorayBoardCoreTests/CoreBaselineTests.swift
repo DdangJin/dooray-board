@@ -415,9 +415,9 @@ struct CoreBaselineTests {
         let scheduler = FakeScheduler(clock: clock)
         let engine = BoardEngine(clock: clock, calendar: cal, settingsStore: store, scheduler: scheduler)
 
-        let statusEffects = engine.updateWatcherStatus(.watching(appId: 59, lastRecId: 100))
+        let statusEffects = engine.updateConnectionStatus(.connected)
         #expect(statusEffects.count == 1)
-        #expect(engine.snapshot.watcherStatus == .watching(appId: 59, lastRecId: 100))
+        #expect(engine.snapshot.connectionStatus == .connected)
 
         let bot = DoorayNotification(
             recId: 1,

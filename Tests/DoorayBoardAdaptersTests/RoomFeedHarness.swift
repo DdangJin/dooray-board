@@ -13,7 +13,9 @@ final class RoomFeedFetcher: RoomDirectoryFetching, @unchecked Sendable {
     /// While set, log responses wait for `releaseLogs`.
     let holdsLogs = LockedBox(false)
     let heldLogs = LockedArray<@Sendable () -> Void>()
+    let logLimits = LockedArray<Int>()
     let nameRequests = LockedArray<Set<String>>()
+    let hasUnreadThreads = LockedBox(false)
 
     func fetchRooms(
         channelId: String?, expectedHost: String?, expectedAccountGeneration: UInt64?,
@@ -32,6 +34,7 @@ final class RoomFeedFetcher: RoomDirectoryFetching, @unchecked Sendable {
         completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
     ) {
         logRequests.append(channelId)
+        logLimits.append(limit)
         let page = pages.value[channelId]
         if holdsLogs.value { heldLogs.append { completion(page) } } else { completion(page) }
     }
@@ -41,6 +44,10 @@ final class RoomFeedFetcher: RoomDirectoryFetching, @unchecked Sendable {
     ) {
         nameRequests.append(memberIds)
         completion(names.value.filter { memberIds.contains($0.key) })
+    }
+
+    func fetchHasUnreadThreads(roomScope: RoomRequestScope, completion: @escaping @Sendable (Bool) -> Void) {
+        completion(hasUnreadThreads.value)
     }
 
     func fetchNotificationAccount(
@@ -60,21 +67,21 @@ struct RoomFeedHarness {
     let logger = StubLogger()
     let context = MessengerNotificationContext()
     let accountGeneration = LockedBox(UInt64(1))
-    let pairing: DeliveryPairing
+    let monitor: ServerConnectionMonitor
     let shown = LockedArray<DoorayNotification>()
-    let resolved = LockedArray<(message: DoorayNotification, delivery: UUID)>()
+    let threadCandidates = LockedArray<String>()
     let sync: RoomReadSynchronizer
 
     init() {
         scheduler = FakeScheduler(clock: clock)
-        pairing = DeliveryPairing(clock: clock, logger: logger)
+        monitor = ServerConnectionMonitor(scheduler: scheduler, logger: logger)
         sync = RoomReadSynchronizer(
             fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, callbackQueue: nil,
-            notificationContext: context, pairing: pairing,
+            notificationContext: context, connectionMonitor: monitor,
             accountGenerationProvider: { [accountGeneration] _ in accountGeneration.value }, readClockGeneration: { 0 }
         ) { _, _, _, _, _, _, published in published(.accepted) }
         sync.onNotifications = { [shown] in shown.append(contentsOf: $0) }
-        sync.onResolved = { [resolved] in resolved.append(($0, $1)) }
+        sync.onThreadCandidates = { [threadCandidates] ids, _ in threadCandidates.append(contentsOf: ids) }
     }
 
     /// Connects with one room that notifies and one that is silent.
@@ -108,27 +115,8 @@ struct RoomFeedHarness {
         )
     }
 
-    /// A macOS notification as the user's Messenger posted it.
-    func delivery(_ recId: Int64, _ title: String, _ body: String, at date: Date? = nil) -> DoorayNotification {
-        var item = NotificationClassifier.makeNotification(
-            recId: recId, title: title, subtitle: nil, body: body, deliveredDate: date ?? clock.now(), isTest: false, rule: MentionRule()
-        )
-        item.tenantHost = Self.host
-        item.roomReadAccountGeneration = accountGeneration.value
-        return item
-    }
-
-    func suppressionReasons(near date: Date? = nil) -> [String] {
-        pairing.suppressed(near: delivery(1, "", "", at: date)).map(\.reason)
-    }
-
     func send(_ signal: RoomSyncSignal) {
         sync.handle(signal, tenantHost: Self.host, connectedAccountGeneration: accountGeneration.value)
-        sync.flushForTesting()
-    }
-
-    func resolve(_ delivery: DoorayNotification) {
-        sync.resolve(delivery)
         sync.flushForTesting()
     }
 
@@ -145,7 +133,7 @@ struct RoomFeedHarness {
     func room(
         _ id: String, kind: DoorayRoomSummary.Kind = .group, title: String? = nil, opponent: String? = nil,
         notification: MessengerNotificationRule.Setting = .on, members: [String]? = nil,
-        seq: Int64 = 0, read: Int64 = 0, unread: Int64? = nil, updatedAt: Date? = nil
+        seq: Int64 = 4, read: Int64 = 4, unread: Int64? = nil, updatedAt: Date? = nil
     ) -> DoorayRoomSummary {
         DoorayRoomSummary(
             channelId: id, kind: kind, title: title, opponentId: opponent, notification: notification,
@@ -153,6 +141,8 @@ struct RoomFeedHarness {
             unreadCount: unread ?? max(0, seq - read), updatedAt: updatedAt ?? clock.now()
         )
     }
+
+    var shownSequences: [Int64?] { shown.elements.map(\.channelSeq) }
 
     func roomNotification(_ id: String) -> MessengerNotificationRule.Setting {
         context.roomNotification(id, tenantHost: Self.host, accountGeneration: accountGeneration.value)

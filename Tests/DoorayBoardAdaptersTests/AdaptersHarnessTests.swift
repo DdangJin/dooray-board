@@ -108,30 +108,6 @@ struct AdaptersHarnessTests {
         #expect(store.load().displayMode == .dedicatedBoard)
     }
 
-    @Test("ReadOnlySQLiteProbe opens read-only and clones via :memory: backup with zero temp files")
-    func readOnlyAndInMemoryCookieBackup() throws {
-        try withTempDirectory { dir in
-            let dbURL = dir.appendingPathComponent("Cookies")
-            withTempSQLiteDB(at: dbURL.path) { db in
-                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
-                execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('.dooray.com', 'SESSION', 'isolated-secret', 200, 100);")
-            }
-
-            let probe = ReadOnlySQLiteProbe.canOpenReadOnly(at: dbURL.path)
-            #expect(probe == .ok)
-
-            let token = ReadOnlySQLiteProbe.queryValueInMemoryBackup(
-                dbPath: dbURL.path,
-                sql: "SELECT value FROM cookies WHERE host_key = ? AND name = ? LIMIT 1",
-                bindings: [".dooray.com", "SESSION"]
-            )
-            #expect(token == "isolated-secret")
-
-            let contents = try FileManager.default.contentsOfDirectory(atPath: dir.path)
-            #expect(contents == ["Cookies"])
-        }
-    }
-
     @Test("APFS atomic rename allocates a fresh inode for log rotation detection")
     func apfsAtomicRenameChangesInode() throws {
         try withTempDirectory { dir in
@@ -176,35 +152,25 @@ struct AdaptersHarnessTests {
         #expect(httpResponse.statusCode == 302)
     }
 
-    @Test("Step 4 audit: ReadOnlySQLiteProbe reports ENOENT as .error and transient-only update skips UserDefaults write")
-    func probeENOENTAndTransientOnlyUpdate() throws {
-        try withTempDirectory { dir in
-            let missing = dir.appendingPathComponent("does-not-exist").path
-            let missingProbe = ReadOnlySQLiteProbe.canOpenReadOnly(at: missing)
-            if case .error = missingProbe {
-                // expected
-            } else {
-                Issue.record("Expected .error for missing path, got \(missingProbe)")
-            }
+    @Test("Step 4 audit: transient-only update skips UserDefaults write")
+    func transientOnlyUpdateSkipsUserDefaultsWrite() {
+        let (suiteName, defaults) = makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
-            let (suiteName, defaults) = makeIsolatedUserDefaults()
-            defer { defaults.removePersistentDomain(forName: suiteName) }
-
-            let store = UserDefaultsSettingsStore(defaults: defaults)
-            store.save(SettingsSnapshot(targetDisplayName: "Primary"))
-            // Wipe one key on disk to detect whether update(transientOnly) touches UserDefaults
-            defaults.removeObject(forKey: SettingsKey.displayStyle.rawValue)
-            _ = store.update {
-                $0.cliDisplayOverride = "TempDisplay"
-                $0.isMacOSFocusActive = true
-            }
-            #expect(defaults.object(forKey: SettingsKey.displayStyle.rawValue) == nil)
-            #expect(store.load().cliDisplayOverride == "TempDisplay")
-            #expect(store.load().isMacOSFocusActive == true)
-            let separateStore = UserDefaultsSettingsStore(defaults: defaults)
-            #expect(separateStore.load().cliDisplayOverride == nil)
-            #expect(separateStore.load().targetDisplayName == "Primary")
+        let store = UserDefaultsSettingsStore(defaults: defaults)
+        store.save(SettingsSnapshot(targetDisplayName: "Primary"))
+        // Wipe one key on disk to detect whether update(transientOnly) touches UserDefaults
+        defaults.removeObject(forKey: SettingsKey.displayStyle.rawValue)
+        _ = store.update {
+            $0.cliDisplayOverride = "TempDisplay"
+            $0.isMacOSFocusActive = true
         }
+        #expect(defaults.object(forKey: SettingsKey.displayStyle.rawValue) == nil)
+        #expect(store.load().cliDisplayOverride == "TempDisplay")
+        #expect(store.load().isMacOSFocusActive == true)
+        let separateStore = UserDefaultsSettingsStore(defaults: defaults)
+        #expect(separateStore.load().cliDisplayOverride == nil)
+        #expect(separateStore.load().targetDisplayName == "Primary")
     }
 
     @Test("Step 1: UserDefaultsSettingsStore diff-save preserves untouched keys and invalidates cache on external change")

@@ -121,7 +121,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         let now = Date()
         let defaultMention = StatusIconPresenter.build(
             settings: SettingsSnapshot(),
-            watcherStatus: .watching(appId: 1, lastRecId: 1),
+            connectionStatus: .connected,
             visibleCount: 2,
             visibleHighPriorityCount: 2,
             now: now,
@@ -131,7 +131,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         )
         let shapeMention = StatusIconPresenter.build(
             settings: SettingsSnapshot(),
-            watcherStatus: .watching(appId: 1, lastRecId: 1),
+            connectionStatus: .connected,
             visibleCount: 2,
             visibleHighPriorityCount: 2,
             now: now,
@@ -141,7 +141,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         )
         let shapeDM = StatusIconPresenter.build(
             settings: SettingsSnapshot(),
-            watcherStatus: .watching(appId: 1, lastRecId: 1),
+            connectionStatus: .connected,
             visibleCount: 2,
             visibleHighPriorityCount: 1,
             now: now,
@@ -174,7 +174,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         header.update(
             cards: [c1, c2],
             snoozedCards: [],
-            watcherStatus: .watching(appId: 1, lastRecId: 2),
+            connectionStatus: .connected,
             undoTitle: nil,
             settings: settings,
             targetDisplayTitle: "Main",
@@ -211,7 +211,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
 
         // BoardStandbyView hides decorative icon from VoiceOver
         let standby = BoardStandbyView(
-            watcherStatus: .watching(appId: 1, lastRecId: 1),
+            connectionStatus: .connected,
             snoozedCards: [],
             settings: SettingsSnapshot(displayMode: .dedicatedBoard),
             dailySummary: nil,
@@ -239,7 +239,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         )
         let qcState = QuickControlState(
             settings: SettingsSnapshot(displayMode: .dedicatedBoard),
-            watcherStatus: .watching(appId: 1, lastRecId: 1),
+            connectionStatus: .connected,
             displays: [],
             resolvedDisplay: nil,
             targetDisplayName: "Main",
@@ -306,7 +306,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
                 customQuietEndMinute: 8 * 60 + 30,
                 customQuietWeekdaysOnly: true
             ),
-            watcherStatus: .initializing,
+            connectionStatus: .connecting,
             displays: [],
             resolvedDisplay: nil,
             targetDisplayName: "Main",
@@ -329,13 +329,39 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         let controller = SettingsWindowController(state: state, callbacks: callbacks)
         defer { controller.close() }
 
-        // Check initializing FDA label does NOT claim "권한 허용됨"
+        // Full Disk Access is reported beside Focus sync, and only while Focus sync needs it
         let tab3 = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 3).view)
         let tab3Texts = collectSubviews(ofType: NSTextField.self, in: tab3).map(\.stringValue)
-        XCTAssertFalse(tab3Texts.contains { $0.contains("권한 허용됨") })
+            + collectSubviews(ofType: NSButton.self, in: tab3).map(\.title)
+        XCTAssertFalse(tab3Texts.contains { $0.contains("전체 디스크 접근 권한") })
+
+        let tab0 = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 0).view)
+        let fdaButton = try XCTUnwrap(collectSubviews(ofType: NSButton.self, in: tab0).first {
+            $0.title == "전체 디스크 접근 권한 열기"
+        })
+        func focusAccessLabel() -> NSTextField? {
+            collectSubviews(ofType: NSTextField.self, in: tab0).first {
+                $0.stringValue.contains("집중 모드 상태") && !$0.isHiddenOrHasHiddenAncestor
+            }
+        }
+        XCTAssertNil(focusAccessLabel())
+        XCTAssertTrue(fdaButton.isHiddenOrHasHiddenAncestor)
+
+        var syncing = state
+        syncing.settings.syncWithMacOSFocus = true
+        controller.refresh(state: syncing)
+        XCTAssertEqual(focusAccessLabel()?.stringValue, "집중 모드 상태를 읽고 있습니다")
+        XCTAssertTrue(fdaButton.isHiddenOrHasHiddenAncestor)
+
+        syncing.isFocusAccessDenied = true
+        controller.refresh(state: syncing)
+        XCTAssertEqual(focusAccessLabel()?.stringValue, "집중 모드 상태를 읽으려면 전체 디스크 접근 권한이 필요합니다")
+        XCTAssertEqual(focusAccessLabel()?.textColor, .systemOrange)
+        XCTAssertFalse(fdaButton.isHiddenOrHasHiddenAncestor)
+        controller.refresh(state: state)
+        XCTAssertNil(focusAccessLabel())
 
         // Tab 0: accessibilityTitleUIElement + mutedKeywords + alertSound + custom quiet hours
-        let tab0 = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 0).view)
         let popups = collectSubviews(ofType: NSPopUpButton.self, in: tab0)
         for popup in popups {
             XCTAssertNotNil(popup.accessibilityTitleUIElement())
@@ -507,7 +533,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         )
         let state = QuickControlState(
             settings: SettingsSnapshot(),
-            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            connectionStatus: .connected,
             displays: [display],
             resolvedDisplay: display,
             targetDisplayName: display.name,

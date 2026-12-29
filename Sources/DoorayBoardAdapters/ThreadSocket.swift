@@ -19,6 +19,8 @@ public enum ThreadSocketEvent: Equatable, Sendable {
     /// A room's or the account's preferences changed.
     case settingsChanged
     case disconnected
+    /// An attempt ended before the connection opened. The transport keeps trying.
+    case connectFailed
 }
 
 package protocol ThreadSocketConnectionTransport: AnyObject, Sendable {
@@ -356,6 +358,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         logger?.log("thread-socket", wasOpen ? "disconnected" : "connectFailed", level: .warning, fields: [
             "reason": .code(reason.rawValue), "http": .number(status), "retrySeconds": .number(retrySeconds),
         ])
+        if !wasOpen { receiver?(.connectFailed) }
         let delay = Duration.seconds(retrySeconds)
         retrySeconds = min(retrySeconds * 2, 60)
         authorize(after: delay)
@@ -433,7 +436,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
                         "channelId": .id(id), "readSeq": .number(seq),
                     ])
                 // Ordinary rooms are far busier than threads. The heartbeat record carries their count instead.
-                case .connected, .disconnected, .message, .messageChanged, .renamed, .settingsChanged: break
+                case .connected, .connectFailed, .disconnected, .message, .messageChanged, .renamed, .settingsChanged: break
                 }
             }
         }

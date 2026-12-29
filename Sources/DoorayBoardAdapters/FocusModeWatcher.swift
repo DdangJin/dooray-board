@@ -85,6 +85,8 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
         }
     }
 
+    public var isAccessDenied: Bool { Self.readFocusState(at: assertionsPath, now: clock.now()) == .noAccess }
+
     public init(
         dndDirPath: String = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.dndDirRelativePath),
         assertionsPath: String = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.dndAssertionsRelativePath),

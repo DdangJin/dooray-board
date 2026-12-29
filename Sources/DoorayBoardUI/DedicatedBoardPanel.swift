@@ -177,7 +177,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onToggleBoardWindowAlwaysOnTop: (() -> Void)?
     public var onPromptCustomDisplay: (() -> Void)?
     public var onOpenSettingsMenu: ((NSView) -> Void)?
-    public var onOpenFullDiskAccess: (() -> Void)?
+    public var onOpenMessenger: (() -> Void)?
     public var onTogglePause: (() -> Void)?
     public var onPauseDuration: ((Int) -> Void)?
     public var onTogglePrivacyMode: (() -> Void)?
@@ -749,8 +749,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         cardViewsById[targetId]?.triggerBorderPulse()
     }
 
-    public func updateWatcherStatus(_ status: WatcherStatus) {
-        snapshot.watcherStatus = status
+    public func updateConnectionStatus(_ status: ServerConnectionStatus) {
+        snapshot.connectionStatus = status
         refreshHeaderControls()
         if snapshot.cards.isEmpty {
             rebuildCanvas(highlightedCardId: nil, pulseHighPriority: false)
@@ -783,7 +783,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         headerView.update(
             cards: snapshot.cards,
             snoozedCards: snapshot.snoozedCards,
-            watcherStatus: snapshot.watcherStatus,
+            connectionStatus: snapshot.connectionStatus,
             undoTitle: undo?.title,
             recallTitle: recall?.title,
             settings: settings,
@@ -1308,7 +1308,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         headerView.onHideBoard = { [weak self] in self?.onHideBoard?() }
         headerView.onDisplayButtonTapped = { [weak self] anchor in self?.showDisplayMenu(from: anchor) }
         headerView.onOpenSettingsMenu = { [weak self] anchor in self?.onOpenSettingsMenu?(anchor) }
-        headerView.onOpenFullDiskAccess = { [weak self] in self?.onOpenFullDiskAccess?() }
+        headerView.onOpenMessenger = { [weak self] in self?.onOpenMessenger?() }
         headerView.onTogglePause = { [weak self] in self?.onTogglePause?() }
         headerView.onPauseDuration = { [weak self] mins in self?.onPauseDuration?(mins) }
         headerView.onTogglePrivacyMode = { [weak self] in self?.onTogglePrivacyMode?() }
@@ -1467,11 +1467,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             if backdropTintView.layer?.backgroundColor != oledCG {
                 backdropTintView.layer?.backgroundColor = oledCG
             }
-            let hasWatcherWarning = switch snapshot.watcherStatus {
-            case .permissionDenied, .error: true
-            default: false
-            }
-            let keepHeaderBright = !snapshot.snoozedCards.isEmpty || hasWatcherWarning
+            let keepHeaderBright = !snapshot.snoozedCards.isEmpty || snapshot.connectionStatus.needsAttention
             let dimAlpha: CGFloat = motionInput.increaseContrast ? 0.86 : 0.52
             let targetAlpha: CGFloat = (isHeaderHovered || keepHeaderBright) ? 1.0 : dimAlpha
             applyHeaderAlpha(targetAlpha)
@@ -1556,7 +1552,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     sub.removeFromSuperview()
                 }
                 existingStandby.configure(
-                    watcherStatus: snapshot.watcherStatus,
+                    connectionStatus: snapshot.connectionStatus,
                     snoozedCards: snapshot.snoozedCards,
                     settings: settings,
                     dailySummary: viewState.standbyDailySummary,
@@ -1571,7 +1567,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     sub.removeFromSuperview()
                 }
                 let standby = BoardStandbyView(
-                    watcherStatus: snapshot.watcherStatus,
+                    connectionStatus: snapshot.connectionStatus,
                     snoozedCards: snapshot.snoozedCards,
                     settings: settings,
                     dailySummary: viewState.standbyDailySummary,
@@ -1580,7 +1576,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     motionInput: motionInput,
                     now: now,
                     calendar: calendar,
-                    onOpenFullDiskAccess: { [weak self] in self?.onOpenFullDiskAccess?() },
+                    onOpenMessenger: { [weak self] in self?.onOpenMessenger?() },
                     onTogglePause: { [weak self] in self?.onTogglePause?() },
                     onWakeAllSnoozed: { [weak self] in self?.onWakeAllSnoozed?() },
                     onResetFilterToAll: { [weak self] in self?.onResetFilterToAll?() }

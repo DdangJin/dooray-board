@@ -7,7 +7,7 @@ public struct BoardSnapshot: Equatable, Sendable {
     public var snoozedCards: [SnoozedCard]
     public var dismissedHistory: [ChannelCard]
     public var recentNotifications: [DoorayNotification]
-    public var watcherStatus: WatcherStatus
+    public var connectionStatus: ServerConnectionStatus
     public var highlightedCardId: UUID?
     public var pulseHighPriority: Bool
     public var dailyHandledCount: Int
@@ -26,7 +26,7 @@ public struct BoardSnapshot: Equatable, Sendable {
         snoozedCards: [SnoozedCard] = [],
         dismissedHistory: [ChannelCard] = [],
         recentNotifications: [DoorayNotification] = [],
-        watcherStatus: WatcherStatus = .initializing,
+        connectionStatus: ServerConnectionStatus = .connecting,
         highlightedCardId: UUID? = nil,
         pulseHighPriority: Bool = false,
         dailyHandledCount: Int = 0,
@@ -43,7 +43,7 @@ public struct BoardSnapshot: Equatable, Sendable {
         self.snoozedCards = snoozedCards
         self.dismissedHistory = dismissedHistory
         self.recentNotifications = recentNotifications
-        self.watcherStatus = watcherStatus
+        self.connectionStatus = connectionStatus
         self.highlightedCardId = highlightedCardId
         self.pulseHighPriority = pulseHighPriority
         self.dailyHandledCount = dailyHandledCount
@@ -181,7 +181,7 @@ public protocol BoardEngineProtocol: AnyObject {
     @discardableResult
     func switchDisplayMode() -> [BoardEffect]
     @discardableResult
-    func updateWatcherStatus(_ status: WatcherStatus) -> [BoardEffect]
+    func updateConnectionStatus(_ status: ServerConnectionStatus) -> [BoardEffect]
     @discardableResult
     func applyCardSummary(cardId: UUID, fingerprint: String, summary: String?) -> [BoardEffect]
     @discardableResult

@@ -537,7 +537,7 @@ final class BannerAndBoardUITests: XCTestCase {
             cards: allCards,
             snoozedCards: [SnoozedCard(card: ChannelCard(channelId: "99", title: "기획팀", messages: []), wakeAt: Date().addingTimeInterval(900))],
             dismissedHistory: [ChannelCard(channelId: "88", title: "이디자인", messages: [])],
-            watcherStatus: .permissionDenied(rc: 14)
+            connectionStatus: .signedOut
         )
 
         for size in [NSSize(width: 960, height: 540), NSSize(width: 720, height: 1280)] {
@@ -1391,15 +1391,17 @@ final class BannerAndBoardUITests: XCTestCase {
         let standbyHost = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: 1200, height: 700))
         defer { standbyHost.close() }
         let standbyContainer = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 700))
+        var openedMessenger = 0
         let standby = BoardStandbyView(
-            watcherStatus: .permissionDenied(rc: 14),
+            connectionStatus: .signedOut,
             snoozedCards: [],
             settings: SettingsSnapshot(),
             dailySummary: nil,
             isDimStandby: false,
             pixelShiftOffset: DisplayPoint(x: 0, y: 0),
             motionInput: AccessibilityMotionInput(),
-            now: now
+            now: now,
+            onOpenMessenger: { openedMessenger += 1 }
         )
         standbyContainer.addSubview(standby)
         NSLayoutConstraint.activate([
@@ -1416,6 +1418,9 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertLessThanOrEqual(ctaBtn.frame.width, 320, "Standby CTA button stretched to \(ctaBtn.frame.width)")
         let ctaRect = standbyContainer.convert(ctaBtn.bounds, from: ctaBtn)
         XCTAssertEqual(ctaRect.midX, 600, accuracy: 1.0)
+        XCTAssertEqual(ctaBtn.title, "두레이 메신저 열기")
+        XCTAssertTrue(ctaBtn.accessibilityPerformPress())
+        XCTAssertEqual(openedMessenger, 1)
     }
 
     // Step 2 audit: banner mode lock->unlock, relayoutIfNeeded must not open board, and .dismissBanner removes single banner
@@ -1540,7 +1545,7 @@ final class BannerAndBoardUITests: XCTestCase {
         let standbyHost = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: 1200, height: 700))
         defer { standbyHost.close() }
         let standby = BoardStandbyView(
-            watcherStatus: .watching(appId: 1, lastRecId: 10),
+            connectionStatus: .connected,
             snoozedCards: [],
             settings: SettingsSnapshot(dimStandbyMode: true),
             dailySummary: nil,
@@ -1957,7 +1962,8 @@ final class BannerAndBoardUITests: XCTestCase {
 
         // Standby snooze countdown shows remaining minutes when <= 180m
         let snoozed = SnoozedCard(card: groupCard, wakeAt: now.addingTimeInterval(25 * 60))
-        board.update(snapshot: BoardSnapshot(cards: [], snoozedCards: [snoozed]), settings: SettingsSnapshot())
+        board.update(snapshot: BoardSnapshot(cards: [], snoozedCards: [snoozed], connectionStatus: .connected),
+                     settings: SettingsSnapshot())
         let standby = try XCTUnwrap(board.standbyViewForTesting)
         let standbyTexts = collectSubviews(ofType: NSTextField.self, in: standby).map(\.stringValue)
         XCTAssertTrue(standbyTexts.contains(where: { $0.contains("약 25분 뒤") }))
@@ -2200,7 +2206,7 @@ final class BannerAndBoardUITests: XCTestCase {
         header.update(
             cards: [],
             snoozedCards: [],
-            watcherStatus: .watching(appId: 59, lastRecId: 1),
+            connectionStatus: .connected,
             undoTitle: nil,
             settings: SettingsSnapshot(),
             targetDisplayTitle: "Main",
@@ -2213,7 +2219,7 @@ final class BannerAndBoardUITests: XCTestCase {
         header.update(
             cards: [activeCard],
             snoozedCards: [],
-            watcherStatus: .watching(appId: 59, lastRecId: 1),
+            connectionStatus: .connected,
             undoTitle: nil,
             settings: SettingsSnapshot(),
             targetDisplayTitle: "Main",
@@ -2421,7 +2427,7 @@ final class BannerAndBoardUITests: XCTestCase {
         // 3. StandbyView updateClock refreshes snooze countdown dynamically
         let snoozedEntry = SnoozedCard(card: multiCard, wakeAt: baseNow.addingTimeInterval(25 * 60))
         let standby = BoardStandbyView(
-            watcherStatus: .watching(appId: 59, lastRecId: 1),
+            connectionStatus: .connected,
             snoozedCards: [snoozedEntry],
             settings: SettingsSnapshot(),
             dailySummary: nil,
@@ -2612,7 +2618,7 @@ final class BannerAndBoardUITests: XCTestCase {
         // BoardStandbyView dims CTA and subtitle during dimStandby
         let pausedSettings = SettingsSnapshot(isPaused: true, dimStandbyMode: true)
         let standby = BoardStandbyView(
-            watcherStatus: .watching(appId: 59, lastRecId: 1),
+            connectionStatus: .connected,
             snoozedCards: [],
             settings: pausedSettings,
             dailySummary: nil,
@@ -3209,7 +3215,7 @@ final class BannerAndBoardUITests: XCTestCase {
         header.update(
             cards: [],
             snoozedCards: [SnoozedCard(card: card, wakeAt: now.addingTimeInterval(1800))],
-            watcherStatus: .watching(appId: 59, lastRecId: 101),
+            connectionStatus: .connected,
             undoTitle: multiLineTitle,
             settings: SettingsSnapshot(),
             targetDisplayTitle: "Offscreen Display",
@@ -3237,7 +3243,7 @@ final class BannerAndBoardUITests: XCTestCase {
         var mutedTitles: [String] = []
         boardPanel.onChannelMute = { if case .title(let title) = $0 { mutedTitles.append(title) } }
         boardPanel.update(
-            snapshot: BoardSnapshot(cards: [card], snoozedCards: [], dismissedHistory: [], watcherStatus: .watching(appId: 59, lastRecId: 101), displayMode: .dedicatedBoard),
+            snapshot: BoardSnapshot(cards: [card], snoozedCards: [], dismissedHistory: [], connectionStatus: .connected, displayMode: .dedicatedBoard),
             settings: SettingsSnapshot()
         )
         XCTAssertFalse(boardPanel.botTickerMenuForTesting(for: [botCard]).items.contains { $0.title.contains("\n") })
@@ -3248,7 +3254,7 @@ final class BannerAndBoardUITests: XCTestCase {
         // Quick Control high-priority and recent rows
         let quickState = QuickControlState(
             settings: SettingsSnapshot(),
-            watcherStatus: .watching(appId: 1, lastRecId: 201),
+            connectionStatus: .connected,
             displays: [display],
             resolvedDisplay: nil,
             targetDisplayName: display.name,

@@ -21,8 +21,6 @@ public enum AppConstants {
     public static let doorayCookieDBRelativePath = "Library/Application Support/Dooray Messenger/Cookies"
     public static let doorayLogDirRelativePath = "Library/Logs/Dooray Messenger"
     public static let doorayLogFileRelativePath = "Library/Logs/Dooray Messenger/log.log"
-    public static let userNotedDBDirRelativePath = "Library/Group Containers/group.com.apple.usernoted/db2"
-    public static let userNotedDBRelativePath = "Library/Group Containers/group.com.apple.usernoted/db2/db"
     public static let dndDirRelativePath = "Library/DoNotDisturb/DB"
     public static let dndAssertionsRelativePath = "Library/DoNotDisturb/DB/Assertions.json"
     public static let appLogFileRelativePath = "Library/Logs/dooray-board.log"
@@ -1056,37 +1054,42 @@ public struct SnoozedCard: Equatable, Sendable, Identifiable {
     }
 }
 
-// MARK: - Watcher, Focus, Display & Motion Models
+// MARK: - Connection, Focus, Display & Motion Models
 
-public enum WatcherStatus: Equatable, Sendable {
-    case initializing
-    case watching(appId: Int64, lastRecId: Int64)
-    case appNotFound
-    case permissionDenied(rc: Int32)
-    case error(String)
+/// Whether messages from the Dooray server are arriving.
+public enum ServerConnectionStatus: String, Equatable, Sendable {
+    case connecting
+    case connected
+    /// Connected, but the server did not say which rooms notify.
+    case limited
+    case reconnecting
+    /// Messenger has no usable session, so there is nothing to connect with.
+    case signedOut
 
-    public var isPermissionDenied: Bool {
-        if case .permissionDenied = self { return true }
-        return false
+    public var needsAttention: Bool {
+        switch self {
+        case .connecting, .connected: false
+        case .limited, .reconnecting, .signedOut: true
+        }
     }
 
-    public var isHealthy: Bool {
-        if case .watching = self { return true }
-        return false
+    /// A few words for a badge, or `nil` while there is nothing to point out.
+    public var badgeTitle: String? {
+        switch self {
+        case .connecting, .connected: nil
+        case .limited: "알림 설정 확인 불가"
+        case .reconnecting: "연결 끊김"
+        case .signedOut: "로그인 필요"
+        }
     }
 
     public var menuDescription: String {
         switch self {
-        case .initializing:
-            return "두레이 알림 감시 초기화 중..."
-        case .watching:
-            return "두레이 알림 감시 중"
-        case .appNotFound:
-            return "두레이 앱 알림 기록 대기 중"
-        case .permissionDenied(let rc):
-            return "⚠️ 전체 디스크 접근 권한 필요 (rc=\(rc))"
-        case .error(let msg):
-            return "⚠️ 감시 오류: \(msg)"
+        case .connecting: "두레이 서버에 연결 중..."
+        case .connected: "두레이 알림 수신 중"
+        case .limited: "⚠️ 방별 알림 설정을 확인할 수 없어 1:1과 직접 멘션만 표시 중"
+        case .reconnecting: "⚠️ 두레이 서버에 다시 연결 중"
+        case .signedOut: "⚠️ 두레이 메신저 로그인 필요"
         }
     }
 }

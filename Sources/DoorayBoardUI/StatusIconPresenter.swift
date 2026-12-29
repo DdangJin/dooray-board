@@ -30,7 +30,7 @@ public struct StatusIconViewState: Equatable, Sendable {
 public enum StatusIconPresenter {
     public static func build(
         settings: SettingsSnapshot,
-        watcherStatus: WatcherStatus,
+        connectionStatus: ServerConnectionStatus,
         visibleCount: Int,
         visibleHighPriorityCount: Int,
         pausedArrivalCount: Int = 0,
@@ -43,7 +43,7 @@ public enum StatusIconPresenter {
     ) -> StatusIconViewState {
         let base = buildCore(
             settings: settings,
-            watcherStatus: watcherStatus,
+            connectionStatus: connectionStatus,
             visibleCount: visibleCount,
             visibleHighPriorityCount: visibleHighPriorityCount,
             pausedArrivalCount: pausedArrivalCount,
@@ -66,7 +66,7 @@ public enum StatusIconPresenter {
 
     private static func buildCore(
         settings: SettingsSnapshot,
-        watcherStatus: WatcherStatus,
+        connectionStatus: ServerConnectionStatus,
         visibleCount: Int,
         visibleHighPriorityCount: Int,
         pausedArrivalCount: Int,
@@ -92,12 +92,12 @@ public enum StatusIconPresenter {
         let pausedCount = visibleCount > 0 ? visibleCount : pausedArrivalCount
         let pausedCountTitle = pauseDetails != nil && pausedCount > 0 ? " \(pausedCount)" : ""
 
-        if watcherStatus.isPermissionDenied {
+        if let badge = connectionStatus.badgeTitle {
             let pauseSuffix = pauseDetails.map { " · \($0)" } ?? ""
             return StatusIconViewState(
                 symbolName: "exclamationmark.triangle",
-                countTitle: pausedCountTitle,
-                tooltip: "DoorayBoard (전체 디스크 접근 권한 필요\(pauseSuffix))",
+                countTitle: pauseDetails != nil ? pausedCountTitle : (visibleCount > 0 ? " \(visibleCount)" : ""),
+                tooltip: "DoorayBoard (\(badge)\(pauseSuffix))",
                 badgeTint: .warning
             )
         }
@@ -108,15 +108,6 @@ public enum StatusIconPresenter {
                 symbolName: isManualOrTimed ? "bell.slash" : "moon.zzz",
                 countTitle: pausedCountTitle,
                 tooltip: "DoorayBoard (\(pauseDetails))"
-            )
-        }
-
-        if case .error = watcherStatus {
-            return StatusIconViewState(
-                symbolName: "exclamationmark.triangle",
-                countTitle: visibleCount > 0 ? " \(visibleCount)" : "",
-                tooltip: "DoorayBoard (감시 오류)",
-                badgeTint: .warning
             )
         }
 

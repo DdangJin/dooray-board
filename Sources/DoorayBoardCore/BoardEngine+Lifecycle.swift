@@ -808,18 +808,12 @@ extension BoardEngine {
     }
 
     @discardableResult
-    public func updateWatcherStatus(_ status: WatcherStatus) -> [BoardEffect] {
+    public func updateConnectionStatus(_ status: ServerConnectionStatus) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
-        let oldStatus = _snapshot.watcherStatus
-        guard oldStatus != status else { return [] }
-        _snapshot.watcherStatus = status
-        if case .watching(let oldAppId, _) = oldStatus,
-           case .watching(let newAppId, _) = status,
-           oldAppId == newAppId {
-            return []
-        }
+        guard _snapshot.connectionStatus != status else { return [] }
+        _snapshot.connectionStatus = status
         return [.renderBoard(_snapshot)]
     }
 

@@ -1184,7 +1184,7 @@ final class BoardWindowModeUITests: XCTestCase {
     private func controlState(settings: SettingsSnapshot) -> QuickControlState {
         QuickControlState(
             settings: settings,
-            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            connectionStatus: .connected,
             displays: [displayA],
             resolvedDisplay: displayA,
             targetDisplayName: displayA.name,

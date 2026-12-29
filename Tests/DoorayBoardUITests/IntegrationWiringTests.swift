@@ -602,7 +602,7 @@ final class IntegrationWiringTests: XCTestCase {
         }
     }
 
-    /// Rooms and threads recover from one connection signal, under one rule and one pairing.
+    /// Rooms and threads recover from one connection signal, under one rule.
     func testReconnectRecoversRoomsAndThreadsThroughTheSamePath() throws {
         let host = "example.dooray.com"
         let clock = FixedClock(Date(timeIntervalSince1970: 1_796_173_200))
@@ -611,23 +611,20 @@ final class IntegrationWiringTests: XCTestCase {
         let stream = EventStream()
         let server = MessengerServer()
         let context = MessengerNotificationContext()
-        let pairing = DeliveryPairing(clock: clock)
         let threads = DoorayThreadReplyWatcher(
             logsFetcher: server, settingsStore: settings, memberIdProvider: { nil }, activeChannelIdProvider: { nil },
-            clock: clock, calendar: FixedCalendar(), scheduler: InlineScheduler(), callbackQueue: nil, initialLowPowerMode: false,
-            eventStream: stream, apiHostProvider: { host }, accountGenerationProvider: { 1 }, notificationContext: context, pairing: pairing
+            clock: clock, calendar: FixedCalendar(), scheduler: InlineScheduler(), callbackQueue: nil,
+            eventStream: stream, apiHostProvider: { host }, accountGenerationProvider: { 1 }, notificationContext: context
         )
         let rooms = RoomReadSynchronizer(
             fetcher: server, clock: clock, scheduler: InlineScheduler(), callbackQueue: nil, notificationContext: context,
-            pairing: pairing, calendar: FixedCalendar(), accountGenerationProvider: { _ in 1 }, readClockGeneration: { 0 }
+            calendar: FixedCalendar(), accountGenerationProvider: { _ in 1 }, readClockGeneration: { 0 }
         ) { _, _, _, _, _, _, published in published(.accepted) }
         threads.onRoomSyncSignal = { signal, tenantHost, _ in
             rooms.handle(signal, tenantHost: tenantHost, connectedAccountGeneration: 1)
         }
         threads.onNotifications = { _ = engine.showBatch($0, bypassFilter: false) }
         rooms.onNotifications = { _ = engine.showBatch($0, bypassFilter: false) }
-        threads.onDeliveryMatched = { _ = engine.correlateReply($0, with: $1) }
-        rooms.onResolved = { _ = engine.correlateReply($0, with: $1) }
         defer { threads.stop() }
         func settle() {
             for _ in 0..<3 {
@@ -650,14 +647,6 @@ final class IntegrationWiringTests: XCTestCase {
                 seq: Int64(entries.count), readSeq: 0, unreadCount: entries.count, updatedAt: clock.now(), recentEntries: entries
             )
         }
-        func delivery(_ recId: Int64, _ title: String, _ text: String) -> DoorayNotification {
-            var item = NotificationClassifier.makeNotification(
-                recId: recId, title: title, subtitle: nil, body: "홍길동: \(text)", deliveredDate: clock.now(), isTest: false, rule: MentionRule()
-            )
-            item.tenantHost = host
-            item.roomReadAccountGeneration = 1
-            return item
-        }
 
         server.answer(rooms: [room("101", "배포 알림", .on, seq: 0), room("102", "잡담", .off, seq: 0)],
                       threads: [thread("201", parent: "101", title: "배포 알림", []), thread("202", parent: "102", title: "잡담", [])])
@@ -671,9 +660,6 @@ final class IntegrationWiringTests: XCTestCase {
         stream.send(.disconnected)
         settle()
         clock.current += 60
-        // macOS announced one message of each kind while the socket was away.
-        let announced = [delivery(1, "배포 알림", "방에 쓴 글"), delivery(2, "배포 알림 | 주제", "글타래에 쓴 답글")]
-        _ = engine.showBatch(announced.map(pairing.identify), bypassFilter: false)
         server.answer(
             rooms: [room("101", "배포 알림", .on, seq: 2), room("102", "잡담", .off, seq: 1)],
             logs: ["101": [entry("101", 1, "방에 쓴 글"), entry("101", 2, "방에 또 쓴 글")], "102": [entry("102", 1, "조용한 글")]],
@@ -686,14 +672,10 @@ final class IntegrationWiringTests: XCTestCase {
         settle()
 
         func rows() -> [String] {
-            engine.snapshot.recentNotifications.map { "\($0.thread?.channelId ?? $0.channelId ?? "-") \($0.channelSeq ?? 0) \($0.recId)" }.sorted()
+            engine.snapshot.recentNotifications.map { "\($0.thread?.channelId ?? $0.channelId ?? "-") \($0.channelSeq ?? 0)" }.sorted()
         }
-        XCTAssertEqual(rows(), ["101 1 1", "101 2 0", "201 1 2", "201 2 0"])
-
-        // Their own notifications arrive later and add nothing.
-        let late = [delivery(3, "배포 알림", "방에 또 쓴 글"), delivery(4, "배포 알림 | 주제", "글타래에 또 쓴 답글")]
-        _ = engine.showBatch(late.map(pairing.identify), bypassFilter: false)
-        XCTAssertEqual(rows(), ["101 1 1", "101 2 3", "201 1 2", "201 2 4"])
+        XCTAssertEqual(rows(), ["101 1", "101 2", "201 1", "201 2"])
+        XCTAssertEqual(Set(engine.snapshot.recentNotifications.compactMap(\.sender)), ["홍길동"])
     }
 
     func testThreadDeliveryMergesWhenOSArrivesFirst() throws {

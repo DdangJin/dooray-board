@@ -234,7 +234,7 @@ struct DoorayBoardScreenshotsMain {
             dismissedHistory: [
                 ChannelCard(channelId: "198", title: "점심 메뉴 투표방", messages: []),
             ],
-            watcherStatus: .watching(appId: 59, lastRecId: 114041),
+            connectionStatus: .connected,
             highlightedCardId: multiMention.id,
             dailyHandledCount: 14,
             lastHandledAt: now
@@ -316,7 +316,7 @@ struct DoorayBoardScreenshotsMain {
         )
         let attachmentsSnapshot = BoardSnapshot(
             cards: [newsCard, monitorCard, extraTickerBot],
-            watcherStatus: .watching(appId: 59, lastRecId: 114041),
+            connectionStatus: .connected,
             highlightedCardId: newsCard.id
         )
         try renderBoardPNG(
@@ -360,7 +360,7 @@ struct DoorayBoardScreenshotsMain {
         )
         let heroSnapshot = BoardSnapshot(
             cards: [heroCard],
-            watcherStatus: .watching(appId: 59, lastRecId: 114041),
+            connectionStatus: .connected,
             highlightedCardId: heroCard.id
         )
         try renderBoardPNG(
@@ -375,7 +375,7 @@ struct DoorayBoardScreenshotsMain {
 
         let standbySnapshot = BoardSnapshot(
             cards: [],
-            watcherStatus: .watching(appId: 59, lastRecId: 114041),
+            connectionStatus: .connected,
             dailyHandledCount: 14,
             lastHandledAt: now
         )

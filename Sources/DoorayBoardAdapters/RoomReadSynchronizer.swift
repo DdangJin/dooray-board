@@ -187,6 +187,9 @@ public protocol RoomDirectoryFetching: AnyObject, Sendable {
         completion: @escaping @Sendable ([String: String]) -> Void
     )
 
+    /// Whether the account has an unread thread. True if the server did not answer. Unlike the thread list, asking has no side effect.
+    func fetchHasUnreadThreads(roomScope: RoomRequestScope, completion: @escaping @Sendable (Bool) -> Void)
+
     /// Fetches the account-wide notification settings; `nil` means that they could not be read.
     func fetchNotificationAccount(
         roomScope: RoomRequestScope, completion: @escaping @Sendable (MessengerNotificationRule.Account?) -> Void
@@ -194,6 +197,10 @@ public protocol RoomDirectoryFetching: AnyObject, Sendable {
 }
 
 public extension RoomDirectoryFetching {
+    func fetchHasUnreadThreads(roomScope: RoomRequestScope, completion: @escaping @Sendable (Bool) -> Void) {
+        completion(false)
+    }
+
     func fetchNotificationAccount(
         roomScope: RoomRequestScope, completion: @escaping @Sendable (MessengerNotificationRule.Account?) -> Void
     ) {
@@ -257,12 +264,13 @@ public enum RoomReadPublication: Sendable {
 /// Activity from an unlisted room prompts a refresh before titles can open rooms again.
 /// After that, a read event only prompts a lookup: it cannot show whether a newer message is still unread.
 ///
-/// `RoomMessageFeed` turns messages into notifications. A delivery that none of them explains is checked against the
-/// messages the rule kept back, and one titled after a thread is traced through the thread's parent room.
+/// `RoomMessageFeed` turns messages into notifications.
 public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
     private static let maxLogs: Int64 = 100
-    // A busy room can receive more than a page of messages after the one its thread hangs from.
-    private static let maxThreadTraceLogs = 1_000
+    // Threads usually hang from recent messages of rooms still in use.
+    private static let threadParentActivity: TimeInterval = 3 * 86_400
+    private static let maxThreadParents = 60
+    private static let threadClockTolerance: TimeInterval = 5
     private static let directoryCutoffBatchSize = 16
     private static let directoryCutoffBatchDelay: TimeInterval = 1
     private static let maxUnlistedReads = 256
@@ -270,10 +278,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
     static let directoryRetryUsesWallClock = false
     // Protects a new message when the server clock runs slightly ahead of this Mac's.
     private static let clockTolerance: TimeInterval = 1
-    private static let maxUntraced = 40
-    private static let traceRetryDelay: TimeInterval = 5
-    // Beyond this, the title is too common for a few log requests to settle.
-    private static let maxCandidates = 5
     private static let maxRoomsCheckedForChanges = 30
 
     private struct DirectoryCutoff {
@@ -308,21 +312,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         }
     }
 
-    private struct DirectOpponent: Equatable {
-        let room: String
-        let member: String
-        let name: String
-
-        init?(room: DoorayRoomSummary, names: [String: String]) {
-            guard room.isDirect, let member = room.opponentId,
-                  let name = names[member].map(ChannelTitleMatcher.normalize), !name.isEmpty else { return nil }
-            self.room = room.channelId
-            self.member = member
-            self.name = name
-        }
-
-    }
-
     private let fetcher: any RoomDirectoryFetching
     private let clock: any ClockPort
     private let scheduler: any SchedulerPort
@@ -330,12 +319,14 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
     private let logger: (any LoggerPort)?
     private let directoryWatcher: DoorayLogWatcher?
     private let notificationContext: MessengerNotificationContext?
-    private let pairing: DeliveryPairing?
+    private let connectionMonitor: ServerConnectionMonitor?
     private let calendar: any CalendarPort
     // Used on `queue` only.
     private lazy var feed = RoomMessageFeed(
-        fetcher: fetcher, clock: clock, calendar: calendar, scheduler: scheduler, logger: logger, pairing: pairing,
-        deliver: { [weak self] in self?.publish($0) }
+        fetcher: fetcher, clock: clock, calendar: calendar, scheduler: scheduler, logger: logger,
+        deliver: { [weak self] in self?.publish($0) },
+        publishRecent: { [weak self] messages in self?.handlerLock.withLock { self?._recentNotifications = messages } },
+        requestReload: { [weak self] in self?.scheduleDirectoryReload(for: .recovery) }
     )
     private let accountGenerationProvider: @Sendable (String?) -> UInt64?
     private let readClockGeneration: @Sendable () -> UInt64
@@ -347,7 +338,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
     private let queue = DispatchQueue(label: "io.github.ddangjin.dooray-board.room-read-sync", qos: .utility)
     private let handlerLock = NSLock()
     private var _onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
-    private var _onResolved: (@Sendable (DoorayNotification, UUID) -> Void)?
+    private var _recentNotifications: [DoorayNotification] = []
     private var _onMessageChange: (@Sendable (MessageChange, String?, UInt64?) -> Void)?
     private var _retainedMessages: (@Sendable (_ tenantHost: String?, _ accountGeneration: UInt64) -> [String: Set<Int64>])?
     private var _onThreadCandidates: (@Sendable (_ ids: [String], _ tenantHost: String) -> Void)?
@@ -379,7 +370,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
     private var isLoadingDirectory = false
     private var hasDirectory = false
     private var hasCompleteTitles = false
-    private var hasReliableTitles: Bool { hasCompleteTitles && directoryWatcher?.hasUsableTitleDirectory != false }
     private var membershipRetriedThrough: UInt64 = 0
     private typealias SocketRead = (id: String, through: Int64)
     private var waitingReads: [SocketRead] = []
@@ -397,8 +387,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
     private var titledRooms: [String: String] = [:]
     // Kept across reconnects of the same account when a later request fails.
     private var notificationAccount: MessengerNotificationRule.Account?
-    private var directOpponents: [String: DirectOpponent]?
-    private var verifiesAccountOwnedTitles: Bool { directoryWatcher?.ownsTitleMappingCache == true }
 
     // Previous positions and failures select work only. Every receipt comes from the current connection.
     private var directoryHost: String?
@@ -407,8 +395,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
     private var failedReads: [String: ReadFailure] = [:]
     private var readFailureRevision: UInt64 = 0
 
-    // Deliveries that may belong to an unknown thread, until the room list can name the thread's parent.
-    private var untraced: [DoorayNotification] = []
+    // Replies from this time on may belong to threads nobody has reported yet.
+    private var threadGapBeganAt: Date?
 
     public init(
         fetcher: any RoomDirectoryFetching,
@@ -418,7 +406,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         callbackQueue: DispatchQueue? = .main,
         directoryWatcher: DoorayLogWatcher? = nil,
         notificationContext: MessengerNotificationContext? = nil,
-        pairing: DeliveryPairing? = nil,
+        connectionMonitor: ServerConnectionMonitor? = nil,
         calendar: any CalendarPort = SystemCalendar(),
         accountGenerationProvider: @escaping @Sendable (String?) -> UInt64?,
         readClockGeneration: @escaping @Sendable () -> UInt64,
@@ -436,12 +424,13 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         self.callbackQueue = callbackQueue
         self.directoryWatcher = directoryWatcher
         self.notificationContext = notificationContext
-        self.pairing = pairing
+        self.connectionMonitor = connectionMonitor
         self.calendar = calendar
         self.accountGenerationProvider = accountGenerationProvider
         self.readClockGeneration = readClockGeneration
         self.apply = apply
         // Catch-up counts messages from here on, not from the first connection.
+        threadGapBeganAt = clock.now()
         _ = feed
     }
 
@@ -450,10 +439,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         set { handlerLock.withLock { _onNotifications = newValue } }
     }
 
-    public var onResolved: (@Sendable (DoorayNotification, UUID) -> Void)? {
-        get { handlerLock.withLock { _onResolved } }
-        set { handlerLock.withLock { _onResolved = newValue } }
-    }
+    /// The latest messages, including those from before the app started.
+    public var recentNotifications: [DoorayNotification] { handlerLock.withLock { _recentNotifications } }
 
     /// Receives edits and deletions that happened while the socket was disconnected.
     public var onMessageChange: (@Sendable (MessageChange, String?, UInt64?) -> Void)? {
@@ -467,7 +454,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         set { handlerLock.withLock { _retainedMessages = newValue } }
     }
 
-    /// Receives threads that may hold a delivery titled after its parent room.
+    /// Receives threads that changed while the socket was disconnected.
     public var onThreadCandidates: (@Sendable (_ ids: [String], _ tenantHost: String) -> Void)? {
         get { handlerLock.withLock { _onThreadCandidates } }
         set { handlerLock.withLock { _onThreadCandidates = newValue } }
@@ -511,6 +498,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
             }
         case .connected, .disconnected:
             let receivedAt = clock.now()
+            // Synchronously, so that a socket stopped on purpose can still withdraw it.
+            connectionMonitor?.connecting()
             let connection = connectionLock.withLock {
                 latestConnection &+= 1
                 logger?.log(ReadSyncReadiness.server.record(false))
@@ -551,7 +540,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
     }
 
     private func reset(connection: UInt64, at receivedAt: Date, tenantHost: String?, accountGeneration: UInt64?) {
-        directOpponents = nil
         self.connection = connection
         logConnectionID = accountGeneration.map { _ in UUID() }
         self.accountGeneration = accountGeneration
@@ -573,14 +561,14 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         isLookingUp = false
         directoryReloadDue = false
         directoryRecoveryPending = false
-        feed.disconnect(at: receivedAt)
+        feed.disconnect()
+        threadGapBeganAt = threadGapBeganAt ?? receivedAt
         if let accountGeneration, directoryHost != tenantHost || directoryGeneration != accountGeneration {
             let isFirstAccount = directoryGeneration == nil
             directoryGeneration = accountGeneration
             directoryHost = tenantHost
             directoryReadPositions = RoomReadEvidence()
             failedReads.removeAll()
-            untraced.removeAll()
             notificationAccount = nil
             notificationContext?.clear()
             feed.changeAccount(isFirst: isFirstAccount)
@@ -663,6 +651,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
     private func setDirectoryReady(_ ready: Bool) {
         guard hasDirectory != ready else { return }
         hasDirectory = ready
+        if !ready { connectionMonitor?.connecting() }
         // Serialize the record with connection invalidation, not just the fetch callback.
         connectionLock.withLock {
             guard latestConnection == connection else { return }
@@ -781,33 +770,21 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
                 sync.scheduleMembershipRecheck()
                 if sync.hasCompleteTitles {
                     sync.titledRooms = served.reduce(into: [:]) { $0[$1.receipt.channelId] = $1.trimmedTitle }
-                    if sync.verifiesAccountOwnedTitles {
-                        sync.directOpponents = Self.directDirectory(rooms, names: names)
-                    }
                 } else {
                     sync.titledRooms.removeAll()
-                    sync.directOpponents = nil
                     sync.scheduleDirectoryReload(for: .recovery)
                 }
                 sync.updateNotificationSettings(from: rooms)
                 sync.logger?.log("read-sync", "directoryLoaded", fields: titleCounts)
                 sync.lookUpNextRead()
-                sync.traceWaitingDeliveries()
                 sync.findMissedChanges()
             }
         }
     }
 
-    private func publish(_ outputs: [RoomMessageFeed.Output]) {
-        let (notify, resolve) = handlerLock.withLock { (_onNotifications, _onResolved) }
-        let deliver: @Sendable () -> Void = {
-            let arrivals = outputs.filter { $0.delivery == nil }.map(\.message)
-            if !arrivals.isEmpty { notify?(arrivals) }
-            for output in outputs {
-                if let delivery = output.delivery { resolve?(output.message, delivery) }
-            }
-        }
-        if let callbackQueue { callbackQueue.async(execute: deliver) } else { deliver() }
+    private func publish(_ messages: [DoorayNotification]) {
+        guard let notify = onNotifications else { return }
+        if let callbackQueue { callbackQueue.async { notify(messages) } } else { notify(messages) }
     }
 
     private func updateNotificationSettings(from rooms: [DoorayRoomSummary]) {
@@ -821,6 +798,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
                     account: sync.notificationAccount, tenantHost: roomScope.host, accountGeneration: roomScope.accountGeneration
                 )
                 sync.feed.update(rooms: rooms, account: sync.notificationAccount)
+                sync.connectionMonitor?.ready(hasRoomSettings: rooms.isEmpty || rooms.contains { $0.notification != .unknown })
+                sync.traceMissedThreads(in: rooms)
             }
         }
     }
@@ -840,7 +819,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         fetcher.fetchRecentChannelLogs(channelId: room, limit: Int(Self.maxLogs), roomScope: roomScope) { [weak self] page in
             self?.onQueue(for: connection) { sync in
                 let handler = sync.onMessageChange
-                for change in page.map({ Self.changes(to: sequences, in: $0) }) ?? [] {
+                let showsText = (sync.notificationAccount?.contentVisibility ?? .everything) == .everything
+                for change in page.map({ Self.changes(to: sequences, in: $0) }) ?? [] where showsText || change.kind == .deleted {
                     handler?(MessageChange(channelId: room, seq: change.seq, kind: change.kind), roomScope.host, roomScope.accountGeneration)
                 }
                 sync.findMissedChanges(in: rooms.dropFirst())
@@ -924,13 +904,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
                 return
             }
             let room = rooms.first
-            if includesTitle, let opponents = sync.directOpponents,
-               opponents[id] != room.flatMap({ DirectOpponent(room: $0, names: names) }) {
-                // Individual details can disprove a directory identity, but only a new
-                // complete list can establish that the opponent is still unique.
-                sync.directOpponents = nil
-                sync.scheduleDirectoryReload(for: .recovery)
-            }
             // An empty result is a thread; the thread watcher owns its reads.
             guard let room else {
                 sync.failedReads[id] = nil
@@ -1032,174 +1005,41 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         }
     }
 
-    /// Follows up on a delivery that no message shown so far explains.
-    public func resolve(_ delivery: DoorayNotification) {
-        guard let generation = delivery.roomReadAccountGeneration,
-              accountGenerationProvider(delivery.tenantHost) == generation,
-              delivery.recId > 0, !delivery.isTest, !delivery.hasUnverifiedTenantOrigin, delivery.thread == nil,
-              delivery.channelId == nil || delivery.channelIdInferredFromTitle,
-              !delivery.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        queue.async { [weak self] in
-            guard let self else { return }
-            let suspects = self.isCurrentConnection ? self.pairing?.suppressed(near: delivery) ?? [] : []
-            guard !suspects.isEmpty, suspects.count <= Self.maxCandidates else { return self.trace(delivery) }
-            self.readSuppressed(suspects[...], into: []) { sync, entries in
-                if !sync.identify(delivery, among: entries) { sync.trace(delivery) }
-            }
-        }
-    }
-
-    private typealias SuppressedEntry = (item: DeliveryPairing.Suppressed, entry: DoorayChannelLogEntry, sender: String?)
-
-    private func readSuppressed(
-        _ items: ArraySlice<DeliveryPairing.Suppressed>, into entries: [SuppressedEntry],
-        completion: @escaping @Sendable (RoomReadSynchronizer, [SuppressedEntry]) -> Void
-    ) {
-        guard let item = items.first, let roomScope = roomRequestScope else { return completion(self, entries) }
+    // A reply does not change its parent room in the list, and the socket reports only what happens while it is connected.
+    // The rooms' logs still link each root message to its thread. Those links only select candidates:
+    // the thread watcher verifies the reply and its read position.
+    private func traceMissedThreads(in rooms: [DoorayRoomSummary]) {
+        guard let began = threadGapBeganAt, let roomScope = roomRequestScope, onThreadCandidates != nil else { return }
         let connection = connection
-        fetcher.fetchReceivedEntry(channelId: item.channelId, seq: item.seq, roomScope: roomScope) { [weak self] entry in
+        fetcher.fetchHasUnreadThreads(roomScope: roomScope) { [weak self] hasUnread in
             self?.onQueue(for: connection) { sync in
-                guard let entry else { return sync.readSuppressed(items.dropFirst(), into: entries, completion: completion) }
-                let proceed: @Sendable (RoomReadSynchronizer, [String: String]) -> Void = { sync, names in
-                    sync.readSuppressed(
-                        items.dropFirst(), into: entries + [(item, entry, entry.senderName(resolving: names))], completion: completion
-                    )
-                }
-                guard let sender = entry.unnamedSenderId else { return proceed(sync, [:]) }
-                sync.fetcher.resolveMemberNames(memberIds: [sender], roomScope: roomScope) { [weak sync] names in
-                    sync?.onQueue(for: connection) { proceed($0, names) }
-                }
+                guard hasUnread else { return sync.threadGapBeganAt = nil }
+                let active = sync.clock.now().addingTimeInterval(-Self.threadParentActivity)
+                let parents = rooms.filter { $0.notification != .off && $0.updatedAt >= active }
+                    .sorted { ($0.updatedAt, $0.channelId) > ($1.updatedAt, $1.channelId) }
+                    .prefix(Self.maxThreadParents).map(\.channelId)
+                sync.traceThreads(through: parents[...], since: began.addingTimeInterval(-Self.threadClockTolerance), found: [], isComplete: true)
             }
         }
     }
 
-    /// Messenger announced a message that the rule kept off the board, so the card at least gets its room.
-    private func identify(_ delivery: DoorayNotification, among entries: [SuppressedEntry]) -> Bool {
-        guard let pairing else { return false }
-        let matches = entries.compactMap { item, entry, sender -> (reason: String, message: DoorayNotification)? in
-            let notification = ServerMessageFactory.notification(
-                for: entry, title: delivery.title, thread: item.thread, isDirect: item.isDirect, viewerId: item.viewerId,
-                sender: sender, mentionRule: MentionRule(), scope: .init(
-                    tenantHost: delivery.tenantHost, accountGeneration: delivery.roomReadAccountGeneration,
-                    tenantDiscriminator: delivery.tenantDiscriminator
-                )
-            )
-            let message = DeliveryPairing.ServerMessage(
-                notification: notification, alternateBodies: entry.translations, isDirect: item.isDirect
-            )
-            return pairing.matches(delivery, message) ? (item.reason, message.identifying(delivery)) : nil
+    private func traceThreads(through parents: ArraySlice<String>, since: Date, found: Set<String>, isComplete: Bool) {
+        guard let parent = parents.first, let roomScope = roomRequestScope else {
+            // An unanswered request leaves the gap to the next room list.
+            if isComplete { threadGapBeganAt = nil }
+            guard !found.isEmpty, let tenantHost else { return }
+            logger?.log("read-sync", "threadsTraced", fields: ["count": .number(found.count)])
+            onThreadCandidates?(found.sorted(), tenantHost)
+            return
         }
-        guard matches.count == 1, let match = matches.first else { return false }
-        let isRuleMiss = DeliveryPairing.isRuleDecision(match.reason)
-        pairing.recordExplained(delivery, isRuleMiss: isRuleMiss)
-        logger?.log("read-sync", isRuleMiss ? "ruleMiss" : "roomIdentified", level: isRuleMiss ? .warning : .info,
-                    fields: match.message.logFields.merging(["reason": .code(match.reason)]) { $1 })
-        publish([.init(message: match.message, delivery: delivery.id)])
-        return true
-    }
-
-    private func trace(_ delivery: DoorayNotification) {
-        guard !untraced.contains(where: { $0.hasSameLocalDelivery(as: delivery) }) else { return }
-        if untraced.count >= Self.maxUntraced { untraced.removeFirst() }
-        untraced.append(delivery)
-        traceWaitingDeliveries()
-    }
-
-    // The socket may still report the thread until the matching window closes.
-    private func traceWaitingDeliveries() {
-        guard hasReliableTitles, !isLoadingDirectory, isCurrentConnection else { return }
-        let now = clock.now()
-        var waiting: [DoorayNotification] = []
-        for delivery in untraced where delivery.tenantHost == tenantHost && delivery.roomReadAccountGeneration == accountGeneration
-            && pairing?.isWaiting(delivery) != false {
-            let parents = threadParents(of: delivery)
-            guard !parents.isEmpty else { continue }
-            let delay = min(DeliveryPairing.matchWindow, delivery.deliveredDate.addingTimeInterval(DeliveryPairing.matchWindow).timeIntervalSince(now))
-            guard delay > 0 else {
-                traceThread(of: delivery, through: parents, limit: Int(Self.maxLogs), isRetry: false)
-                continue
-            }
-            waiting.append(delivery)
-            let connection = connection
-            _ = scheduler.scheduleOnce(after: delay) { [weak self] in
-                self?.onQueue(for: connection) { $0.traceWaitingDeliveries() }
-            }
-        }
-        untraced = waiting
-    }
-
-    // Messenger no longer records the threads it notified about, and the socket reports only
-    // those that change while connected. The parent room's log still links each root message to its thread.
-    // Those links only select candidates: the thread watcher verifies the reply and its read position.
-    private func traceThread(of delivery: DoorayNotification, through parents: [String], limit: Int, isRetry: Bool) {
-        fetchLogs(of: parents[...], limit: limit, into: [:]) { sync, pages in
-            let earliest = delivery.deliveredDate.addingTimeInterval(-DeliveryPairing.matchWindow)
-            let threads = Set(pages.values.lazy.flatMap(\.entries).compactMap { entry in
-                entry.threadUpdatedAt.map { $0 >= earliest } == true ? entry.threadChannelId : nil
-            })
-            if !threads.isEmpty, let host = sync.tenantHost {
-                sync.logger?.log("read-sync", "threadsTraced", fields: ["count": .number(threads.count)])
-                sync.onThreadCandidates?(threads.sorted(), host)
-                return
-            }
-            let failed = pages.count < parents.count
-            if failed, !isRetry {
-                let connection = sync.connection
-                _ = sync.scheduler.scheduleOnce(after: Self.traceRetryDelay) { [weak sync] in
-                    sync?.onQueue(for: connection) { $0.traceThread(of: delivery, through: parents, limit: limit, isRetry: true) }
-                }
-                return
-            }
-            if !failed, limit < Self.maxThreadTraceLogs, pages.values.contains(where: \.hasPrev) {
-                sync.traceThread(of: delivery, through: parents, limit: Self.maxThreadTraceLogs, isRetry: isRetry)
-                return
-            }
-            sync.logger?.log("read-sync", "roomUnidentified", fields: [
-                "reason": failed ? "fetchFailed" : "noThread", "candidates": .number(parents.count),
-            ])
-        }
-    }
-
-    private func fetchLogs(
-        of rooms: ArraySlice<String>, limit: Int, into pages: [String: DoorayChannelLogsPage],
-        completion: @escaping @Sendable (RoomReadSynchronizer, [String: DoorayChannelLogsPage]) -> Void
-    ) {
-        guard let room = rooms.first, let roomScope = roomRequestScope else { return completion(self, pages) }
         let connection = connection
-        fetcher.fetchRecentChannelLogs(channelId: room, limit: limit, roomScope: roomScope) { [weak self] page in
+        fetcher.fetchRecentChannelLogs(channelId: parent, limit: Int(Self.maxLogs), roomScope: roomScope) { [weak self] page in
             self?.onQueue(for: connection) { sync in
-                var pages = pages
-                pages[room] = page
-                sync.fetchLogs(of: rooms.dropFirst(), limit: limit, into: pages, completion: completion)
+                let threads = (page?.entries ?? []).compactMap { entry in
+                    entry.threadUpdatedAt.map { $0 >= since } == true ? entry.threadChannelId : nil
+                }
+                sync.traceThreads(through: parents.dropFirst(), since: since, found: found.union(threads), isComplete: isComplete && page != nil)
             }
-        }
-    }
-
-    private func threadParents(of delivery: DoorayNotification) -> [String] {
-        guard verifiesAccountOwnedTitles else { return [] }
-        for title in ChannelTitleMatcher.possibleParentTitles(fromThreadTitle: delivery.title) {
-            let rooms = (directoryWatcher?.candidateChannelIds(forTitle: title, tenantHost: tenantHost) ?? [])
-                .union(directOpponents(forTitle: title).keys)
-            if !rooms.isEmpty { return rooms.count <= Self.maxCandidates ? rooms.sorted() : [] }
-        }
-        return []
-    }
-
-    private static func directDirectory(_ rooms: [DoorayRoomSummary], names: [String: String]) -> [String: DirectOpponent]? {
-        var seen: Set<String> = []
-        var opponents: [String: DirectOpponent] = [:]
-        for room in rooms {
-            guard seen.insert(room.channelId).inserted else { return nil }
-            if let opponent = DirectOpponent(room: room, names: names) { opponents[room.channelId] = opponent }
-        }
-        return opponents
-    }
-
-    private func directOpponents(forTitle title: String) -> [String: DirectOpponent] {
-        guard let directOpponents else { return [:] }
-        let name = ChannelTitleMatcher.normalize(title)
-        return directOpponents.filter {
-            $0.value.name == name && $0.value.member != "0" && DoorayDeepLinkResolver.isStrictAsciiDigits($0.value.member)
         }
     }
 

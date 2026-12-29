@@ -6377,9 +6377,9 @@ struct BoardEngineTests {
             settings: SettingsSnapshot(displayMode: .dedicatedBoard, mentionKeywords: ["@김개발"])
         )
         // Watching status transition with same appId must not emit .renderBoard
-        let firstWatch = h.engine.updateWatcherStatus(.watching(appId: 10, lastRecId: 100))
+        let firstWatch = h.engine.updateConnectionStatus(.connected)
         #expect(firstWatch.count == 1)
-        let nextWatch = h.engine.updateWatcherStatus(.watching(appId: 10, lastRecId: 105))
+        let nextWatch = h.engine.updateConnectionStatus(.connected)
         #expect(nextWatch.isEmpty)
 
         // Midnight rollover via setDisplaySleeping(false) resets dailyHandledCount and lastHandledAt

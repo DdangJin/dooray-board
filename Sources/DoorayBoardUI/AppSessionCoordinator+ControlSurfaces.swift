@@ -57,7 +57,7 @@ extension AppSessionCoordinator {
         let highPriority = engine.highPriorityNavigation
         var state = QuickControlState(
             settings: settings,
-            watcherStatus: snapshot.watcherStatus,
+            connectionStatus: snapshot.connectionStatus,
             displays: displays,
             resolvedDisplay: resolvedDisplay,
             targetDisplayName: targetName ?? ScreenMatcher.defaultDisplayName(from: displays),
@@ -81,6 +81,7 @@ extension AppSessionCoordinator {
             calendar: cal
         )
         state.restartableInstalledUpdate = restartableInstalledUpdate
+        state.isFocusAccessDenied = settings.syncWithMacOSFocus && focusWatcher.isAccessDenied
         state.bannerReplayAllCount = recent.bannerReplayAllCount
         state.recentTitleRuleSources = recentRooms.sources
         state.settingsThreadParents = engine.settingsThreadParents
@@ -191,13 +192,7 @@ extension AppSessionCoordinator {
                 }
             }
         }
-        callbacks.onOpenFullDiskAccess = { [weak self] in
-            if let custom = hostActions.onOpenFullDiskAccess {
-                custom()
-            } else {
-                self?.openFullDiskAccessSettings()
-            }
-        }
+        callbacks.onOpenMessenger = { [weak self] in _ = self?.workspace.activateDoorayMessenger() }
         callbacks.onOpenSettingsWindow = hostActions.onOpenSettingsWindow ?? {}
         callbacks.onPresentUpdate = hostActions.onPresentUpdate ?? {}
         callbacks.onQuit = hostActions.onQuit ?? {}

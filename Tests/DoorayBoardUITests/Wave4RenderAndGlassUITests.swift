@@ -128,13 +128,13 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
             nowProvider: { clock },
             calendar: Calendar(identifier: .gregorian)
         )
-        panel.update(snapshot: BoardSnapshot(watcherStatus: .initializing), settings: settings, highlightedCardId: nil, pulseHighPriority: false)
+        panel.update(snapshot: BoardSnapshot(connectionStatus: .connecting), settings: settings, highlightedCardId: nil, pulseHighPriority: false)
         XCTAssertEqual(panel.standbyViewRebuildCountForTesting, 1)
 
-        // Second update in standby (watcher becomes healthy + pause toggled) reuses the same BoardStandbyView
+        // Second update in standby (server connected + pause toggled) reuses the same BoardStandbyView
         settings.isPaused = true
         panel.update(
-            snapshot: BoardSnapshot(watcherStatus: .watching(appId: 1, lastRecId: 10)),
+            snapshot: BoardSnapshot(connectionStatus: .connected),
             settings: settings,
             highlightedCardId: nil,
             pulseHighPriority: false
@@ -149,7 +149,7 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
                 DoorayNotification(recId: 1, title: "백엔드팀", subtitle: nil, body: "메시지", priority: .group, deliveredDate: clock, isTest: false, channelId: "c1"),
             ]
         )
-        panel.update(snapshot: BoardSnapshot(cards: [card], watcherStatus: .watching(appId: 1, lastRecId: 10)), settings: settings, highlightedCardId: nil, pulseHighPriority: false)
+        panel.update(snapshot: BoardSnapshot(cards: [card], connectionStatus: .connected), settings: settings, highlightedCardId: nil, pulseHighPriority: false)
         panel.triggerCardActionForTesting(.snooze(30 * 60), cardId: card.id)
         XCTAssertTrue(panel.isUndoToastVisibleForTesting)
         XCTAssertTrue(panel.undoToastMessageForTesting.contains(":"))
@@ -242,7 +242,7 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
         ])
         let state = QuickControlState(
             settings: SettingsSnapshot(),
-            watcherStatus: .watching(appId: 1, lastRecId: 1),
+            connectionStatus: .connected,
             displays: [], resolvedDisplay: nil, targetDisplayName: "기본 화면",
             highPriorityItems: [], recentItems: [], dismissedHistory: [],
             snoozedCards: [SnoozedCard(card: card, wakeAt: wakeAt)], recentTitles: [],
@@ -310,7 +310,7 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
         }
         let state1 = QuickControlState(
             settings: SettingsSnapshot(),
-            watcherStatus: .watching(appId: 1, lastRecId: 10),
+            connectionStatus: .connected,
             displays: [],
             resolvedDisplay: nil,
             targetDisplayName: "기본 화면",
@@ -338,7 +338,7 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
         // Same render state with bumped unused `now` drift should NOT rebuild QuickControlPanel
         let state2 = QuickControlState(
             settings: state1.settings,
-            watcherStatus: state1.watcherStatus,
+            connectionStatus: state1.connectionStatus,
             displays: state1.displays,
             resolvedDisplay: state1.resolvedDisplay,
             targetDisplayName: state1.targetDisplayName,
@@ -390,7 +390,7 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
 
         let state = StatusIconPresenter.build(
             settings: SettingsSnapshot(),
-            watcherStatus: .watching(appId: 1, lastRecId: 1),
+            connectionStatus: .connected,
             visibleCount: 2,
             visibleHighPriorityCount: 1,
             now: Date(),

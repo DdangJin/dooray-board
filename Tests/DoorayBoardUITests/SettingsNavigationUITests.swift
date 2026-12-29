@@ -355,7 +355,7 @@ final class SettingsNavigationUITests: XCTestCase {
     ) -> QuickControlState {
         QuickControlState(
             settings: settings,
-            watcherStatus: .initializing,
+            connectionStatus: .connecting,
             displays: [], resolvedDisplay: nil, targetDisplayName: "테스트 모니터",
             highPriorityItems: [], recentItems: [], dismissedHistory: [], snoozedCards: [],
             recentTitles: recentTitles, visibleCount: 0, hasPinnedCards: false, hasUnpinnedCards: false,

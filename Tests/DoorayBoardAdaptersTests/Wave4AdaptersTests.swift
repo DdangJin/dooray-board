@@ -2,7 +2,6 @@ import Darwin
 @testable import DoorayBoardAdapters
 import DoorayBoardCore
 import Foundation
-import SQLite3
 import Testing
 
 @Suite("Wave 4 Adapters & Energy Hardening", .serialized)
@@ -141,29 +140,10 @@ struct Wave4AdaptersTests {
         }
     }
 
-    @Test("UserNotedWatcher & DoorayLogWatcher keep kqueue cadence when WAL/log file is temporarily absent")
-    func watchersKeepKqueueWhenWalOrLogAbsent() throws {
+    @Test("DoorayLogWatcher keeps kqueue cadence when the log file is temporarily absent")
+    func logWatcherKeepsKqueueWhenLogAbsent() throws {
         try withTempDirectory { dir in
-            let dbPath = dir.appendingPathComponent("db").path
             let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-            let schemaSQL = """
-            CREATE TABLE IF NOT EXISTS app (app_id INTEGER PRIMARY KEY, identifier TEXT);
-            CREATE TABLE IF NOT EXISTS record (rec_id INTEGER PRIMARY KEY, app_id INTEGER, delivered_date REAL, data BLOB);
-            """
-            withTempSQLiteDB(at: dbPath) { db in
-                execSQLite(db, schemaSQL)
-                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
-            }
-
-            let unWatcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil)
-            unWatcher.start()
-            unWatcher.syncForTesting()
-            // db exists, db-wal does not exist (checkpointed), dirMonitor is watching -> must NOT drop to 2.0s aggressive poll
-            #expect(unWatcher.isUsingKqueueModeForTesting == true)
-            #expect(!scheduler.repeatingIntervals.contains(2.0))
-            unWatcher.stop()
-
             let logDir = dir.appendingPathComponent("dooray-logs", isDirectory: true)
             try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
             let logPath = logDir.appendingPathComponent("log.log").path
@@ -575,8 +555,8 @@ struct Wave4AdaptersTests {
         #expect(reservations.value == 1)
     }
 
-    @Test("DoorayThreadReplyWatcher does not falsely suppress replies from empty-body OS signal and skips redundant unread WAPI poll when OS alert delivered")
-    func threadWatcherSuppressionAndUnreadCorrelation() throws {
+    @Test("DoorayThreadReplyWatcher polls a tracked thread once per unread signal and emits the new reply")
+    func threadWatcherUnreadSignalPollsTrackedThread() throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
         let scheduler = FakeScheduler(clock: clock)
         let fetcher = CountingLogsFetcher()
@@ -589,8 +569,7 @@ struct Wave4AdaptersTests {
             clock: clock, monotonicClock: clock,
             calendar: StubCalendar(),
             scheduler: scheduler,
-            callbackQueue: nil,
-            initialLowPowerMode: false
+            callbackQueue: nil
         )
         let emitted = LockedArray<DoorayNotification>()
         watcher.onNotifications = { batch in
@@ -625,8 +604,6 @@ struct Wave4AdaptersTests {
         )
         watcher.flushForTesting()
 
-        // Empty-body record (like old channelMappingDiscovered) 5s ago MUST NOT suppress a real reply!
-        watcher.recordOSNotificationDelivered(threadWatcherOSNotification("888001", title: "글타래", body: "", at: clock.now()))
         clock.advance(by: 5.0)
         fetcher.setPage(
             DoorayChannelLogsPage(entries: [
@@ -636,17 +613,6 @@ struct Wave4AdaptersTests {
         )
 
         let baselineFetches = fetcher.fetchCount(for: "888001")
-        // 1. Unread bump WITH matching OS alert during 8s window suppresses WAPI fan-out poll
-        watcher.recordUnreadCountIncreased(activeChannelId: "888002")
-        watcher.flushForTesting()
-        watcher.recordOSNotificationDelivered(threadWatcherOSNotification("888002", title: "Other", body: "일반방 메시지", at: clock.now(), recId: 2))
-        watcher.flushForTesting()
-        scheduler.advance(by: 9.0)
-        watcher.flushForTesting()
-        #expect(fetcher.fetchCount(for: "888001") == baselineFetches)
-
-        // 2. Unread bump WITHOUT matching OS alert DOES trigger WAPI poll and emits seq=2 reply despite earlier empty-body signal!
-        clock.advance(by: 1.0)
         watcher.recordUnreadCountIncreased(activeChannelId: "888002")
         watcher.flushForTesting()
         scheduler.advance(by: 9.0)

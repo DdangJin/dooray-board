@@ -292,7 +292,7 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
                 let category = String(record.category)
                 guard result[category] == nil else { continue }
                 switch category {
-                case "watcher" where record.event == "status", "thread-watcher", "thread-socket", "thread-socket-rx", "dooray-log",
+                case "connection", "thread-watcher", "thread-socket", "thread-socket-rx", "dooray-log",
                      "read-sync" where record.event.hasPrefix("directory"):
                     result[category] = String(record.line)
                 default: break

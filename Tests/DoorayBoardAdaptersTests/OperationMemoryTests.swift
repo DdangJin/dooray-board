@@ -44,9 +44,9 @@ struct OperationMemoryTests {
             .init(footprintKiB: value.value, rssKiB: 50_000, processPeakKiB: 100_000)
         })
         let records = LockedArray<String>()
-        for _ in 0..<100 { meter.begin(.notificationDB) { records.append($0.message) }?() }
+        for _ in 0..<100 { meter.begin(.channelLogsRequest) { records.append($0.message) }?() }
         #expect(records.count == 1)
-        let finish = meter.begin(.notificationDB) { records.append($0.message) }
+        let finish = meter.begin(.channelLogsRequest) { records.append($0.message) }
         value.value += 2048
         finish?()
         #expect(records.count == 2)

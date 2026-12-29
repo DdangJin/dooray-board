@@ -142,128 +142,28 @@ struct AdaptersEndToEndTests {
         #expect(updated.summaryActionTag == "완료")
     }
 
-    @MainActor
-    @Test(arguments: [false, true], [false, true])
-    func queuedOSArrivalUsesMentionRuleAtAdmission(removeKeyword: Bool, customFactory: Bool) async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let db = dir.appendingPathComponent("db").path
-        let keyword = "release"
-        let clock = FakeClock()
-        let scheduler = FakeScheduler(clock: clock)
-        let store = InMemorySettingsStore(initial: SettingsSnapshot(
-            displayMode: .dedicatedBoard, filterMode: .dmAndMentionOnly, mentionKeywords: removeKeyword ? [keyword] : []
-        ))
-        let engine = BoardEngine(clock: clock, calendar: FakeCalendar(), settingsStore: store, scheduler: scheduler)
-        let explicitPriorityFactory: UserNotedWatcher.NotificationFactory = { recId, title, subtitle, body, date in
-            DoorayNotification(recId: recId, title: title, subtitle: subtitle, body: body, sender: "Reviewer",
-                               priority: .dm, deliveredDate: date, isTest: false)
-        }
-        let watcher = UserNotedWatcher(
-            dbDirPath: dir.path, clock: clock, scheduler: scheduler, settingsStore: store,
-            notificationFactory: customFactory ? explicitPriorityFactory : nil
-        )
-        let emitted = LockedArray<DoorayNotification>()
-        watcher.onEvent = { event in
-            guard case .notifications(let items) = event else { return }
-            emitted.append(contentsOf: items)
-            engine.showBatch(items)
-        }
-        withTempSQLiteDB(at: db) { conn in
-            execSQLite(conn, "CREATE TABLE app (app_id INTEGER PRIMARY KEY, identifier TEXT);")
-            execSQLite(conn, "CREATE TABLE record (rec_id INTEGER PRIMARY KEY, app_id INTEGER, delivered_date REAL, data BLOB);")
-            execSQLite(conn, "INSERT INTO app VALUES (1, 'com.dooray.messenger');")
-        }
-        watcher.pollOnceForTesting()
-        withTempSQLiteDB(at: db) { conn in
-            insertTestRecord(conn, recId: 1, appId: 1, deliveredDate: clock.now(),
-                             data: makeNotifPlist(title: "Project Room", subtitle: "", body: "Reviewer: release checklist"))
-        }
-        watcher.pollOnceForTesting()
-        let queued = try #require(watcher.latestNotification)
-        #expect(queued.priority == (customFactory ? .dm : (removeKeyword ? .mention : .group)))
-        #expect(emitted.elements.isEmpty)
-
-        store.update { $0.mentionKeywords = removeKeyword ? [] : [keyword] }
-        engine.reclassifyAll()
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async { continuation.resume() }
-        }
-
-        #expect(emitted.elements.map(\.id) == [queued.id])
-        let visible = engine.snapshot.cards.flatMap(\.messages)
-        #expect(visible.map(\.id) == (removeKeyword && !customFactory ? [] : [queued.id]))
-        #expect(visible.map(\.priority) == (customFactory ? [.dm] : (removeKeyword ? [] : [.mention])))
-    }
-
     @Test(arguments: [false, true])
-    func databaseCanReuseVisibleNotificationRowID(replaceFile: Bool) throws {
-        try withTempDirectory { dir in
-            let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-            let engine = BoardEngine(
-                clock: clock,
-                calendar: FakeCalendar(),
-                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
-                scheduler: scheduler
-            )
-            let db = dir.appendingPathComponent("db").path
-            let replacement = dir.appendingPathComponent("db.next").path
-            let watcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil)
-            let emitted = LockedArray<DoorayNotification>()
-            watcher.onEvent = { event in
-                if case .notifications(let items) = event {
-                    emitted.append(contentsOf: items)
-                    _ = engine.showBatch(items)
-                }
-            }
+    func roomMessageUsesMentionRuleAtAdmission(hasKeyword: Bool) throws {
+        let keyword = "release"
+        let h = RoomFeedHarness()
+        let store = InMemorySettingsStore(initial: SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .dmAndMentionOnly, mentionKeywords: hasKeyword ? [] : [keyword]
+        ))
+        let engine = BoardEngine(clock: h.clock, calendar: FakeCalendar(), settingsStore: store, scheduler: h.scheduler)
+        h.connect()
+        h.post(h.entry(5, text: "release checklist"))
+        h.advance(by: 1)
+        let queued = try #require(h.shown.elements.first)
+        #expect(h.shown.elements.count == 1)
+        #expect(queued.priority == .group)
 
-            func createDatabase(_ path: String) {
-                withTempSQLiteDB(at: path) { conn in
-                    execSQLite(conn, "CREATE TABLE app (app_id INTEGER PRIMARY KEY, identifier TEXT);")
-                    execSQLite(conn, "CREATE TABLE record (rec_id INTEGER PRIMARY KEY, app_id INTEGER, delivered_date REAL, data BLOB);")
-                    execSQLite(conn, "INSERT INTO app VALUES (1, 'com.dooray.messenger');")
-                }
-            }
+        store.update { $0.mentionKeywords = hasKeyword ? [keyword] : [] }
+        engine.reclassifyAll()
+        engine.showBatch([queued])
 
-            func insertRow3(_ path: String, room: String, body: String) {
-                withTempSQLiteDB(at: path) { conn in
-                    insertTestRecord(conn, recId: 3, appId: 1, deliveredDate: clock.now(), data: makeNotifPlist(title: room, subtitle: "", body: body))
-                }
-            }
-
-            createDatabase(db)
-            watcher.pollOnceForTesting(force: true)
-            insertRow3(db, room: "기존 대화방", body: "김개발: 기존 메시지")
-            watcher.pollOnceForTesting(force: true)
-            try #require(engine.snapshot.cards.map(\.title) == ["기존 대화방"])
-            clock.advance(by: 30)
-
-            if replaceFile {
-                createDatabase(replacement)
-                insertRow3(replacement, room: "새 대화방", body: "박개발: 다른 메시지")
-                for suffix in ["-wal", "-shm"] where FileManager.default.fileExists(atPath: db + suffix) {
-                    try FileManager.default.removeItem(atPath: db + suffix)
-                }
-                try #require(rename(replacement, db) == 0)
-            } else {
-                withTempSQLiteDB(at: db) { conn in
-                    execSQLite(conn, "DELETE FROM record WHERE rec_id = 3;")
-                }
-                watcher.pollOnceForTesting(force: true)
-                try #require(watcher.currentStatus == .watching(appId: 1, lastRecId: 0))
-                insertRow3(db, room: "새 대화방", body: "박개발: 다른 메시지")
-            }
-            watcher.pollOnceForTesting(force: true)
-            watcher.pollOnceForTesting(force: true)
-
-            let notifications = emitted.elements
-            #expect(notifications.map(\.recId) == [3, 3])
-            #expect(notifications.map(\.title) == ["기존 대화방", "새 대화방"])
-            #expect(Set(notifications.map(\.id)).count == 2)
-            #expect(engine.snapshot.cards.map(\.title).sorted() == ["기존 대화방", "새 대화방"].sorted())
-        }
+        let visible = engine.snapshot.cards.flatMap(\.messages)
+        #expect(visible.map(\.id) == (hasKeyword ? [queued.id] : []))
+        #expect(visible.map(\.priority) == (hasKeyword ? [.mention] : []))
     }
 
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])

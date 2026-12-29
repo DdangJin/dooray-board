@@ -9,21 +9,33 @@ enum ServerMessageFactory {
         let tenantDiscriminator: String?
     }
 
+    // The wording Messenger uses in place of hidden text.
+    private static let hiddenMessage = "새 메시지가 도착했습니다."
+    private static let hiddenReply = "새 댓글이 도착했습니다."
+    private static let hiddenTitle = "Dooray! Messenger"
+
     /// - Parameter isDirect: True only for a one-to-one room whose message was not sent by the viewer.
     static func notification(
         for entry: DoorayChannelLogEntry, title: String, thread: ThreadIdentity?, isDirect: Bool,
-        viewerId: String?, sender: String?, mentionRule: MentionRule, scope: Scope
+        viewerId: String?, sender: String?, mentionRule: MentionRule, scope: Scope,
+        visibility: MessengerNotificationRule.ContentVisibility = .everything
     ) -> DoorayNotification {
-        let body = entry.displayText
+        let isHidden = visibility != .everything
+        let hidesNames = visibility == .nothing
+        let body = isHidden ? (thread == nil ? hiddenMessage : hiddenReply) : entry.displayText
         var notification = NotificationClassifier.makeNotification(
-            recId: 0, title: title, subtitle: nil, body: body, deliveredDate: entry.sentAt, isTest: false,
-            channelId: entry.channelId, attachment: entry.attachment, rule: mentionRule, explicitSender: sender,
-            inferSenderFromBody: false, thread: thread, channelLogId: entry.channelLogId, channelSeq: entry.seq,
-            originalBody: entry.rawText
+            recId: 0, title: hidesNames ? hiddenTitle : title, subtitle: nil, body: body, deliveredDate: entry.sentAt, isTest: false,
+            channelId: entry.channelId, attachment: isHidden ? nil : entry.attachment, rule: mentionRule,
+            explicitSender: hidesNames ? nil : sender, inferSenderFromBody: false,
+            thread: hidesNames ? thread.map(withoutNames) : thread, channelLogId: entry.channelLogId, channelSeq: entry.seq,
+            originalBody: isHidden ? nil : entry.rawText
         )
         if isDirect {
             notification.hasVerifiedDirectOpponent = true
             if notification.priority != .mention { notification.priority = .dm }
+        } else if notification.priority == .dm {
+            // The classifier takes a message without a sender for a direct one, but the server names the room's kind.
+            notification.priority = entry.isBotMessage ? .bot : .group
         }
         if let viewerId, entry.mentionedMemberIds.contains(viewerId) {
             notification.hasDirectMemberMention = true
@@ -32,7 +44,11 @@ enum ServerMessageFactory {
         notification.tenantHost = scope.tenantHost
         notification.roomReadAccountGeneration = scope.accountGeneration
         notification.tenantDiscriminator = scope.tenantDiscriminator
-        notification.isCaptionedPhoto = entry.isImageFile && body == entry.text
+        notification.isCaptionedPhoto = !isHidden && entry.isImageFile && body == entry.text
         return notification
+    }
+
+    private static func withoutNames(_ thread: ThreadIdentity) -> ThreadIdentity {
+        ThreadIdentity(channelId: thread.channelId, parentChannelId: thread.parentChannelId, parentRoom: hiddenTitle, topic: "글타래")
     }
 }

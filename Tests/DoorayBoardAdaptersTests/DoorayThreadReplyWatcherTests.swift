@@ -28,14 +28,6 @@ func threadWatcherOSNotification(
     )
 }
 
-/// Hands over a macOS notification as the session coordinator does. It never names a channel.
-func deliverOSNotification(_ notification: DoorayNotification, to watcher: DoorayThreadReplyWatcher, pairing: DeliveryPairing) {
-    var delivery = notification
-    delivery.channelId = nil
-    _ = pairing.identify(delivery)
-    watcher.recordOSNotificationDelivered(notification)
-}
-
 @Suite("DoorayThreadReplyWatcher Parity & WAPI Integration", .serialized)
 struct DoorayThreadReplyWatcherTests {
     private final class StubLogsFetcher: @unchecked Sendable, ChannelLogsFetching {
@@ -130,6 +122,12 @@ struct DoorayThreadReplyWatcherTests {
         }
     }
 
+    private final class SocketStub: ThreadEventStreaming, @unchecked Sendable {
+        let receiver = LockedBox<(@Sendable (ThreadSocketEvent) -> Void)?>(nil)
+        func start(_ receive: @escaping @Sendable (ThreadSocketEvent) -> Void) { receiver.value = receive }
+        func stop() { receiver.value = nil }
+    }
+
     private struct StubDeepLinkResolver: DeepLinkResolverPort {
         let apiHost: String?
         func buildChannelURL(channelId: String?, memberId: String?) -> URL? { nil }
@@ -161,8 +159,7 @@ struct DoorayThreadReplyWatcherTests {
             logger: StubLogger(),
             callbackQueue: nil,
             unreadCheckDelay: 2,
-            minPollCooldown: 2,
-            initialLowPowerMode: false
+            minPollCooldown: 2
         )
         let emitted = LockedArray<DoorayNotification>()
         watcher.onNotifications = { for item in $0 { emitted.append(item) } }
@@ -200,8 +197,8 @@ struct DoorayThreadReplyWatcherTests {
         #expect(plainReply.cleanBody == "테스트: 완료")
     }
 
-    @Test("Tracks muted alert-room thread, baselines self posts, emits peer reply on unread increase, and avoids OS dupes")
-    func tracksMutedThreadEmitsPeerReplyAndDedupsOS() throws {
+    @Test("Tracks muted alert-room thread, baselines self posts and emits peer reply on unread increase")
+    func tracksMutedThreadEmitsPeerReply() throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_200_000))
         let scheduler = FakeScheduler(clock: clock)
         let settings = InMemorySettingsStore(initial: SettingsSnapshot(mentionKeywords: ["@김개발"]))
@@ -209,7 +206,6 @@ struct DoorayThreadReplyWatcherTests {
         let logger = StubLogger()
         let activeChannel = LockedBox<String?>("32520001")
 
-        let pairing = DeliveryPairing(clock: clock)
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: logsFetcher,
             settingsStore: settings,
@@ -220,9 +216,7 @@ struct DoorayThreadReplyWatcherTests {
             scheduler: scheduler,
             logger: logger,
             callbackQueue: nil,
-            minPollCooldown: 8,
-            initialLowPowerMode: false,
-            pairing: pairing
+            minPollCooldown: 8
         )
         let emitted = LockedArray<DoorayNotification>()
         watcher.onNotifications = { items in
@@ -375,37 +369,6 @@ struct DoorayThreadReplyWatcherTests {
         #expect(reply.cleanBody == "RE: 정정된 메모리 읽기 에러 1건")
         #expect(reply.priority == .group)
 
-        // 3. Duplicate guard when OS notification already delivered for seq=5
-        let seq5Time = clock.now().addingTimeInterval(5)
-        deliverOSNotification(threadWatcherOSNotification(
-            threadId, title: "Monitor Alerts | KR | 메모리 읽기 에러 발생", body: "이디자인: 정상 확인했습니다", at: seq5Time
-        ), to: watcher, pairing: pairing)
-        logsFetcher.setPage(
-            DoorayChannelLogsPage(
-                entries: [
-                    DoorayChannelLogEntry(
-                        id: "m5",
-                        channelId: threadId,
-                        seq: 5,
-                        type: 0,
-                        senderId: "3003",
-                        senderName: "이디자인",
-                        sentAt: seq5Time,
-                        text: "정상 확인했습니다",
-                        isBotMessage: false,
-                        attachment: nil
-                    ),
-                ],
-                hasPrev: false
-            ),
-            for: threadId
-        )
-        watcher.recordUnreadCountIncreased(activeChannelId: "32520001")
-        watcher.flushForTesting()
-        scheduler.advance(by: 8.0)
-        watcher.flushForTesting()
-        #expect(emitted.elements.count == 1)
-
         // A large unmapped room must also stay out of thread tracking.
         let bigRoomId = "99990001"
         logsFetcher.setPage(
@@ -453,8 +416,7 @@ struct DoorayThreadReplyWatcherTests {
             calendar: StubCalendar(),
             scheduler: scheduler,
             callbackQueue: nil,
-            minPollCooldown: 8,
-            initialLowPowerMode: false
+            minPollCooldown: 8
         )
         let emitted = LockedArray<DoorayNotification>()
         watcher.onNotifications = { items in
@@ -621,8 +583,7 @@ struct DoorayThreadReplyWatcherTests {
                 scheduler: scheduler,
                 callbackQueue: nil,
                 unreadCheckDelay: 0.05,
-                safetyPollInterval: 60.0,
-                initialLowPowerMode: false
+                safetyPollInterval: 60.0
             )
             let emitted = LockedArray<DoorayNotification>()
             let (emittedStream, emittedSink) = AsyncStream<Void>.makeStream()
@@ -665,7 +626,7 @@ struct DoorayThreadReplyWatcherTests {
         }
     }
 
-    @Test("Promotes thread attachment mentions, does not suppress rapid second reply after earlier OS alert, and throttles unread bumps without starving")
+    @Test("Promotes thread attachment mentions, emits a rapid second reply, and throttles unread bumps without starving")
     func threadAttachmentMentionRapidSecondReplyAndUnreadThrottle() throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_250_000))
         let scheduler = FakeScheduler(clock: clock)
@@ -673,7 +634,6 @@ struct DoorayThreadReplyWatcherTests {
         let logsFetcher = StubLogsFetcher()
         let activeChannel = LockedBox<String?>("32520001")
 
-        let pairing = DeliveryPairing(clock: clock)
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: logsFetcher,
             settingsStore: settings,
@@ -683,9 +643,7 @@ struct DoorayThreadReplyWatcherTests {
             calendar: StubCalendar(),
             scheduler: scheduler,
             callbackQueue: nil,
-            unreadCheckDelay: 8.0,
-            initialLowPowerMode: false,
-            pairing: pairing
+            unreadCheckDelay: 8.0
         )
         let emitted = LockedArray<DoorayNotification>()
         watcher.onNotifications = { items in
@@ -713,10 +671,7 @@ struct DoorayThreadReplyWatcherTests {
         )
         watcher.flushForTesting()
 
-        // OS delivered reply #1 at t0+2s; rapid reply #2 arrives at t0+5s with different body & attachment mention
-        deliverOSNotification(threadWatcherOSNotification(
-            threadId, title: "개발방 | 스레드 시작", body: "박리드: 첫 번째 답글", at: t0.addingTimeInterval(2)
-        ), to: watcher, pairing: pairing)
+        // Reply #1 arrives at t0+2s; rapid reply #2 arrives at t0+5s with a different body & attachment mention
         let mentionAtt = NotificationAttachment(title: "릴리즈 태스크", text: "@김개발 리뷰 요청", titleLink: nil, colorHex: nil)
         logsFetcher.setPage(
             DoorayChannelLogsPage(
@@ -738,19 +693,16 @@ struct DoorayThreadReplyWatcherTests {
         scheduler.advance(by: 4.0)
         watcher.flushForTesting()
 
-        #expect(emitted.elements.count == 1)
-        let secondReply = try #require(emitted.elements.first)
-        #expect(secondReply.cleanBody == "두 번째 다른 답글")
-        #expect(secondReply.priority == .mention)
+        #expect(emitted.elements.map(\.cleanBody) == ["첫 번째 답글", "두 번째 다른 답글"])
+        #expect(emitted.elements.map(\.priority) == [.group, .mention])
     }
 
-    @Test("Milestone 8: disarms idle timer when trackedThreads empty/pruned and keeps OS dupe fallback scoped")
-    func idleTimerDisarmTTLPruneAndScopedOSDupeGuard() throws {
+    @Test("Milestone 8: disarms idle timer when trackedThreads empty/pruned")
+    func idleTimerDisarmAndTTLPrune() throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_260_000))
         let scheduler = FakeScheduler(clock: clock)
         let settings = InMemorySettingsStore()
         let logsFetcher = StubLogsFetcher()
-        let pairing = DeliveryPairing(clock: clock)
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: logsFetcher,
             settingsStore: settings,
@@ -763,9 +715,7 @@ struct DoorayThreadReplyWatcherTests {
             unreadCheckDelay: 1.0,
             minPollCooldown: 10.0,
             safetyPollInterval: 60.0,
-            threadTTL: 300.0,
-            initialLowPowerMode: false,
-            pairing: pairing
+            threadTTL: 300.0
         )
         let emitted = LockedArray<DoorayNotification>()
         watcher.onNotifications = { items in
@@ -778,7 +728,6 @@ struct DoorayThreadReplyWatcherTests {
         // No tracked threads -> safety timer is not active
         #expect(scheduler.pendingCount == 0)
 
-        let threadA = "55010001"
         let threadB = "55010002"
         let t0 = clock.now()
         logsFetcher.setThreadSnapshot(threadWatcherSnapshot(threadB, seq: 1, readSeq: 1, at: t0, parent: "방B", topic: "스레드B 시작"))
@@ -803,10 +752,6 @@ struct DoorayThreadReplyWatcherTests {
         watcher.flushForTesting()
         #expect(scheduler.pendingCount == 1)
 
-        // Short OS text from ANOTHER room ("threadA") must NOT suppress short reply ("확인") in threadB
-        deliverOSNotification(threadWatcherOSNotification(
-            threadA, title: "방A", body: "확인", at: t0.addingTimeInterval(2)
-        ), to: watcher, pairing: pairing)
         logsFetcher.setPage(
             DoorayChannelLogsPage(
                 entries: [
@@ -881,8 +826,7 @@ struct DoorayThreadReplyWatcherTests {
             callbackQueue: nil,
             unreadCheckDelay: 2.0,
             minPollCooldown: 2.0,
-            safetyPollInterval: 60.0,
-            initialLowPowerMode: false
+            safetyPollInterval: 60.0
         )
         let emitted = LockedArray<DoorayNotification>()
         let readSyncs = LockedArray<(String, Set<String>)>()
@@ -1060,5 +1004,100 @@ struct DoorayThreadReplyWatcherTests {
         #expect(cReplies[0].cleanBody == "중간 답글")
         #expect(cReplies[1].sender == "이디자인")
         #expect(cReplies[1].cleanBody == "최신 답글")
+    }
+
+    enum SessionScenario: CaseIterable { case signedIn, signedOut, noTenant }
+
+    @Test("A failed attempt is reported as signed out only while Messenger has no session", arguments: SessionScenario.allCases)
+    func failedAttemptReportsMissingSession(scenario: SessionScenario) {
+        let host = "example.invalid"
+        let clock = FakeClock()
+        let scheduler = FakeScheduler(clock: clock)
+        let monitor = ServerConnectionMonitor(scheduler: scheduler)
+        let stream = SocketStub()
+        let hasSession = LockedBox(scenario == .signedIn)
+        let askedHosts = LockedArray<String>()
+        let watcher = DoorayThreadReplyWatcher(
+            logsFetcher: StubLogsFetcher(), settingsStore: InMemorySettingsStore(), memberIdProvider: { nil },
+            activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: nil,
+            eventStream: stream, apiHostProvider: { scenario == .noTenant ? nil : host }, accountGenerationProvider: { 1 },
+            connectionMonitor: monitor,
+            hasSession: {
+                askedHosts.append($0)
+                return hasSession.value
+            }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+        watcher.flushForTesting()
+        if scenario == .noTenant {
+            // Without a tenant there is no socket to attempt.
+            #expect(stream.receiver.value == nil)
+            #expect(monitor.currentStatus == .signedOut)
+            return
+        }
+        #expect(monitor.currentStatus == .connecting)
+
+        stream.receiver.value?(.connectFailed)
+        watcher.flushForTesting()
+        #expect(askedHosts.elements == [host])
+        #expect(monitor.currentStatus == (scenario == .signedIn ? .connecting : .signedOut))
+        scheduler.advance(by: 10, drain: watcher.flushForTesting)
+        #expect(monitor.currentStatus == (scenario == .signedIn ? .reconnecting : .signedOut))
+
+        // The next attempt after the user signs in still fails, but no longer for want of a session.
+        hasSession.value = true
+        stream.receiver.value?(.connectFailed)
+        watcher.flushForTesting()
+        #expect(monitor.currentStatus == .reconnecting)
+    }
+
+    @Test("A socket stopped while the display sleeps is not reported as a lost connection, a lost one is")
+    func displaySleepIsNotReconnecting() {
+        let h = RoomFeedHarness()
+        let stream = SocketStub()
+        let watcher = DoorayThreadReplyWatcher(
+            logsFetcher: StubLogsFetcher(), settingsStore: InMemorySettingsStore(), memberIdProvider: { nil },
+            activeChannelIdProvider: { nil }, clock: h.clock, monotonicClock: h.clock, scheduler: h.scheduler, callbackQueue: nil,
+            eventStream: stream, apiHostProvider: { RoomFeedHarness.host }, accountGenerationProvider: { 1 },
+            connectionMonitor: h.monitor
+        )
+        // The room list answers for the connection, as in the app.
+        watcher.onRoomSyncSignal = { [sync = h.sync] signal, tenantHost, _ in
+            sync.handle(signal, tenantHost: tenantHost, connectedAccountGeneration: 1)
+        }
+        h.fetcher.directory.value = [h.room("101", title: "배포 알림")]
+        func settle() {
+            watcher.flushForTesting()
+            h.sync.flushForTesting()
+        }
+        func connect() {
+            stream.receiver.value?(.connected(memberId: RoomFeedHarness.viewer))
+            settle()
+        }
+        watcher.start()
+        defer { watcher.stop() }
+        settle()
+        connect()
+        #expect(h.monitor.currentStatus == .connected)
+        let changes = LockedArray<ServerConnectionStatus>()
+        h.monitor.onStatusChanged = { changes.append($0) }
+
+        watcher.setDisplaySleeping(true)
+        settle()
+        #expect(stream.receiver.value == nil)
+        h.scheduler.advance(by: 60, drain: settle)
+        #expect(changes.elements.isEmpty)
+
+        watcher.setDisplaySleeping(false)
+        settle()
+        connect()
+        h.scheduler.advance(by: 60, drain: settle)
+        #expect(changes.elements.isEmpty)
+
+        stream.receiver.value?(.disconnected)
+        settle()
+        h.scheduler.advance(by: 10, drain: settle)
+        #expect(changes.elements == [.reconnecting])
     }
 }

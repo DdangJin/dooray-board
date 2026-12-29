@@ -11,7 +11,7 @@ public final class BoardStandbyView: NSView {
     private let summaryLabel = NSTextField(labelWithString: "")
     private let stack = NSStackView()
     private let ctaStack = NSStackView()
-    private var fdaButton: PillActionButton?
+    private var messengerButton: PillActionButton?
     private var resumeButton: PillActionButton?
     private var wakeAllButton: PillActionButton?
     private var resetFilterButton: PillActionButton?
@@ -21,11 +21,11 @@ public final class BoardStandbyView: NSView {
     private var centerYConstraint: NSLayoutConstraint!
     private var lastFontMultiplier: CGFloat = 0
 
-    private var currentWatcherStatus: WatcherStatus = .initializing
+    private var currentConnectionStatus: ServerConnectionStatus = .connecting
     private var currentSnoozedCards: [SnoozedCard] = []
     private var currentSettings: SettingsSnapshot = SettingsSnapshot()
 
-    public var onOpenFullDiskAccess: (() -> Void)?
+    public var onOpenMessenger: (() -> Void)?
     public var onTogglePause: (() -> Void)?
     public var onWakeAllSnoozed: (() -> Void)?
     public var onResetFilterToAll: (() -> Void)?
@@ -44,7 +44,7 @@ public final class BoardStandbyView: NSView {
     }
 
     public init(
-        watcherStatus: WatcherStatus,
+        connectionStatus: ServerConnectionStatus,
         snoozedCards: [SnoozedCard],
         settings: SettingsSnapshot,
         dailySummary: String?,
@@ -53,12 +53,12 @@ public final class BoardStandbyView: NSView {
         motionInput: AccessibilityMotionInput,
         now: Date = Date(),
         calendar: Calendar = .autoupdatingCurrent,
-        onOpenFullDiskAccess: (() -> Void)? = nil,
+        onOpenMessenger: (() -> Void)? = nil,
         onTogglePause: (() -> Void)? = nil,
         onWakeAllSnoozed: (() -> Void)? = nil,
         onResetFilterToAll: (() -> Void)? = nil
     ) {
-        self.onOpenFullDiskAccess = onOpenFullDiskAccess
+        self.onOpenMessenger = onOpenMessenger
         self.onTogglePause = onTogglePause
         self.onWakeAllSnoozed = onWakeAllSnoozed
         self.onResetFilterToAll = onResetFilterToAll
@@ -66,7 +66,7 @@ public final class BoardStandbyView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
 
         buildUI(
-            watcherStatus: watcherStatus,
+            connectionStatus: connectionStatus,
             snoozedCards: snoozedCards,
             settings: settings,
             dailySummary: dailySummary,
@@ -84,7 +84,7 @@ public final class BoardStandbyView: NSView {
     }
 
     private func buildUI(
-        watcherStatus: WatcherStatus,
+        connectionStatus: ServerConnectionStatus,
         snoozedCards: [SnoozedCard],
         settings: SettingsSnapshot,
         dailySummary: String?,
@@ -122,9 +122,9 @@ public final class BoardStandbyView: NSView {
         summaryLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
         summaryLabel.textColor = BoardColors.textWhite(alpha: 0.55)
 
-        let fda = PillActionButton(
-            title: "전체 디스크 접근 권한 설정 열기",
-            leadingSymbol: "lock.shield.fill",
+        let openMessenger = PillActionButton(
+            title: "두레이 메신저 열기",
+            leadingSymbol: "arrow.up.forward.app.fill",
             fontSize: 13,
             iconSize: 13,
             height: 34,
@@ -133,9 +133,9 @@ public final class BoardStandbyView: NSView {
             baseAlpha: 0.22,
             hoverAlpha: 0.34,
             borderAlpha: 0.42,
-            toolTip: "시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근 권한 열기",
+            toolTip: "두레이 메신저를 열어 로그인",
             onTap: { [weak self] in
-                self?.onOpenFullDiskAccess?()
+                self?.onOpenMessenger?()
             }
         )
         let resume = PillActionButton(
@@ -186,7 +186,7 @@ public final class BoardStandbyView: NSView {
                 self?.onResetFilterToAll?()
             }
         )
-        self.fdaButton = fda
+        self.messengerButton = openMessenger
         self.resumeButton = resume
         self.wakeAllButton = wakeAll
         self.resetFilterButton = resetFilter
@@ -217,7 +217,7 @@ public final class BoardStandbyView: NSView {
         NSLayoutConstraint.activate([centerXConstraint, centerYConstraint])
 
         configure(
-            watcherStatus: watcherStatus,
+            connectionStatus: connectionStatus,
             snoozedCards: snoozedCards,
             settings: settings,
             dailySummary: dailySummary,
@@ -230,7 +230,7 @@ public final class BoardStandbyView: NSView {
     }
 
     public func configure(
-        watcherStatus: WatcherStatus,
+        connectionStatus: ServerConnectionStatus,
         snoozedCards: [SnoozedCard],
         settings: SettingsSnapshot,
         dailySummary: String?,
@@ -240,7 +240,7 @@ public final class BoardStandbyView: NSView {
         now: Date = Date(),
         calendar: Calendar = .autoupdatingCurrent
     ) {
-        self.currentWatcherStatus = watcherStatus
+        self.currentConnectionStatus = connectionStatus
         self.currentSnoozedCards = snoozedCards
         self.currentSettings = settings
 
@@ -257,7 +257,7 @@ public final class BoardStandbyView: NSView {
 
         let isPaused = settings.isEffectivelyPaused(at: now, calendar: calendar)
         let (statusMsg, statusColor) = Self.resolvedStatusTextAndColor(
-            watcherStatus: watcherStatus,
+            connectionStatus: connectionStatus,
             snoozedCards: snoozedCards,
             settings: settings,
             now: now,
@@ -270,8 +270,8 @@ public final class BoardStandbyView: NSView {
         summaryLabel.isHidden = (dailySummary ?? "").isEmpty
 
         var activeCTAs: [PillActionButton] = []
-        if watcherStatus.isPermissionDenied, let fda = fdaButton {
-            activeCTAs = [fda]
+        if connectionStatus == .signedOut, let messenger = messengerButton {
+            activeCTAs = [messenger]
         } else if isPaused, let resume = resumeButton {
             let autoQuiet = settings.isQuietHoursActive(at: now, calendar: calendar)
                 || settings.isFocusSyncPauseActive(at: now)
@@ -285,7 +285,7 @@ public final class BoardStandbyView: NSView {
                 activeCTAs.append(wakeAll)
             }
         }
-        for candidate in [fdaButton, resumeButton, resetFilterButton, wakeAllButton].compactMap({ $0 }) {
+        for candidate in [messengerButton, resumeButton, resetFilterButton, wakeAllButton].compactMap({ $0 }) {
             let keep = activeCTAs.contains(where: { $0 === candidate })
             if keep {
                 if candidate.superview !== ctaStack {
@@ -304,17 +304,17 @@ public final class BoardStandbyView: NSView {
     }
 
     private static func resolvedStatusTextAndColor(
-        watcherStatus: WatcherStatus,
+        connectionStatus: ServerConnectionStatus,
         snoozedCards: [SnoozedCard],
         settings: SettingsSnapshot,
         now: Date,
         calendar: Calendar
     ) -> (String, NSColor) {
         let isPaused = settings.isEffectivelyPaused(at: now, calendar: calendar)
-        if watcherStatus.isPermissionDenied {
-            return ("전체 디스크 접근 권한을 허용해 주세요", .systemYellow)
-        } else if case .error(let msg) = watcherStatus {
-            return ("알림 감시 오류: \(msg)", .systemRed)
+        if connectionStatus == .signedOut {
+            return ("두레이 메신저에 로그인하면 알림을 받습니다", .systemYellow)
+        } else if connectionStatus == .reconnecting {
+            return ("두레이 서버에 다시 연결 중입니다. 연결되면 안 읽은 메시지를 표시합니다", .systemYellow)
         } else if isPaused {
             let statusMsg: String
             switch settings.pauseState(at: now, calendar: calendar) {
@@ -341,8 +341,10 @@ public final class BoardStandbyView: NSView {
                 statusMsg = "알림이 일시정지되었습니다"
             }
             return (statusMsg, .systemYellow)
-        } else if watcherStatus == .appNotFound {
-            return ("두레이 앱 알림 기록 대기 중", BoardColors.textWhite(alpha: 0.58))
+        } else if connectionStatus == .limited {
+            return ("방별 알림 설정을 확인할 수 없어 1:1과 직접 멘션만 표시합니다", .systemYellow)
+        } else if connectionStatus == .connecting {
+            return ("두레이 서버에 연결 중", BoardColors.textWhite(alpha: 0.58))
         } else if !snoozedCards.isEmpty, let earliest = snoozedCards.map(\.wakeAt).min() {
             let wakeText = BoardFormatters.formatWakeTime(earliest, relativeTo: now, calendar: calendar)
             let mins = max(1, Int(ceil(earliest.timeIntervalSince(now) / 60.0)))
@@ -378,7 +380,7 @@ public final class BoardStandbyView: NSView {
             summaryLabel.font = NSFont.systemFont(ofSize: round(12.5 * mult), weight: .regular)
         }
         let (statusMsg, statusColor) = Self.resolvedStatusTextAndColor(
-            watcherStatus: currentWatcherStatus,
+            connectionStatus: currentConnectionStatus,
             snoozedCards: currentSnoozedCards,
             settings: currentSettings,
             now: now,
@@ -435,7 +437,7 @@ public final class BoardStandbyView: NSView {
             targetCTAAlpha = 1.0
         }
         ctaStack.alphaValue = 1.0
-        for btn in [fdaButton, resumeButton, resetFilterButton, wakeAllButton].compactMap({ $0 }) {
+        for btn in [messengerButton, resumeButton, resetFilterButton, wakeAllButton].compactMap({ $0 }) {
             btn.alphaValue = targetCTAAlpha
         }
 

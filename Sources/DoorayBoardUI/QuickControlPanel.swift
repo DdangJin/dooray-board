@@ -33,7 +33,7 @@ public enum QuickControlLayout {
 
 public struct QuickControlState: Sendable {
     public var settings: SettingsSnapshot
-    public var watcherStatus: WatcherStatus
+    public var connectionStatus: ServerConnectionStatus
     public var displays: [DisplayDescriptor]
     public var resolvedDisplay: DisplayDescriptor?
     var canResetBoardWindowFrame: Bool { settings.boardPlacement == .window && resolvedDisplay != nil }
@@ -58,6 +58,7 @@ public struct QuickControlState: Sendable {
     public var summarizerAvailability: SummarizerAvailability
     public var updateStatus: AppUpdateStatus
     var restartableInstalledUpdate: AppUpdateInstallResult?
+    var isFocusAccessDenied = false
     public var loginItemState: LoginItemMenuState?
     public var appVersion: String
     public var now: Date
@@ -65,7 +66,7 @@ public struct QuickControlState: Sendable {
 
     public init(
         settings: SettingsSnapshot,
-        watcherStatus: WatcherStatus,
+        connectionStatus: ServerConnectionStatus,
         displays: [DisplayDescriptor],
         resolvedDisplay: DisplayDescriptor?,
         targetDisplayName: String,
@@ -89,7 +90,7 @@ public struct QuickControlState: Sendable {
         calendar: Calendar
     ) {
         self.settings = settings
-        self.watcherStatus = watcherStatus
+        self.connectionStatus = connectionStatus
         self.displays = displays
         self.resolvedDisplay = resolvedDisplay
         self.targetDisplayName = targetDisplayName
@@ -147,7 +148,7 @@ public struct QuickControlCallbacks {
     public var onSelectBannerPosition: (BannerPosition) -> Void = { _ in }
     public var onSelectDisplay: (String, UInt32?, String?) -> Void = { _, _, _ in }
     public var onPromptCustomDisplay: () -> Void = {}
-    public var onOpenFullDiskAccess: () -> Void = {}
+    public var onOpenMessenger: () -> Void = {}
     public var onOpenSettingsWindow: () -> Void = {}
     public var onPresentUpdate: () -> Void = {}
     public var onQuit: () -> Void = {}
@@ -260,7 +261,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     private struct RenderKey: Equatable {
         var settings: SettingsSnapshot
-        var watcherStatus: WatcherStatus
+        var connectionStatus: ServerConnectionStatus
         var displays: [DisplayDescriptor]
         var resolvedDisplay: DisplayDescriptor?
         var targetDisplayName: String
@@ -302,7 +303,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             visibleFrameOverride: NSRect?
         ) {
             self.settings = state.settings
-            self.watcherStatus = state.watcherStatus
+            self.connectionStatus = state.connectionStatus
             self.displays = state.displays
             self.resolvedDisplay = state.resolvedDisplay
             self.targetDisplayName = state.targetDisplayName
@@ -898,19 +899,19 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         increaseContrast: Bool
     ) -> NSView {
         let status: (title: String, symbol: String, color: NSColor)
-        switch state.watcherStatus {
-        case .initializing:
-            status = ("알림 감시 준비 중", "clock", .systemGray)
-        case .appNotFound:
-            status = ("두레이 알림 대기 중", "bell", .systemGray)
-        case .permissionDenied:
-            status = ("전체 디스크 접근 권한 필요", "exclamationmark.triangle.fill", .systemYellow)
-        case .error:
-            status = ("알림 감시 오류", "exclamationmark.circle.fill", .systemRed)
-        case .watching:
+        switch state.connectionStatus {
+        case .connecting:
+            status = ("두레이 서버에 연결 중", "clock", .systemGray)
+        case .signedOut:
+            status = ("두레이 메신저 로그인 필요", "exclamationmark.triangle.fill", .systemYellow)
+        case .reconnecting:
+            status = ("두레이 서버에 다시 연결 중", "exclamationmark.triangle.fill", .systemYellow)
+        case .limited where pauseState == .active:
+            status = ("1:1과 직접 멘션만 표시 중", "exclamationmark.triangle.fill", .systemYellow)
+        case .connected, .limited:
             switch pauseState {
             case .active:
-                status = ("알림 감시 중", "checkmark.circle.fill", .systemGreen)
+                status = ("알림 수신 중", "checkmark.circle.fill", .systemGreen)
             case .manualPaused:
                 status = ("알림 일시정지 중", "pause.circle.fill", .systemOrange)
             case .pausedUntil(let until):
@@ -973,9 +974,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 10
-        if state.watcherStatus.isPermissionDenied {
-            let allowButton = PillActionButton(
-                title: "권한 허용",
+        if state.connectionStatus == .signedOut {
+            let openButton = PillActionButton(
+                title: "메신저 열기",
                 fontSize: 11.5,
                 height: 28,
                 horizontalPadding: 9,
@@ -983,14 +984,14 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 baseAlpha: 0.20,
                 hoverAlpha: 0.32,
                 borderAlpha: increaseContrast ? 0.52 : 0.32,
-                toolTip: "전체 디스크 접근 권한 설정 열기",
+                toolTip: "두레이 메신저를 열어 로그인",
                 onTap: { [weak self] in
                     self?.dismiss()
-                    self?.callbacks.onOpenFullDiskAccess()
+                    self?.callbacks.onOpenMessenger()
                 }
             )
-            allowButton.setAccentTint(.systemYellow)
-            row.addArrangedSubview(allowButton)
+            openButton.setAccentTint(.systemYellow)
+            row.addArrangedSubview(openButton)
         }
 
         surface.addSubview(row)

@@ -51,16 +51,24 @@ public enum MessengerNotificationRule {
         }
     }
 
+    /// What a notification may reveal.
+    public enum ContentVisibility: Equatable, Sendable {
+        case everything
+        /// The room and the sender, but not what was written.
+        case senderOnly
+        /// Only that a message arrived.
+        case nothing
+    }
+
     public struct Account: Equatable, Sendable {
         public var desktopNotifications: Setting
-        /// False if notifications hide the message or its sender.
-        public var showsContent: Bool
+        public var contentVisibility: ContentVisibility
         /// `nil` allows notifications at any time.
         public var receiveWindow: ReceiveWindow?
 
-        public init(desktopNotifications: Setting, showsContent: Bool = true, receiveWindow: ReceiveWindow? = nil) {
+        public init(desktopNotifications: Setting, contentVisibility: ContentVisibility = .everything, receiveWindow: ReceiveWindow? = nil) {
             self.desktopNotifications = desktopNotifications
-            self.showsContent = showsContent
+            self.contentVisibility = contentVisibility
             self.receiveWindow = receiveWindow
         }
     }
@@ -85,16 +93,18 @@ public enum MessengerNotificationRule {
     }
 
     public enum Conversation: Equatable, Sendable {
-        case room(notification: Setting)
+        case room(notification: Setting, isDirect: Bool = false)
         case thread(isFollowing: Bool, parentNotification: Setting)
     }
 
     /// Declared in the order in which the conditions are checked.
     public enum Suppression: String, Sendable {
-        case ownMessage, systemMessage, reasoning, empty, notificationsOff, roomOff, notFollowing, outsideReceiveTime
+        case ownMessage, systemMessage, reasoning, empty, notificationsOff, roomOff, settingUnknown, notFollowing, outsideReceiveTime
     }
 
-    /// The first condition that keeps Messenger silent, or `nil` if it notifies. An unread setting counts as on.
+    /// The first condition that keeps Messenger silent, or `nil` if it notifies.
+    ///
+    /// Without a group room's setting, only a mention is shown: most rooms are silent, and showing them all would bury the rest.
     public static func suppression(
         of message: Message, in conversation: Conversation, account: Account?, now: Date, calendar: Calendar
     ) -> Suppression? {
@@ -104,8 +114,9 @@ public enum MessengerNotificationRule {
         if !message.hasContent { return .empty }
         if account?.desktopNotifications == .off { return .notificationsOff }
         switch conversation {
-        case .room(let notification):
+        case .room(let notification, let isDirect):
             if notification == .off { return .roomOff }
+            if notification == .unknown, !isDirect, !message.mentionsViewer { return .settingUnknown }
         case .thread(let isFollowing, let parentNotification):
             if parentNotification == .off { return .roomOff }
             if !isFollowing, !message.mentionsViewer { return .notFollowing }

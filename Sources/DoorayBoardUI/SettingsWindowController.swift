@@ -252,7 +252,8 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let globalHotKeysCheckbox = NSButton(checkboxWithTitle: "글로벌 단축키 사용 (⌃⌥⌘B/P/C/Z/O)", target: nil, action: nil)
     private let deepLinkCheckbox = NSButton(checkboxWithTitle: "카드 클릭 시 대화방 딥링크 이동 (재로딩 발생)", target: nil, action: nil)
     private let launchAtLoginCheckbox = NSButton(checkboxWithTitle: "로그인 시 자동 시작", target: nil, action: nil)
-    private let fdaStatusLabel = NSTextField(labelWithString: "")
+    private let focusAccessLabel = NSTextField(labelWithString: "")
+    private let focusAccessRow = NSStackView()
     private let openFdaButton = NSButton(title: "전체 디스크 접근 권한 열기", target: nil, action: nil)
     private let openLogButton = NSButton(title: "로그 파일 열기", target: nil, action: nil)
     private let updateCheckButton = NSButton(title: "업데이트 확인…", target: nil, action: nil)
@@ -463,26 +464,18 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             restartUpdateButton.isHidden = true
         }
 
-        switch state.watcherStatus {
-        case .permissionDenied:
-            fdaStatusLabel.stringValue = "전체 디스크 접근 권한: 권한 필요"
-            fdaStatusLabel.textColor = .systemOrange
-        case .watching, .appNotFound:
-            fdaStatusLabel.stringValue = "전체 디스크 접근 권한: 권한 허용됨"
-            fdaStatusLabel.textColor = .systemGreen
-        case .initializing:
-            fdaStatusLabel.stringValue = "전체 디스크 접근 권한: 확인 중…"
-            fdaStatusLabel.textColor = .secondaryLabelColor
-        case .error:
-            fdaStatusLabel.stringValue = "전체 디스크 접근 권한: 감시 오류"
-            fdaStatusLabel.textColor = .systemRed
-        }
+        // Only the Focus state is kept behind Full Disk Access.
+        focusAccessRow.isHidden = !s.syncWithMacOSFocus
+        focusAccessLabel.stringValue = state.isFocusAccessDenied
+            ? "집중 모드 상태를 읽으려면 전체 디스크 접근 권한이 필요합니다" : "집중 모드 상태를 읽고 있습니다"
+        focusAccessLabel.textColor = state.isFocusAccessDenied ? .systemOrange : .secondaryLabelColor
+        openFdaButton.isHidden = !state.isFocusAccessDenied
 
         let hasAnyMuted = s.hiddenRoomRuleCount > 0 || s.activeTemporaryMuteCount(at: state.now) > 0
         unmuteAllButton.isEnabled = hasAnyMuted
 
-        let watcherText = state.watcherStatus.menuDescription
-        footerStatusLabel.stringValue = "DoorayBoard v\(state.appVersion) · \(watcherText) · 대상: \(state.targetDisplayName)"
+        let connectionText = state.connectionStatus.menuDescription
+        footerStatusLabel.stringValue = "DoorayBoard v\(state.appVersion) · \(connectionText) · 대상: \(state.targetDisplayName)"
     }
 
     // MARK: - Testing Hooks
@@ -1060,6 +1053,16 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         focusSyncCheckbox.target = self
         focusSyncCheckbox.action = #selector(focusSyncToggled)
         stack.addArrangedSubview(makeCheckboxRow(focusSyncCheckbox))
+        focusAccessLabel.font = NSFont.systemFont(ofSize: 11)
+        openFdaButton.bezelStyle = .rounded
+        openFdaButton.controlSize = .small
+        openFdaButton.target = self
+        openFdaButton.action = #selector(openFullDiskAccessClicked)
+        focusAccessRow.orientation = .horizontal
+        focusAccessRow.alignment = .centerY
+        focusAccessRow.spacing = 8
+        focusAccessRow.setViews([focusAccessLabel, openFdaButton], in: .leading)
+        stack.addArrangedSubview(focusAccessRow)
 
         return container
     }
@@ -1285,18 +1288,12 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         launchAtLoginCheckbox.action = #selector(launchAtLoginToggled)
         stack.addArrangedSubview(makeCheckboxRow(launchAtLoginCheckbox))
 
-        fdaStatusLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        openFdaButton.bezelStyle = .rounded
-        openFdaButton.controlSize = .small
-        openFdaButton.target = self
-        openFdaButton.action = #selector(openFullDiskAccessClicked)
-
         openLogButton.bezelStyle = .rounded
         openLogButton.controlSize = .small
         openLogButton.target = self
         openLogButton.action = #selector(openLogFileClicked)
 
-        let diagRow = NSStackView(views: [fdaStatusLabel, openFdaButton, openLogButton])
+        let diagRow = NSStackView(views: [openLogButton])
         diagRow.orientation = .horizontal
         diagRow.alignment = .centerY
         diagRow.spacing = 8

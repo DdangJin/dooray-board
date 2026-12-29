@@ -1937,6 +1937,30 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
     }
 
+    public func fetchHasUnreadThreads(roomScope: RoomRequestScope, completion: @escaping @Sendable (Bool) -> Void) {
+        let cbQueue = callbackQueue
+        enrichQueue.async { [weak self] in
+            guard let self else { return Self.deliverOnQueue(cbQueue) { completion(true) } }
+            let tenant = self.currentTenant()
+            guard let requiredAccount = self.confirmedRoomAccount(for: roomScope, tenant: tenant) else {
+                return Self.deliverOnQueue(cbQueue) { completion(true) }
+            }
+            self.fetchNotificationSettingOnQueue(
+                "/messenger/v2/api/thread-channels/status", tenant: tenant, requiredAccount: requiredAccount,
+                decode: { ($0["content"] as? [String: Any])?["hasUnread"] as? Bool }
+            ) { [weak self] hasUnread in
+                guard let self else { return Self.deliverOnQueue(cbQueue) { completion(true) } }
+                self.deliverTenantResult(hasUnread ?? true, fallback: true, tenant: tenant, requiredAccount: requiredAccount, completion: completion)
+            }
+        }
+    }
+
+    /// Whether requests can be authenticated: Messenger has a session that the server has not turned down.
+    public func hasUsableSession(forHost host: String) -> Bool {
+        let signature = CookieFileSignature.capture(dbPath: cookieDBPath)
+        return !isRejectedSignatureActive(host: host, sig: signature) && readSessionCookie(host: host, sig: signature) != nil
+    }
+
     private func fetchNotificationSettingOnQueue<Setting: Sendable>(
         _ path: String, tenant: Tenant, requiredAccount: String, decode: @escaping @Sendable ([String: Any]) -> Setting?,
         completion: @escaping @Sendable (Setting?) -> Void

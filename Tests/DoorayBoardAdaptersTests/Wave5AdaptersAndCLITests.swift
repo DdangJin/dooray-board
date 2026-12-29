@@ -177,7 +177,7 @@ struct Wave5AdaptersAndCLITests {
         }
     }
 
-    @Test("DoorayThreadReplyWatcher checks attachment mentions and accumulates unread signals against partial OS alerts",
+    @Test("DoorayThreadReplyWatcher checks attachment mentions when unread signals prompt a poll",
           arguments: [true, false])
     func threadWatcherAttachmentMentionsAndUnreadDelta(mentionsViewer: Bool) throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
@@ -222,8 +222,7 @@ struct Wave5AdaptersAndCLITests {
             calendar: StubCalendar(),
             scheduler: scheduler,
             callbackQueue: nil,
-            unreadCheckDelay: 1.5,
-            initialLowPowerMode: false
+            unreadCheckDelay: 1.5
         )
         let delivered = LockedArray<[DoorayNotification]>()
         watcher.onNotifications = { delivered.append($0) }
@@ -244,13 +243,10 @@ struct Wave5AdaptersAndCLITests {
         )
         watcher.flushForTesting()
 
-        // Two unread count bumps arrive, while only ONE OS alert was delivered -> delta=1 remains -> WAPI poll MUST run.
+        // Two unread count bumps share one WAPI poll.
         let beforePollCount = fetcher.fetchCount(for: "9001")
         watcher.recordUnreadCountIncreased(activeChannelId: nil)
         watcher.flushForTesting()
-        watcher.recordOSNotificationDelivered(threadWatcherOSNotification(
-            "other-room", title: "다른 대화방", body: "첫 알림", at: clock.now()
-        ))
         watcher.recordUnreadCountIncreased(activeChannelId: nil)
         watcher.flushForTesting()
 
@@ -283,7 +279,7 @@ struct Wave5AdaptersAndCLITests {
         scheduler.advance(by: 2.0)
         watcher.flushForTesting()
 
-        #expect(fetcher.fetchCount(for: "9001") > beforePollCount)
+        #expect(fetcher.fetchCount(for: "9001") == beforePollCount + 1)
         let all = delivered.elements.flatMap { $0 }
         #expect(all.map(\.priority) == (mentionsViewer ? [.mention] : []))
     }
@@ -354,7 +350,10 @@ struct Wave5AdaptersAndCLITests {
         let jsonObject = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         #expect(jsonObject?["version"] as? String == AppConstants.appVersion)
         #expect(jsonObject?["runningPids"] != nil)
-        #expect(jsonObject?["usernotedReadOnly"] != nil)
+        #expect(jsonObject?["usernotedReadOnly"] == nil)
+        #expect(jsonObject?["deliveriesWithoutRoom"] == nil)
+        #expect(jsonObject?["lastWatcherStatus"] == nil)
+        #expect(jsonObject?["lastConnectionStatus"] is String)
         #expect(jsonObject?["displayStyle"] != nil)
         #expect(jsonObject?["privacyMode"] != nil)
         #expect(jsonObject?["pauseState"] != nil)

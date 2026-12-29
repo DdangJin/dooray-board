@@ -888,7 +888,7 @@ struct DoorayAttachmentEnricherTests {
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: enricher, settingsStore: InMemorySettingsStore(), memberIdProvider: { "9000" },
                 activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock, calendar: SystemCalendar(),
-                scheduler: scheduler, callbackQueue: nil, initialLowPowerMode: false
+                scheduler: scheduler, callbackQueue: nil
             )
             watcher.seedThreadCandidates([channelId])
             watcher.start()
@@ -5375,7 +5375,7 @@ struct DoorayAttachmentEnricherTests {
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: enricher, settingsStore: settings, memberIdProvider: { "9000" },
                 activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock, calendar: calendar,
-                scheduler: scheduler, callbackQueue: nil, initialLowPowerMode: false
+                scheduler: scheduler, callbackQueue: nil
             )
             let emitted = LockedArray<DoorayNotification>()
             let (emittedStream, emittedSink) = AsyncStream<Void>.makeStream()

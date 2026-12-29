@@ -111,12 +111,29 @@ struct MessengerSettingsTests {
             }
             let window = MessengerNotificationRule.ReceiveWindow(schedule: .weekdays(.init(startMinute: 510, endMinute: 1_200)))
             let expected = MessengerNotificationRule.Account(
-                desktopNotifications: .off, showsContent: false, receiveWindow: response == .complete ? window : nil
+                desktopNotifications: .off, contentVisibility: .senderOnly, receiveWindow: response == .complete ? window : nil
             )
             #expect(await fetch(generation) == (response == .noPreferences ? nil : expected))
             // Settings belong to the account that asked for them.
             #expect(await fetch(generation &+ 1) == nil)
         }
+    }
+
+    @Test("The preferences say how much a notification may reveal, and an unknown restriction reveals nothing",
+          arguments: [
+              ("ALL", MessengerNotificationRule.ContentVisibility.everything), ("SENDER", .senderOnly), ("NONE", .nothing),
+              ("TITLE", .nothing),
+          ])
+    func contentVisibility(wireValue: String, expected: MessengerNotificationRule.ContentVisibility) throws {
+        func account(_ rows: String) throws -> MessengerNotificationRule.Account? {
+            let preferences = try JSONSerialization.jsonObject(with: Data(#"{"contents":[\#(rows)]}"#.utf8)) as? [String: Any]
+            return MessengerNotificationRule.Account(preferences: try #require(preferences))
+        }
+        let notification = #"{"category":"notification","value":{"notification":"loud"}}"#
+        let range = #"{"category":"notificationRange","value":{"notificationRange":"\#(wireValue)"}}"#
+        #expect(try account("\(notification),\(range)") == .init(desktopNotifications: .on, contentVisibility: expected))
+        // Messenger shows everything until the user restricts it.
+        #expect(try account(notification) == .init(desktopNotifications: .on, contentVisibility: .everything))
     }
 
     @Test func receiveTimeSettingsKeepOnlyTheActiveSchedule() throws {
@@ -178,55 +195,74 @@ struct MessengerSettingsTests {
         #expect(h.roomNotification("101") == .off)
     }
 
-    enum ThreadScenario: CaseIterable { case parentOn, parentOff, parentOffMention, notificationsOff, systemMessage, reasoning }
+    private struct ThreadHarness {
+        static let host = "example.invalid"
 
-    @Test("Thread replies follow the parent room's setting", arguments: ThreadScenario.allCases)
-    func threadRepliesFollowTheParentRoom(scenario: ThreadScenario) {
         let clock = FakeClock()
         let stream = Stream()
         let fetcher = ThreadFetcher()
         let logger = StubLogger()
         let context = MessengerNotificationContext()
-        let pairing = DeliveryPairing(clock: clock)
-        let watcher = DoorayThreadReplyWatcher(
-            logsFetcher: fetcher, settingsStore: InMemorySettingsStore(), memberIdProvider: { nil },
-            activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock, scheduler: FakeScheduler(clock: clock),
-            logger: logger, callbackQueue: nil, initialLowPowerMode: false, eventStream: stream,
-            apiHostProvider: { "example.invalid" }, accountGenerationProvider: { 1 }, notificationContext: context,
-            pairing: pairing
-        )
         let shown = LockedArray<DoorayNotification>()
         let signals = LockedArray<RoomSyncSignal>()
-        watcher.onNotifications = { shown.append(contentsOf: $0) }
-        watcher.onRoomSyncSignal = { signal, _, _ in signals.append(signal) }
-        watcher.start()
-        watcher.flushForTesting()
-        defer { watcher.stop() }
-        let parentOff = scenario == .parentOff || scenario == .parentOffMention
-        context.replace(
-            rooms: ["201": parentOff ? .off : .on],
-            account: .init(desktopNotifications: scenario == .notificationsOff ? .off : .on),
-            tenantHost: "example.invalid", accountGeneration: 1
-        )
-        stream.receiver.value?(.connected(memberId: "42"))
-        stream.receiver.value?(.settingsChanged)
-        watcher.flushForTesting()
-        #expect(signals.elements == [.connected, .settingsChanged])
+        let changes = LockedArray<MessageChange>()
+        let watcher: DoorayThreadReplyWatcher
 
-        clock.advance(by: 5)
+        init() {
+            watcher = DoorayThreadReplyWatcher(
+                logsFetcher: fetcher, settingsStore: InMemorySettingsStore(), memberIdProvider: { nil },
+                activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock, scheduler: FakeScheduler(clock: clock),
+                logger: logger, callbackQueue: nil, eventStream: stream,
+                apiHostProvider: { Self.host }, accountGenerationProvider: { 1 }, notificationContext: context
+            )
+            watcher.onNotifications = { [shown] in shown.append(contentsOf: $0) }
+            watcher.onRoomSyncSignal = { [signals] signal, _, _ in signals.append(signal) }
+            watcher.onMessageChange = { [changes] change, _, _ in changes.append(change) }
+            watcher.start()
+            watcher.flushForTesting()
+        }
+
+        func replaceSettings(parent: MessengerNotificationRule.Setting, account: MessengerNotificationRule.Account) {
+            context.replace(rooms: ["201": parent], account: account, tenantHost: Self.host, accountGeneration: 1)
+        }
+
+        func send(_ events: ThreadSocketEvent...) {
+            for event in events { stream.receiver.value?(event) }
+            watcher.flushForTesting()
+        }
+
+        /// Reports a reply in a followed thread of room 201.
+        func post(_ entry: DoorayChannelLogEntry) {
+            fetcher.snapshot.value = DoorayThreadChannelsSnapshot(threads: [DoorayThreadChannelSummary(
+                isFollowing: true, viewerId: "42", channelId: entry.channelId, parentChannelId: "201", parentChannelTitle: "배포 알림",
+                parentChannelOpponentId: nil, parentChannelLogId: nil, rootMessageText: nil, title: "주제", seq: entry.seq, readSeq: 0,
+                unreadCount: 1, updatedAt: clock.now(), recentEntries: [entry]
+            )])
+            send(.changed(channelId: entry.channelId, seq: entry.seq))
+        }
+    }
+
+    enum ThreadScenario: CaseIterable { case parentOn, parentOff, parentOffMention, notificationsOff, systemMessage, reasoning }
+
+    @Test("Thread replies follow the parent room's setting", arguments: ThreadScenario.allCases)
+    func threadRepliesFollowTheParentRoom(scenario: ThreadScenario) {
+        let h = ThreadHarness()
+        defer { h.watcher.stop() }
+        let parentOff = scenario == .parentOff || scenario == .parentOffMention
+        h.replaceSettings(
+            parent: parentOff ? .off : .on, account: .init(desktopNotifications: scenario == .notificationsOff ? .off : .on)
+        )
+        h.send(.connected(memberId: "42"), .settingsChanged)
+        #expect(h.signals.elements == [.connected, .settingsChanged])
+
+        h.clock.advance(by: 5)
         var entry = DoorayChannelLogEntry(
             id: "m1", channelId: "301", seq: 1, type: scenario == .systemMessage ? 1 : 0, senderId: "7", senderName: "홍길동",
-            sentAt: clock.now(), text: "확인 부탁드립니다", isBotMessage: false, attachment: nil,
+            sentAt: h.clock.now(), text: "확인 부탁드립니다", isBotMessage: false, attachment: nil,
             mentionedMemberIds: scenario == .parentOffMention ? ["42"] : []
         )
         entry.isReasoning = scenario == .reasoning
-        fetcher.snapshot.value = DoorayThreadChannelsSnapshot(threads: [DoorayThreadChannelSummary(
-            isFollowing: true, viewerId: "42", channelId: "301", parentChannelId: "201", parentChannelTitle: "배포 알림",
-            parentChannelOpponentId: nil, parentChannelLogId: nil, rootMessageText: nil, title: "주제", seq: 1, readSeq: 0,
-            unreadCount: 1, updatedAt: clock.now(), recentEntries: [entry]
-        )])
-        stream.receiver.value?(.changed(channelId: "301", seq: 1))
-        watcher.flushForTesting()
+        h.post(entry)
 
         let reason: String? = switch scenario {
         case .parentOn: nil
@@ -235,16 +271,40 @@ struct MessengerSettingsTests {
         case .systemMessage: "systemMessage"
         case .reasoning: "reasoning"
         }
-        #expect(shown.elements.compactMap(\.channelSeq) == (reason == nil ? [1] : []))
-        let filtered = logger.messages.filter { $0.contains("event=filtered") }
+        #expect(h.shown.elements.compactMap(\.channelSeq) == (reason == nil ? [1] : []))
+        let filtered = h.logger.messages.filter { $0.contains("event=filtered") }
         #expect(filtered.map { $0.contains("reason=\(reason ?? "-")") } == (reason == nil ? [] : [true]))
+    }
 
-        // A withheld reply can still give its thread to a notification that macOS posts for it.
-        var delivery = threadWatcherOSNotification(nil, title: "배포 알림 | 주제", body: "홍길동: 확인 부탁드립니다", at: entry.sentAt)
-        delivery.tenantHost = "example.invalid"
-        delivery.roomReadAccountGeneration = 1
-        let withheld = pairing.suppressed(near: delivery)
-        #expect(withheld.map(\.reason) == (reason == nil || reason == "systemMessage" ? [] : [reason]))
-        #expect(withheld.allSatisfy { $0.thread?.channelId == "301" && $0.viewerId == "42" })
+    @Test("A reply whose text the user hides arrives without it, and only its deletion is passed on afterwards",
+          arguments: [MessengerNotificationRule.ContentVisibility.everything, .senderOnly, .nothing])
+    func threadRepliesFollowContentVisibility(visibility: MessengerNotificationRule.ContentVisibility) throws {
+        let h = ThreadHarness()
+        defer { h.watcher.stop() }
+        h.replaceSettings(parent: .on, account: .init(desktopNotifications: .on, contentVisibility: visibility))
+        h.send(.connected(memberId: "42"))
+
+        h.clock.advance(by: 5)
+        let attachment = NotificationAttachment(title: "비공개 첨부", text: "비공개 설명", titleLink: nil, colorHex: nil)
+        h.post(DoorayChannelLogEntry(
+            id: "m1", channelId: "301", seq: 1, type: 0, senderId: "7", senderName: "홍길동",
+            sentAt: h.clock.now(), text: "비공개 일정입니다", isBotMessage: false, attachment: attachment
+        ))
+
+        let reply = try #require(h.shown.elements.first)
+        #expect(h.shown.elements.count == 1)
+        #expect(reply.channelId == "301" && reply.channelSeq == 1)
+        let isHidden = visibility != .everything
+        #expect(reply.cleanBody == (isHidden ? "새 댓글이 도착했습니다." : "비공개 일정입니다"))
+        #expect(reply.attachment == (isHidden ? nil : attachment))
+        #expect(reply.title == (visibility == .nothing ? "Dooray! Messenger" : "배포 알림 | 주제"))
+        #expect(reply.sender == (visibility == .nothing ? nil : "홍길동"))
+
+        let edit = MessageChange(channelId: "301", seq: 1, kind: .edited("비공개 일정을 고쳤습니다"))
+        let deletion = MessageChange(channelId: "301", seq: 1, kind: .deleted)
+        h.send(.messageChanged(edit))
+        #expect(h.changes.elements == (isHidden ? [] : [edit]))
+        h.send(.messageChanged(deletion))
+        #expect(h.changes.elements == (isHidden ? [deletion] : [edit, deletion]))
     }
 }

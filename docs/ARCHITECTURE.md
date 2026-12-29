@@ -9,7 +9,7 @@ CI는 `test.sh`에서 지정한 테스트 타깃과 그 의존 타깃만 별도 
 | 타깃 | 파일 | 역할 |
 |---|---|---|
 | **`DoorayBoardCore`** *(순수 Foundation)* | [`DomainModels.swift`](../Sources/DoorayBoardCore/DomainModels.swift), [`MessageRevision.swift`](../Sources/DoorayBoardCore/MessageRevision.swift), [`SettingsSchema.swift`](../Sources/DoorayBoardCore/SettingsSchema.swift), [`Ports.swift`](../Sources/DoorayBoardCore/Ports.swift), [`RoomReadSync.swift`](../Sources/DoorayBoardCore/RoomReadSync.swift), [`MessengerNotificationRule.swift`](../Sources/DoorayBoardCore/MessengerNotificationRule.swift), [`ParsingAndClassification.swift`](../Sources/DoorayBoardCore/ParsingAndClassification.swift), [`TriageAndSummary.swift`](../Sources/DoorayBoardCore/TriageAndSummary.swift), [`LoginItemPolicy.swift`](../Sources/DoorayBoardCore/LoginItemPolicy.swift), [`AppUpdatePolicy.swift`](../Sources/DoorayBoardCore/AppUpdatePolicy.swift), [`BoardEngineContract.swift`](../Sources/DoorayBoardCore/BoardEngineContract.swift), [`BoardEngine.swift`](../Sources/DoorayBoardCore/BoardEngine.swift) ([`+Snooze`](../Sources/DoorayBoardCore/BoardEngine+Snooze.swift), [`+Enrichment`](../Sources/DoorayBoardCore/BoardEngine+Enrichment.swift), [`+Revision`](../Sources/DoorayBoardCore/BoardEngine+Revision.swift), [`+ReadSyncAndFilter`](../Sources/DoorayBoardCore/BoardEngine+ReadSyncAndFilter.swift), [`+Lifecycle`](../Sources/DoorayBoardCore/BoardEngine+Lifecycle.swift), [`+Helpers`](../Sources/DoorayBoardCore/BoardEngine+Helpers.swift)) | 도메인 모델(`ChannelCard`, `SnoozedCard`, `PriorityTier`), 설정 스키마(`SettingsSnapshot`), 스와이프/요약/로그인/업데이트 정책, 포트 프로토콜, 멘션/발신자/웹훅 파서·분류기, `BoardEngine` 상태 머신(`AppKit`·`RunLoop`·전역 상태 비의존) |
-| **`DoorayBoardAdapters`** *(OS/I/O 어댑터)* | [`SystemClock.swift`](../Sources/DoorayBoardAdapters/SystemClock.swift), [`StatSnapshot.swift`](../Sources/DoorayBoardAdapters/StatSnapshot.swift), [`SystemLoad.swift`](../Sources/DoorayBoardAdapters/SystemLoad.swift), [`ReadOnlySQLiteProbe.swift`](../Sources/DoorayBoardAdapters/ReadOnlySQLiteProbe.swift), [`UserDefaultsSettingsStore.swift`](../Sources/DoorayBoardAdapters/UserDefaultsSettingsStore.swift), [`UserNotedWatcher.swift`](../Sources/DoorayBoardAdapters/UserNotedWatcher.swift), [`DoorayLogWatcher.swift`](../Sources/DoorayBoardAdapters/DoorayLogWatcher.swift), [`RoomReadSynchronizer.swift`](../Sources/DoorayBoardAdapters/RoomReadSynchronizer.swift), [`RecentOriginals.swift`](../Sources/DoorayBoardAdapters/RecentOriginals.swift), [`MessengerNotificationContext.swift`](../Sources/DoorayBoardAdapters/MessengerNotificationContext.swift), [`RoomMessageFeed.swift`](../Sources/DoorayBoardAdapters/RoomMessageFeed.swift), [`ServerMessageFactory.swift`](../Sources/DoorayBoardAdapters/ServerMessageFactory.swift), [`DeliveryPairing.swift`](../Sources/DoorayBoardAdapters/DeliveryPairing.swift), [`DoorayDeepLinkResolver.swift`](../Sources/DoorayBoardAdapters/DoorayDeepLinkResolver.swift), [`FocusModeWatcher.swift`](../Sources/DoorayBoardAdapters/FocusModeWatcher.swift), [`GlobalHotKeyManager.swift`](../Sources/DoorayBoardAdapters/GlobalHotKeyManager.swift), [`DoorayAttachmentEnricher.swift`](../Sources/DoorayBoardAdapters/DoorayAttachmentEnricher.swift), [`DoorayThreadReplyWatcher.swift`](../Sources/DoorayBoardAdapters/DoorayThreadReplyWatcher.swift), [`AppleIntelligenceSummarizer.swift`](../Sources/DoorayBoardAdapters/AppleIntelligenceSummarizer.swift), [`ServiceManagementLoginItemManager.swift`](../Sources/DoorayBoardAdapters/ServiceManagementLoginItemManager.swift), [`GitHubReleaseUpdater.swift`](../Sources/DoorayBoardAdapters/GitHubReleaseUpdater.swift), [`MacWorkspaceAdapter.swift`](../Sources/DoorayBoardAdapters/MacWorkspaceAdapter.swift) | `usernoted` 읽기 전용 SQLite 워처, Dooray 로그 읽음/전환 동기화 워처, 글타래 답글 감시(`DoorayThreadReplyWatcher`), `config.json` 딥링크 리졸버, 집중 모드 워처, Carbon 단축키, `:memory:` 쿠키 + WAPI 첨부·로그 조회기(`ChannelLogsFetching`), 온디바이스 AI 요약기(`FoundationModels`), `SMAppService.mainApp` 로그인 항목 관리자, `GitHubReleaseUpdater`, `os.Logger` + `SESSION=` 마스킹 로거, `UserDefaults` 저장소, macOS 작업 공간 어댑터 |
+| **`DoorayBoardAdapters`** *(OS/I/O 어댑터)* | [`SystemClock.swift`](../Sources/DoorayBoardAdapters/SystemClock.swift), [`StatSnapshot.swift`](../Sources/DoorayBoardAdapters/StatSnapshot.swift), [`SystemLoad.swift`](../Sources/DoorayBoardAdapters/SystemLoad.swift), [`UserDefaultsSettingsStore.swift`](../Sources/DoorayBoardAdapters/UserDefaultsSettingsStore.swift), [`DoorayLogWatcher.swift`](../Sources/DoorayBoardAdapters/DoorayLogWatcher.swift), [`RoomReadSynchronizer.swift`](../Sources/DoorayBoardAdapters/RoomReadSynchronizer.swift), [`RecentOriginals.swift`](../Sources/DoorayBoardAdapters/RecentOriginals.swift), [`MessengerNotificationContext.swift`](../Sources/DoorayBoardAdapters/MessengerNotificationContext.swift), [`RoomMessageFeed.swift`](../Sources/DoorayBoardAdapters/RoomMessageFeed.swift), [`ServerMessageFactory.swift`](../Sources/DoorayBoardAdapters/ServerMessageFactory.swift), [`ServerConnectionMonitor.swift`](../Sources/DoorayBoardAdapters/ServerConnectionMonitor.swift), [`DoorayDeepLinkResolver.swift`](../Sources/DoorayBoardAdapters/DoorayDeepLinkResolver.swift), [`FocusModeWatcher.swift`](../Sources/DoorayBoardAdapters/FocusModeWatcher.swift), [`GlobalHotKeyManager.swift`](../Sources/DoorayBoardAdapters/GlobalHotKeyManager.swift), [`DoorayAttachmentEnricher.swift`](../Sources/DoorayBoardAdapters/DoorayAttachmentEnricher.swift), [`DoorayThreadReplyWatcher.swift`](../Sources/DoorayBoardAdapters/DoorayThreadReplyWatcher.swift), [`AppleIntelligenceSummarizer.swift`](../Sources/DoorayBoardAdapters/AppleIntelligenceSummarizer.swift), [`ServiceManagementLoginItemManager.swift`](../Sources/DoorayBoardAdapters/ServiceManagementLoginItemManager.swift), [`GitHubReleaseUpdater.swift`](../Sources/DoorayBoardAdapters/GitHubReleaseUpdater.swift), [`MacWorkspaceAdapter.swift`](../Sources/DoorayBoardAdapters/MacWorkspaceAdapter.swift) | `usernoted` 읽기 전용 SQLite 워처, Dooray 로그 읽음/전환 동기화 워처, 글타래 답글 감시(`DoorayThreadReplyWatcher`), `config.json` 딥링크 리졸버, 집중 모드 워처, Carbon 단축키, `:memory:` 쿠키 + WAPI 첨부·로그 조회기(`ChannelLogsFetching`), 온디바이스 AI 요약기(`FoundationModels`), `SMAppService.mainApp` 로그인 항목 관리자, `GitHubReleaseUpdater`, `os.Logger` + `SESSION=` 마스킹 로거, `UserDefaults` 저장소, macOS 작업 공간 어댑터 |
 | **`DoorayBoardUI`** *(AppKit HUD & 프레젠터)* | [`DesignTokens.swift`](../Sources/DoorayBoardUI/DesignTokens.swift), [`AppKitBridge.swift`](../Sources/DoorayBoardUI/AppKitBridge.swift), [`BoardPresenterContract.swift`](../Sources/DoorayBoardUI/BoardPresenterContract.swift), [`Presenters.swift`](../Sources/DoorayBoardUI/Presenters.swift), [`StatusIconPresenter.swift`](../Sources/DoorayBoardUI/StatusIconPresenter.swift), [`InteractiveControls.swift`](../Sources/DoorayBoardUI/InteractiveControls.swift), [`BannerCardView.swift`](../Sources/DoorayBoardUI/BannerCardView.swift), [`BannerPanel.swift`](../Sources/DoorayBoardUI/BannerPanel.swift), [`BoardCardView.swift`](../Sources/DoorayBoardUI/BoardCardView.swift), [`BoardHeaderView.swift`](../Sources/DoorayBoardUI/BoardHeaderView.swift), [`BoardStandbyView.swift`](../Sources/DoorayBoardUI/BoardStandbyView.swift), [`BotTickerBarView.swift`](../Sources/DoorayBoardUI/BotTickerBarView.swift), [`DedicatedBoardPanel.swift`](../Sources/DoorayBoardUI/DedicatedBoardPanel.swift), [`QuickControlPanel.swift`](../Sources/DoorayBoardUI/QuickControlPanel.swift), [`SettingsWindowController.swift`](../Sources/DoorayBoardUI/SettingsWindowController.swift), [`OverlayCoordinator.swift`](../Sources/DoorayBoardUI/OverlayCoordinator.swift), [`AppSessionCoordinator.swift`](../Sources/DoorayBoardUI/AppSessionCoordinator.swift), [`+ControlSurfaces`](../Sources/DoorayBoardUI/AppSessionCoordinator+ControlSurfaces.swift) | 프레젠터 상태 매핑, 포커스 비탈취 `NonActivatingOverlayPanel`, 배너·전용 보드·빠른 제어·설정 창 뷰/패널, `OverlayCoordinator` 이펙트 실행기, `AppSessionCoordinator` 세션 배선 및 단일 컨트롤 팩토리 (`DoorayBoardAdapters`·`SQLite3` 비의존) |
 | **`DoorayBoard`** *(실행 타깃)* | [`CLIOptions.swift`](../Sources/DoorayBoard/CLIOptions.swift), [`SingleInstanceLock.swift`](../Sources/DoorayBoard/SingleInstanceLock.swift), [`AppDelegate.swift`](../Sources/DoorayBoard/AppDelegate.swift) ([`+Menu`](../Sources/DoorayBoard/AppDelegate+Menu.swift), [`+Actions`](../Sources/DoorayBoard/AppDelegate+Actions.swift)), [`DoorayBoardMain.swift`](../Sources/DoorayBoard/DoorayBoardMain.swift) | CLI 인자 파서(`CLIParser`), POSIX 단일 인스턴스 락(`SingleInstanceLock`), `SIGTERM`/`SIGINT` 처리, 메뉴 막대/시스템 옵저버/앱 조립 루트(`AppDelegate`) |
 | **`DoorayBoardScreenshots`** *(보조 실행 타깃)* | [`DoorayBoardScreenshotsMain.swift`](../Sources/DoorayBoardScreenshots/DoorayBoardScreenshotsMain.swift) | 합성 데이터로 보드 4종과 배너 2종(작업 화면·펼친 묶음)을 렌더링하고 `AppIcon.iconset`을 생성하는 도구 |
@@ -20,16 +20,15 @@ CI는 `test.sh`에서 지정한 테스트 타깃과 그 의존 타깃만 별도 
 
 ```mermaid
 flowchart LR
-    UN["macOS usernoted DB<br/>(db2/db · 읽기 전용)"] -->|"kqueue + 완화 폴링"| UNW["UserNotedWatcher<br/>(DoorayBoardAdapters)"]
     DL["Dooray Messenger<br/>log.log + YYYY-MM-DD.log"] -->|"inode/offset tail 감시"| DLW["DoorayLogWatcher<br/>(DoorayBoardAdapters)"]
     DND["macOS DoNotDisturb<br/>Assertions.json (읽기 전용)"] -->|"kqueue 감시"| FMW["FocusModeWatcher<br/>(DoorayBoardAdapters)"]
     DC["Dooray Cookies + config.json<br/>(인메모리 SQLite :memory:)"] -->|"WAPI /channel · WebSocket 인증"| ENR["DoorayAttachmentEnricher<br/>+ ThreadReplyWatcher"]
     WS["ThreadSocket"] -->|"새 메시지·글타래 답글·본인 읽음 순번"| ENR
     ENR -->|"연결·일반 대화방 메시지와 읽음"| RRS["RoomReadSynchronizer<br/>+ RoomMessageFeed"]
-    RRS -->|"일반 대화방 메시지"| COORD
+    RRS -->|"일반 대화방 메시지 · 연결 상태"| COORD
     RRS -->|"서버가 확인한 제목·ID·읽음"| DLW
 
-    UNW -->|"NotificationFeedEvent"| COORD["AppSessionCoordinator<br/>(DoorayBoardUI)"]
+    COORD["AppSessionCoordinator<br/>(DoorayBoardUI)"]
     DLW -->|"ReadSyncEvent"| COORD
     FMW -->|"집중 모드 상태"| COORD
     HK["GlobalHotKeyManager<br/>(Carbon ⌃⌥⌘B/P/C/Z/O)"] -->|"HotKeyAction"| COORD
@@ -51,14 +50,12 @@ flowchart LR
 
 ## 2. 핵심 모듈 역할
 
-### ① `UserNotedWatcher` (신규 알림 감지)
-- **엄격 읽기 전용 감시**: `~/Library/Group Containers/group.com.apple.usernoted/db2/db`를 `SQLITE_OPEN_READONLY`로만 열고 쿼리 직후 닫습니다.
-- **읽기 진단**: `--status`는 별도의 읽기 전용 연결에서 SQLite 스키마를 조회합니다. 알림 레코드는 조회하지 않으며 DB 파일이 없으면 만들지 않습니다.
-- **권한 복구**: 시스템 시각을 되돌려도 권한 재확인 간격은 3초로 유지합니다.
-- **이벤트 기반 + 적응형 백업 폴링**: `db2/`·`db-wal`의 `kqueue` 감시가 정상일 때는 `stat`으로 평상시 15초, 저전력 모드에서 30초마다 확인하며 화면이 잠들면 폴링을 멈춥니다. 정상적인 `kqueue` 감시를 사용할 수 없으면 평상시 2초, 저전력 모드에서 4초, 화면이 잠든 동안 6초마다 확인합니다.
-  `kqueue` 이벤트는 60ms 동안 모아서 처리하며, `.delete`/`.revoke`/`.rename` 이후 감시가 다시 정상화되면 폴링 간격을 늘립니다. 조회 시작 시점까지의 새 알림을 순번대로 20건씩 모두 수집하고, 최근 이력은 20건만 유지합니다.
-- **커서 & 안전성**: 시작 시 `COALESCE(MAX(rec_id), 0)`로 커서를 잡고 제로 카피 바이너리 plist 파서로 `req.titl`/`subt`/`body`를 추출하며, `SQLITE_BUSY`/`LOCKED` 시 시그니처를 커밋하지 않고 재시도합니다. TCC 거부 시 우회하지 않고 3초 주기로 확인합니다.
-- **출처를 확인할 수 없는 알림**: 시작 시 불러온 알림, 수신할 때 조직을 알 수 없었던 알림, 조직이나 계정이 바뀐 것으로 확인된 조회에서 가져온 알림은 해당 기기에서만 처리합니다. 조회를 시작한 뒤 수집할 마지막 순번을 읽기까지 바뀐 경우도 포함합니다. 나중에 같은 이름의 대화방을 찾더라도 연결하거나 첨부를 가져오지 않습니다.
+### ① 메시지 수신과 연결 상태
+- **서버만 사용**: 모든 메시지는 `ThreadSocket`이 알리고 서버 기록에서 읽습니다. 조직·계정·대화방 ID·순번이 처음부터 붙어 있으므로 제목이나 본문으로 어느 메시지인지 추정하지 않습니다. macOS 알림은 읽지 않습니다.
+- **두 갈래, 같은 규칙**: 일반 대화방은 `RoomMessageFeed`가, 글타래는 `DoorayThreadReplyWatcher`가 맡습니다. 둘 다 `MessengerNotificationRule`로 거르고 `ServerMessageFactory`로 알림을 만듭니다.
+- **연결 상태**: `ServerConnectionMonitor`가 소켓과 방 목록을 함께 봅니다. 방 목록까지 받아야 연결된 것으로 봅니다.
+  - 짧은 끊김은 알리지 않고 10초 넘게 이어질 때만 `연결 끊김`으로 표시합니다. 화면 잠자기처럼 일부러 멈춘 동안에는 상태를 바꾸지 않습니다.
+  - 메신저의 로그인 정보가 없거나 서버가 거부하면 바로 `로그인 필요`로 표시합니다.
 
 ### ② `DoorayLogWatcher` (읽음 동기화 & 유령 알림 차단)
 - **제목으로 대화방 찾기**: 같은 조직에서 확인해 저장한 대화방 ID만 복원합니다. 최초 실행이나 조직 변경 전의 로그는 새 조직의 근거로 쓰지 않습니다.
@@ -77,7 +74,7 @@ flowchart LR
   목록에 있는 모든 방의 미처리 읽음을 보관합니다. 목록에서 빠진 방은 이전 읽음 근거를 버리되, 미처리 읽음은 최근 256개 방까지 따로 보관합니다.
   같은 계정에서 해당 방을 다시 조회하며, 조회 결과로 방 이름이나 목록 포함 여부를 확인하지 않습니다.
 - **읽음 기준 시각**: 읽음은 파일을 읽은 시점이 아니라 기록에 남은 시각을 기준으로 처리하며, 시각이 없는 기록에는 관측 시각을 씁니다.
-  늦게 도착한 macOS 알림을 막는 1.5초 여유는 유지하고, 카드나 첨부 클릭만으로 알림을 미리 지우지는 않습니다.
+  늦게 도착한 메시지를 막는 1.5초 여유는 유지하고, 카드나 첨부 클릭만으로 알림을 미리 지우지는 않습니다.
   일반 대화방을 뒤늦게 확인한 알림에도 같은 계정의 읽음 기록을 적용합니다.
   서버가 확인한 읽음 순번을 우선하며, 그 순번을 받지 못했다면 메신저 로그의 읽음 시각과 알림 수신 시각을 비교합니다.
   수신 시 조직을 확인하지 못한 알림에는 현재 조직의 읽음 기준을 적용하지 않습니다. 일시정지 중 모은 알림을 열 때도 같습니다.
@@ -120,39 +117,31 @@ flowchart LR
     같은 계정으로 재연결하면 읽음 순번이 그대로여도 조회에 실패했거나 읽음 시각을 반영하지 못한 대화방을 다시 확인합니다.
     조회 대기 중이거나 반영을 마치지 못한 소켓 읽음 이벤트도 방별로 가장 높은 순번을 남겨 다시 확인합니다. 이전 연결의 응답은 적용하지 않습니다.
     시계 변경으로 읽음 순번만 반영했다면 읽음 시각을 다시 확인할 대상에 포함합니다.
-    잠자기와 저전력 모드에서는 WebSocket과 함께 멈춥니다.
-- **일반 대화방 메시지**: `RoomMessageFeed`가 소켓이 알린 메시지를 방 기록에서 읽고, `MessengerNotificationRule`을 통과한 것만 방 ID와 순번을 붙여 보드에 넘깁니다. macOS 알림은 그 메시지를 확인하거나, 서버 메시지를 쓸 수 없을 때 대신 표시하는 데 씁니다.
+    화면 잠자기 동안에는 WebSocket과 함께 멈춥니다. 저전력 모드에서는 계속 연결합니다.
+- **일반 대화방 메시지**: `RoomMessageFeed`가 소켓이 알린 메시지를 방 기록에서 읽고, `MessengerNotificationRule`을 통과한 것만 방 ID와 순번을 붙여 보드에 넘깁니다.
   - 알림을 끈 방의 메시지는 설정만 보고 거르며 내용을 조회하지 않습니다.
   - 메신저에서 보고 있는 방은 메시지 직후 읽음이 도착하므로 0.5초를 기다렸다가, 그사이 읽었으면 표시하지 않습니다.
-  - 제목은 메신저와 같게 정합니다. 1:1은 상대 이름, 이름 없는 단체방은 나를 뺀 참여자 이름입니다. 제목이나 보낸 사람을 정할 수 없으면 macOS 알림에 맡깁니다.
-  - 소켓보다 방 기록이 늦으면 1초 뒤 한 번 더 읽습니다.
-  - 다시 연결되면 끊긴 뒤 갱신된 방 가운데 알림이 켜져 있고 안 읽은 메시지가 있는 방을 최근 순으로 30곳까지 확인합니다. 4시간 넘게 끊겼거나 계정이 바뀌었으면 지난 메시지를 다시 띄우지 않습니다.
-  - 메신저에서 알림에 내용을 표시하지 않도록 했거나 서버가 방별 알림 설정을 주지 않으면 서버 메시지를 쓰지 않습니다.
-  - `ServerMessageFactory`는 글타래 답글과 일반 메시지의 알림을 같은 방식으로 만듭니다.
-- **macOS 알림과 짝짓기**: `DeliveryPairing`이 일반 메시지와 글타래 답글을 모두 맡습니다. 본문·보낸 사람이 같고 시각이 5초 안에 있으면 같은 메시지로 봅니다.
-  - macOS 알림은 보드에 넣기 전에 방 ID와 순번을 붙입니다. 서버 메시지가 이미 표시됐으면 새 카드를 만들지 않고, 알림이 먼저 왔으면 나중에 온 서버 메시지가 그 카드에 방 ID를 붙입니다.
-  - 여러 방에 같은 말이 올라왔으면 제목이 같은 방을 고릅니다. 제목으로도 가릴 수 없으면 짝짓지 않습니다. 한 방에서 같은 말이나 사진이 이어졌으면 시각이 가장 가까운 메시지와 짝짓습니다.
-  - 1,024자에서 잘린 알림은 앞부분으로, 여러 언어로 보내는 앱 메시지는 각 번역으로 비교합니다. 첨부만 있는 메시지는 메신저가 보낸 사람 이름만 알리므로 그 이름으로 비교합니다.
-  - 1:1 방과 `Dooray! News` 같은 서비스 방의 알림에는 보낸 사람이 없습니다. 1:1 메시지의 콜론 앞부분은 보낸 사람이 아니라 본문으로 봅니다.
-- **방 ID 없이 받은 알림**: 제목이 하나의 방에만 해당해도 그 이름으로 알림을 묶거나, 숨기거나, 첨부를 보강하지 않습니다.
-  - 짝이 없는 알림은 비슷한 시각에 규칙이 걸러 낸 메시지와 비교합니다. 5건 이하이고 그중 하나만 일치하면 방 ID를 붙입니다. 알림 설정으로 걸러 낸 메시지였다면 규칙이 메신저와 다르다는 뜻이므로 `ruleMiss` 경고를 남깁니다.
-  - 제목이 `부모 방 | 주제` 꼴이면 5초를 기다린 뒤 부모 방의 기록에서 글타래를 찾아 글타래 감시기에 넘깁니다.
-  - 연결이 끊긴 동안 지운 메시지처럼 끝내 짝을 찾지 못한 알림도 제목이 현재 목록의 방 하나만 가리키면 클릭할 때 그 방을 엽니다. 서버가 그 방을 알림 도착 이후까지 모두 읽었다고 확인하면 카드를 지웁니다.
-    이 제목은 갈 곳만 정하며 알림에 방 ID를 붙이지 않습니다. 제목이 같은 방이 둘 이상이거나, 다른 계정의 알림이거나, 소속 조직을 확인하지 못한 알림이면 메신저만 엽니다.
-    방 이름이 바뀐 직후 다른 방이 옛 이름을 쓰면 그 방이 열리거나 그 방의 읽음이 적용될 수 있습니다. 짝을 찾지 못한 카드를 열지도 정리하지도 못하는 것보다 낫다고 보고 감수합니다.
+  - 제목은 메신저와 같게 정합니다. 1:1은 상대 이름, 이름 없는 단체방은 나를 뺀 참여자 이름입니다. 이름을 찾지 못하면 1초 뒤 한 번 더 찾고, 그래도 없으면 `홍길동 외 2명`이나 `이름 없는 대화방`으로 표시합니다.
+  - 앱 명령이 보낸 메시지는 멤버가 아니라 앱 ID를 달고 오므로 앱 정보에서 이름을 찾습니다.
+  - 소켓보다 방 기록이 늦으면 1초와 5초 뒤 다시 읽고, 그래도 없으면 방 목록을 다시 받아 확인합니다.
+  - 받은 순번이 건너뛰었으면 빠진 순번을 방 기록에서 채웁니다.
+  - 방 목록을 받을 때마다 목록의 마지막 순번과 처리한 순번을 비교해 놓친 메시지를 찾습니다. 시각이 아니라 순번으로 비교하므로 오래 끊겨도 빠지지 않습니다. 알림이 켜진 안 읽은 방 200곳, 방마다 1,000건이 한도입니다.
+  - 계정이 바뀌면 지난 메시지를 다시 띄우지 않습니다.
+  - 방별 알림 설정을 받지 못하면 1:1과 직접 멘션만 표시합니다. 대부분의 방은 알림이 꺼져 있어, 모두 띄우면 필요한 알림이 묻히기 때문입니다.
+  - 메신저에서 알림에 내용을 표시하지 않도록 했으면 카드에도 메신저와 같은 문구만 넣고, 수정된 본문도 전달하지 않습니다.
+- **다시 보기**: 앱을 켠 뒤 처음 목록을 받으면 알림이 켜진 최근 방 10곳의 메시지를 읽어 두고, 이후 표시한 메시지를 더해 최근 20건을 유지합니다. 켜기 전 메시지는 새 알림으로 띄우지 않습니다.
+- **계정과 대화방 열기**:
   - 딥링크에 넣는 본인 멤버 ID는 서버 연결 때 확인한 계정에서 가져옵니다. 설정값이 우선하며, 둘 다 없을 때만 `Dooray! News` 제목으로 찾습니다.
   - 1:1 방으로 확인한 알림은 서버 기록에서 보낸 사람을 채워도 1:1 대화로 유지합니다. 키워드가 일치하는 동안에는 `@멘션`으로 표시합니다.
-  - 방을 늦게 찾으면 알림을 받은 계정의 읽음 순번만 적용합니다. 같은 조직의 같은 방이라도 다른 계정의 순번은 쓰지 않습니다. 그보다 새 순번의 알림은 도착 시각이 빨라도 남깁니다.
-  - 사용자가 알림을 직접 다시 표시한 경우, 그 전에 확인한 읽음 순번은 방을 나중에 찾더라도 알림을 지우지 않습니다.
+  - 읽음 순번은 알림을 받은 계정의 것만 적용합니다. 같은 조직의 같은 방이라도 다른 계정의 순번은 쓰지 않습니다. 그보다 새 순번의 알림은 도착 시각이 빨라도 남깁니다.
+  - 사용자가 알림을 직접 다시 표시한 경우, 그 전에 확인한 읽음 순번은 알림을 지우지 않습니다.
     다시 표시한 뒤 읽음 순번이 전진하면 해당 순번까지 정리합니다.
-  - 같은 조직에서 다른 계정으로 바꿔도 이전 계정의 대화방 목록·읽음 상태·짝지은 결과는 새 계정에 적용하지 않습니다. 대화방 기록이나 상대 이름을 조회할 때도 요청을 보내거나 다시 시도하기 전에 처음 조회한 조직과 계정이 맞는지 확인합니다. 세션이 바뀌면 계정을 다시 확인할 때까지 이전 연결에서 대화방을 조회하거나 결과를 반영하지 않습니다.
+  - 같은 조직에서 다른 계정으로 바꿔도 이전 계정의 대화방 목록과 읽음 상태는 새 계정에 적용하지 않습니다. 대화방 기록이나 상대 이름을 조회할 때도 요청을 보내거나 다시 시도하기 전에 처음 조회한 조직과 계정이 맞는지 확인합니다. 세션이 바뀌면 계정을 다시 확인할 때까지 이전 연결에서 대화방을 조회하거나 결과를 반영하지 않습니다.
   - 원본 열기는 현재 로그인 세션에서 확인된 계정과 알림을 받은 계정이 일치할 때만 대화방으로 이동합니다.
     세션이 바뀐 뒤 아직 계정을 확인하지 못했거나 다른 계정으로 확인되면 메신저만 엽니다.
-  - 새 계정을 확인한 뒤 첫 대화방 목록을 기다리는 동안 메시지 수신을 확인한 방도 새 계정의 목록에서 확인합니다.
-    목록에 그 방이 빠져 있으면 제목만으로 대화방을 연결하지 않습니다.
 
 ### ③ `DoorayAttachmentEnricher` & `DoorayThreadReplyWatcher` (첨부 보강 & 글타래 답글)
-- **표시 대기와 멘션**: macOS 알림과 글타래 답글이 표시를 기다리는 사이 설정이 바뀌면, 보드와 배너에 넣기 전에 본문과 첨부를 새 기준으로 분류합니다. 서버가 지목한 직접 멘션은 유지합니다.
+- **표시 대기와 멘션**: 메시지가 표시를 기다리는 사이 설정이 바뀌면, 보드와 배너에 넣기 전에 본문과 첨부를 새 기준으로 분류합니다. 서버가 지목한 직접 멘션은 유지합니다.
 - **조직 전환**: 대화방이나 멤버 ID가 같아도 이전 조직의 캐시·처리 중인 응답·재시도 대기 시간을 새 조직에 적용하지 않습니다.
 - **첨부 중복 판정**: 본문이 비어 있거나 파일명과 같으면 `[사진] 파일명` 또는 `[파일] 파일명`으로 표시합니다. 별도 설명은 유지합니다.
   메시지 ID·순번과 파일명을 우선하며, 구별할 수 있는 단서가 부족한 첨부 후보가 여러 건이면 시각만으로 병합하지 않습니다.
@@ -176,8 +165,8 @@ flowchart LR
     취소된 결과로 첨부나 우선순위를 바꾸거나 멘션 소리를 재생하지 않습니다.
 - **메시지 수정·삭제**: `ThreadSocket`이 `channelLog update`(`flags: 2`)와 `channelLog delete`를 `MessageChange`로 바꿔 `BoardEngine.applyMessageChange`에 전달합니다. 링크 미리보기도 `update`로 오지만 `flags`가 0이라 제외합니다.
   - 받은 본문(`cleanBody`)은 바꾸지 않고 `MessageRevision`만 붙입니다. 중복 판정, 필터, 읽음 처리는 받은 본문과 순번을 계속 사용합니다.
-  - 카드, 배너, 보류·일시정지·되돌리기 목록, 최근 기록에 같은 표시를 붙입니다. macOS 알림은 몇 초 늦게 도착하므로 최근 변경 200건을 기억했다가 방과 순번이 확인되는 메시지에 적용합니다.
-  - 서버는 고친 기록의 원문을 덮어쓰고 지운 기록은 목록에서 뺍니다. 글타래가 달린 메시지를 지우면 빈 기록(`flags: 3`)만 남습니다. `RecentOriginals`가 최근 10분, 최대 400건의 원문을 메모리에만 보관해 macOS 알림과 짝지을 때 받은 그대로 비교합니다.
+  - 카드, 배너, 보류·일시정지·되돌리기 목록, 최근 기록에 같은 표시를 붙입니다. 메시지보다 먼저 도착할 수도 있으므로 최근 변경 200건을 기억했다가 적용합니다.
+  - 서버는 고친 기록의 원문을 덮어쓰고 지운 기록은 목록에서 뺍니다. 글타래가 달린 메시지를 지우면 빈 기록(`flags: 3`)만 남습니다. `RecentOriginals`가 최근 10분, 최대 400건의 원문을 메모리에만 보관해, 받자마자 고치거나 지운 메시지도 받은 그대로 표시합니다.
   - 소켓은 끊긴 동안의 변경을 다시 보내지 않습니다. 연결할 때마다 한 번, 표시 중이거나 대기 중인 메시지만 서버 기록과 비교합니다. 기록이 그 메시지보다 앞까지 이어질 때만 삭제로 판단합니다.
   - 지워진 답글의 순번은 빈 구간으로 보지 않습니다. 마지막 답글이 지워지면 남은 답글까지 읽었을 때 그 글타래를 모두 읽은 것으로 처리합니다.
 - **글타래 감지**: `ThreadSocket`은 글타래 생성·참여와 답글 이벤트에서 채널 ID를 얻습니다. 서버에 연결 유지용 `ping`만 보내고 읽음·접속 상태 변경을 요청하지 않습니다.
@@ -188,14 +177,13 @@ flowchart LR
   - 화면이 잠겨 있으면 두 표시 방식 모두 소리를 내지 않습니다. 잠긴 뒤 받은 알림도 나중에 서버 답글에서 멘션이 확인되면 같은 대화의 보류 묶음에 합치되 원래 보류 시각을 유지합니다.
     보류 묶음이 없는 경우, 잠금 중에 뒤늦게 확인된 배너는 자리가 있으면 잠금 해제 때 표시합니다.
   - 최근 3일 안에 움직인 글타래 ID를 최대 40개까지 계정별로 저장하고, 다시 시작하면 그 글타래를 개별 조회합니다. 제목이나 내용은 저장하지 않습니다.
-  - `부모방 | 주제` 알림의 글타래를 모르면 부모방의 최근 100건에서 찾고, 없을 때만 1,000건까지 넓혀 한 번 더 찾습니다.
 - **메신저 알림 설정**: `MessengerNotificationRule`이 메신저와 같은 조건으로 알림 여부를 정합니다. 본인 글, 시스템 글, AI 봇의 중간 출력, 알림을 끈 계정과 대화방, 수신 시간 밖의 메시지를 제외합니다.
   - 대화방 설정은 대화방 목록에서, 계정 설정과 수신 시간은 별도 조회로 가져와 `MessengerNotificationContext`에 모읍니다. 글타래 답글은 부모 방의 설정을 따르며, 부모 방 알림을 껐으면 직접 멘션도 표시하지 않습니다.
   - 메신저에서 설정을 바꾸면 소켓 이벤트를 받아 목록을 다시 조회합니다. 아직 읽지 못한 설정은 켜진 것으로 봅니다.
-- **팔로우 판정**: 개별 조회 때마다 `members`에 본인 `memberId`가 있는지 확인합니다. 미참여 시 본인 ID가 명시된 직접 멘션만 허용합니다. 전송을 수락할 때 계정과 팔로우 상태를 다시 확인하고, 수락한 답글만 다시 보기 기록에 넣습니다. 대기 중 팔로우를 해제하면 일반 답글 표시와 macOS 알림 보강을 건너뜁니다. 다시 팔로우해도 대기 중이던 일반 답글은 되살리지 않으며, 이미 수락한 답글은 기록에 남습니다.
+- **팔로우 판정**: 개별 조회 때마다 `members`에 본인 `memberId`가 있는지 확인합니다. 미참여 시 본인 ID가 명시된 직접 멘션만 허용합니다. 전송을 수락할 때 계정과 팔로우 상태를 다시 확인하고, 수락한 답글만 다시 보기 기록에 넣습니다. 대기 중 팔로우를 해제하면 일반 답글을 표시하지 않습니다. 다시 팔로우해도 대기 중이던 일반 답글은 되살리지 않으며, 이미 수락한 답글은 기록에 남습니다.
 - **읽음과 복구**: 메뉴의 레드닷을 개별 답글 읽음으로 해석하지 않습니다. 본인 읽음 이벤트와 개별 채널의 `readSeq`를 사용합니다. 같은 조직이라도 계정이 바뀌면 이전 계정의 글타래 확인이나 읽음 순번을 새 답글에 적용하지 않습니다. 누락된 순번은 `/logs`로 최대 5개 대화방씩 보충합니다.
   - 읽음 이벤트는 보드에 반영할 때도 같은 연결이 유지돼야 합니다.
-    저전력 모드 등으로 연결을 끊으면 아직 반영하지 않은 이벤트의 순번은 복구에도 쓰지 않습니다.
+    화면 잠자기 등으로 연결을 끊으면 아직 반영하지 않은 이벤트의 순번은 복구에도 쓰지 않습니다.
     개별 채널 조회에서 같은 계정의 읽음 순번을 확인하면 연결과 관계없이 반영하며, 재연결하면 알려진 글타래를 다시 조회합니다.
   - 글타래 감시기가 직접 모은 답글을 보드에 넘기기 전에 반영한 읽음 순번을 다시 확인합니다.
     직접 멘션이라도 이미 읽음으로 확인한 순번이면 새 알림이나 다시 보기 기록으로 넘기지 않습니다.
@@ -206,7 +194,9 @@ flowchart LR
   - 시스템 시각이 바뀌어도 소켓이 끊겼을 때의 조회 간격, 누락 재조회 간격, 추적 유지 시간은 달라지지 않습니다. 답글에 표시하는 시각은 서버 기록을 그대로 사용합니다.
   - 시스템 시각을 뒤로 맞춘 뒤 새로 발견한 글타래에서 서버 순번을 받으면, 감시 시작부터 흐른 시간으로 그 글타래의 과거 답글 기준을 다시 계산합니다.
 - **망 단절**: 네트워크 연결 불가(`-1009`)가 발생하면 글타래 상세 조회를 60초간 보류합니다. WebSocket 인증 요청이 성공하면 즉시 재개합니다.
-- **연결이 끊긴 동안 생긴 글타래**: macOS 알림의 제목은 `부모 대화방 | 주제`입니다. 맞는 글타래를 모르면 제목에서 부모 방을 찾아 최근 기록 100건을 조회하고, 알림 이후에 답글이 달린 글타래를 후보로 넘깁니다. 답글과 읽음 순번은 글타래 감시기가 개별 채널에서 확인합니다. 글타래를 찾기 전에 클릭하면 부모 방을 엽니다.
+- **연결이 끊긴 동안 생긴 글타래**: 다시 연결되면 안 읽은 글타래가 있는지만 서버에 묻습니다. 글타래 목록은 조회하면 메신저의 표시가 지워질 수 있어 쓰지 않습니다.
+  - 안 읽은 글타래가 있으면, 알림이 켜져 있고 3일 안에 쓴 방 60곳의 최근 기록 100건에서 끊긴 뒤 움직인 글타래를 찾습니다. 답글이 달려도 부모 방의 순번과 시각은 바뀌지 않아 방 목록만으로는 알 수 없습니다.
+  - 찾은 글타래는 후보일 뿐이며, 답글과 읽음 순번은 글타래 감시기가 개별 채널에서 확인합니다.
 - **한계**: 최근 100건 밖의 답글이나, 연결이 끊긴 동안 생성됐는데 원글이 부모 방의 최근 기록 100건 밖에 있는 글타래는 복구되지 않을 수 있습니다.
 - **부모방 상속**: `ChannelTitleMatcher.matchesRoomOrParent`로 부모 대화방의 숨김·일시 알림 끄기·VIP 규칙을 하위 글타래에 적용합니다.
 - **최근 대화방 규칙**: 설정의 최근 목록은 이름과 수신 당시의 방·계정 정보만 실행 중에 유지합니다. 이름으로 숨기거나 VIP로 지정할 수 있는지 목록을 만들 때와 누를 때 확인합니다. 직접 입력한 이름 규칙은 이 확인을 거치지 않습니다.
@@ -216,7 +206,6 @@ flowchart LR
 | 입력 | 표시할 본문을 정하는 시점 |
 |---|---|
 | 서버 상세·누락 복구 | 로그의 `type`으로 읽는 방법을 정합니다(아래 표). 본문을 꺼낸 뒤, 표시 이름으로 바꾸기 전에 코드 블록 밖에서만 멘션 ID를 찾습니다. |
-| macOS 알림 | 메신저가 이미 읽을 수 있는 문구로 만들어 보내므로 첫 줄에서 발신자만 분리합니다. JSON이 있으면 사용자가 직접 쓴 글이므로 그대로 표시합니다. |
 
 서버 로그는 Core의 `ServerLogContent`가 해석합니다. 사람과 봇도 JSON을 본문으로 보내므로 `text`의 모양으로 판단하지 않습니다.
 
@@ -229,22 +218,13 @@ flowchart LR
 | `10` 답장 | `{"type","text"}` | 안쪽 `type`으로 해석. 파일은 바깥 로그의 `file`을 사용 |
 | 그 밖의 값, 풀 수 없는 `9`·`10` | JSON | `지원하지 않는 형식의 메시지`로 표시하고 `messageAnomaly` 기록 |
 
-표시와 요약에는 `cleanBody`를 사용합니다. 서버 답글만 있으면 `body`에 서버 전송 문자열을 유지합니다.
-macOS 알림과 합치면 수신 순서와 관계없이 macOS 원문을 보존해 재분류할 때 발신자가 본문에 다시 붙지 않도록 합니다.
+표시와 요약에는 `cleanBody`를 사용하고, `body`에는 서버 전송 문자열을 유지합니다.
 표시 본문이 비어도 원문으로 대체하지 않습니다.
 
-`matchingDeliveryIndex`는 순번·로그 ID가 충돌하는 메시지를 합치지 않습니다. `DeliveryPairing`이 ID를 붙이지 못한 알림만 대화방·발신자·본문과 5초 이내 수신 시각으로 비교합니다.
-이때 사진·파일 안내 문구는 양쪽에서 한 건으로 특정할 수 있어야 합니다.
-
-| 병합할 정보 | 유지 기준 |
-|---|---|
-| 알림 ID와 시각 | 먼저 받은 알림 기준. 보강이나 재수신으로 배너와 소리를 다시 내지 않음 |
-| 표시 본문·발신자 | 서버 답글을 우선하며, 확인한 파일명을 일반 안내 문구로 덮지 않음 |
-| 첨부 | 제목·링크·미리보기를 항목별로 보완 |
-| 읽음 | 최근 기록과 별도로 읽은 알림 ID를 관리합니다. 최근 기록과 일치한 중복 수신만 자동 재표시를 막고 직접 다시 보기는 허용합니다. |
+같은 메시지를 다시 받으면 먼저 받은 알림의 ID와 시각을 유지하고, 배너와 소리를 다시 내지 않습니다. 비어 있던 첨부의 제목·링크·미리보기만 보완합니다.
 
 전용 보드의 제목 줄과 전체 다시 보기는 같은 대화방 숨김·제외 단어 규칙을 따릅니다. 뒤늦은 첨부가 대상을 바꾸면 제목 줄을 갱신하고, 이전 대상을 누른 동작으로 다른 알림을 복원하지 않습니다.
-감시기의 원본 알림을 다시 가져올 때도 같은 수신 건에 보강한 첨부 제목과 본문을 현재 제외 규칙에 적용합니다. 원본 알림을 다시 불러오는 데 쓰는 첨부 보관에는 이미지 바이트를 넣지 않습니다.
+다시 보기에서 원본 알림을 가져올 때도 같은 수신 건에 보강한 첨부 제목과 본문을 현재 제외 규칙에 적용합니다. 원본 알림을 다시 불러오는 데 쓰는 첨부 보관에는 이미지 바이트를 넣지 않습니다.
 
 자동 수신 때 이미 읽은 알림의 첨부는 조회하지 않습니다. 읽지 않은 알림은 표시 우선순위에서 제외되더라도 첨부에 멘션이 있는지 확인할 수 있습니다. 일시정지 중 첨부에서 찾은 멘션은 보드나 배너를 열지 않고 대기 요약의 중요 알림 수에 반영합니다.
 전용 보드에서 대기 알림을 다시 볼 때는 대화방별로 이번에 선택된 메시지의 표시 자리를 함께 확보합니다. 표시 순서에는 원래 수신 시각을 쓰고, 최종 카드에 표시된 알림만 대기 목록에서 뺍니다.
@@ -372,4 +352,4 @@ Instruments에는 같은 구간을 고유한 signpost ID로 구분해 작업 종
 > 1. **임시 파일 미생성 & 쿠키 비노출**: Dooray `Cookies` DB는 `sqlite3_backup_init`으로 `:memory:`에 복제해 읽기 전용으로만 조회하며, `SESSION` 값은 디스크·로그·`UserDefaults` 어디에도 남기지 않습니다.
 > 2. **안전한 딥링크 & 첨부 URL 검증**: `DoorayDeepLinkResolver` / `DeepLinkValidator`는 `config.json`에서 테넌트 도메인을 동적으로 읽고 `channelId`·`memberId`가 엄격한 ASCII 숫자일 때만 `dooray-messenger-pubo://` 링크를 생성하며, 첨부 링크는 `http`/`https`와 유효 호스트만 허용합니다. 보드는 알림의 호스트와 계정 세대가 현재 계정과 일치할 때만 해당 대화방을 엽니다. 같은 호스트에서 계정을 바꿔도 이전 계정의 알림은 새 대화방 정보로 갱신하거나 묶지 않습니다.
 >    설정에서 선택된 조직이 바뀌면 이전 주소를 재사용하지 않습니다. 새 주소가 유효해질 때까지 대화방 링크를 만들지 않습니다.
-> 3. **TCC 우회 없음**: macOS 전체 디스크 접근 권한이 없으면 우회하지 않고 `⚠️ 권한 필요` 상태로 대기하며 3초마다 안전하게 재확인합니다.
+> 3. **TCC 우회 없음**: 전체 디스크 접근 권한은 집중 모드 연동에만 필요합니다. 권한이 없으면 우회하지 않고 세부 설정에 안내를 표시합니다.

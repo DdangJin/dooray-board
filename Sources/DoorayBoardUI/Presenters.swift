@@ -81,7 +81,7 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
             roomCount: snapshot.cards.count,
             highPriorityCount: highMessageCount,
             boardWidth: boardWidth,
-            watcherStatus: snapshot.watcherStatus,
+            connectionStatus: snapshot.connectionStatus,
             pauseStatusText: settings.pauseStatusText(at: now, calendar: calendar),
             undoTitle: snapshot.dismissedHistory.first?.title,
             snoozedCount: snapshot.snoozedCards.count,

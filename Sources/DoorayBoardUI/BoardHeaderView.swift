@@ -14,8 +14,8 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
 
     private let statusPill = NSView()
     private let statusPillLabel = NSTextField(labelWithString: "")
-    private let watcherErrorPill = ClickablePillView()
-    private let watcherErrorPillLabel = NSTextField(labelWithString: "")
+    private let connectionPill = ClickablePillView()
+    private let connectionPillLabel = NSTextField(labelWithString: "")
     private let pausedPill = ClickablePillView()
     private let pausedPillLabel = NSTextField(labelWithString: "")
     private let snoozedPill = ClickablePillView()
@@ -76,7 +76,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public var onHideBoard: (() -> Void)?
     public var onDisplayButtonTapped: ((NSView) -> Void)?
     public var onOpenSettingsMenu: ((NSView) -> Void)?
-    public var onOpenFullDiskAccess: (() -> Void)?
+    public var onOpenMessenger: (() -> Void)?
     public var onTogglePause: (() -> Void)?
     public var onPauseDuration: ((Int) -> Void)?
     public var onTogglePrivacyMode: (() -> Void)?
@@ -128,7 +128,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
 
         configureHeaderPill(statusPill, label: statusPillLabel, horizontalInset: 0)
         statusPillLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        configureHeaderPill(watcherErrorPill, label: watcherErrorPillLabel)
+        configureHeaderPill(connectionPill, label: connectionPillLabel)
         configureHeaderPill(pausedPill, label: pausedPillLabel)
         configureHeaderPill(snoozedPill, label: snoozedPillLabel)
         configureHeaderPill(priorityPill, label: priorityPillLabel)
@@ -141,7 +141,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         pausedPillLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(rawValue: 700), for: .horizontal)
         priorityPillLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         snoozedPillLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        watcherErrorPillLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        connectionPillLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let headerLeft = NSStackView(views: [iconView, titleLabel])
         headerLeft.translatesAutoresizingMaskIntoConstraints = false
@@ -153,7 +153,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
 
         let statusStack = NSStackView(views: [
             statusPill,
-            watcherErrorPill,
+            connectionPill,
             priorityPill,
             pausedPill,
             snoozedPill,
@@ -437,7 +437,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public func update(
         cards: [ChannelCard],
         snoozedCards: [SnoozedCard],
-        watcherStatus: WatcherStatus,
+        connectionStatus: ServerConnectionStatus,
         undoTitle: String?,
         recallTitle: String? = nil,
         settings: SettingsSnapshot,
@@ -527,26 +527,17 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             privacyPill.accessibilityTitleOverride = nil
         }
 
-        if watcherStatus.isPermissionDenied {
-            watcherErrorPill.isHidden = false
-            watcherErrorPill.onTap = { [weak self] in
-                self?.onOpenFullDiskAccess?()
-            }
-            watcherErrorPill.toolTip = "클릭하여 전체 디스크 접근 권한 설정 열기"
-            watcherErrorPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(highContrast ? 0.44 : 0.28).cgColor
-            watcherErrorPillLabel.textColor = NSColor.systemYellow
-            watcherErrorPillLabel.stringValue = "권한 필요"
-        } else if case .error = watcherStatus {
-            watcherErrorPill.isHidden = false
-            watcherErrorPill.onTap = nil
-            watcherErrorPill.toolTip = "usernoted DB 감시 오류"
-            watcherErrorPill.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(highContrast ? 0.44 : 0.28).cgColor
-            watcherErrorPillLabel.textColor = BoardColors.textPrimary
-            watcherErrorPillLabel.stringValue = "감시 오류"
+        if let badge = connectionStatus.badgeTitle {
+            connectionPill.isHidden = false
+            connectionPill.onTap = connectionStatus == .signedOut ? { [weak self] in self?.onOpenMessenger?() } : nil
+            connectionPill.toolTip = connectionStatus == .signedOut ? "클릭하여 두레이 메신저 열기" : connectionStatus.menuDescription
+            connectionPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(highContrast ? 0.44 : 0.28).cgColor
+            connectionPillLabel.textColor = NSColor.systemYellow
+            connectionPillLabel.stringValue = badge
         } else {
-            watcherErrorPill.isHidden = true
-            watcherErrorPill.onTap = nil
-            watcherErrorPill.toolTip = nil
+            connectionPill.isHidden = true
+            connectionPill.onTap = nil
+            connectionPill.toolTip = nil
         }
 
         let isPausedNow = settings.isEffectivelyPaused(at: now, calendar: calendar)
@@ -615,7 +606,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
                 )
             }
         } else {
-            statusPill.isHidden = !watcherErrorPill.isHidden || isPausedNow
+            statusPill.isHidden = !connectionPill.isHidden || isPausedNow
             statusPillLabel.textColor = BoardColors.textWhite(alpha: highContrast ? 0.94 : 0.76)
             statusPillLabel.stringValue = "알림 대기 중"
             clearAllButton.isHidden = true
@@ -785,7 +776,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         settingsButton.syncHoverFromCursor()
         undoButton.syncHoverFromCursor()
         clearAllButton.syncHoverFromCursor()
-        watcherErrorPill.syncHoverFromCursor()
+        connectionPill.syncHoverFromCursor()
         pausedPill.syncHoverFromCursor()
         snoozedPill.syncHoverFromCursor()
         priorityPill.syncHoverFromCursor()

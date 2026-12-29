@@ -25,17 +25,17 @@ struct AccessibilityStatusIconFixture {
 
         if CommandLine.arguments.contains("--paused-permission") {
             app.settingsStore.save(SettingsSnapshot(displayMode: .dedicatedBoard, isPaused: true))
-            app.engine.updateWatcherStatus(.permissionDenied(rc: 14))
+            app.engine.updateConnectionStatus(.signedOut)
             app.updateStatusIcon()
             let label = button.accessibilityLabel() ?? ""
-            guard label.contains("전체 디스크 접근 권한 필요"), label.contains("일시정지됨"), label == button.toolTip else {
-                print("Expected VoiceOver and tooltip to report both permission denial and pause; got: \(label)")
+            guard label.contains("로그인 필요"), label.contains("일시정지됨"), label == button.toolTip else {
+                print("Expected VoiceOver and tooltip to report both the missing login and pause; got: \(label)")
                 exit(1)
             }
-            app.engine.updateWatcherStatus(.watching(appId: 1, lastRecId: 1))
+            app.engine.updateConnectionStatus(.connected)
             app.updateStatusIcon()
             guard button.accessibilityLabel() == "DoorayBoard (⏸ 일시정지됨)" else {
-                print("Expected only pause to remain after permission recovery")
+                print("Expected only pause to remain after the connection recovers")
                 exit(1)
             }
             return
@@ -53,7 +53,7 @@ struct AccessibilityStatusIconFixture {
             imp_removeBlock(shape)
         }
 
-        app.engine.updateWatcherStatus(.watching(appId: 1, lastRecId: 1))
+        app.engine.updateConnectionStatus(.connected)
         let message = DoorayNotification(recId: 1, title: "Fixture room", subtitle: nil,
             body: "@fixture", cleanBody: "@fixture", priority: .mention, deliveredDate: Date(),
             isTest: true, channelId: "fixture-room")

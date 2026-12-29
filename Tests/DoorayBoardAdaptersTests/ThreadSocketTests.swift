@@ -59,12 +59,14 @@ struct ThreadSocketTests {
             _ = await iterator.next()
         })
         defer { release.finish(); socket.stop() }
-        socket.start { _ in Issue.record("Rejected request reported a connection") }
+        let events = LockedArray<ThreadSocketEvent>()
+        socket.start { events.append($0) }
         var iterator = delays.makeAsyncIterator()
         let delay = try #require(await iterator.next())
         socket.stop()
         socket.stop()
         #expect(delay == .seconds(1))
+        #expect(events.elements == [.connectFailed])
         #expect(logger.messages == [
             "[thread-socket] level=info event=connecting",
             "[thread-socket] level=warning event=connectFailed reason=authorization retrySeconds=1",
@@ -87,23 +89,30 @@ struct ThreadSocketTests {
             if Task.isCancelled { cancelled.yield(()) }
         })
         defer { socket.stop() }
-        socket.start { _ in Issue.record("An unauthorized attempt cannot emit socket events") }
+        // Each failed attempt is reported once, and nothing else is.
+        let events = LockedArray<ThreadSocketEvent>()
+        socket.start { events.append($0) }
 
         var iterator = retries.makeAsyncIterator()
         for (attempt, delay) in [1, 2, 4, 8, 16, 32, 60, 60].enumerated() {
             let retry = try #require(await iterator.next())
             #expect(retry.delay == .seconds(delay))
             #expect(authorizationCount.value == attempt + 1)
+            #expect(events.elements == Array(repeating: .connectFailed, count: attempt + 1))
             retry.resume.yield(())
         }
         _ = try #require(await iterator.next())
         socket.stop()
         var cancellation = cancellations.makeAsyncIterator()
         _ = try #require(await cancellation.next())
+        #expect(events.elements == Array(repeating: .connectFailed, count: 9))
 
-        socket.start { _ in Issue.record("An unauthorized attempt cannot emit socket events") }
+        let restartedEvents = LockedArray<ThreadSocketEvent>()
+        socket.start { restartedEvents.append($0) }
         let restarted = try #require(await iterator.next())
         #expect(restarted.delay == .seconds(1))
+        #expect(restartedEvents.elements == [.connectFailed])
+        #expect(events.elements.count == 9)
     }
 
     @Test(.timeLimit(.minutes(1))) func stopCancelsInFlightAuthorization() async throws {
@@ -192,7 +201,9 @@ struct ThreadSocketTests {
                 HeldAuthorizationProtocol.observers.withLock { $0[host] = nil }
             }
 
-            socket.start { _ in Issue.record("Held authorization must not reach WebSocket transport") }
+            socket.start { event in
+                if event != .connectFailed { Issue.record("Held authorization must not reach WebSocket transport") }
+            }
             var iterator = events.makeAsyncIterator()
             try #require(await iterator.next() == .requestStarted)
             #expect(requests.value == (retryAfterRotation ? 2 : 1))
@@ -352,7 +363,9 @@ struct ThreadSocketTests {
             socket.stop()
         }
 
+        let received = LockedArray<ThreadSocketEvent>()
         socket.start { event in
+            received.append(event)
             eventSink.yield(event)
         }
 
@@ -361,11 +374,12 @@ struct ThreadSocketTests {
         var retryIter = retries.makeAsyncIterator()
         var eventIter = eventsStream.makeAsyncIterator()
 
-        // 1. Handshake timeout on first connection (before didOpen) -> connectFailed, retrySeconds doubles to 2, no .disconnected
+        // 1. Handshake timeout on first connection (before didOpen) -> .connectFailed, retrySeconds doubles to 2, no .disconnected
         let t1 = try #require(await transportIter.next())
         let h1 = try #require(await timerIter.next())
         try await t1.waitUntilResumed()
         h1.fire()
+        #expect(await eventIter.next() == .connectFailed)
         let retry1 = try #require(await retryIter.next())
         #expect(retry1.delay == .seconds(1))
         #expect(t1.isCancelled)
@@ -427,6 +441,11 @@ struct ThreadSocketTests {
         t2.triggerClose()
         t4.deliverReceive(.success(.string(#"{"type":"channelLogCreate","content":{"channelId":"999","seq":1}}"#)))
         h2.fire()
+        // Only the attempt that never opened failed to connect; every open connection ended with .disconnected alone.
+        #expect(received.elements == [
+            .connectFailed, .connected(memberId: "7"), .message(channelId: "201", seq: 9), .disconnected,
+            .connected(memberId: "7"), .disconnected, .connected(memberId: "7"), .disconnected,
+        ])
         #expect(logger.messages.contains { $0.contains("reason=handshakeTimeout") })
         #expect(logger.messages.contains { $0.contains("reason=pongTimeout") })
         #expect(logger.messages.contains { $0.contains("reason=send") })
