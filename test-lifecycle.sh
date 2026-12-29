@@ -23,18 +23,24 @@ SH
 chmod +x "$tmp/bin/sha256sum"
 export PATH="$tmp/bin:$PATH"
 
-if [[ $# == 0 ]]; then
-    launch_jobs=${LIFECYCLE_JOBS-4}
-    if [[ $launch_jobs != [1-8] ]]; then
+selected_group=all selected_command= selected_scenario=
+if [[ $# == 2 && $1 == --group && ( $2 == install || $2 == distribution || $2 == other ) ]]; then
+    selected_group=$2
+elif [[ $# == 2 && ( $1 == install-launchagent || $1 == uninstall ) ]]; then
+    selected_command=$1 selected_scenario=$2
+elif [[ $# != 0 ]]; then
+    printf 'Usage: %s [--group {install|distribution|other} | {install-launchagent|uninstall} scenario]\n' "$0" >&2
+    exit 2
+fi
+if [[ -z $selected_command ]]; then
+    fixture_jobs=${LIFECYCLE_JOBS-4}
+    if [[ $fixture_jobs != [1-8] ]]; then
         echo 'LIFECYCLE_JOBS must be an integer from 1 to 8.' >&2
         exit 2
     fi
-    command -v jq >/dev/null || { echo 'jq is required for the release publication tests.' >&2; exit 1; }
-    /bin/bash "$ROOT/Tests/test-cli-diagnostics.sh"
-    /bin/bash "$ROOT/test-lifecycle-build.sh"
-elif [[ $# != 2 || ( $1 != install-launchagent && $1 != uninstall ) ]]; then
-    echo "Usage: $0 [install-launchagent|uninstall scenario]" >&2
-    exit 2
+    if [[ $selected_group == all || $selected_group == distribution ]]; then
+        command -v jq >/dev/null || { echo 'jq is required for the release publication tests.' >&2; exit 1; }
+    fi
 fi
 prepare_launch_fixture() {
 export sandbox="$1/launch" HOME="$1/home" TMPDIR="$1/tmp"
@@ -976,69 +982,100 @@ assert_launch_case() {
     echo "PASS $command $2"
 }
 
-selected_command=${1:-}
-selected_scenario=${2:-}
-launch_first=0 launch_next=0 launch_status=0
-remove_launch_fixture() {
+fixture_count=0 fixture_next=0 fixture_status=0
+remove_fixture() {
     local dir="$1/launch/applications"
     # Cancellation can interrupt uninstall-unwritable before it restores this mode.
     if [[ -d $dir && ! -w $dir ]]; then chmod u+w "$dir"; fi
     /bin/rm -rf "$1"
 }
-cleanup_launch_workers() {
-    local pid root
-    local workers
-    workers=$(jobs -p)
-    # macOS Bash 3.2 gives each monitored background job its own process group.
-    # Stop whole groups before removing their sandboxes, including any blocked children.
+cleanup_fixture_workers() {
+    local pid root workers
+    jobs -p > "$tmp/worker-pids"
+    workers=$(<"$tmp/worker-pids")
+    # Stop entire monitored job groups, including blocked fixture descendants.
     for pid in $workers; do /bin/kill -KILL -- "-$pid" 2>/dev/null || :; done
     for pid in $workers; do wait "$pid" 2>/dev/null || :; done
-    for root in "$tmp"/launch-case-*; do
-        if [[ -d $root ]]; then remove_launch_fixture "$root"; fi
+    for root in "$tmp"/fixture-*/; do
+        if [[ -d $root ]]; then remove_fixture "$root"; fi
     done
     /bin/rm -rf "$tmp"
 }
-wait_launch_case() {
-    local index=$launch_first status=0 log="$tmp/launch-$launch_first.log"
-    wait "${launch_pids[index]}" || status=$?
+wait_fixture() {
+    local index pid running status=0 log
+    # Bash 3.2 has no wait -n. Workers report completion out of order so a
+    # slow group doesn't hold a slot open. Check the job table if a signal
+    # killed a worker before it could write its completion record.
+    while :; do
+        if read -r -t 1 index <&9; then
+            if [[ ${fixture_pids[index]+set} ]]; then break; fi
+        else
+            jobs -pr > "$tmp/running-pids"
+            running=$(<"$tmp/running-pids")
+            for index in "${!fixture_pids[@]}"; do
+                pid=${fixture_pids[index]}
+                if [[ $'\n'$running$'\n' != *$'\n'"$pid"$'\n'* ]]; then break 2; fi
+            done
+        fi
+    done
+    pid=${fixture_pids[index]}
+    log="$tmp/fixture-$index.log"
+    wait "$pid" || status=$?
     if (( status != 0 )); then
-        printf 'FAIL %s (status %s)\n' "${launch_names[index]}" "$status" >&2
+        /bin/kill -KILL -- "-$pid" 2>/dev/null || :
+        printf 'FAIL %s (status %s)\n' "${fixture_names[index]}" "$status" >&2
         cat "$log" >&2
-        if (( launch_status == 0 )); then launch_status=$status; fi
+        if (( fixture_status == 0 )); then fixture_status=$status; fi
     else
         cat "$log"
     fi
-    remove_launch_fixture "$tmp/launch-case-$index"
+    remove_fixture "$tmp/fixture-$index"
     /bin/rm -f "$log"
-    launch_first=$((launch_first + 1))
+    unset 'fixture_pids[index]' 'fixture_names[index]'
+    fixture_count=$((fixture_count - 1))
+}
+start_fixture() {
+    local name=$1 index=$fixture_next
+    shift
+    if (( fixture_count == fixture_jobs )); then wait_fixture; fi
+    (
+        # Nested fixture jobs stay in this worker's process group.
+        set +m
+        trap "printf '%s\n' '$index' >&9" EXIT
+        tmp="$tmp/fixture-$index"
+        mkdir "$tmp"
+        export TMPDIR="$tmp"
+        # Production scripts use descriptor 9 for their own directory locks.
+        ("$@") 9>&-
+    ) > "$tmp/fixture-$index.log" 2>&1 &
+    fixture_pids[index]=$!
+    fixture_names[index]=$name
+    fixture_next=$((fixture_next + 1))
+    fixture_count=$((fixture_count + 1))
+}
+schedule_fixture() {
+    local group=$1
+    shift
+    if [[ $selected_group == all || $selected_group == "$group" ]]; then
+        start_fixture "$@"
+    fi
+}
+run_launch_case() {
+    prepare_launch_fixture "$tmp"
+    assert_launch_case "$@"
 }
 run_case() {
     if [[ -n $selected_command ]]; then
         if [[ $1 != "$selected_command" || $2 != "$selected_scenario" ]]; then return 0; fi
-        trap 'remove_launch_fixture "$tmp"' EXIT
-        prepare_launch_fixture "$tmp"
-        assert_launch_case "$@"
+        trap 'remove_fixture "$tmp"' EXIT
+        run_launch_case "$@"
         exit 0
     fi
 
-    if (( launch_next - launch_first == launch_jobs )); then wait_launch_case; fi
-    local index=$launch_next
-    (
-        prepare_launch_fixture "$tmp/launch-case-$index"
-        assert_launch_case "$@"
-    ) > "$tmp/launch-$index.log" 2>&1 &
-    launch_pids[index]=$!
-    launch_names[index]="$1 $2"
-    launch_next=$((launch_next + 1))
+    start_fixture "$1 $2" run_launch_case "$@"
 }
 
-if [[ -z $selected_command ]]; then
-    trap cleanup_launch_workers EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    set -m
-fi
+schedule_launch_cases() {
 for command in install-launchagent uninstall; do
     for scenario in bootout domain stuck relative query query-after foreign foreign-bundle-newline linked-metadata foreign-label foreign-plist foreign-program-with-args bad-program bad-program-arguments link alias other-registration other-registered-program other-registered-arguments; do run_case "$command" "$scenario" 1; done
     for scenario in stop-app-before-bootout stop-metadata-before-bootout stop-app-before-TERM stop-binary-before-TERM stop-binary-before-KILL \
@@ -1100,16 +1137,10 @@ run_case install-launchagent install-plist-rollback-target 1
 run_case install-launchagent install-plist-rollback-withdraw 1
 run_case install-launchagent install-plist-enable 1
 run_case install-launchagent install-plist-rollback-bootstrap 1
-
-if [[ -n $selected_command ]]; then
-    echo "Unknown fixture case: $selected_command $selected_scenario" >&2
-    exit 2
-fi
-while (( launch_first < launch_next )); do wait_launch_case; done
-if (( launch_status != 0 )); then exit "$launch_status"; fi
+}
 
 # These writers intentionally share one sandbox, separate from all scenario workers.
-(
+test_competing_launch_writers() {
 prepare_launch_fixture "$tmp/competing"
 export SCENARIO=concurrent
 mkfifo first-ready first-release
@@ -1141,11 +1172,7 @@ for command in install-launchagent uninstall; do
     fi
     echo "PASS competing $command"
 done
-) &
-wait "$!"
-set +m
-trap - HUP INT TERM
-trap '/bin/rm -rf "$tmp"' EXIT
+}
 
 # Intercept either the old mv call or the exclusive rename in these synthetic fixtures.
 copy_package_fixture() {
@@ -1154,7 +1181,7 @@ copy_package_fixture() {
 }
 
 # DMG publication tests (synthetic slices, no signing or image creation on the host).
-(
+test_dmg_publication() {
     set -euo pipefail
     work="$tmp/dmg publication"
     export TMPDIR="$work/stage" HOME="$work/home"
@@ -1645,10 +1672,10 @@ SH
     [[ $(wc -c < "$output/$dmg") -eq "$bytes" ]] || fail 'wrong size at updater limit'
     (cd "$output" && shasum -a 256 -c SHA256SUMS.txt >/dev/null) || fail 'image and checksum do not match'
     printf 'DMG publication cases passed (including separate native and Universal checksums).\n'
-)
+}
 
 # Build through both slice entry points; old output must not become a new release.
-(
+test_slice_versions() {
     work="$tmp/slice-versions"
     mkdir -p "$work"/{bin,payload,stage,A/Sources/DoorayBoardCore,B/Sources/DoorayBoardCore,C/Sources/DoorayBoardCore}
     export PATH="$work/bin:$PATH" SLICE_FIXTURE="$work" SIGN_IDENTITY=- NOTARY_PROFILE='' TMPDIR="$work/stage"
@@ -2026,10 +2053,10 @@ SH
     (cd "$work/raced" && shasum -a 256 -c SHA256SUMS.txt)
     [[ "$failed" == 0 ]] || exit 1
     printf 'DMG slice exports, source provenance and script paths: 18 cases passed.\n'
-)
+}
 
 # Run the checker itself without compiling or running Swift code.
-(
+test_static_scanner() {
     work="$tmp/static-scanner"
     mkdir -p "$work/bin" "$work/Tests/Fixtures" "$work/.githooks" \
         "$work/Sources/DoorayBoardCore" "$work/Sources/DoorayBoardUI"
@@ -2355,10 +2382,10 @@ SWIFT
     [[ $failed == 0 ]] || exit 1
     printf 'Shell lint: malformed signing fixture rejected before compilation.\n'
     printf 'Static scanner: 143 compiler-free cases passed.\n'
-)
+}
 
 # Exercise the actual publish verification shell and both onboarding surfaces.
-(
+test_release_artifact() {
     work="$tmp/release-artifact"
     mkdir -p "$work/dist"
     awk '
@@ -2400,10 +2427,10 @@ SWIFT
     done
     [[ "$failed" == 0 ]] || exit 1
     printf 'Release artifact: 2 size and 2 onboarding cases passed.\n'
-)
+}
 
 # Tag verification tests (run the workflow's actual verification shell block).
-(
+test_tag_verification() {
     set -euo pipefail
     work="$tmp/tag-verification"
     mkdir -p "$work/repo"/{docs,Sources/DoorayBoardCore}
@@ -2505,10 +2532,10 @@ SWIFT
     done
     [[ "$failed" == 0 ]] || exit 1
     printf 'Release source verification: 13 cases passed.\n'
-)
+}
 
 # A failed version bump restores its own writes without overwriting other edits.
-(
+test_version_bump() {
     work="$tmp/bump-write-failure"
     mkdir -p "$work"/{bin,docs,Sources/DoorayBoardCore}
     cd "$work"
@@ -2781,11 +2808,10 @@ SH
     [[ $(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "${files[4]}") == "$candidate" ]]
     printf 'Version bump control: all version sources agree after a successful bump.\n'
     [[ "$failed" == 0 ]]
-)
+}
 
 # Exercise signer setup using synthetic certificate identifiers only.
-/bin/bash "$ROOT/Tests/test-signing-setup-race.sh"
-(
+test_signing_verification() {
     work="$tmp/signing-verification"
     export HOME="$work/home" TMPDIR="$work" SIGN_IDENTITY='Fixture QA-1.2_Name'
     export SIGNING_FIXTURE="$work"
@@ -2965,13 +2991,77 @@ SH
     fi
     rm -f "$work/"{imported,trusted,verified}
     [[ "$failed" == 0 ]]
-)
+}
+
+test_dmg_and_guide() {
+    # Verification reads the guide generated by the DMG fixture.
+    (test_dmg_publication)
+    test_release_artifact
+}
+
+if [[ -n $selected_command ]]; then
+    schedule_launch_cases
+    echo "Unknown fixture case: $selected_command $selected_scenario" >&2
+    exit 2
+fi
+
+mkfifo "$tmp/completed"
+exec 9<>"$tmp/completed"
+trap cleanup_fixture_workers EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+set -m
+schedule_fixture other 'Static scanner' test_static_scanner
+schedule_fixture distribution 'DMG publication and release artifact' test_dmg_and_guide
+schedule_fixture distribution 'DMG slice versions' test_slice_versions
+schedule_fixture other 'CLI diagnostics' /bin/bash "$ROOT/Tests/test-cli-diagnostics.sh"
+schedule_fixture install 'Build lifecycle' /bin/bash "$ROOT/test-lifecycle-build.sh"
+schedule_fixture other 'Version bump' test_version_bump
+schedule_fixture distribution 'Tag verification' test_tag_verification
+schedule_fixture distribution 'Signing setup race' /bin/bash "$ROOT/Tests/test-signing-setup-race.sh"
+schedule_fixture distribution 'Signing verification' test_signing_verification
+schedule_fixture install 'Competing launch writers' test_competing_launch_writers
+if [[ $selected_group == all || $selected_group == install ]]; then schedule_launch_cases; fi
+while (( fixture_count > 0 )); do wait_fixture; done
+if (( fixture_status != 0 )); then exit "$fixture_status"; fi
+exec 9>&-
+set +m
+trap - HUP INT TERM
+trap '/bin/rm -rf "$tmp"' EXIT
+if [[ $selected_group != all && $selected_group != distribution ]]; then exit 0; fi
 
 # Publication tests run the workflow shell; no GitHub account or network is used.
 (
     set -euo pipefail
     work="$tmp/release-publication"
     mkdir -p "$work"/{bin,dist}
+    (
+        cd "$work"
+        cp "$ROOT/test.sh" .
+        printf 'exit "$LIFECYCLE_RESULT"\n' > test-lifecycle.sh
+        printf 'exit 0\n' > test-checks.sh
+        cat > bin/swift <<'SH'
+#!/bin/bash
+echo 'Test run with 1 test passed'
+exit "$SWIFT_RESULT"
+SH
+        chmod +x bin/swift
+        export PATH="$work/bin:$PATH"
+        for pair in 0:0 0:23 17:0 17:23; do
+            status=0
+            SWIFT_RESULT=${pair%:*} LIFECYCLE_RESULT=${pair#*:} \
+                /bin/bash test.sh DoorayBoardCoreTests --with-lifecycle install > pair.log 2>&1 || status=$?
+            expected=${pair%:*}
+            if [[ $expected == 0 ]]; then expected=${pair#*:}; fi
+            if [[ $status != "$expected" ]]; then
+                cat pair.log >&2
+                echo "Incorrect paired job status for $pair: $status" >&2
+                exit 1
+            fi
+        done
+        echo 'Paired CI failure propagation: 4 cases passed.'
+    )
     extract_step() {
         awk -v step_name="      - name: $1" '
             $0 == step_name { step=1; next }
@@ -2981,6 +3071,46 @@ SH
             body { exit }
         ' "$ROOT/.github/workflows/release.yml"
     }
+    (
+        cd "$work"
+        /usr/bin/ruby -ryaml -e 'puts YAML.load_file(ARGV[0]).fetch("jobs").fetch("build").fetch("steps").find { |s| s["id"] == "previous" }.fetch("run")' \
+            "$ROOT/.github/workflows/validation.yml" > previous.sh
+        export GITHUB_OUTPUT="$work/previous-output" GITHUB_REPOSITORY=fixture/repo REPO_ID=10
+        export BEFORE=1111111111111111111111111111111111111111 ARCH=arm64 KEY=fixture PATH="$work/bin:$PATH"
+        cat > bin/gh <<'SH'
+#!/bin/bash
+set -eu
+case "$2" in
+    */workflows/ci.yml/runs*)
+        jq -n --arg sha "$BEFORE" --arg scenario "$scenario" '
+          {workflow_runs:[{id:42,event:"push",path:".github/workflows/ci.yml",head_sha:$sha,
+             repository:{id:10},head_repository:{id:10},head_branch:"main",status:"completed",conclusion:"success"}]}
+          | if $scenario=="fork" then .workflow_runs[0].head_repository.id=11
+            elif $scenario=="failure" then .workflow_runs[0].conclusion="failure"
+            elif $scenario=="wrong-parent" then .workflow_runs[0].head_sha="other"
+            elif $scenario=="pr" then .workflow_runs[0].event="pull_request" else . end' ;;
+    */runs/42/artifacts*)
+        jq -n --arg name "slice-$BEFORE-$ARCH-$KEY" --arg scenario "$scenario" --arg sha "$BEFORE" '
+          {total_count:1,artifacts:[{name:$name,id:99,expired:false,digest:("sha256:"+("a"*64)),
+            workflow_run:{id:42,head_sha:$sha,head_repository_id:10,repository_id:10}}]}
+          | if $scenario=="expired" then .artifacts[0].expired=true
+            elif $scenario=="changed-input" then .artifacts[0].name="other"
+            elif $scenario=="wrong-id" then .artifacts[0].workflow_run.id=41 else . end' ;;
+    *) exit 99 ;;
+esac
+SH
+        chmod +x bin/gh
+        for scenario in exact fork failure wrong-parent pr expired changed-input wrong-id; do
+            : > "$GITHUB_OUTPUT"
+            scenario="$scenario" /bin/bash previous.sh
+            if [[ "$scenario" == exact ]]; then
+                [[ $(<"$GITHUB_OUTPUT") == $'run=42\nartifact=99' ]]
+            else
+                [[ ! -s "$GITHUB_OUTPUT" ]]
+            fi
+        done
+        echo 'Compiled slice provenance: 8 cases passed.'
+    )
     extract_step 'Find trusted CI package' > "$work/ci.sh"
     (
         cd "$work"
@@ -3066,9 +3196,10 @@ checks = jobs("validation")
 [release, jobs("ci")].each do |workflow|
   abort "Checks must use the same workflow" unless workflow.fetch("validation")["uses"] == "./.github/workflows/validation.yml"
 end
-targets = checks.fetch("swift").fetch("strategy").fetch("matrix").fetch("target")
-abort "Missing Swift tests" unless targets.sort == %w[DoorayBoardAdaptersTests DoorayBoardCoreTests DoorayBoardUITests]
-{"lifecycle"=>"./test-lifecycle.sh", "documentation"=>"./test-docs.sh", "swift"=>'./test.sh "${{ matrix.target }}"'}.each do |name, script|
+matrix = checks.fetch("swift").fetch("strategy").fetch("matrix").fetch("include")
+abort "Missing Swift tests" unless matrix.map { |m| m.fetch("target") }.sort == %w[DoorayBoardAdaptersTests DoorayBoardCoreTests DoorayBoardUITests]
+abort "Missing lifecycle cases" unless matrix.map { |m| m.fetch("group") }.sort == %w[distribution install other]
+{"documentation"=>"./test-docs.sh", "swift"=>'./test.sh "${{ matrix.target }}" --with-lifecycle "${{ matrix.group }}"'}.each do |name, script|
   job = checks.fetch(name)
   abort "Optional #{name} checks" if job["continue-on-error"] || job["if"]
   abort "Missing #{script}" unless job.fetch("steps").any? do |step|

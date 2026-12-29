@@ -76,7 +76,7 @@ final class MessageCopyMenuTests: XCTestCase {
     private func perform(_ title: String, in menu: NSMenu, capturing pasteboard: PasteboardDouble) throws -> String? {
         pasteboard.text = nil
         let index = try XCTUnwrap(menu.items.firstIndex { $0.title == title })
-        menu.performActionForItem(at: index)
+        menu.dispatchEnabledItem(at: index)
         return pasteboard.text
     }
 

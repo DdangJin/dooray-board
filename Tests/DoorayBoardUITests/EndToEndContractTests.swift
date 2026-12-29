@@ -1296,9 +1296,14 @@ final class EndToEndContractTests: XCTestCase {
             return item
         }
 
+        // Preload the full board in one watcher delivery; only the later arrivals need separate updates.
         let residents = (101...130).map { room in
-            add(room, room: room, title: "Room \(room)", body: "Routine update", priority: .group, offset: 0)
+            DoorayNotification(
+                recId: Int64(room), title: "Room \(room)", subtitle: nil, body: "Routine update",
+                priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "\(room)"
+            )
         }
+        h.coordinator.handleWatcherEvent(.notifications(residents))
         let residentCards = h.engine.snapshot.cards
         XCTAssertEqual(Set(residentCards.flatMap(\.messages).map(\.id)), Set(residents.map(\.id)))
         XCTAssertEqual(h.engine.visibleHighPriorityCount, 0)
@@ -1360,13 +1365,17 @@ final class EndToEndContractTests: XCTestCase {
         let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
         defer { panel.dismiss() }
 
-        func addMessage(_ receipt: Int, room: Int) {
-            h.coordinator.handleWatcherEvent(.notifications([DoorayNotification(
+        func message(_ receipt: Int, room: Int) -> DoorayNotification {
+            DoorayNotification(
                 recId: Int64(receipt), title: "Room \(room)", subtitle: nil,
                 body: "Message \(receipt)", priority: .dm,
                 deliveredDate: h.clock.now().addingTimeInterval(Double(receipt)),
                 isTest: false, channelId: "\(room)"
-            )]))
+            )
+        }
+
+        func addMessage(_ receipt: Int, room: Int) {
+            h.coordinator.handleWatcherEvent(.notifications([message(receipt, room: room)]))
         }
 
         func checkRoomLabels(total: Int, file: StaticString = #filePath, line: UInt = #line) throws {
@@ -1381,7 +1390,7 @@ final class EndToEndContractTests: XCTestCase {
         }
 
         h.coordinator.handleWatcherEvent(.statusChanged(.watching(appId: 59, lastRecId: 1)))
-        for room in 1...8 { addMessage(room, room: room) }
+        h.coordinator.handleWatcherEvent(.notifications((1...8).map { message($0, room: $0) }))
         panel.show(
             anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
             state: h.coordinator.buildQuickControlState(displays: [h.display]),

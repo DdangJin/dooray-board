@@ -2707,34 +2707,34 @@ final class BannerAndBoardUITests: XCTestCase {
 
         // Perform top-level actions
         if let openIdx = menu.items.firstIndex(where: { $0.title == "대화방 열기" }) {
-            menu.performActionForItem(at: openIdx)
+            menu.dispatchEnabledItem(at: openIdx)
         }
         XCTAssertEqual(activatedOptions, [false])
 
         if let vipIdx = menu.items.firstIndex(where: { $0.title == "VIP 지정" }) {
-            menu.performActionForItem(at: vipIdx)
+            menu.dispatchEnabledItem(at: vipIdx)
         }
         XCTAssertEqual(toggledVIPCount, 1)
 
         if let snoozeMenu = menu.items.first(where: { $0.title == "나중에 다시 보기" })?.submenu,
            let optIdx = snoozeMenu.items.firstIndex(where: { $0.title == "오늘 오후 4시 (16:00)" }) {
-            snoozeMenu.performActionForItem(at: optIdx)
+            snoozeMenu.dispatchEnabledItem(at: optIdx)
         }
         XCTAssertEqual(snoozedSchedules, [.at(wakeAt)])
 
         if let muteIdx = menu.items.firstIndex(where: { $0.title == "이 글타래 숨기기" }) {
-            menu.performActionForItem(at: muteIdx)
+            menu.dispatchEnabledItem(at: muteIdx)
         }
         XCTAssertEqual(mutedCount, 1)
 
         if let tempMenu = menu.items.first(where: { $0.title == "이 글타래 일시 알림 끄기" })?.submenu,
            let oneHourIdx = tempMenu.items.firstIndex(where: { $0.title == "1시간 동안 알림 끄기" }) {
-            tempMenu.performActionForItem(at: oneHourIdx)
+            tempMenu.dispatchEnabledItem(at: oneHourIdx)
         }
         XCTAssertEqual(tempMutedDurations, [3600])
 
         if let closeIdx = menu.items.firstIndex(where: { $0.title == "배너 닫기" }) {
-            menu.performActionForItem(at: closeIdx)
+            menu.dispatchEnabledItem(at: closeIdx)
         }
         XCTAssertEqual(dismissedCount, 1)
 
@@ -3359,7 +3359,7 @@ final class BannerAndBoardUITests: XCTestCase {
 
         let mergedMenu = banner.contextMenuForTesting()
         let copyAllIdx = try XCTUnwrap(mergedMenu.items.firstIndex(where: { $0.title == "묶인 메시지 모두 복사 (2건)" }))
-        let copied = try XCTUnwrap(MessageCopyMenuTests.copiedText { mergedMenu.performActionForItem(at: copyAllIdx) })
+        let copied = try XCTUnwrap(MessageCopyMenuTests.copiedText { mergedMenu.dispatchEnabledItem(at: copyAllIdx) })
         let t1 = BoardFormatters.formatTime(first.deliveredDate, calendar: cal)
         let t2 = BoardFormatters.formatTime(second.deliveredDate, calendar: cal)
         XCTAssertEqual(copied, "[플랫폼개발팀]\n(\(t1)) 김개발: 배포 준비 완료\n(\(t2)) 박리드: @김개발 지금 배포하세요")
@@ -3372,7 +3372,7 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(banner.displayMessages.map(\.id), [first.id, repeated.id])
         let menu = banner.contextMenuForTesting()
         let repeatedText = try MessageCopyMenuTests.copiedText {
-            menu.performActionForItem(at: try XCTUnwrap(menu.items.firstIndex { $0.title.contains("모두 복사 (2건)") }))
+            menu.dispatchEnabledItem(at: try XCTUnwrap(menu.items.firstIndex { $0.title.contains("모두 복사 (2건)") }))
         }
         XCTAssertEqual(repeatedText?.components(separatedBy: first.cleanBody).count, 3)
     }

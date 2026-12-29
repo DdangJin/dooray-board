@@ -1314,7 +1314,7 @@ final class BoardWindowModeUITests: XCTestCase {
 
         let menu = panel.displayMenuForTesting()
         let resetIndex = try XCTUnwrap(menu.items.firstIndex { $0.title == "보드 창 위치·크기 초기화" })
-        menu.performActionForItem(at: resetIndex)
+        menu.dispatchEnabledItem(at: resetIndex)
         XCTAssertEqual(resetRequests, 2)
         XCTAssertTrue(commits.isEmpty, "requests only route outward; the overlay applies them when asked")
 
@@ -1415,7 +1415,7 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertFalse(fullMenu.items.contains(where: { $0.title == DedicatedBoardPanel.resetWindowFrameTitle }))
 
         let winIdx = try XCTUnwrap(fullMenu.items.firstIndex(where: { $0.title == "창 모드" }))
-        fullMenu.performActionForItem(at: winIdx)
+        fullMenu.dispatchEnabledItem(at: winIdx)
         XCTAssertEqual(selectedPlacements, [.window])
 
         settings.boardPlacement = .window
@@ -1430,7 +1430,7 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertTrue(winMenu.items.contains(where: { $0.title == DedicatedBoardPanel.resetWindowFrameTitle }))
 
         let onTopIdx = try XCTUnwrap(winMenu.items.firstIndex(where: { $0.title == "창 모드에서 항상 위에 표시" }))
-        winMenu.performActionForItem(at: onTopIdx)
+        winMenu.dispatchEnabledItem(at: onTopIdx)
         XCTAssertEqual(onTopToggles, 1)
     }
 }

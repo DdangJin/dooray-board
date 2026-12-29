@@ -3,6 +3,20 @@ import DoorayBoardCore
 import DoorayBoardUI
 import XCTest
 
+extension NSMenu {
+    /// Dispatch an already-built, enabled item through AppKit without flashing
+    /// the menu. Use native selection when testing disabled items or tracking.
+    @MainActor
+    func dispatchEnabledItem(at index: Int, file: StaticString = #filePath, line: UInt = #line) {
+        guard let item = item(at: index), item.isEnabled, let action = item.action else {
+            XCTFail("Expected an enabled menu action at index \(index)", file: file, line: line)
+            return
+        }
+        XCTAssertTrue(NSApplication.shared.sendAction(action, to: item.target, from: item),
+                      item.title, file: file, line: line)
+    }
+}
+
 @MainActor
 private final class HeaderLayoutProbeView: NSView {
     let headerLeftStack = NSStackView()

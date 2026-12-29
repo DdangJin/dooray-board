@@ -17,16 +17,6 @@ permissions:
   contents: read
 
 jobs:
-  lifecycle:
-    name: Installation & distribution
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.sha }}
-          persist-credentials: false
-      - run: ./test-lifecycle.sh
-
   documentation:
     name: Documentation policy
     runs-on: ubuntu-latest
@@ -38,12 +28,19 @@ jobs:
       - run: ./test-docs.sh
 
   swift:
-    name: ${{ matrix.target }}
+    name: ${{ matrix.target }} + ${{ matrix.group }}
     runs-on: macos-15
     strategy:
       fail-fast: false
+      # Keep the two release builds and all checks within five macOS slots.
       matrix:
-        target: [DoorayBoardCoreTests, DoorayBoardAdaptersTests, DoorayBoardUITests]
+        include:
+          - target: DoorayBoardCoreTests
+            group: install
+          - target: DoorayBoardAdaptersTests
+            group: other
+          - target: DoorayBoardUITests
+            group: distribution
     steps:
       - uses: actions/checkout@v6
         with:
@@ -51,16 +48,30 @@ jobs:
           persist-credentials: false
       - name: Identify compiler and test inputs
         id: swift
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
+          set -euo pipefail
           swift --version
-          toolchain=$( { swift --version; xcodebuild -version; xcrun --show-sdk-build-version; } | shasum -a 256 | cut -d' ' -f1)
-          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-      # Never restore test products into a signing or packaging directory.
+          sources=Sources
+          if [[ "$TARGET" == DoorayBoardCoreTests ]]; then sources=Sources/DoorayBoardCore; fi
+          key=$({
+            swift --version
+            xcodebuild -version
+            xcrun --show-sdk-build-version
+            sw_vers -buildVersion
+            git rev-parse HEAD:Package.swift HEAD:test.sh "HEAD:$sources" "HEAD:Tests/$TARGET"
+          } | shasum -a 256 | cut -d' ' -f1)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      # Only exact hits can run compiled tests. Never restore into a packaging directory.
       - uses: actions/cache@v5
+        id: products
         with:
           path: .build/test-shards/${{ matrix.target }}
-          key: swift-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.swift.outputs.toolchain }}-${{ matrix.target }}-${{ hashFiles('Package.swift', 'test.sh', 'Sources/**/*.swift', 'Tests/**/*.swift') }}
-      - run: ./test.sh "${{ matrix.target }}"
+          key: swift-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ steps.swift.outputs.key }}
+      - run: ./test.sh "${{ matrix.target }}" --with-lifecycle "${{ matrix.group }}"
+        env:
+          CI_TEST_PRODUCTS_READY: ${{ steps.products.outputs.cache-hit }}
       - name: Check native release build when not packaging
         if: ${{ !inputs.make_dmg && matrix.target == 'DoorayBoardUITests' }}
         run: swift build -c release -Xswiftc -warnings-as-errors
@@ -68,6 +79,9 @@ jobs:
   build:
     name: Build ${{ matrix.arch }}
     if: inputs.make_dmg
+    permissions:
+      contents: read
+      actions: read
     runs-on: macos-15
     strategy:
       matrix:
@@ -77,10 +91,59 @@ jobs:
         with:
           ref: ${{ inputs.sha }}
           persist-credentials: false
+      - name: Fingerprint compiler and release inputs
+        id: inputs
+        run: |
+          set -euo pipefail
+          key=$({
+            swift --version
+            xcodebuild -version
+            xcrun --show-sdk-build-version
+            sw_vers -buildVersion
+            git rev-parse HEAD:Sources HEAD:Package.swift HEAD:package-dmg.sh HEAD:signing-identity.sh \
+              HEAD:lifecycle-paths.sh HEAD:.github/workflows/validation.yml
+          } | shasum -a 256 | cut -d' ' -f1)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Locate matching unsigned slice from the previous main push
+        id: previous
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before != '0000000000000000000000000000000000000000'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_ID: ${{ github.repository_id }}
+          BEFORE: ${{ github.event.before }}
+          ARCH: ${{ matrix.arch }}
+          KEY: ${{ steps.inputs.outputs.key }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          runs=$(gh api "$api/workflows/ci.yml/runs?branch=main&event=push&head_sha=$BEFORE&per_page=1") || exit 0
+          run=$(jq -r --arg sha "$BEFORE" --argjson repo "$REPO_ID" '
+            .workflow_runs[0] | select(.event == "push" and .path == ".github/workflows/ci.yml" and
+            .head_branch == "main" and .head_sha == $sha and .repository.id == $repo and
+            .head_repository.id == $repo and .status == "completed" and .conclusion == "success") | .id' <<< "$runs")
+          [[ $run =~ ^[1-9][0-9]*$ ]] || exit 0
+          name="slice-$BEFORE-$ARCH-$KEY"
+          assets=$(gh api "$api/runs/$run/artifacts?name=$name") || exit 0
+          id=$(jq -r --arg name "$name" --arg sha "$BEFORE" --argjson repo "$REPO_ID" --argjson run "$run" '
+            select(.total_count == 1 and (.artifacts | length) == 1) | .artifacts[0] |
+            select(.name == $name and .expired == false and .workflow_run.id == $run and
+            .workflow_run.head_sha == $sha and .workflow_run.repository_id == $repo and
+            .workflow_run.head_repository_id == $repo and (.digest | test("^sha256:[0-9a-f]{64}$"))) | .id' <<< "$assets")
+          [[ $id =~ ^[1-9][0-9]*$ ]] || exit 0
+          printf 'run=%s\nartifact=%s\n' "$run" "$id" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        if: steps.previous.outputs.artifact != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.previous.outputs.run }}
+          artifact-ids: ${{ steps.previous.outputs.artifact }}
+          merge-multiple: true
+          path: slice
       - run: ./package-dmg.sh --build-slice "${{ matrix.arch }}" slice
+        if: steps.previous.outputs.artifact == ''
       - uses: actions/upload-artifact@v7
         with:
-          name: slice-${{ inputs.sha }}-${{ matrix.arch }}
+          name: slice-${{ inputs.sha }}-${{ matrix.arch }}-${{ steps.inputs.outputs.key }}
           path: slice/
           if-no-files-found: error
           overwrite: true

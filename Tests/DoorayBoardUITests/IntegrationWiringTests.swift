@@ -847,7 +847,7 @@ final class IntegrationWiringTests: XCTestCase {
                     XCTAssertEqual(menu.items.filter { !$0.isSeparatorItem }.map(\.title), sample.labels)
                     let index = try XCTUnwrap(menu.items.firstIndex { $0.title == sample.title })
                     clock.current = sample.opened.addingTimeInterval(sample.delay)
-                    menu.performActionForItem(at: index)
+                    menu.dispatchEnabledItem(at: index)
                 }
 
                 if mode == .dedicatedBoard {
@@ -925,7 +925,7 @@ final class IntegrationWiringTests: XCTestCase {
             let index = try XCTUnwrap(menu.items.firstIndex { $0.title == "오늘 오후 2시 (14:00)" })
 
             clock.current = deadline.addingTimeInterval(sample.panelOffset)
-            menu.performActionForItem(at: index)
+            menu.dispatchEnabledItem(at: index)
 
             XCTAssertEqual(dispatches, sample.dispatches, sample.label)
             XCTAssertEqual(engine.snapshot.snoozedCards.first?.wakeAt, sample.saved ? deadline : nil, sample.label)

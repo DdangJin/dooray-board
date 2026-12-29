@@ -37,7 +37,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                     XCTAssertEqual(menu.items.first?.title, expected)
                     switch surface {
                     case "banner menu":
-                        menu.performActionForItem(at: 0)
+                        menu.dispatchEnabledItem(at: 0)
                     case "banner footer":
                         let open = try XCTUnwrap(card.actionButtons.compactMap { $0 as? PillActionButton }
                             .first { $0.title.hasSuffix("열기") })
@@ -100,7 +100,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             XCTAssertEqual(row.toolTip, tooltip, "Room \(activeRoom), generation \(generation)")
             XCTAssertFalse(row.title.contains(snippet))
             XCTAssertFalse(row.toolTip?.contains(snippet) == true)
-            menu.performActionForItem(at: 0)
+            menu.dispatchEnabledItem(at: 0)
             XCTAssertEqual(h.workspace.openedURLs.map(\.path), opensRoom ? ["/messenger/channel/42"] : [])
             XCTAssertEqual(h.workspace.activateCount, opensRoom ? 0 : 1)
         }
@@ -143,14 +143,14 @@ final class AppSessionCoordinatorTests: XCTestCase {
             h.readSyncWatcher.activeChannelId = startsInRoom ? "99" : "42"
             let current = try XCTUnwrap(h.engine.snapshot.cards.first { $0.id == card.id })
             let context = "prefer: \(preferDeepLink), Option: \(optionPressed), started in room: \(startsInRoom)"
-            menu.performActionForItem(at: 0)
+            menu.dispatchEnabledItem(at: 0)
             XCTAssertEqual(h.workspace.openedURLs.map(\.path), [], context)
             XCTAssertEqual(h.workspace.activateCount, retainedActivates ? 1 : 0, context)
 
             let beforeOpen = h.workspace.openedURLs.count
             let beforeActivate = h.workspace.activateCount
             let fresh = panel.botTickerMenuForTesting(for: [current])
-            fresh.performActionForItem(at: 0)
+            fresh.dispatchEnabledItem(at: 0)
             XCTAssertEqual(h.workspace.openedURLs.dropFirst(beforeOpen).map(\.path),
                            freshOpensRoom ? ["/messenger/channel/42"] : [], context)
             XCTAssertEqual(h.workspace.activateCount - beforeActivate, freshOpensRoom ? 0 : 1, context)
@@ -202,14 +202,14 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 let offered = makeMenu()
                 XCTAssertTrue(try XCTUnwrap(offered.items.first?.title).hasSuffix("메신저 열기"))
                 if movesMessenger { h.readSyncWatcher.activeChannelId = "99" }
-                offered.performActionForItem(at: 0)
+                offered.dispatchEnabledItem(at: 0)
                 XCTAssertEqual(h.workspace.openedURLs.map(\.path), [], "\(mode), moved: \(movesMessenger)")
                 XCTAssertEqual(h.workspace.activateCount, movesMessenger ? 0 : 1)
 
                 if movesMessenger, h.workspace.openedURLs.isEmpty {
                     let fresh = makeMenu()
                     XCTAssertEqual(fresh.items.first?.title, "대화방 열기")
-                    fresh.performActionForItem(at: 0)
+                    fresh.dispatchEnabledItem(at: 0)
                     XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/42"])
                     XCTAssertEqual(h.workspace.activateCount, 0)
                 }
@@ -528,7 +528,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 case "menu":
                     let menu = panel.contextMenuForTesting()
                     XCTAssertEqual(menu.items.first?.title, expected)
-                    menu.performActionForItem(at: 0)
+                    menu.dispatchEnabledItem(at: 0)
                 case "footer":
                     let open = try XCTUnwrap(card.actionButtons.compactMap { $0 as? PillActionButton }
                         .first { $0.title.hasSuffix("열기") })
@@ -1629,11 +1629,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 if temporarily {
                     let submenu = try XCTUnwrap(menu.items.first { $0.title == "이 대화방 일시 알림 끄기" }?.submenu)
                     let index = try XCTUnwrap(submenu.items.firstIndex { $0.title == "1시간 동안 알림 끄기" })
-                    submenu.performActionForItem(at: index)
+                    submenu.dispatchEnabledItem(at: index)
                     XCTAssertNotNil(h.settings.load().mutedUntilByTitle[currentTitle])
                 } else {
                     let index = try XCTUnwrap(menu.items.firstIndex { $0.title == "이 대화방 숨기기" })
-                    menu.performActionForItem(at: index)
+                    menu.dispatchEnabledItem(at: index)
                     XCTAssertTrue(h.settings.load().hiddenChannelTitles.contains(currentTitle))
                 }
                 let visible = h.overlay.activeBannerPanelsForTesting
@@ -1683,10 +1683,10 @@ final class AppSessionCoordinatorTests: XCTestCase {
                         let item = try XCTUnwrap(menu.items.first { $0.title == "\(subject) 일시 알림 끄기" })
                         let submenu = try XCTUnwrap(item.submenu)
                         let index = try XCTUnwrap(submenu.items.firstIndex { $0.title == "1시간 동안 알림 끄기" })
-                        submenu.performActionForItem(at: index)
+                        submenu.dispatchEnabledItem(at: index)
                     } else {
                         let index = try XCTUnwrap(menu.items.firstIndex { $0.title == "\(subject) 숨기기" })
-                        menu.performActionForItem(at: index)
+                        menu.dispatchEnabledItem(at: index)
                     }
                     let context = "mode=\(mode), duplicateTitle=\(duplicateTitle), temporary=\(temporarily)"
                     XCTAssertEqual(visible(), [3], context)
@@ -1933,8 +1933,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.readSyncWatcher.routingAccountGeneration = 2
         let current = note(2, generation: 2, room: "902")
         h.coordinator.handleWatcherEvent(.notifications([current]))
-        menu.performActionForItem(at: hide)
-        mute.performActionForItem(at: hour)
+        menu.dispatchEnabledItem(at: hide)
+        mute.dispatchEnabledItem(at: hour)
 
         XCTAssertTrue(h.settings.load().hiddenChannelTitles.isEmpty)
         XCTAssertTrue(h.settings.load().mutedUntilByTitle.isEmpty)
@@ -2077,11 +2077,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
             if rule == .temporary {
                 let submenu = try XCTUnwrap(menu.items.first { $0.title == "이 대화방 일시 알림 끄기" }?.submenu)
                 let index = try XCTUnwrap(submenu.items.firstIndex { $0.title == "1시간 동안 알림 끄기" })
-                return { submenu.performActionForItem(at: index) }
+                return { submenu.dispatchEnabledItem(at: index) }
             }
             let name = rule == .vip ? "VIP 지정" : "이 대화방 숨기기"
             let index = try XCTUnwrap(menu.items.firstIndex { $0.title == name })
-            return { menu.performActionForItem(at: index) }
+            return { menu.dispatchEnabledItem(at: index) }
         }
 
         await publish("106")
@@ -2212,7 +2212,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 actionTitle = "\(subject) 숨기기"
             }
             let index = try XCTUnwrap(actionMenu.items.firstIndex { $0.title == actionTitle })
-            return { actionMenu.performActionForItem(at: index) }
+            return { actionMenu.dispatchEnabledItem(at: index) }
         }
 
         let activate: () -> Void
@@ -2323,7 +2323,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == delivery.id })
             let menu = panel.contextMenuForTesting()
             let index = try XCTUnwrap(menu.items.firstIndex { $0.title == "이 대화방만 숨기기" })
-            menu.performActionForItem(at: index)
+            menu.dispatchEnabledItem(at: index)
         }
         XCTAssertEqual(h.settings.load().hiddenChannelIds, ["\(alphaScope)/901", "\(betaScope)/901"])
 
@@ -2377,7 +2377,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 $0.title == "이 대화방만 일시 알림 끄기"
             }?.submenu)
             let index = try XCTUnwrap(menu.items.firstIndex { $0.title == preset })
-            menu.performActionForItem(at: index)
+            menu.dispatchEnabledItem(at: index)
         }
         func visibleIDs() -> [Int64] {
             h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).map(\.recId).sorted()
@@ -2413,7 +2413,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let remainingRoom = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.channelId == "2201" })
         let hideMenu = remainingRoom.contextMenuForTesting()
         let hideIndex = try XCTUnwrap(hideMenu.items.firstIndex { $0.title == "이 대화방만 숨기기" })
-        hideMenu.performActionForItem(at: hideIndex)
+        hideMenu.dispatchEnabledItem(at: hideIndex)
         XCTAssertEqual(visibleIDs(), [3])
         controller.refresh(state: h.coordinator.buildQuickControlState(displays: []))
         let hiddenRow = try XCTUnwrap(rows(page).first {
@@ -2467,7 +2467,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let verified = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.channelId == "2201" })
         let menu = verified.contextMenuForTesting()
         let index = try XCTUnwrap(menu.items.firstIndex { $0.title == "이 대화방만 숨기기" })
-        menu.performActionForItem(at: index)
+        menu.dispatchEnabledItem(at: index)
         h.coordinator.handleWatcherEvent(.notifications([thread(7, "2303", parent: nil), thread(8, "2304", parent: "2201")]))
         let ids = h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).map(\.recId).sorted()
         XCTAssertEqual(ids, [2, 3, 5, 7])
@@ -3719,7 +3719,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 let card = try XCTUnwrap(h.engine.snapshot.cards.first { $0.highestPriority == .bot })
                 let menu = panel.botTickerMenuForTesting(for: [card])
                 let index = try XCTUnwrap(menu.items.firstIndex { $0.title == "봇/뉴스 알림 모두 비우기" })
-                menu.performActionForItem(at: index)
+                menu.dispatchEnabledItem(at: index)
             }
 
             XCTAssertEqual(h.engine.snapshot.dismissedHistory.map(\.title), [target.title])
@@ -4441,7 +4441,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let quickSelect = h.coordinator.buildQuickControlCallbacks().onSelectDisplay
         let settingsSelect = h.coordinator.buildSettingsWindowCallbacks().onSelectDisplay
         for select in [
-            { menu.performActionForItem(at: monitorIndex) },
+            { menu.dispatchEnabledItem(at: monitorIndex) },
             { quickSelect(selected.name, selected.displayId, selected.uuid) },
             { settingsSelect(selected.name, selected.displayId, selected.uuid) },
         ] {
@@ -7750,13 +7750,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(offeredRooms(newMenu), [retained.title])
         XCTAssertEqual(newMenu.items.count, 1)
 
-        oldMenu.performActionForItem(at: staleRow)
+        oldMenu.dispatchEnabledItem(at: staleRow)
         XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
         XCTAssertEqual(state().snoozedCards.flatMap(\.card.messages).map(\.id), [retained.id])
         XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds + 1)
 
         let retainedRow = try XCTUnwrap(newMenu.items.firstIndex { $0.title.hasPrefix("\(retained.title) (") })
-        newMenu.performActionForItem(at: retainedRow)
+        newMenu.dispatchEnabledItem(at: retainedRow)
         XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [retained.id])
         XCTAssertEqual(h.overlay.presentedBannerDeliveries.first?.attachment?.title, "Live file")
         XCTAssertTrue(state().snoozedCards.isEmpty)
@@ -8389,7 +8389,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 let menu = panel.contextMenuForTesting()
                 let index = try XCTUnwrap(menu.items.firstIndex { $0.title == name })
                 XCTAssertEqual(menu.items[index + 1].title, "배너 닫기")
-                menu.performActionForItem(at: index)
+                menu.dispatchEnabledItem(at: index)
             case "voiceOver": XCTAssertTrue(action.handler?() == true)
             default:
                 card.layoutSubtreeIfNeeded()
@@ -8782,7 +8782,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 let (menu, accessibilityActions) = try actions()
                 XCTAssertTrue(accessibilityActions.contains(name), "\(mode): missing VoiceOver action \(name)")
                 let index = try XCTUnwrap(menu.items.firstIndex { $0.title == name && $0.action != nil }, "\(mode)")
-                menu.performActionForItem(at: index)
+                menu.dispatchEnabledItem(at: index)
             }
 
             try performVIPAction("글타래 VIP 별도 지정 (부모방 VIP 적용 중)")
@@ -8819,14 +8819,14 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let banner1 = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
         let menu1 = banner1.contextMenuForTesting()
         let vipIdx = try XCTUnwrap(menu1.items.firstIndex(where: { $0.title == "VIP 지정" }))
-        menu1.performActionForItem(at: vipIdx)
+        menu1.dispatchEnabledItem(at: vipIdx)
         XCTAssertTrue(h.settings.load().isVIPChannel(title: "시끄러운방"))
         let updatedMenu1 = banner1.contextMenuForTesting()
         XCTAssertTrue(updatedMenu1.items.contains(where: { $0.title == "VIP 해제" }))
 
         let tempMenu = try XCTUnwrap(updatedMenu1.items.first(where: { $0.title == "이 대화방 일시 알림 끄기" })?.submenu)
         let tempIdx = try XCTUnwrap(tempMenu.items.firstIndex(where: { $0.title == "1시간 동안 알림 끄기" }))
-        tempMenu.performActionForItem(at: tempIdx)
+        tempMenu.dispatchEnabledItem(at: tempIdx)
         XCTAssertFalse(h.settings.load().activeTemporaryMutes(at: h.clock.now()).isEmpty)
         XCTAssertEqual(h.overlay.activeBannerCount, 0)
 
@@ -8844,7 +8844,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let banner2 = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
         let menu2 = banner2.contextMenuForTesting()
         let muteIdx = try XCTUnwrap(menu2.items.firstIndex(where: { $0.title == "이 대화방 숨기기" }))
-        menu2.performActionForItem(at: muteIdx)
+        menu2.dispatchEnabledItem(at: muteIdx)
         XCTAssertTrue(h.settings.load().hiddenChannelTitles.contains("영구숨김방"))
         XCTAssertEqual(h.overlay.activeBannerCount, 0)
     }
@@ -8893,11 +8893,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let activePanel = try XCTUnwrap(h.overlay.boardPanelForTesting)
         let menuInWindow = activePanel.displayMenuForTesting()
         let onTopMenuIdx = try XCTUnwrap(menuInWindow.items.firstIndex(where: { $0.title == "창 모드에서 항상 위에 표시" }))
-        menuInWindow.performActionForItem(at: onTopMenuIdx)
+        menuInWindow.dispatchEnabledItem(at: onTopMenuIdx)
         XCTAssertFalse(h.settings.load().boardWindowAlwaysOnTop)
 
         let fullMenuIdx = try XCTUnwrap(menuInWindow.items.firstIndex(where: { $0.title == "전체 화면" }))
-        menuInWindow.performActionForItem(at: fullMenuIdx)
+        menuInWindow.dispatchEnabledItem(at: fullMenuIdx)
         XCTAssertEqual(h.settings.load().boardPlacement, .fullScreen)
         XCTAssertEqual(activePanel.placement, .fullScreen)
 

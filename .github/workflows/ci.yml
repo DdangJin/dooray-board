@@ -14,6 +14,9 @@ permissions:
 
 jobs:
   validation:
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/validation.yml
     with:
       sha: ${{ github.sha }}

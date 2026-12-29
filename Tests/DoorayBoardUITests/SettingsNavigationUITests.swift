@@ -137,7 +137,7 @@ final class SettingsNavigationUITests: XCTestCase {
         XCTAssertEqual(Set(displayItems.map(\.title)).count, 2)
         XCTAssertEqual(displayItems.map(\.state), [.off, .on])
         for item in displayItems {
-            menu.performActionForItem(at: menu.index(of: item))
+            menu.dispatchEnabledItem(at: menu.index(of: item))
         }
         XCTAssertEqual(selectedIds, [2, 3])
         XCTAssertEqual(selectedUUIDs, ["first", "second"])
@@ -152,7 +152,7 @@ final class SettingsNavigationUITests: XCTestCase {
         XCTAssertEqual(Set(disconnectedMenu.items.filter { $0.title.hasPrefix("DELL") }.map(\.title)).count, 2,
                        "Choices with the same arrangement coordinates also need distinct labels.")
 
-        disconnectedMenu.performActionForItem(at: disconnectedMenu.indexOfItem(withTitle: "모니터 이름 직접 입력…"))
+        disconnectedMenu.dispatchEnabledItem(at: disconnectedMenu.indexOfItem(withTitle: "모니터 이름 직접 입력…"))
         XCTAssertEqual(customPrompts, 1)
         XCTAssertEqual(selectedIds, [2, 3], "Custom entry does not select a display.")
     }

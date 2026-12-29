@@ -7,6 +7,28 @@ case ${BASH_SOURCE[0]} in
 esac
 CDPATH= cd -- "${script_path%/*}/"
 
+# Only the CI matrix pairs suites. Each child owns its own traps and workspace.
+if [[ $# == 3 && $2 == --with-lifecycle ]]; then
+    case "$1:$3" in
+        DoorayBoardCoreTests:install|DoorayBoardAdaptersTests:other|DoorayBoardUITests:distribution) ;;
+        *) echo "Invalid test and lifecycle pairing" >&2; exit 2 ;;
+    esac
+    # Keep lifecycle output from splitting Swift test result lines in the CI log.
+    lifecycle_log=$(mktemp)
+    trap 'rm -f "$lifecycle_log"' EXIT
+    /bin/bash ./test-lifecycle.sh --group "$3" > "$lifecycle_log" 2>&1 &
+    lifecycle=$!
+    trap 'kill -TERM "$lifecycle" 2>/dev/null || :; wait "$lifecycle" || :; exit 1' HUP INT TERM
+    swift_status=0 lifecycle_status=0
+    /bin/bash ./test.sh "$1" || swift_status=$?
+    wait "$lifecycle" || lifecycle_status=$?
+    trap - HUP INT TERM
+    cat "$lifecycle_log"
+    printf 'Swift %s: %s; lifecycle %s: %s\n' "$1" "$swift_status" "$3" "$lifecycle_status"
+    if (( swift_status != 0 )); then exit "$swift_status"; fi
+    exit "$lifecycle_status"
+fi
+
 if (( $# > 0 )); then
     case "$#:$1" in
         1:DoorayBoardCoreTests|1:DoorayBoardAdaptersTests|1:DoorayBoardUITests)
@@ -28,6 +50,10 @@ if (( $# > 0 )); then
     test=(swift test --scratch-path "$PWD/.build/test-shards/$shard" -Xswiftc -warnings-as-errors)
     if [[ ${GITHUB_ACTIONS:-} == true ]]; then
         test+=(--disable-index-store)
+        if [[ ${CI_TEST_PRODUCTS_READY:-} == true ]]; then
+            echo "Running $shard from matching compiled test products."
+            test+=(--skip-build)
+        fi
     fi
     (
         unset SWIFTPM_BUILD_DIR
