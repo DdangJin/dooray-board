@@ -245,7 +245,7 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public private(set) var recId: Int64
     // SQLite row IDs only identify a delivery within a single database registration.
     package var osDatabaseEpoch: UUID?
-    public let title: String
+    public private(set) var title: String
     public private(set) var subtitle: String?
 
     public private(set) var body: String
@@ -352,6 +352,13 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
 }
 
 extension DoorayNotification {
+    /// The same message under another room name, to compare everything but the title.
+    package func retitled(_ title: String) -> Self {
+        var copy = self
+        copy.title = title
+        return copy
+    }
+
     func acceptingQueuedMentionClassification(rule: MentionRule) -> Self? {
         guard let queued = queuedMentionClassification else { return self }
         var item = self

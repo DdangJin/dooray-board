@@ -1745,33 +1745,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         guard let thread = feedThreads[entry.channelId] else { return nil }
         let identity = thread.identity
         let sender = entry.senderName(resolving: [:]) ?? resolvedSender ?? entry.senderName(resolving: nameMap)
-        let body = entry.displayText
-        var notification = NotificationClassifier.makeNotification(
-            recId: 0,
-            title: Self.title(for: identity),
-            subtitle: nil,
-            body: body,
-            deliveredDate: entry.sentAt,
-            isTest: false,
-            channelId: entry.channelId,
-            attachment: entry.attachment,
-            rule: mentionRule,
-            explicitSender: sender,
-            inferSenderFromBody: false,
-            thread: identity,
-            channelLogId: entry.channelLogId,
-            channelSeq: entry.seq,
-            originalBody: entry.rawText
+        return ServerMessageFactory.notification(
+            for: entry, title: Self.title(for: identity), thread: identity, isDirect: false,
+            viewerId: viewerId(for: thread), sender: sender, mentionRule: mentionRule,
+            scope: .init(tenantHost: tenantHost, accountGeneration: accountGeneration, tenantDiscriminator: tenantDiscriminator)
         )
-        if let viewerId = viewerId(for: thread), entry.mentionedMemberIds.contains(viewerId) {
-            notification.hasDirectMemberMention = true
-            notification.priority = .mention
-        }
-        notification.tenantHost = tenantHost
-        notification.roomReadAccountGeneration = accountGeneration
-        notification.tenantDiscriminator = tenantDiscriminator
-        notification.isCaptionedPhoto = entry.isImageFile && body == entry.text
-        return notification
     }
 
     private func startupHistoryEntriesLocked(

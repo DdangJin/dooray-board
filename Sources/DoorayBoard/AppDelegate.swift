@@ -103,6 +103,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             accountScopeProvider: { attachmentEnricher.observedLogAccount(forHost: $0) }
         )
         let notificationContext = MessengerNotificationContext()
+        let pairing = DeliveryPairing(clock: clock, logger: logger)
         let threadReplyWatcher = DoorayThreadReplyWatcher(
             logsFetcher: attachmentEnricher,
             settingsStore: settingsStore,
@@ -130,7 +131,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         let roomReadSynchronizer = RoomReadSynchronizer(
             fetcher: attachmentEnricher, clock: clock, logger: logger, directoryWatcher: doorayLogWatcher,
-            notificationContext: notificationContext,
+            notificationContext: notificationContext, pairing: pairing, calendar: calendar,
             accountGenerationProvider: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: $0) },
             readClockGeneration: { doorayLogWatcher.captureReadClockGeneration() }
         ) { [weak doorayLogWatcher] rooms, update, tenantHost, accountGeneration, clockGeneration, isCurrent, published in
@@ -206,7 +207,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             focusWatcher: focusWatcher,
             attachmentEnricher: attachmentEnricher,
             threadReplyWatcher: threadReplyWatcher,
-            roomResolver: roomReadSynchronizer,
+            roomFeed: roomReadSynchronizer,
             summarizer: summarizer ?? AppleIntelligenceSummarizer(logger: logger),
             loginItemManager: loginItemManager,
             updater: updater,

@@ -14,7 +14,7 @@ public final class AppSessionCoordinator {
     public let focusWatcher: any FocusModeWatcherPort
     public let attachmentEnricher: any AttachmentEnricherPort
     public let threadReplyWatcher: (any ThreadReplyWatcherPort)?
-    private let roomResolver: (any RoomResolverPort)?
+    private let roomFeed: (any RoomFeedPort)?
     public let summarizer: (any MessageSummarizerPort)?
     public let loginItemManager: (any LoginItemPort)?
     public let updater: (any AppUpdaterPort)?
@@ -61,7 +61,7 @@ public final class AppSessionCoordinator {
         focusWatcher: any FocusModeWatcherPort,
         attachmentEnricher: any AttachmentEnricherPort,
         threadReplyWatcher: (any ThreadReplyWatcherPort)? = nil,
-        roomResolver: (any RoomResolverPort)? = nil,
+        roomFeed: (any RoomFeedPort)? = nil,
         summarizer: (any MessageSummarizerPort)? = nil,
         loginItemManager: (any LoginItemPort)? = nil,
         updater: (any AppUpdaterPort)? = nil,
@@ -79,7 +79,7 @@ public final class AppSessionCoordinator {
         self.focusWatcher = focusWatcher
         self.attachmentEnricher = attachmentEnricher
         self.threadReplyWatcher = threadReplyWatcher
-        self.roomResolver = roomResolver
+        self.roomFeed = roomFeed
         self.summarizer = summarizer
         self.loginItemManager = loginItemManager
         self.updater = updater
@@ -285,7 +285,7 @@ public final class AppSessionCoordinator {
                 self.applyNotificationEffects { self.engine.correlateReply(reply, with: id) }
             }
         }
-        roomResolver?.onResolved = { [weak self] message, id in
+        roomFeed?.onResolved = { [weak self] message, id in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
                 self.applyNotificationEffects { self.engine.correlateReply(message, with: id) }
@@ -299,12 +299,14 @@ public final class AppSessionCoordinator {
                 }
             }
         }
-        threadReplyWatcher?.onNotifications = { [weak self] items in
+        let showServerMessages: @Sendable ([DoorayNotification]) -> Void = { [weak self] items in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
                 self.applyNotificationEffects { self.engine.showBatch(items, bypassFilter: false) }
             }
         }
+        threadReplyWatcher?.onNotifications = showServerMessages
+        roomFeed?.onNotifications = showServerMessages
         let applyMessageChange: @Sendable (MessageChange, String?, UInt64?) -> Void = { [weak self] change, tenantHost, accountGeneration in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
@@ -314,7 +316,7 @@ public final class AppSessionCoordinator {
             }
         }
         threadReplyWatcher?.onMessageChange = applyMessageChange
-        roomResolver?.onMessageChange = applyMessageChange
+        roomFeed?.onMessageChange = applyMessageChange
         threadReplyWatcher?.onThreadRead = { [weak self] channelId, seq, knownTitles, cutoff, tenantHost, accountGeneration in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
@@ -508,7 +510,7 @@ public final class AppSessionCoordinator {
             onStatusIconNeedsUpdate?()
         case .notifications(let items):
             applyNotificationEffects { engine.showBatch(items, bypassFilter: false) }
-            guard roomResolver != nil || threadReplyWatcher != nil else { return }
+            guard roomFeed != nil || threadReplyWatcher != nil else { return }
             let recent = engine.snapshot.recentNotifications
             for var item in items where !item.hasUnverifiedTenantOrigin {
                 item.queuedMentionClassification = nil
@@ -523,7 +525,7 @@ public final class AppSessionCoordinator {
                     item.channelLogId = merged.channelLogId
                     item.channelId = merged.channelId
                 }
-                if item.channelId == nil, item.thread == nil { roomResolver?.resolve(item) }
+                if item.channelId == nil, item.thread == nil { roomFeed?.resolve(item) }
                 threadReplyWatcher?.recordOSNotificationDelivered(item)
             }
         }

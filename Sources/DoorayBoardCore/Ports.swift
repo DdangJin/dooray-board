@@ -217,8 +217,10 @@ public extension ReadSyncWatcherPort {
     var ownsTitleMappingCache: Bool { false }
 }
 
-/// Finds the room of an OS delivery whose title several rooms share.
-public protocol RoomResolverPort: AnyObject {
+/// Supplies the messages of ordinary rooms, and the message behind an OS delivery that carries no room ID.
+public protocol RoomFeedPort: AnyObject {
+    /// Receives new messages as the server recorded them.
+    var onNotifications: (@Sendable ([DoorayNotification]) -> Void)? { get set }
     /// Receives the message as the server recorded it, and the ID of the delivery it identifies.
     var onResolved: (@Sendable (DoorayNotification, UUID) -> Void)? { get set }
     var onMessageChange: (@Sendable (_ change: MessageChange, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }

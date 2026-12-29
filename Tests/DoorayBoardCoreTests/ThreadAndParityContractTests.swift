@@ -805,7 +805,7 @@ struct ThreadAndParityContractTests {
 
         // 3. Thread WAPI bot reply (recId == 0 && isThread && attachment == nil) does not request redundant enrichment
         h.store.update { $0.filterMode = .priorityAll }
-        let threadBot = makeMsg(
+        var threadBot = makeMsg(
             recId: 0,
             title: "[팀] 개발 | CI 알람",
             body: "Deploy Bot: Success",
@@ -815,6 +815,7 @@ struct ThreadAndParityContractTests {
             deliveredDate: now.addingTimeInterval(3),
             channelId: "9500", confirmed: true
         )
+        threadBot.channelSeq = 4
         let threadEffects = h.engine.showBatch([threadBot], bypassFilter: false)
         let requestedThreadEnrich = threadEffects.contains {
             if case .requestAttachmentEnrichment(let n, _) = $0 { return n.id == threadBot.id }

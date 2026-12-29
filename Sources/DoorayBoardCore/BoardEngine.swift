@@ -546,8 +546,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                         if pausedArrivals.count > maxPausedArrivals {
                             pausedArrivals.removeFirst()
                         }
-                        let isWAPIParsedThread = item.recId == 0 && item.isThread && item.mediaKind == nil
-                        if !isWAPIParsedThread, canQueueForMentionPromotionLocked(item, settings: settings),
+                        let isServerParsed = item.recId == 0 && item.channelSeq != nil && item.mediaKind == nil
+                        if !isServerParsed, canQueueForMentionPromotionLocked(item, settings: settings),
                            let channelId = item.channelId {
                             pausedEnrichmentRequests.append((item, channelId))
                         }
@@ -651,9 +651,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 recordRecentNotificationLocked(item, batch: notifications)
             }
 
-            let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.mediaKind == nil)
+            let isServerParsed = item.recId == 0 && item.channelSeq != nil && item.mediaKind == nil
             if origin != .replay, retainLockedSnoozedDeliveryLocked(item) {
-                if !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
+                if !isServerParsed, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                     enrichmentRequests.append((item, chId))
                 }
                 continue
@@ -687,7 +687,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     hasNonTestHighPriority = true
                 }
             }
-            if (!wasCoalesced || origin == .delivery), !isWAPIParsedThread,
+            if (!wasCoalesced || origin == .delivery), !isServerParsed,
                NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                 enrichmentRequests.append((item, chId))
             }
@@ -852,8 +852,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
             if !canPresent {
                 if origin != .replay, retainLockedSnoozedDeliveryLocked(item) {
-                    let isWAPIParsedThread = item.recId == 0 && item.isThread && item.mediaKind == nil
-                    if !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
+                    let isServerParsed = item.recId == 0 && item.channelSeq != nil && item.mediaKind == nil
+                    if !isServerParsed, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                         enrichmentRequests.append((item, chId))
                     }
                 } else if origin == .enrichment || origin == .correlation {
@@ -874,8 +874,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             let banner = upsertBannerLocked(
                 item, userRequested: origin == .replay, deferCapacity: keepReplayBatch, to: &presentationEffects
             )
-            let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.mediaKind == nil)
-            if !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
+            let isServerParsed = item.recId == 0 && item.channelSeq != nil && item.mediaKind == nil
+            if !isServerParsed, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                 if banner == nil && origin == .delivery {
                     enqueuePendingEnrichmentLocked(item, awaitingAttachment: true)
                 }

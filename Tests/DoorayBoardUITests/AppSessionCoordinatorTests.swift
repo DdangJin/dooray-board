@@ -1216,7 +1216,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
-    private final class FakeRoomResolver: RoomResolverPort {
+    private final class FakeRoomFeed: RoomFeedPort {
+        var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
         var onMessageChange: (@Sendable (MessageChange, String?, UInt64?) -> Void)?
         var onResolved: (@Sendable (DoorayNotification, UUID) -> Void)?
         private(set) var asked: [UUID] = []
@@ -1286,7 +1287,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         bannerCalendar: Calendar? = nil,
         canResolveDeepLink: Bool = true,
         makeFocusWatcher: ((FixedClock) -> any FocusModeWatcherPort)? = nil,
-        roomResolver: (any RoomResolverPort)? = nil,
+        roomFeed: (any RoomFeedPort)? = nil,
         makeReadSyncWatcher: ((FixedClock, MemorySettings) -> any ReadSyncWatcherPort)? = nil,
         scheduler: any SchedulerPort = InlineScheduler()
     ) -> Harness {
@@ -1354,7 +1355,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             focusWatcher: makeFocusWatcher?(clock) ?? focus,
             attachmentEnricher: enricher,
             threadReplyWatcher: threadReplyWatcher,
-            roomResolver: roomResolver,
+            roomFeed: roomFeed,
             summarizer: summarizer,
             loginItemManager: loginItem,
             updater: updater,
@@ -2815,10 +2816,10 @@ final class AppSessionCoordinatorTests: XCTestCase {
                                             visibleFrame: rect, isPrimary: true)
             var connected = true
             var uptime: TimeInterval = 0
-            let resolver = FakeRoomResolver()
+            let resolver = FakeRoomFeed()
             let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 6),
                                 displaysProvider: { connected ? [display] : [] },
-                                bannerUptimeProvider: { uptime }, roomResolver: resolver)
+                                bannerUptimeProvider: { uptime }, roomFeed: resolver)
             defer { h.overlay.stop() }
             h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
             h.readSyncWatcher.ownsTitleMappingCache = true
@@ -7133,12 +7134,12 @@ final class AppSessionCoordinatorTests: XCTestCase {
     }
 
     func testThreadReplyWatcherWiringForwardsEventsAndIngestsReplies() async {
-        let resolver = FakeRoomResolver()
+        let resolver = FakeRoomFeed()
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .dedicatedBoard,
             targetDisplayName: "Offscreen Display",
             targetDisplayId: 1
-        ), roomResolver: resolver)
+        ), roomFeed: resolver)
         defer { h.overlay.stop() }
         h.coordinator.wire()
 
@@ -7184,6 +7185,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.handleWatcherEvent(.notifications([verified]))
         XCTAssertEqual(h.threadReplyWatcher.deliveredOSNotifications, [osNotif, verified])
         XCTAssertEqual(resolver.asked, [osNotif.id])
+
+        let roomMessage = NotificationClassifier.makeNotification(
+            recId: 0, title: "서버에서 받은 방", subtitle: nil, body: "서버 메시지", deliveredDate: h.clock.now(), isTest: false,
+            channelId: "402", rule: MentionRule(), explicitSender: "이디자인", inferSenderFromBody: false, channelSeq: 3
+        )
+        resolver.onNotifications?([roomMessage])
+        XCTAssertTrue(h.engine.snapshot.cards.contains { $0.channelId == "402" })
 
         let thread = ThreadIdentity(channelId: "44830001", parentChannelId: "32520001", parentRoom: "Monitor Alerts", topic: "메모리 오류")
         let title = "Monitor Alerts | 메모리 오류"

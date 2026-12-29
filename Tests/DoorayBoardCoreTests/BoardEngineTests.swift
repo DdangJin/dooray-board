@@ -5096,6 +5096,142 @@ struct BoardEngineTests {
         #expect(merged.recId == os.recId && merged.channelSeq == 3 && merged.channelLogId == "900")
     }
 
+    // MARK: Server messages from ordinary rooms
+
+    private func serverRoomMessage(
+        _ body: String, seq: Int64 = 12, title: String = "배포 알림", sender: String = "홍길동", at date: Date,
+        isDirect: Bool = false, mentionsMember: Bool = false, attachment: NotificationAttachment? = nil
+    ) -> DoorayNotification {
+        var item = NotificationClassifier.makeNotification(
+            recId: 0, title: title, subtitle: nil, body: body, deliveredDate: date, isTest: false, channelId: "101",
+            attachment: attachment, rule: MentionRule(), explicitSender: sender, inferSenderFromBody: false,
+            channelLogId: "9012", channelSeq: seq
+        )
+        item.hasVerifiedDirectOpponent = isDirect
+        item.hasDirectMemberMention = mentionsMember
+        item.queuedMentionClassification = .init(rule: MentionRule())
+        item.roomReadAccountGeneration = 0
+        return item
+    }
+
+    private func osCopy(_ server: DoorayNotification, recId: Int64 = 47, identified: Bool) -> DoorayNotification {
+        var item = makeNotif(
+            recId: recId, title: server.title, body: server.hasVerifiedDirectOpponent ? server.cleanBody : "\(server.sender ?? ""): \(server.cleanBody)",
+            deliveredDate: server.deliveredDate.addingTimeInterval(0.4)
+        )
+        item.tenantHost = server.tenantHost
+        item.roomReadAccountGeneration = 0
+        if identified {
+            item.channelId = server.channelId
+            item.channelSeq = server.channelSeq
+            item.channelLogId = server.channelLogId
+        }
+        return item
+    }
+
+    private func visibleRows(_ engine: BoardEngine, _ mode: DisplayMode) -> [DoorayNotification] {
+        mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+    }
+
+    @Test("A room message from the server is shown once, whichever way its macOS notification is recognized",
+          arguments: DisplayMode.allCases, [true, false])
+    func serverRoomMessageAbsorbsItsOSDelivery(mode: DisplayMode, identified: Bool) throws {
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        watcher.accountGeneration = 0
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: mode, mentionKeywords: ["@김개발"], doorayMemberId: "300", playSoundOnHighPriority: true,
+            useDeepLinkOnCardClick: true
+        ), readSyncWatcher: watcher)
+        var server = serverRoomMessage("@김개발 확인 부탁드립니다", at: h.clock.now())
+        server.tenantHost = "example.dooray.com"
+        let shown = h.engine.showBatch([server])
+        #expect(shown.contains(.playHighPrioritySound))
+        #expect(visibleRows(h.engine, mode).map(\.id) == [server.id])
+        #expect(String(describing: h.engine.activateNotification(notificationId: server.id)).contains("/channel/101"))
+
+        h.clock.advance(by: 5)
+        let effects = h.engine.showBatch([osCopy(server, identified: identified)])
+        let rows = visibleRows(h.engine, mode)
+        #expect(rows.map(\.id) == [server.id] && rows.first?.recId == 47)
+        #expect(rows.first?.channelId == "101" && rows.first?.channelSeq == 12)
+        #expect(h.engine.snapshot.recentNotifications.map(\.id) == [server.id])
+        #expect(presented(effects).isEmpty && !effects.contains(.playHighPrioritySound))
+    }
+
+    @Test("A repeated bot message keeps one receipt per server message when its notifications arrive", arguments: DisplayMode.allCases)
+    func foldedServerRoomMessagesAbsorbIdentifiedDeliveries(mode: DisplayMode) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+        let first = serverRoomMessage("서버 점검 중", seq: 12, title: "Deploy Alerts", sender: "Deploy Bot", at: h.clock.now())
+        let second = serverRoomMessage("서버 점검 중", seq: 13, title: "Deploy Alerts", sender: "Deploy Bot",
+                                       at: h.clock.now().addingTimeInterval(20))
+        h.engine.showBatch([first])
+        h.clock.advance(by: 20)
+        h.engine.showBatch([second])
+        let count = visibleRows(h.engine, mode).reduce(0) { $0 + $1.repeatCount }
+        h.clock.advance(by: 5)
+        let effects = h.engine.showBatch([osCopy(first, recId: 47, identified: true), osCopy(second, recId: 48, identified: true)])
+        #expect(visibleRows(h.engine, mode).reduce(0) { $0 + $1.repeatCount } == count)
+        #expect(presented(effects).isEmpty)
+    }
+
+    @Test("A room read retires a server message only once it reaches its sequence", arguments: DisplayMode.allCases)
+    func roomReadRetiresServerMessageBySequence(mode: DisplayMode) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+        let server = serverRoomMessage("확인했습니다", at: h.clock.now())
+        h.engine.showBatch([server])
+        func read(_ seq: Int64) {
+            h.engine.markRoomsRead([RoomReadReceipt(channelId: "101", through: seq, unsequencedThrough: nil)],
+                                   tenantHost: nil, accountGeneration: 0)
+        }
+        read(11)
+        #expect(visibleRows(h.engine, mode).map(\.id) == [server.id])
+        read(12)
+        #expect(visibleRows(h.engine, mode).isEmpty)
+        // The notification that macOS stored for it does not bring it back.
+        h.engine.showBatch([osCopy(server, identified: true)])
+        #expect(visibleRows(h.engine, mode).isEmpty)
+    }
+
+    @Test("Server messages are classified by the user's rule, not by the feed's")
+    func serverRoomMessagePriority() {
+        func priority(_ item: (Date) -> DoorayNotification) -> PriorityTier? {
+            let h = makeHarness()
+            h.engine.showBatch([item(h.clock.now())])
+            return h.engine.snapshot.recentNotifications.first?.priority
+        }
+        #expect(priority { serverRoomMessage("확인했습니다", at: $0) } == .group)
+        #expect(priority { serverRoomMessage("확인했습니다", title: "홍길동", at: $0, isDirect: true) } == .dm)
+        #expect(priority { serverRoomMessage("@동명이인 확인", at: $0, mentionsMember: true) } == .mention)
+        #expect(priority { serverRoomMessage("@김개발 확인", at: $0) } == .mention)
+        let attachment = NotificationAttachment(title: nil, text: "@김개발 확인", titleLink: nil, colorHex: nil)
+        #expect(priority { serverRoomMessage("알림", at: $0, attachment: attachment) } == .mention)
+    }
+
+    @Test("A server message asks for a preview image but not for attachments it already carries",
+          arguments: DisplayMode.allCases, [false, true])
+    func serverRoomMessageEnrichment(mode: DisplayMode, isPaused: Bool) {
+        func requests(_ body: String, sender: String) -> Int {
+            let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, isPaused: isPaused))
+            let item = serverRoomMessage(body, title: "Deploy Alerts", sender: sender, at: h.clock.now())
+            return h.engine.showBatch([item]).filter { if case .requestAttachmentEnrichment = $0 { return true }; return false }.count
+        }
+        #expect(requests("배포 완료", sender: "Deploy Bot") == 0)
+        #expect(requests("[사진] example.png", sender: "홍길동") == 1 || isPaused)
+    }
+
+    @Test("While paused, a server message and its notification wait as one arrival", arguments: DisplayMode.allCases)
+    func pausedServerRoomMessageCountsOnce(mode: DisplayMode) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, isPaused: true))
+        let server = serverRoomMessage("확인했습니다", at: h.clock.now())
+        h.engine.showBatch([server])
+        h.engine.showBatch([osCopy(server, identified: true)])
+        #expect(h.engine.snapshot.pausedArrivalCount == 1)
+        h.store.update { $0.isPaused = false }
+        h.engine.openPausedArrivals()
+        #expect(visibleRows(h.engine, mode).map(\.id) == [server.id])
+    }
+
     @Test func dismissedServerReplyDoesNotReappearOnOSDelivery() throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let e = h.engine
