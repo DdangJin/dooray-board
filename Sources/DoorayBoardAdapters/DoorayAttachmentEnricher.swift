@@ -957,6 +957,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         return account.generation == scope.accountGeneration ? account.discriminator : nil
     }
 
+    public func confirmedRoomViewerID(for scope: RoomRequestScope) -> String? {
+        tenantLock.withLock {
+            guard let member = authenticatedMember, member.owner == observedTenant, member.owner.host == scope.host,
+                  accountGeneration == scope.accountGeneration, isObservedSessionCurrentLocked() else { return nil }
+            return member.id
+        }
+    }
+
     public func matchesObservedThreadViewer(host: String, memberId: String) -> Bool {
         guard let observed = tenantLock.withLock({
             authenticatedMember.flatMap { $0.owner.host == host ? $0.discriminator : nil }

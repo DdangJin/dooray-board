@@ -886,6 +886,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var onRoomsRead: (@Sendable ([RoomReadReceipt], String?, UInt64, Bool) -> Void)?
         var simulatedReadRequests = 0
         var ruleRooms: [RoomRuleOption] = []
+        var currentRoomRuleAccount: String?
         var routingAccountGeneration: UInt64?
         var simulatedRead: SimulatedChannelRead?
         func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool {
@@ -7273,7 +7274,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertFalse(header.pauseButtonForTesting.hasAccentTintForTesting)
 
         // 6. unmuteAllRooms updates rendered header settings badge immediately
-        h.coordinator.unmuteAllRooms()
+        h.roomDirectory.currentRoomRuleAccount = uiRoomRuleAccount
+        h.coordinator.unmuteAllRooms(for: uiRoomRuleAccount)
         XCTAssertTrue(h.settings.load().hiddenChannelIds.isEmpty)
         XCTAssertEqual(header.settingsButtonTitleForTesting, "설정")
 
@@ -8083,6 +8085,34 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertNil(h.overlay.boardPanelForTesting)
     }
 
+    func testBulkUnmuteConfirmationCannotClearRulesAfterAccountChanges() {
+        let firstAccount = String(repeating: "a", count: 64)
+        let secondAccount = String(repeating: "b", count: 64)
+        let firstKey = RoomRuleTarget.accountKey("2202", accountDiscriminator: firstAccount)
+        let secondKey = RoomRuleTarget.accountKey("2202", accountDiscriminator: secondAccount)
+        let initial = SettingsSnapshot(hiddenChannelIds: [firstKey, secondKey])
+        for replacement in [secondAccount, nil] {
+            let h = makeHarness(initialSettings: initial)
+            defer { h.overlay.stop() }
+            h.roomDirectory.currentRoomRuleAccount = firstAccount
+            var opened = false
+            let controller = SettingsWindowController(
+                state: h.coordinator.buildQuickControlState(displays: []),
+                callbacks: h.coordinator.buildSettingsWindowCallbacks(),
+                confirmUnmuteAll: {
+                    opened = true
+                    h.roomDirectory.currentRoomRuleAccount = replacement
+                    return true
+                }
+            )
+            defer { controller.close() }
+
+            controller.triggerUnmuteAllForTesting()
+            XCTAssertTrue(opened)
+            XCTAssertEqual(h.settings.load().hiddenChannelIds, initial.hiddenChannelIds)
+        }
+    }
+
     func testUnmuteAllRoomsAndEmptyTemporaryUndoRescheduleMaintenanceTimer() {
         let h = makeHarness(
             initialSettings: SettingsSnapshot(
@@ -8096,7 +8126,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var maintenanceUpdates = 0
         h.coordinator.onMaintenanceScheduleNeedsUpdate = { maintenanceUpdates += 1 }
 
-        h.coordinator.unmuteAllRooms()
+        h.roomDirectory.currentRoomRuleAccount = uiRoomRuleAccount
+        h.coordinator.unmuteAllRooms(for: uiRoomRuleAccount)
         XCTAssertTrue(h.settings.load().mutedUntilByChannelId.isEmpty)
         XCTAssertEqual(maintenanceUpdates, 1)
 

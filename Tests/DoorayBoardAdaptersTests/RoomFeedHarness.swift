@@ -15,11 +15,19 @@ final class RoomFeedFetcher: RoomDirectoryFetching, @unchecked Sendable {
     let heldLogs = LockedArray<@Sendable () -> Void>()
     let logLimits = LockedArray<Int>()
     let nameRequests = LockedArray<Set<String>>()
+    let holdsNames = LockedBox(false)
+    let heldNames = LockedArray<@Sendable () -> Void>()
     let hasUnreadThreads = LockedBox(false)
+    let hasConfirmedViewer = LockedBox(true)
 
     func confirmedRoomAccountDiscriminator(for scope: RoomRequestScope) -> String? {
         guard scope.host == RoomFeedHarness.host else { return nil }
         return RoomFeedHarness.account(for: scope.accountGeneration)
+    }
+
+    func confirmedRoomViewerID(for scope: RoomRequestScope) -> String? {
+        guard hasConfirmedViewer.value, scope.host == RoomFeedHarness.host else { return nil }
+        return RoomFeedHarness.viewer(for: scope.accountGeneration)
     }
 
     func fetchRooms(
@@ -48,7 +56,8 @@ final class RoomFeedFetcher: RoomDirectoryFetching, @unchecked Sendable {
         memberIds: Set<String>, roomScope: RoomRequestScope, completion: @escaping @Sendable ([String: String]) -> Void
     ) {
         nameRequests.append(memberIds)
-        completion(names.value.filter { memberIds.contains($0.key) })
+        let matching = names.value.filter { memberIds.contains($0.key) }
+        if holdsNames.value { heldNames.append { completion(matching) } } else { completion(matching) }
     }
 
     func fetchHasUnreadThreads(roomScope: RoomRequestScope, completion: @escaping @Sendable (Bool) -> Void) {
@@ -66,8 +75,10 @@ struct RoomFeedHarness {
     static let host = "example.invalid"
     static let viewer = "42"
 
+    static func viewer(for generation: UInt64) -> String { generation == 1 ? viewer : "43" }
+
     static func account(for generation: UInt64) -> String {
-        DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: generation == 1 ? viewer : "43")
+        DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: viewer(for: generation))
     }
 
     let clock = FakeClock()
@@ -76,17 +87,19 @@ struct RoomFeedHarness {
     let logger = StubLogger()
     let context = MessengerNotificationContext()
     let accountGeneration = LockedBox(UInt64(1))
+    let mentionRule = LockedBox(MentionRule())
     let monitor: ServerConnectionMonitor
     let shown = LockedArray<DoorayNotification>()
     let threadCandidates = LockedArray<String>()
     let sync: RoomReadSynchronizer
 
-    init() {
+    init(callbackQueue: DispatchQueue? = nil) {
         scheduler = FakeScheduler(clock: clock)
         monitor = ServerConnectionMonitor(scheduler: scheduler, logger: logger)
         sync = RoomReadSynchronizer(
-            fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, callbackQueue: nil,
+            fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, callbackQueue: callbackQueue,
             notificationContext: context, connectionMonitor: monitor,
+            mentionRuleProvider: { [mentionRule] in mentionRule.value },
             accountGenerationProvider: { [accountGeneration] _ in accountGeneration.value }
         ) { _, _, _, _, _, published in published(true) }
         sync.onNotifications = { [shown] in shown.append(contentsOf: $0) }
@@ -115,11 +128,11 @@ struct RoomFeedHarness {
     /// Messages sent by people name their sender only by ID.
     func entry(
         _ seq: Int64, room: String = "101", type: Int = 0, sender: String = "7", text: String = "확인 부탁드립니다",
-        mentions: Set<String> = [], at date: Date? = nil
+        mentions: Set<String> = [], at date: Date? = nil, attachment: NotificationAttachment? = nil
     ) -> DoorayChannelLogEntry {
         DoorayChannelLogEntry(
             id: "90\(seq)", channelId: room, seq: seq, type: type, senderId: sender, senderName: nil,
-            sentAt: date ?? clock.now(), text: text, isBotMessage: false, attachment: nil,
+            sentAt: date ?? clock.now(), text: text, isBotMessage: false, attachment: attachment,
             mentionedMemberIds: mentions
         )
     }
@@ -135,18 +148,24 @@ struct RoomFeedHarness {
         sync.flushForTesting()
     }
 
+    func releaseNames() {
+        fetcher.holdsNames.value = false
+        for respond in fetcher.heldNames.elements { respond() }
+        sync.flushForTesting()
+    }
+
     func advance(by interval: TimeInterval) {
         scheduler.advance(by: interval, drain: sync.flushForTesting)
     }
 
     func room(
         _ id: String, kind: DoorayRoomSummary.Kind = .group, title: String? = nil, opponent: String? = nil,
-        notification: MessengerNotificationRule.Setting = .on, members: [String]? = nil,
+        notification: MessengerNotificationRule.Setting = .on, members: [String]? = nil, viewer: String? = Self.viewer,
         seq: Int64 = 4, read: Int64 = 4, unread: Int64? = nil, updatedAt: Date? = nil
     ) -> DoorayRoomSummary {
         DoorayRoomSummary(
             channelId: id, kind: kind, title: title, opponentId: opponent, notification: notification,
-            viewerId: Self.viewer, memberIds: members, seq: seq, readSeq: read,
+            viewerId: viewer, memberIds: members, seq: seq, readSeq: read,
             unreadCount: unread ?? max(0, seq - read), updatedAt: updatedAt ?? clock.now()
         )
     }

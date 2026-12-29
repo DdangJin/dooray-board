@@ -343,7 +343,9 @@ public enum NotificationClassifier {
         return containsMentionKeyword(in: text, rule: rule)
     }
 
-    static func priority(for item: DoorayNotification, rule: MentionRule) -> PriorityTier {
+    package static func priority(for item: DoorayNotification, rule: MentionRule) -> PriorityTier {
+        // The original content is discarded; a placeholder is never evidence of a mention.
+        if item.contentVisibility != .everything { return item.hasDirectMemberMention ? .mention : item.priority }
         if item.hasDirectMemberMention || containsMentionKeyword(in: item.cleanBody, rule: rule)
             || attachmentMentionsUser(item.attachment, rule: rule) { return .mention }
         return item.isThread && item.messageKind == .dm ? .group : item.messageKind.priority

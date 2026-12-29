@@ -318,12 +318,14 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
         XCTAssertLessThanOrEqual(clamped.maxY, 800)
 
         var unmuteAllCount = 0
+        var confirmationCount = 0
         var removedVIP: [RoomRuleTarget] = []
         var callbacks = SettingsWindowCallbacks()
-        callbacks.onUnmuteAllRooms = { unmuteAllCount += 1 }
+        callbacks.currentRoomRuleAccount = { uiRoomRuleAccount }
+        callbacks.onUnmuteAllRooms = { _ in unmuteAllCount += 1 }
         callbacks.onRemoveVIPRoom = { removedVIP.append($0) }
 
-        let state = QuickControlState(
+        var state = QuickControlState(
             settings: SettingsSnapshot(
                 hiddenChannelIds: [uiRoomRuleKey("2")],
                 vipChannelIds: [uiRoomRuleKey("3")]
@@ -351,10 +353,14 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
             now: now,
             calendar: cal
         )
+        state.currentRoomRuleAccount = uiRoomRuleAccount
         let controller = SettingsWindowController(
             state: state,
             callbacks: callbacks,
-            confirmUnmuteAll: { false }
+            confirmUnmuteAll: {
+                confirmationCount += 1
+                return false
+            }
         )
         defer { controller.close() }
 
@@ -366,6 +372,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
 
         // Declining unmuteAll confirmation does NOT fire onUnmuteAllRooms
         controller.triggerUnmuteAllForTesting()
+        XCTAssertEqual(confirmationCount, 1)
         XCTAssertEqual(unmuteAllCount, 0)
 
         // VIP Room remove in tab 2 works

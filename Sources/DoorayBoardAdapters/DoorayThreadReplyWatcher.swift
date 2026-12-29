@@ -122,6 +122,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     private struct ResolvedReply: Sendable {
+        let visibility: MessengerNotificationRule.ContentVisibility
         let item: DoorayNotification
         let requiresMention: Bool
         let followEpoch: UInt64
@@ -220,7 +221,21 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         guard let first = items.first, apiHostProvider?()?.lowercased() == first.tenantHost,
               accountGenerationProvider?() == first.roomReadAccountGeneration,
               sessionObserver?.authenticatedSessionGeneration == session else { return [] }
-        return items
+        guard let visibility = notificationContext?.account(
+            tenantHost: first.tenantHost, accountGeneration: first.roomReadAccountGeneration
+        )?.contentVisibility, visibility != .everything else { return items }
+        return items.map { ServerMessageFactory.redacted($0, visibility: visibility) }
+    }
+
+    package func restrictRecent(
+        tenantHost: String, accountGeneration: UInt64, visibility: MessengerNotificationRule.ContentVisibility
+    ) {
+        stateLock.withLock {
+            for i in _recentNotifications.indices where _recentNotifications[i].tenantHost == tenantHost
+                && _recentNotifications[i].roomReadAccountGeneration == accountGeneration {
+                _recentNotifications[i].restrictContent(to: visibility)
+            }
+        }
     }
 
     public var onNotifications: (@Sendable ([DoorayNotification]) -> Void)? {
@@ -574,7 +589,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             guard let handler = stateLock.withLock({ _onMessageChange }) else { return }
             let host = tenantHost
             let account = accountGeneration
-            dispatchCallback { handler(change, host, account) }
+            dispatchCallback { [notificationContext] in
+                let current = notificationContext?.account(tenantHost: host, accountGeneration: account)
+                guard change.kind == .deleted || (current?.contentVisibility ?? .everything) == .everything else { return }
+                handler(change, host, account)
+            }
         case .renamed(let id, let title):
             guard socketConnected else { return }
             emitRoomSyncSignal(.renamed(channelId: id, title: title))
@@ -1296,23 +1315,37 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             guard shouldDeliverLocked(candidate, rule: mentionRule),
                   let state = feedThreads[id]?.replyState,
                   let item = makeNotification(for: candidate.entry, nameMap: nameMap, mentionRule: mentionRule,
-                                              resolvedSender: candidate.resolvedSender) else { return nil }
-            return ResolvedReply(item: item, requiresMention: candidate.entry.isBotMessage, followEpoch: candidate.followEpoch, state: state)
+                                              resolvedSender: candidate.resolvedSender, visibility: .everything) else { return nil }
+            return ResolvedReply(visibility: contentVisibility, item: item, requiresMention: candidate.entry.isBotMessage,
+                                 followEpoch: candidate.followEpoch, state: state)
         }
         guard !deliveries.isEmpty else { return }
         let handler = stateLock.withLock { _onNotifications }
-        let hidesNames = contentVisibility == .nothing
         dispatchCallback(acceptingReply: { watcher, session -> [DoorayNotification]? in
             let accepted = deliveries.compactMap { reply -> DoorayNotification? in
                 guard reply.honorsFollowState else { return nil }
                 if let seq = reply.item.channelSeq, seq <= reply.state.lastReadSeq { return nil }
                 var item = reply.item
-                if !hidesNames, let identity = reply.state.identity {
-                    item.thread = identity
+                if let identity = reply.state.identity { item.thread = identity }
+                let currentVisibility: MessengerNotificationRule.ContentVisibility
+                if let context = watcher.notificationContext {
+                    guard let allowed = context.deliveryVisibility(for: item, calendar: watcher.calendar.calendar) else { return nil }
+                    currentVisibility = allowed
+                } else {
+                    currentVisibility = .everything
                 }
                 if !item.hasDirectMemberMention {
-                    item.queuedMentionClassification = .init(rule: mentionRule, requiresMention: reply.requiresMention)
+                    // Only the queue can still check updated keywords against the original before it is discarded.
+                    if reply.visibility != .everything || currentVisibility != .everything {
+                        let rule = watcher.settingsStore.load().mentionRule
+                        if rule != mentionRule { item.priority = NotificationClassifier.priority(for: item, rule: rule) }
+                        if reply.requiresMention && item.priority != .mention { return nil }
+                    } else {
+                        item.queuedMentionClassification = .init(rule: mentionRule, requiresMention: reply.requiresMention)
+                    }
                 }
+                item.restrictContent(to: reply.visibility)
+                item.restrictContent(to: currentVisibility)
                 return item
             }
             guard !accepted.isEmpty else { return nil }
@@ -1367,7 +1400,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         for entry: DoorayChannelLogEntry,
         nameMap: [String: String],
         mentionRule: MentionRule,
-        resolvedSender: String? = nil
+        resolvedSender: String? = nil,
+        visibility: MessengerNotificationRule.ContentVisibility? = nil
     ) -> DoorayNotification? {
         guard let thread = feedThreads[entry.channelId] else { return nil }
         let identity = thread.identity
@@ -1377,7 +1411,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             viewerId: viewerId(for: thread), sender: sender, mentionRule: mentionRule,
             scope: .init(tenantHost: tenantHost, accountGeneration: accountGeneration,
                          accountDiscriminator: accountDiscriminator),
-            visibility: contentVisibility
+            visibility: visibility ?? contentVisibility
         )
     }
 
@@ -1488,7 +1522,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             for index in _recentNotifications.indices {
                 if let thread = threads.first(where: { $0.channelId == _recentNotifications[index].channelId }) {
-                    _recentNotifications[index].thread = thread
+                    _recentNotifications[index].thread = _recentNotifications[index].displayIdentity(thread)
                 }
             }
             return _onThreadsConfirmed

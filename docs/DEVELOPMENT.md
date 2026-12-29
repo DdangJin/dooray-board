@@ -53,7 +53,8 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
   - A failed lookup or page stays unsettled and requests another room list. Settle a missing sequence only after a page answered without it.
   - Show a message even if a name cannot be found, after one retry. Missing names do not change `MessageKind`. Unknown outer message types and unsupported room kinds must not acquire a guessed classification.
   - Without the rooms' settings show only direct messages and mentions of the viewer. Showing every room would bury them.
-  - `contentVisibility` applies to rooms, threads, recall and edits alike. Preserve explicit kind and direct mentions independently of the hidden text.
+  - Classify direct and keyword mentions before removing the body and attachment. Never classify the placeholder or restore hidden names from thread details. Edits and previews must respect the same restriction.
+  - Before delivery, apply stricter notification settings and discard suppressed messages. A missing room viewer ID must not turn a sender's own message into an alert.
 - **Messenger notification settings**: `MessengerNotificationRule` holds the only copy of the conditions, checked in the order of `Suppression`. An unread account setting counts as on, an unread room setting allows only direct messages and mentions; a listed room without a `loud` value is off, as in Messenger. If no listed room carries a setting, treat all of them as unread.
   - Take room settings only from a full room list, never from a single-room detail. `RoomReadSynchronizer` writes them with the account settings to `MessengerNotificationContext`, which answers only for the same host and account generation. Keep them across a reconnect to the same account, since recovered replies are checked before the list reloads.
   - Check the receive time against the message's send time, so that recovery and live delivery decide alike.

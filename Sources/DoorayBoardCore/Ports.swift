@@ -124,6 +124,8 @@ public protocol RoomDirectoryPort: AnyObject {
 
     /// A passive check of the account that owns the routing data.
     func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool
+    /// The verified account that owns persisted room rules, if currently known.
+    var currentRoomRuleAccount: String? { get }
     /// The current account's rooms, keyed by verified identity.
     var ruleRooms: [RoomRuleOption] { get }
     /// A read of a room by the current account at this moment, if that account is confirmed.
@@ -132,6 +134,7 @@ public protocol RoomDirectoryPort: AnyObject {
 
 public extension RoomDirectoryPort {
     func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool { accountGeneration == nil }
+    var currentRoomRuleAccount: String? { nil }
     var ruleRooms: [RoomRuleOption] { [] }
 }
 

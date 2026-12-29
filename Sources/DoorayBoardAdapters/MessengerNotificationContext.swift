@@ -14,6 +14,24 @@ public final class MessengerNotificationContext: @unchecked Sendable {
     private var owner: Owner?
     private var rooms: [String: MessengerNotificationRule.Setting] = [:]
     private var account: MessengerNotificationRule.Account?
+    private typealias Restriction = @Sendable (String, UInt64, MessengerNotificationRule.ContentVisibility) -> Void
+    private var restriction: Restriction?
+
+    public func bindRestrictions(
+        engine: BoardEngine, watcher: DoorayThreadReplyWatcher,
+        apply: @escaping @MainActor @Sendable ([BoardEffect]) -> Void
+    ) {
+        lock.withLock {
+            restriction = { [weak engine, weak watcher] host, generation, visibility in
+                watcher?.restrictRecent(tenantHost: host, accountGeneration: generation, visibility: visibility)
+                DispatchQueue.main.async { [weak engine] in
+                    guard let engine else { return }
+                    let effects = engine.restrictNotifications(tenantHost: host, accountGeneration: generation, visibility: visibility)
+                    if !effects.isEmpty { apply(effects) }
+                }
+            }
+        }
+    }
 
     public init() {}
 
@@ -21,11 +39,17 @@ public final class MessengerNotificationContext: @unchecked Sendable {
         rooms: [String: MessengerNotificationRule.Setting], account: MessengerNotificationRule.Account?,
         tenantHost: String, accountGeneration: UInt64
     ) {
-        lock.withLock {
-            owner = Owner(tenantHost: tenantHost, accountGeneration: accountGeneration)
+        let next = Owner(tenantHost: tenantHost, accountGeneration: accountGeneration)
+        let visibility = account?.contentVisibility ?? .everything
+        let notify = lock.withLock { () -> Restriction? in
+            let previous = owner == next ? self.account?.contentVisibility ?? .everything : .everything
+            owner = next
             self.rooms = rooms
             self.account = account
+            return visibility != .everything && previous != .nothing && previous != visibility ? restriction : nil
         }
+        // The consumer may query this context while holding its own lock.
+        notify?(tenantHost, accountGeneration, visibility)
     }
 
     func clear() {
@@ -43,6 +67,24 @@ public final class MessengerNotificationContext: @unchecked Sendable {
             guard let channelId, isOwnedLocked(by: tenantHost, accountGeneration) else { return .unknown }
             return rooms[channelId] ?? .unknown
         }
+    }
+
+    /// The callback may have waited behind a settings refresh. Read both settings from the same snapshot.
+    func deliveryVisibility(for item: DoorayNotification, calendar: Calendar) -> MessengerNotificationRule.ContentVisibility? {
+        let (current, setting) = lock.withLock { () -> (MessengerNotificationRule.Account?, MessengerNotificationRule.Setting)? in
+            guard let owner else { return (nil, .unknown) }
+            guard owner.tenantHost == item.tenantHost, owner.accountGeneration == item.roomReadAccountGeneration else { return nil }
+            let room = item.isThread ? item.thread?.parentChannelId : item.channelId
+            return (account, room.flatMap { rooms[$0] } ?? .unknown)
+        } ?? (nil, .off)
+        let conversation: MessengerNotificationRule.Conversation = item.isThread
+            ? .thread(isFollowing: true, parentNotification: setting)
+            : .room(notification: setting, isDirect: item.messageKind == .dm)
+        guard MessengerNotificationRule.suppression(
+            of: .init(mentionsViewer: item.hasDirectMemberMention), in: conversation, account: current,
+            now: item.deliveredDate, calendar: calendar
+        ) == nil else { return nil }
+        return current?.contentVisibility ?? .everything
     }
 
     func account(tenantHost: String?, accountGeneration: UInt64?) -> MessengerNotificationRule.Account? {

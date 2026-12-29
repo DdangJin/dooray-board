@@ -9,10 +9,11 @@ enum ServerMessageFactory {
         let accountDiscriminator: String?
     }
 
-    // The wording Messenger uses in place of hidden text.
-    private static let hiddenMessage = "새 메시지가 도착했습니다."
-    private static let hiddenReply = "새 댓글이 도착했습니다."
-    private static let hiddenTitle = "Dooray! Messenger"
+    static func redacted(_ item: DoorayNotification, visibility: MessengerNotificationRule.ContentVisibility) -> DoorayNotification {
+        var result = item
+        result.restrictContent(to: visibility)
+        return result
+    }
 
     /// - Parameter isDirect: True only for a one-to-one room whose message was not sent by the viewer.
     static func notification(
@@ -20,19 +21,15 @@ enum ServerMessageFactory {
         viewerId: String?, sender: String?, mentionRule: MentionRule, scope: Scope,
         visibility: MessengerNotificationRule.ContentVisibility = .everything, isBotRoom: Bool = false
     ) -> DoorayNotification {
-        let isHidden = visibility != .everything
-        let hidesNames = visibility == .nothing
-        let body = isHidden ? (thread == nil ? hiddenMessage : hiddenReply) : entry.displayText
+        let body = entry.displayText
         let kind: MessageKind = isBotRoom || entry.isBotMessage ? .bot : (isDirect && thread == nil ? .dm : .group)
         var notification = NotificationClassifier.makeNotification(
-            title: hidesNames ? hiddenTitle : title, subtitle: nil, body: body, deliveredDate: entry.sentAt, isTest: false,
-            channelId: entry.channelId, attachment: isHidden ? nil : entry.attachment, rule: mentionRule,
-            explicitSender: hidesNames ? nil : sender,
-            thread: hidesNames ? thread.map(withoutNames) : thread, channelSeq: entry.seq,
-            originalBody: isHidden ? nil : entry.rawText, messageKind: kind,
-            mediaKind: isHidden ? nil : entry.mediaKind, botSenderID: isHidden ? nil : entry.senderId
+            title: title, subtitle: nil, body: body, deliveredDate: entry.sentAt, isTest: false,
+            channelId: entry.channelId, attachment: entry.attachment, rule: mentionRule,
+            explicitSender: sender, thread: thread, channelSeq: entry.seq,
+            originalBody: entry.rawText, messageKind: kind, mediaKind: entry.mediaKind, botSenderID: entry.senderId
         )
-        if !isHidden, entry.fileName != nil, entry.text.isEmpty { notification.cleanBody = body }
+        if entry.fileName != nil, entry.text.isEmpty { notification.cleanBody = body }
         if let viewerId, entry.mentionedMemberIds.contains(viewerId) {
             notification.hasDirectMemberMention = true
             notification.priority = .mention
@@ -40,11 +37,8 @@ enum ServerMessageFactory {
         notification.tenantHost = scope.tenantHost
         notification.roomReadAccountGeneration = scope.accountGeneration
         notification.accountDiscriminator = scope.accountDiscriminator
-        notification.isCaptionedPhoto = !isHidden && entry.isImageFile && body == entry.text
+        notification.isCaptionedPhoto = entry.isImageFile && body == entry.text
+        notification.restrictContent(to: visibility)
         return notification
-    }
-
-    private static func withoutNames(_ thread: ThreadIdentity) -> ThreadIdentity {
-        ThreadIdentity(channelId: thread.channelId, parentChannelId: thread.parentChannelId, parentRoom: hiddenTitle, topic: "글타래")
     }
 }

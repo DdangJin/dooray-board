@@ -233,7 +233,8 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public var revision: MessageRevision?
     public let messageKind: MessageKind
     /// Only visible bot messages with a known author may share a repeat row.
-    package let botSenderID: String?
+    package private(set) var botSenderID: String?
+    package private(set) var contentVisibility: MessengerNotificationRule.ContentVisibility = .everything
     public var priority: PriorityTier
     // Live adapter metadata, consumed before filtering; never retained in history.
     package struct QueuedMentionClassification: Equatable, Sendable {
@@ -318,12 +319,38 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
 }
 
 extension DoorayNotification {
+    // Enrichment may add a routing ID, never a name suppressed by Messenger.
+    package func displayIdentity(_ identity: ThreadIdentity) -> ThreadIdentity {
+        guard contentVisibility == .nothing else { return identity }
+        return ThreadIdentity(channelId: identity.channelId, parentChannelId: identity.parentChannelId,
+                              parentRoom: title, topic: "글타래")
+    }
+
+    package mutating func restrictContent(to visibility: MessengerNotificationRule.ContentVisibility) {
+        guard visibility != .everything, contentVisibility != .nothing, visibility != contentVisibility else { return }
+        contentVisibility = visibility
+        if visibility == .nothing {
+            title = "Dooray! Messenger"
+            sender = nil
+            if let thread { self.thread = displayIdentity(thread) }
+        }
+        subtitle = nil
+        body = isThread ? "새 댓글이 도착했습니다." : "새 메시지가 도착했습니다."
+        cleanBody = body
+        botSenderID = nil
+        attachment = nil
+        mediaKind = nil
+        isCaptionedPhoto = false
+        revision = revision?.isDeleted == true ? MessageRevision(isDeleted: true) : nil
+    }
+
     func acceptingQueuedMentionClassification(rule: MentionRule) -> Self? {
         guard let queued = queuedMentionClassification else { return self }
         var item = self
         item.queuedMentionClassification = nil
-        guard queued.rule != rule else { return item }
-        item.priority = NotificationClassifier.priority(for: item, rule: rule)
+        if queued.rule != rule {
+            item.priority = NotificationClassifier.priority(for: item, rule: rule)
+        }
         return queued.requiresMention && item.priority != .mention ? nil : item
     }
 
@@ -457,13 +484,16 @@ extension DoorayNotification {
     func mergingCopy(_ other: Self, rule: MentionRule) -> Self {
         var result = self
         if let revision = other.replayReadRevision { result.replayReadRevision = max(replayReadRevision ?? revision, revision) }
-        result.sender = sender ?? other.sender
-        result.subtitle = subtitle ?? other.subtitle
+        result.restrictContent(to: other.contentVisibility)
+        if result.contentVisibility != .nothing { result.sender = sender ?? other.sender }
         result.hasDirectMemberMention = hasDirectMemberMention || other.hasDirectMemberMention
-        result.attachment = attachment ?? other.attachment
+        if result.contentVisibility == .everything {
+            result.subtitle = subtitle ?? other.subtitle
+            result.attachment = attachment ?? other.attachment
+        }
         result.repeatCount = max(repeatCount, other.repeatCount)
         if thread == nil || (thread?.parentChannelId == nil && other.thread?.parentChannelId != nil) {
-            result.thread = other.thread
+            result.thread = other.thread.map(result.displayIdentity)
         }
         result.priority = NotificationClassifier.priority(for: result, rule: rule)
         return result

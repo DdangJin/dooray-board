@@ -207,12 +207,13 @@ struct MessengerSettingsTests {
         let signals = LockedArray<RoomSyncSignal>()
         let changes = LockedArray<MessageChange>()
         let watcher: DoorayThreadReplyWatcher
+        let settings = InMemorySettingsStore()
 
-        init() {
+        init(callbackQueue: DispatchQueue? = nil) {
             watcher = DoorayThreadReplyWatcher(
-                logsFetcher: fetcher, settingsStore: InMemorySettingsStore(), memberIdProvider: { nil },
+                logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil },
                 clock: clock, monotonicClock: clock, scheduler: FakeScheduler(clock: clock),
-                logger: logger, callbackQueue: nil, eventStream: stream,
+                logger: logger, callbackQueue: callbackQueue, eventStream: stream,
                 apiHostProvider: { Self.host }, accountGenerationProvider: { 1 }, notificationContext: context
             )
             watcher.onNotifications = { [shown] in shown.append(contentsOf: $0) }
@@ -240,6 +241,99 @@ struct MessengerSettingsTests {
             )])
             send(.changed(channelId: entry.channelId, seq: entry.seq))
         }
+    }
+
+    @Test(arguments: [false, true])
+    func threadDeliveryUsesLatestSettings(disabled: Bool) {
+        let queue = DispatchQueue(label: "thread.delivery.test")
+        let h = ThreadHarness(callbackQueue: queue)
+        defer { h.watcher.stop() }
+        h.replaceSettings(parent: .on, account: .init(desktopNotifications: .on))
+        h.send(.connected(memberId: "42"))
+        h.clock.advance(by: 5)
+        queue.suspend()
+        h.post(DoorayChannelLogEntry(id: "1", channelId: "301", seq: 1, type: 0, senderId: "7", senderName: "Member",
+                                    sentAt: h.clock.now(), text: "Private", isBotMessage: false, attachment: nil))
+        h.replaceSettings(parent: .on, account: .init(desktopNotifications: disabled ? .off : .on, contentVisibility: .nothing))
+        queue.resume()
+        queue.sync {}
+        #expect(h.shown.elements.count == (disabled ? 0 : 1))
+        #expect(h.shown.elements.first?.cleanBody == (disabled ? nil : "새 댓글이 도착했습니다."))
+        #expect(h.shown.elements.first?.thread?.topic == (disabled ? nil : "글타래"))
+        #expect(h.watcher.recentNotifications.first?.cleanBody == (disabled ? nil : "새 댓글이 도착했습니다."))
+    }
+
+    @Test func queuedHiddenBotLosesRemovedKeyword() {
+        let queue = DispatchQueue(label: "thread.keyword.test")
+        let h = ThreadHarness(callbackQueue: queue)
+        defer { h.watcher.stop() }
+        h.settings.update { $0.mentionKeywords = ["deploy"] }
+        h.replaceSettings(parent: .on, account: .init(desktopNotifications: .on, contentVisibility: .nothing))
+        h.send(.connected(memberId: "42"))
+        h.clock.advance(by: 5)
+        queue.suspend()
+        h.post(DoorayChannelLogEntry(id: "1", channelId: "301", seq: 1, type: 2, senderId: "7", senderName: "BOT",
+                                    sentAt: h.clock.now(), text: "deploy", isBotMessage: true, attachment: nil))
+        h.settings.update { $0.mentionKeywords = [] }
+        queue.resume()
+        queue.sync {}
+        #expect(h.shown.elements.isEmpty)
+        #expect(h.watcher.recentNotifications.isEmpty)
+    }
+
+    @Test func stricterVisibilityCoversHeaderReplayAndPendingWork() async throws {
+        let queue = DispatchQueue(label: "thread.replay.test")
+        let h = ThreadHarness(callbackQueue: queue)
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: SystemCalendar(), settingsStore: h.settings,
+                                scheduler: FakeScheduler(clock: h.clock))
+        let rendered = LockedArray<BoardSnapshot>()
+        h.context.bindRestrictions(engine: board, watcher: h.watcher) { effects in
+            for case .renderBoard(let snapshot) in effects { rendered.append(snapshot) }
+        }
+        h.watcher.onNotifications = { board.showBatch($0) }
+        h.replaceSettings(parent: .on, account: .init(desktopNotifications: .on))
+        h.send(.connected(memberId: "42"))
+        h.clock.advance(by: 5)
+        h.post(DoorayChannelLogEntry(id: "1", channelId: "301", seq: 1, type: 0, senderId: "7", senderName: "Member",
+                                    sentAt: h.clock.now(), text: "Private", isBotMessage: false, attachment: nil,
+                                    fileName: "image.png", isImageFile: true))
+        queue.sync {}
+        let original = try #require(board.snapshot.cards.first?.messages.first)
+        #expect(original.sender == "Member")
+        queue.suspend()
+        h.send(.messageChanged(.init(channelId: "301", seq: 1, kind: .edited("Private edit"))))
+        h.replaceSettings(parent: .on, account: .init(desktopNotifications: .on, contentVisibility: .nothing))
+        queue.resume()
+        queue.sync {}
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        #expect(rendered.elements.last?.cards.first?.title == "Dooray! Messenger")
+        #expect(h.changes.elements.isEmpty)
+        let attachment = NotificationAttachment(title: "Photo", text: nil, titleLink: nil, colorHex: nil)
+        #expect(!board.applyAttachment(notificationId: original.id, channelId: "301", attachment: attachment).applied)
+        #expect(board.snapshot.cards.first?.title == "Dooray! Messenger")
+        board.markThreadRead(channelId: "301", through: 1, tenantHost: ThreadHarness.host, accountGeneration: 1)
+        #expect(board.snapshot.cards.isEmpty)
+        _ = board.replayBoardHeaderNotification(id: original.id)
+        let replay = try #require(board.snapshot.cards.first?.messages.first)
+        #expect(replay.cleanBody == "새 댓글이 도착했습니다.")
+        #expect(replay.thread?.topic == "글타래")
+        #expect(replay.sender == nil && replay.attachment == nil)
+    }
+
+    @Test func threadRecallRespectsStricterVisibility() {
+        let h = ThreadHarness()
+        defer { h.watcher.stop() }
+        h.replaceSettings(parent: .on, account: .init(desktopNotifications: .on))
+        h.send(.connected(memberId: "42"))
+        h.clock.advance(by: 5)
+        h.post(DoorayChannelLogEntry(id: "1", channelId: "301", seq: 1, type: 0, senderId: "7", senderName: "Member",
+                                    sentAt: h.clock.now(), text: "Private", isBotMessage: false, attachment: nil))
+        #expect(h.watcher.recentNotifications.first?.cleanBody == "Private")
+        h.replaceSettings(parent: .on, account: .init(desktopNotifications: .on, contentVisibility: .nothing))
+        #expect(h.watcher.recentNotifications.first?.thread?.topic == "글타래")
+        #expect(h.watcher.recentNotifications.first?.sender == nil)
+        #expect(h.watcher.recentNotifications.first?.cleanBody == "새 댓글이 도착했습니다.")
     }
 
     enum ThreadScenario: CaseIterable { case parentOn, parentOff, parentOffMention, notificationsOff, systemMessage, reasoning }

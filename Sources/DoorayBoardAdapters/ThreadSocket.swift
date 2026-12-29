@@ -462,7 +462,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             guard DoorayDeepLinkResolver.isStrictAsciiDigits(parent as? String) else { return nil }
             return .changed(channelId: channelId, seq: seq)
         case .channelLogUpdate:
-            guard let seq = DoorayChannelLogEntry.positiveSequence(in: row), 
+            guard let seq = DoorayChannelLogEntry.positiveSequence(in: row),
                   let text = DoorayChannelLogEntry.editedText(of: ServerLogContent.localized(row, languages: languages)) else { return nil }
             return .messageChanged(MessageChange(channelId: channelId, seq: seq, kind: .edited(text)))
         case .channelLogDelete:

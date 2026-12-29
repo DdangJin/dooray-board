@@ -209,6 +209,123 @@ struct RoomMessageFeedTests {
         #expect(message.sender == (visibility == .nothing ? nil : "홍길동"))
     }
 
+    @Test(arguments: [false, true])
+    func queuedRoomCallbackHonorsLatestSettings(disabled: Bool) {
+        let queue = DispatchQueue(label: "room.delivery.test")
+        let h = Harness(callbackQueue: queue)
+        h.connect()
+        queue.suspend()
+        h.post(h.entry(5, text: "Private"))
+        h.advance(by: 1)
+        h.fetcher.account.value = .init(desktopNotifications: disabled ? .off : .on, contentVisibility: .nothing)
+        h.send(.settingsChanged)
+        queue.resume()
+        queue.sync {}
+        #expect(h.shown.elements.count == (disabled ? 0 : 1))
+        #expect(h.shown.elements.first?.cleanBody == (disabled ? nil : "새 메시지가 도착했습니다."))
+    }
+
+    enum ChangedSetting: CaseIterable {
+        case roomOff, accountOff, senderOnly, nothing
+    }
+
+    @Test("Pending messages obey restrictive settings without restoring hidden details",
+          arguments: ChangedSetting.allCases, [false, true])
+    func settingsChangeWhilePending(setting: ChangedSetting, waitingForNames: Bool) throws {
+        let h = Harness()
+        h.connect()
+        h.fetcher.holdsNames.value = waitingForNames
+        let attachment = NotificationAttachment(title: "Private attachment", text: "Private details", titleLink: nil, colorHex: nil)
+        h.post(h.entry(5, text: "Original read text", mentions: [Harness.viewer], attachment: attachment))
+        h.post(h.entry(6, text: "Original unread text", mentions: [Harness.viewer], attachment: attachment))
+        h.send(.read(channelId: "101", through: 5))
+
+        switch setting {
+        case .roomOff: h.fetcher.directory.value = [h.room("101", title: "배포 알림", notification: .off)]
+        case .accountOff: h.fetcher.account.value = .init(desktopNotifications: .off)
+        case .senderOnly: h.fetcher.account.value = .init(desktopNotifications: .on, contentVisibility: .senderOnly)
+        case .nothing: h.fetcher.account.value = .init(desktopNotifications: .on, contentVisibility: .nothing)
+        }
+        h.send(.settingsChanged)
+        if setting == .senderOnly || setting == .nothing {
+            h.fetcher.account.value = .init(desktopNotifications: .on)
+            h.send(.settingsChanged)
+        }
+        h.releaseNames()
+        h.advance(by: 1)
+
+        if setting == .roomOff || setting == .accountOff {
+            #expect(h.shown.elements.isEmpty)
+            #expect(h.sync.recentNotifications.isEmpty)
+        } else {
+            #expect(h.shownSequences == [6])
+            let message = try #require(h.shown.elements.first)
+            #expect(message.body == "새 메시지가 도착했습니다." && message.cleanBody == message.body)
+            #expect(message.attachment == nil && message.hasDirectMemberMention && message.priority == .mention)
+            #expect(message.sender == (setting == .nothing ? nil : "홍길동"))
+            #expect(message.title == (setting == .nothing ? "Dooray! Messenger" : "배포 알림"))
+            #expect(h.sync.recentNotifications.first?.cleanBody == message.cleanBody)
+        }
+    }
+
+    @Test("The confirmed member suppresses own messages and recognizes direct mentions if a room omits memberId")
+    func roomWithoutViewerID() {
+        let h = Harness()
+        h.fetcher.names.value = ["7": "홍길동", Harness.viewer: "본인"]
+        h.fetcher.directory.value = [
+            h.room("101", members: [Harness.viewer, "7"], viewer: nil),
+            h.room("102", notification: .unknown, viewer: nil),
+        ]
+        h.send(.connected)
+        h.post(h.entry(5, sender: Harness.viewer))
+        h.post(h.entry(6, mentions: [Harness.viewer]))
+        h.post(h.entry(5, room: "102", mentions: [Harness.viewer]))
+        h.advance(by: 1)
+
+        #expect(h.shown.elements.map(\.channelId) == ["101", "102"])
+        #expect(h.shownSequences == [6, 5])
+        #expect(h.shown.elements.allSatisfy { $0.hasDirectMemberMention && $0.priority == .mention })
+        #expect(h.shown.elements.first?.title == "홍길동")
+    }
+
+    @Test("An unconfirmed viewer cannot identify the author's message as someone else's")
+    func roomWithoutAnyViewerID() {
+        let h = Harness()
+        h.fetcher.hasConfirmedViewer.value = false
+        h.fetcher.directory.value = [h.room("101", title: "대화", viewer: nil)]
+        h.send(.connected)
+        h.post(h.entry(5, sender: Harness.viewer))
+        h.advance(by: 1)
+
+        #expect(h.shown.elements.isEmpty)
+        #expect(h.sync.recentNotifications.isEmpty)
+    }
+
+    @Test("A hidden bot can match a configured keyword only in the actual content",
+          arguments: [MessengerNotificationRule.ContentVisibility.senderOnly, .nothing], [false, true])
+    func keywordMentionWhenHidden(visibility: MessengerNotificationRule.ContentVisibility, changesWhileHeld: Bool) {
+        let h = Harness()
+        let rule = MentionRule(keywords: ["important", "새 메시지가 도착했습니다."], includeChannelMention: false)
+        let privateAccount = MessengerNotificationRule.Account(desktopNotifications: .on, contentVisibility: visibility)
+        if !changesWhileHeld {
+            h.mentionRule.value = rule
+            h.fetcher.account.value = privateAccount
+        }
+        h.connect()
+        h.post(h.entry(5, type: 6, text: "important"))
+        h.post(h.entry(6, type: 6, text: "ordinary"))
+        if changesWhileHeld {
+            h.mentionRule.value = rule
+            h.fetcher.account.value = privateAccount
+            h.send(.settingsChanged)
+        }
+        h.advance(by: 1)
+
+        #expect(h.shownSequences == [5, 6])
+        #expect(h.shown.elements.map(\.priority) == [.mention, .bot])
+        #expect(h.shown.elements.allSatisfy { $0.messageKind == .bot && $0.cleanBody == "새 메시지가 도착했습니다." })
+    }
+
     @Test("Without the rooms' settings, only direct messages and mentions of the viewer are shown")
     func unknownSettings() {
         let h = Harness()

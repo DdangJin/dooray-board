@@ -39,8 +39,10 @@ extension BoardEngine {
             guard !message.isTest, message.tenantHost == tenantHost, message.roomReadAccountGeneration == accountGeneration,
                   let id = message.channelId, let thread = confirmedThreads[ThreadAccountChannelKey(
                       tenantHost: tenantHost, channelId: id, accountGeneration: accountGeneration
-                  )], thread != message.thread else { return false }
-            message.thread = thread
+                  )] else { return false }
+            let visible = message.displayIdentity(thread)
+            guard visible != message.thread else { return false }
+            message.thread = visible
             message = reclassifyNotification(message, rule: settings.mentionRule)
             changed = true
             return true
@@ -121,6 +123,57 @@ extension BoardEngine {
         return effects
     }
 
+    // A stricter setting also covers retained copies that can be restored without another server lookup.
+    package func restrictNotifications(
+        tenantHost: String, accountGeneration: UInt64, visibility: MessengerNotificationRule.ContentVisibility
+    ) -> [BoardEffect] {
+        guard visibility != .everything else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+
+        var effects: [BoardEffect] = []
+        var didRestrict = false
+        func restrict(_ item: inout DoorayNotification) -> Bool {
+            guard !item.isTest, item.tenantHost == tenantHost, item.roomReadAccountGeneration == accountGeneration else { return false }
+            let previous = item.contentVisibility
+            item.restrictContent(to: visibility)
+            guard previous != item.contentVisibility else { return false }
+            didRestrict = true
+            return true
+        }
+        func restrictCard(_ card: inout ChannelCard) {
+            var changed = false
+            for i in card.retainedMessages.indices {
+                if restrict(&card.retainedMessages[i]) { changed = true }
+            }
+            guard changed, let latest = card.retainedMessages.first else { return }
+            card.title = latest.title
+            clearCardSummary(&card)
+        }
+        for i in _snapshot.cards.indices {
+            let before = _snapshot.cards[i]
+            restrictCard(&_snapshot.cards[i])
+            if before.isSummarizing && !_snapshot.cards[i].isSummarizing {
+                cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
+            }
+        }
+        for i in _snapshot.snoozedCards.indices { restrictCard(&_snapshot.snoozedCards[i].card) }
+        for i in _snapshot.dismissedHistory.indices { restrictCard(&_snapshot.dismissedHistory[i]) }
+        for i in mutedCardRestoreBuffer.indices { restrictCard(&mutedCardRestoreBuffer[i].card) }
+        for i in _snapshot.recentNotifications.indices { _ = restrict(&_snapshot.recentNotifications[i]) }
+        for i in pausedArrivals.indices { _ = restrict(&pausedArrivals[i]) }
+        for i in bannerNotifications.indices where restrict(&bannerNotifications[i]) {
+            effects.append(.updateBanner(bannerNotifications[i]))
+        }
+        if visibility == .nothing {
+            recentRoomRules.removeAll { $0.tenantHost == tenantHost && $0.accountGeneration == accountGeneration }
+        }
+        guard didRestrict else { return [] }
+        updatePausedCatchUpSnapshotLocked()
+        effects.append(.renderBoard(_snapshot))
+        return effects
+    }
+
     /// Adds a downloaded picture to every copy of its message. It changes neither the text, the priority nor the order.
     @discardableResult
     public func applyAttachment(
@@ -134,7 +187,7 @@ extension BoardEngine {
         guard attachment.hasContent else { return (false, []) }
         func attach(to messages: inout [DoorayNotification]) -> DoorayNotification? {
             guard let index = messages.firstIndex(where: {
-                $0.id == notificationId && $0.conversationChannelId == channelId
+                $0.id == notificationId && $0.conversationChannelId == channelId && $0.contentVisibility == .everything
             }) else { return nil }
             messages[index].attachment = attachment
             return messages[index]

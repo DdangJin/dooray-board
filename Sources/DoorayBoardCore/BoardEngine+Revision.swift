@@ -64,7 +64,11 @@ extension BoardEngine {
     func applyKnownRevisionLocked(to message: inout DoorayNotification) {
         guard !messageRevisions.isEmpty, let key = Self.messageKey(of: message),
               let revision = messageRevisions[key] else { return }
-        message.revision = revision
+        if message.contentVisibility == .everything {
+            message.revision = revision
+        } else if revision.isDeleted {
+            message.revision = MessageRevision(isDeleted: true)
+        }
     }
 
     private static func messageKey(of message: DoorayNotification) -> MessageKey? {

@@ -147,6 +147,29 @@ struct ReadSyncAndFilterTests {
         #expect(engine.snapshot.dailyHandledCount == 1)
     }
 
+    @Test(arguments: [true, false])
+    func bulkUnmuteChangesOnlyConfirmedAccountRules(accountIsConfirmed: Bool) {
+        let firstHidden = ruleKey("101")
+        let firstTemporary = ruleKey("102")
+        let otherAccount = String(repeating: "b", count: 64)
+        let otherHidden = RoomRuleTarget.accountKey("101", accountDiscriminator: otherAccount)
+        let otherTemporary = RoomRuleTarget.accountKey("102", accountDiscriminator: otherAccount)
+        let until = now.addingTimeInterval(600)
+        let initial = SettingsSnapshot(
+            hiddenChannelIds: [firstHidden, otherHidden],
+            mutedUntilByChannelId: [firstTemporary: until, otherTemporary: until],
+            vipChannelIds: [firstHidden, otherHidden]
+        )
+        let (engine, store) = makeEngine(initial, accountIsConfirmed: accountIsConfirmed)
+
+        engine.unmuteAllChannels(for: Self.account)
+
+        let updated = store.load()
+        #expect(updated.hiddenChannelIds == (accountIsConfirmed ? [otherHidden] : initial.hiddenChannelIds))
+        #expect(updated.mutedUntilByChannelId == (accountIsConfirmed ? [otherTemporary: until] : initial.mutedUntilByChannelId))
+        #expect(updated.vipChannelIds == initial.vipChannelIds)
+    }
+
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let room = "개발팀 | 운영"
     private static let account = String(repeating: "a", count: 64)
@@ -163,9 +186,11 @@ struct ReadSyncAndFilterTests {
     private final class FixtureDirectory: RoomDirectoryPort {
         var onRoomsRead: (@Sendable ([RoomReadReceipt], String?, UInt64, Bool) -> Void)?
         let ruleRooms: [RoomRuleOption]
+        let currentRoomRuleAccount: String?
 
-        init(parentKey: String) {
+        init(parentKey: String, accountIsConfirmed: Bool) {
             ruleRooms = [RoomRuleOption(key: parentKey, title: "개발팀")]
+            currentRoomRuleAccount = accountIsConfirmed ? ReadSyncAndFilterTests.account : nil
         }
 
         func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool {
@@ -175,12 +200,15 @@ struct ReadSyncAndFilterTests {
         func simulateRead() -> SimulatedChannelRead? { nil }
     }
 
-    private func makeEngine(_ settings: SettingsSnapshot = SettingsSnapshot()) -> (BoardEngine, InMemorySettingsStore) {
+    private func makeEngine(
+        _ settings: SettingsSnapshot = SettingsSnapshot(), accountIsConfirmed: Bool = true
+    ) -> (BoardEngine, InMemorySettingsStore) {
         let clock = FakeClock(initialDate: now)
         let store = InMemorySettingsStore(initial: settings)
+        let directory = FixtureDirectory(parentKey: ruleKey("100"), accountIsConfirmed: accountIsConfirmed)
         return (
             BoardEngine(clock: clock, calendar: FakeCalendar(), settingsStore: store, scheduler: FakeScheduler(clock: clock),
-                        deepLinkResolver: FixtureResolver(), roomDirectory: FixtureDirectory(parentKey: ruleKey("100"))),
+                        deepLinkResolver: FixtureResolver(), roomDirectory: directory),
             store
         )
     }

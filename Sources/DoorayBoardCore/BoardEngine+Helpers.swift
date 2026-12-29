@@ -73,9 +73,11 @@ extension BoardEngine {
         guard !notification.isTest, let id = notification.channelId,
               let thread = confirmedThreads[ThreadAccountChannelKey(
                   tenantHost: notification.tenantHost, channelId: id, accountGeneration: notification.roomReadAccountGeneration
-              )], notification.thread != thread else { return notification }
+              )] else { return notification }
+        let visible = notification.displayIdentity(thread)
+        guard notification.thread != visible else { return notification }
         var copy = notification
-        copy.thread = thread
+        copy.thread = visible
         return reclassifyNotification(copy, rule: settings.mentionRule)
     }
 

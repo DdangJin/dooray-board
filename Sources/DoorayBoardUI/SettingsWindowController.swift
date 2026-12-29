@@ -33,7 +33,8 @@ public struct SettingsWindowCallbacks {
 
     public var onMuteRoom: (RoomRuleTarget) -> Void = { _ in }
     public var onUnmuteConversation: (String, Bool) -> Void = { _, _ in }
-    public var onUnmuteAllRooms: () -> Void = {}
+    package var currentRoomRuleAccount: () -> String? = { nil }
+    package var onUnmuteAllRooms: (String) -> Void = { _ in }
     public var onAddVIPRoom: (RoomRuleTarget) -> Void = { _ in }
     public var onRemoveVIPRoom: (RoomRuleTarget) -> Void = { _ in }
 
@@ -281,7 +282,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             }
             let alert = NSAlert()
             alert.messageText = "숨긴 대화방을 모두 해제할까요?"
-            alert.informativeText = "영구 숨김과 일시 알림 끄기 목록이 모두 초기화됩니다."
+            alert.informativeText = "현재 계정의 영구 숨김과 일시 알림 끄기만 해제합니다. 다른 계정과 VIP는 그대로 유지됩니다."
             alert.alertStyle = .warning
             alert.addButton(withTitle: "모두 해제")
             alert.addButton(withTitle: "취소")
@@ -471,9 +472,6 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             ? "집중 모드 상태를 읽으려면 전체 디스크 접근 권한이 필요합니다" : "집중 모드 상태를 읽고 있습니다"
         focusAccessLabel.textColor = state.isFocusAccessDenied ? .systemOrange : .secondaryLabelColor
         openFdaButton.isHidden = !state.isFocusAccessDenied
-
-        let hasAnyMuted = s.hiddenRoomRuleCount > 0 || s.activeTemporaryMuteCount(at: state.now) > 0
-        unmuteAllButton.isEnabled = hasAnyMuted
 
         let connectionText = state.connectionStatus.menuDescription
         footerStatusLabel.stringValue = "DoorayBoard v\(state.appVersion) · \(connectionText) · 대상: \(state.targetDisplayName)"
@@ -1412,7 +1410,11 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             hasMoreOptions: hasMoreOptions,
             isSearching: !query.isEmpty
         )
-        unmuteAllButton.isEnabled = renderKey.hiddenCount > 0 || renderKey.tempMuteCount > 0
+        unmuteAllButton.isEnabled = state.currentRoomRuleAccount.map { account in
+            let prefix = RoomRuleTarget.accountKey("", accountDiscriminator: account)
+            return settings.hiddenChannelIds.contains { $0.hasPrefix(prefix) }
+                || activeMutes.keys.contains { $0.hasPrefix(prefix) }
+        } ?? false
         guard lastRoomsRenderKey != renderKey else { return }
         lastRoomsRenderKey = renderKey
 
@@ -1822,8 +1824,9 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     @objc private func unmuteAllRoomsClicked() {
-        guard confirmUnmuteAll() else { return }
-        callbacks.onUnmuteAllRooms()
+        guard unmuteAllButton.isEnabled, let account = state.currentRoomRuleAccount,
+              callbacks.currentRoomRuleAccount() == account, confirmUnmuteAll() else { return }
+        callbacks.onUnmuteAllRooms(account)
     }
 
     @objc private func roomRuleClicked(_ sender: NSButton) {

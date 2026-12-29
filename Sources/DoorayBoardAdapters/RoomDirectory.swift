@@ -113,6 +113,10 @@ public final class RoomDirectory: @unchecked Sendable, RoomDirectoryPort {
         currentOwner(tenantHost: tenantHost, accountGeneration: accountGeneration) != nil
     }
 
+    public var currentRoomRuleAccount: String? {
+        currentOwner()?.account.discriminator
+    }
+
     public var ruleRooms: [RoomRuleOption] {
         guard let current = currentOwner() else { return [] }
         return lock.withLock { owner == current ? listing?.ruleRooms ?? [] : [] }

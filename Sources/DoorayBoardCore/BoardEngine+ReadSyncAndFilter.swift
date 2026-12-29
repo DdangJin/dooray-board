@@ -349,12 +349,19 @@ extension BoardEngine {
     }
 
     @discardableResult
-    public func unmuteAllChannels() -> [BoardEffect] {
+    package func unmuteAllChannels(for account: String) -> Bool {
+        guard roomDirectory?.currentRoomRuleAccount == account else { return false }
+
+        let prefix = RoomRuleTarget.accountKey("", accountDiscriminator: account)
+        var changed = false
         _ = settingsStore.update { settings in
-            settings.hiddenChannelIds.removeAll()
-            settings.mutedUntilByChannelId.removeAll()
+            let hidden = settings.hiddenChannelIds.filter { !$0.hasPrefix(prefix) }
+            let temporary = settings.mutedUntilByChannelId.filter { !$0.key.hasPrefix(prefix) }
+            changed = hidden.count != settings.hiddenChannelIds.count || temporary.count != settings.mutedUntilByChannelId.count
+            settings.hiddenChannelIds = hidden
+            settings.mutedUntilByChannelId = temporary
         }
-        return []
+        return changed
     }
 
     @discardableResult

@@ -33,6 +33,7 @@ final class RoomMessageFeed {
     private let calendar: any CalendarPort
     private let scheduler: any SchedulerPort
     private let logger: (any LoggerPort)?
+    private let mentionRuleProvider: @Sendable () -> MentionRule
     /// Delivers new messages, and the latest ones for recall whether or not they are new.
     private let deliver: (_ arrivals: [DoorayNotification]) -> Void
     private let publishRecent: ([DoorayNotification]) -> Void
@@ -42,6 +43,11 @@ final class RoomMessageFeed {
     private var connection: Connection?
     private var isReady = false
     private var account: MessengerNotificationRule.Account?
+    private var confirmedViewerID: String?
+    // A lookup must honor restrictions seen since it started, even if settings are now more permissive.
+    private var settingsRevision: UInt64 = 0
+    private var lastHiddenBody: UInt64?
+    private var lastHiddenNames: UInt64?
     private var rooms: [String: DoorayRoomSummary] = [:]
     private var readThrough: [String: Int64] = [:]
     // Every message up to here was shown or ruled out, except those in `receiving` and `unsettled`.
@@ -64,7 +70,8 @@ final class RoomMessageFeed {
 
     init(
         fetcher: any RoomDirectoryFetching, clock: any ClockPort, calendar: any CalendarPort, scheduler: any SchedulerPort,
-        logger: (any LoggerPort)?, deliver: @escaping ([DoorayNotification]) -> Void,
+        logger: (any LoggerPort)?, mentionRuleProvider: @escaping @Sendable () -> MentionRule,
+        deliver: @escaping ([DoorayNotification]) -> Void,
         publishRecent: @escaping ([DoorayNotification]) -> Void, requestReload: @escaping () -> Void
     ) {
         self.fetcher = fetcher
@@ -72,6 +79,7 @@ final class RoomMessageFeed {
         self.calendar = calendar
         self.scheduler = scheduler
         self.logger = logger
+        self.mentionRuleProvider = mentionRuleProvider
         self.deliver = deliver
         self.publishRecent = publishRecent
         self.requestReload = requestReload
@@ -99,6 +107,9 @@ final class RoomMessageFeed {
     /// Another account's messages from before it connected are not announced.
     func changeAccount(isFirst: Bool) {
         account = nil
+        confirmedViewerID = nil
+        lastHiddenBody = nil
+        lastHiddenNames = nil
         rooms.removeAll()
         readThrough.removeAll()
         settledThrough.removeAll()
@@ -109,8 +120,18 @@ final class RoomMessageFeed {
         publishRecent(recent)
     }
 
-    func update(rooms list: [DoorayRoomSummary], account: MessengerNotificationRule.Account?) {
+    func update(rooms list: [DoorayRoomSummary], account: MessengerNotificationRule.Account?, confirmedViewerID: String?) {
         self.account = account
+        self.confirmedViewerID = confirmedViewerID
+        settingsRevision &+= 1
+        if let visibility = account?.contentVisibility, visibility != .everything {
+            lastHiddenBody = settingsRevision
+            if visibility == .nothing { lastHiddenNames = settingsRevision }
+            if recent.contains(where: { $0.contentVisibility != .nothing && ($0.contentVisibility == .everything || visibility == .nothing) }) {
+                recent = recent.map { ServerMessageFactory.redacted($0, visibility: visibility) }
+                publishRecent(recent)
+            }
+        }
         rooms = Dictionary(list.lazy.map { ($0.channelId, $0) }, uniquingKeysWith: { $1 })
         // Threads report reads as well, and no list names them.
         readThrough = readThrough.filter { rooms[$0.key] != nil }
@@ -156,7 +177,7 @@ final class RoomMessageFeed {
             return runCatchUp()
         }
         receiving[channelId, default: []].insert(seq)
-        fetchEntry(channelId, seq: seq, receivedAt: receivedAt, retries: Self.entryRetryDelays[...])
+        fetchEntry(channelId, seq: seq, receivedAt: receivedAt, revision: settingsRevision, retries: Self.entryRetryDelays[...])
     }
 
     func markRead(_ channelId: String, through seq: Int64) {
@@ -190,15 +211,17 @@ final class RoomMessageFeed {
         )
     }
 
-    private func fetchEntry(_ channelId: String, seq: Int64, receivedAt: Date, retries: ArraySlice<TimeInterval>) {
+    private func fetchEntry(
+        _ channelId: String, seq: Int64, receivedAt: Date, revision: UInt64, retries: ArraySlice<TimeInterval>
+    ) {
         guard let connection else { return }
         fetcher.fetchReceivedEntry(channelId: channelId, seq: seq, roomScope: connection.scope) { [scheduler, enqueue = connection.enqueue] entry in
             enqueue { feed in
                 if let entry {
-                    feed.accept([entry], in: channelId, dueAt: receivedAt.addingTimeInterval(Self.readGrace))
+                    feed.accept([entry], in: channelId, dueAt: receivedAt.addingTimeInterval(Self.readGrace), revision: revision)
                 } else if let delay = retries.first {
                     _ = scheduler.scheduleOnce(after: delay) {
-                        enqueue { $0.fetchEntry(channelId, seq: seq, receivedAt: receivedAt, retries: retries.dropFirst()) }
+                        enqueue { $0.fetchEntry(channelId, seq: seq, receivedAt: receivedAt, revision: revision, retries: retries.dropFirst()) }
                     }
                 } else {
                     feed.logger?.log("read-sync", "messageUnavailable", level: .warning, fields: [
@@ -217,67 +240,89 @@ final class RoomMessageFeed {
         requestReload()
     }
 
-    /// The messages of a room that Messenger would announce. The others are settled.
-    private func announced(_ entries: [DoorayChannelLogEntry], in room: DoorayRoomSummary) -> [DoorayChannelLogEntry] {
-        entries.filter { entry in
-            entry.hasKnownMessageType && entry.seq > readThrough[room.channelId] ?? 0
-                && suppression(of: .init(entry, viewerId: room.viewerId), in: room, at: entry.sentAt) == nil
-        }
+    private func viewerID(in room: DoorayRoomSummary) -> String? {
+        if let confirmedViewerID { return confirmedViewerID }
+        guard DoorayDeepLinkResolver.isStrictAsciiDigits(room.viewerId) else { return nil }
+        return room.viewerId
     }
 
-    private func accept(_ entries: [DoorayChannelLogEntry], in channelId: String, dueAt: Date) {
-        guard let room = rooms[channelId] else { return }
-        let accepted = announced(entries, in: room)
+    private func allows(_ entry: DoorayChannelLogEntry, in room: DoorayRoomSummary, viewerID: String) -> Bool {
+        entry.hasKnownMessageType && suppression(of: .init(entry, viewerId: viewerID), in: room, at: entry.sentAt) == nil
+    }
+
+    private func visibility(since revision: UInt64) -> MessengerNotificationRule.ContentVisibility {
+        if let lastHiddenNames, lastHiddenNames >= revision { return .nothing }
+        if let lastHiddenBody, lastHiddenBody >= revision { return .senderOnly }
+        return .everything
+    }
+
+    private func accept(_ entries: [DoorayChannelLogEntry], in channelId: String, dueAt: Date, revision: UInt64) {
+        guard let room = rooms[channelId], let viewerID = viewerID(in: room) else {
+            for entry in entries { settle(entry.seq, in: channelId) }
+            return
+        }
+        let accepted = entries.filter { $0.seq > readThrough[channelId] ?? 0 && allows($0, in: room, viewerID: viewerID) }
         let shown = Set(accepted.map(\.seq))
         for entry in entries where !shown.contains(entry.seq) { settle(entry.seq, in: channelId) }
         guard !accepted.isEmpty else { return }
         receiving[channelId, default: []].formUnion(shown)
-        makeNotifications(for: accepted, in: room, retriesNames: true) { feed, messages in
-            feed.hold(messages, in: channelId, dueAt: dueAt)
+        makeNotifications(for: accepted, in: room, viewerID: viewerID, revision: revision, retriesNames: true) { feed, messages in
+            feed.hold(messages, in: channelId, viewerID: viewerID, dueAt: dueAt, revision: revision)
         }
     }
 
     private func makeNotifications(
-        for entries: [DoorayChannelLogEntry], in room: DoorayRoomSummary, retriesNames: Bool,
+        for entries: [DoorayChannelLogEntry], in room: DoorayRoomSummary, viewerID: String, revision: UInt64, retriesNames: Bool,
         completion: @escaping @Sendable (RoomMessageFeed, [DoorayNotification]) -> Void
     ) {
         guard let connection else { return }
+        let visibility = visibility(since: revision)
+        if visibility == .nothing {
+            return completion(self, notifications(for: entries, in: room, viewerID: viewerID, names: [:], visibility: visibility))
+        }
         var ids = Set(entries.compactMap(\.unnamedSenderId))
         if room.isDirect {
             if let opponent = room.opponentId { ids.insert(opponent) }
         } else if room.title == nil {
-            ids.formUnion(otherMembers(of: room))
+            ids.formUnion(otherMembers(of: room, viewerID: viewerID))
         }
-        guard !ids.isEmpty else { return completion(self, notifications(for: entries, in: room, names: [:])) }
+        guard !ids.isEmpty else {
+            return completion(self, notifications(for: entries, in: room, viewerID: viewerID, names: [:], visibility: visibility))
+        }
         fetcher.resolveMemberNames(memberIds: ids, roomScope: connection.scope) { [ids, scheduler, enqueue = connection.enqueue] names in
             enqueue { feed in
                 // A failed request leaves every name out. The message is worth one more try, but not worth holding back.
-                guard retriesNames, names.count < ids.count else {
-                    return completion(feed, feed.notifications(for: entries, in: room, names: names))
+                let visibility = feed.visibility(since: revision)
+                guard retriesNames, visibility != .nothing, names.count < ids.count else {
+                    return completion(feed, feed.notifications(for: entries, in: room, viewerID: viewerID, names: names, visibility: visibility))
                 }
                 _ = scheduler.scheduleOnce(after: Self.nameRetryDelay) {
-                    enqueue { $0.makeNotifications(for: entries, in: room, retriesNames: false, completion: completion) }
+                    enqueue {
+                        $0.makeNotifications(for: entries, in: room, viewerID: viewerID, revision: revision,
+                                             retriesNames: false, completion: completion)
+                    }
                 }
             }
         }
     }
 
-    private func otherMembers(of room: DoorayRoomSummary) -> [String] {
-        (room.memberIds ?? []).filter { $0 != room.viewerId }
+    private func otherMembers(of room: DoorayRoomSummary, viewerID: String) -> [String] {
+        (room.memberIds ?? []).filter { $0 != viewerID }
     }
 
     /// The room's name as Messenger writes it in a notification.
-    private func title(of room: DoorayRoomSummary, sender: String?, names: [String: String]) -> String {
+    private func title(of room: DoorayRoomSummary, viewerID: String, sender: String?, names: [String: String]) -> String {
         if room.isDirect { return room.opponentId.flatMap { names[$0] } ?? room.title ?? sender ?? "이름 없는 1:1 대화" }
         if let title = room.title { return title }
-        let members = otherMembers(of: room)
+        let members = otherMembers(of: room, viewerID: viewerID)
         let known = members.compactMap { names[$0] }
         guard !known.isEmpty else { return "이름 없는 대화방" }
         return known.joined(separator: ", ") + (known.count < members.count ? " 외 \(members.count - known.count)명" : "")
     }
 
     private func notifications(
-        for entries: [DoorayChannelLogEntry], in room: DoorayRoomSummary, names: [String: String]
+        for entries: [DoorayChannelLogEntry], in room: DoorayRoomSummary, viewerID: String, names: [String: String],
+        visibility: MessengerNotificationRule.ContentVisibility
     ) -> [DoorayNotification] {
         guard let connection else { return [] }
         let scope = connection.scope
@@ -285,14 +330,14 @@ final class RoomMessageFeed {
             tenantHost: scope.host, accountGeneration: scope.accountGeneration,
             accountDiscriminator: connection.accountDiscriminator
         )
-        // The engine classifies the message again if the user's rule differs from this default.
-        let rule = MentionRule()
-        let visibility = account?.contentVisibility ?? .everything
+        // Hidden messages must be classified against the real text, before it is discarded.
+        let rule = mentionRuleProvider()
         return entries.map { entry in
-            let sender = entry.senderName(resolving: names)
+            let sender = visibility == .nothing ? nil : entry.senderName(resolving: names)
             var notification = ServerMessageFactory.notification(
-                for: entry, title: title(of: room, sender: sender, names: names), thread: nil, isDirect: room.isDirect,
-                viewerId: room.viewerId, sender: sender, mentionRule: rule, scope: messageScope, visibility: visibility,
+                for: entry, title: visibility == .nothing ? "" : title(of: room, viewerID: viewerID, sender: sender, names: names),
+                thread: nil, isDirect: room.isDirect, viewerId: viewerID, sender: sender, mentionRule: rule,
+                scope: messageScope, visibility: visibility,
                 isBotRoom: room.kind.isAutomated
             )
             notification.queuedMentionClassification = .init(rule: rule)
@@ -300,21 +345,43 @@ final class RoomMessageFeed {
         }
     }
 
-    private func hold(_ messages: [DoorayNotification], in channelId: String, dueAt: Date) {
+    private func hold(_ messages: [DoorayNotification], in channelId: String, viewerID: String, dueAt: Date, revision: UInt64) {
         guard let connection else { return }
         // A clock correction must not stretch the wait.
         let delay = min(Self.readGrace, dueAt.timeIntervalSince(clock.now()))
-        guard delay > 0 else { return release(messages, in: channelId) }
+        guard delay > 0 else { return release(messages, in: channelId, viewerID: viewerID, revision: revision) }
         _ = scheduler.scheduleOnce(after: delay) { [enqueue = connection.enqueue] in
-            enqueue { $0.release(messages, in: channelId) }
+            enqueue { $0.release(messages, in: channelId, viewerID: viewerID, revision: revision) }
         }
     }
 
-    private func release(_ messages: [DoorayNotification], in channelId: String) {
-        let arrivals = messages.filter { message in
+    private func stillAllowed(_ message: DoorayNotification, in room: DoorayRoomSummary) -> Bool {
+        // The row already passed the message checks. Only settings that may have changed are considered here.
+        suppression(of: .init(mentionsViewer: message.hasDirectMemberMention), in: room, at: message.deliveredDate) == nil
+    }
+
+    private func redactPending(
+        _ message: DoorayNotification, visibility: MessengerNotificationRule.ContentVisibility, rule: MentionRule?
+    ) -> DoorayNotification {
+        guard visibility != .everything else { return message }
+        var message = message
+        if message.contentVisibility == .everything, let rule, message.queuedMentionClassification != .init(rule: rule) {
+            message.priority = NotificationClassifier.priority(for: message, rule: rule)
+            message.queuedMentionClassification = .init(rule: rule)
+        }
+        return ServerMessageFactory.redacted(message, visibility: visibility)
+    }
+
+    private func release(_ messages: [DoorayNotification], in channelId: String, viewerID: String, revision: UInt64) {
+        let room = rooms[channelId]
+        let canDeliver = room.map { !isSilent($0) && self.viewerID(in: $0) == viewerID } == true
+        let visibility = visibility(since: revision)
+        let rule = canDeliver && visibility != .everything ? mentionRuleProvider() : nil
+        let arrivals = messages.compactMap { message -> DoorayNotification? in
             let seq = message.channelSeq ?? 0
             settle(seq, in: channelId)
-            return seq > readThrough[channelId] ?? 0
+            guard canDeliver, let room, seq > readThrough[channelId] ?? 0, stillAllowed(message, in: room) else { return nil }
+            return redactPending(message, visibility: visibility, rule: rule)
         }
         guard !arrivals.isEmpty else { return }
         for message in arrivals { logger?.log("read-sync", "detected", fields: message.logFields) }
@@ -397,6 +464,7 @@ final class RoomMessageFeed {
         let oldest = min((settled ?? 0) + 1, unsettled[channelId]?.min() ?? .max)
         let first = max(oldest, (readThrough[channelId] ?? 0) + 1, latest - Self.catchUpLogs.upperBound + 1)
         let limit = Int(max(latest - first + 1, Self.catchUpLogs.lowerBound))
+        let revision = settingsRevision
         fetcher.fetchRecentChannelLogs(
             channelId: channelId, limit: limit, roomScope: connection.scope
         ) { [scheduler, enqueue = connection.enqueue] page in
@@ -408,7 +476,7 @@ final class RoomMessageFeed {
                     // A message that is arriving right now may still be read on screen.
                     let live = feed.pending.last { $0.channelId == channelId }?.receivedAt
                     feed.accept(missed.sorted { $0.seq < $1.seq }, in: channelId,
-                                dueAt: live?.addingTimeInterval(Self.readGrace) ?? feed.clock.now())
+                                dueAt: live?.addingTimeInterval(Self.readGrace) ?? feed.clock.now(), revision: revision)
                     // A message that a complete answer does not contain was deleted.
                     feed.settleListed(room)
                 } else if let delay = retries.first {
@@ -445,27 +513,38 @@ final class RoomMessageFeed {
 
     private func loadRecentHistory(of channels: ArraySlice<String>) {
         guard let connection, let channelId = channels.first else { return }
+        let revision = settingsRevision
         fetcher.fetchRecentChannelLogs(
             channelId: channelId, limit: Self.recentLogs, roomScope: connection.scope
         ) { [enqueue = connection.enqueue] page in
             enqueue { feed in
                 defer { feed.loadRecentHistory(of: channels.dropFirst()) }
-                guard let room = feed.rooms[channelId], let page else { return }
+                guard let room = feed.rooms[channelId], let viewerID = feed.viewerID(in: room), let page else { return }
                 let past = page.entries.filter { entry in
-                    entry.hasKnownMessageType && entry.channelId == channelId && entry.seq <= room.seq ?? 0
-                        && feed.suppression(of: .init(entry, viewerId: room.viewerId), in: room, at: entry.sentAt) == nil
+                    entry.channelId == channelId && entry.seq <= room.seq ?? 0 && feed.allows(entry, in: room, viewerID: viewerID)
                 }
                 guard !past.isEmpty else { return }
-                feed.makeNotifications(for: past, in: room, retriesNames: false) { $0.recordRecent($1) }
+                feed.makeNotifications(for: past, in: room, viewerID: viewerID, revision: revision, retriesNames: false) { feed, messages in
+                    guard let current = feed.rooms[channelId], !feed.isSilent(current), feed.viewerID(in: current) == viewerID else { return }
+                    let visibility = feed.visibility(since: revision)
+                    feed.recordRecent(messages.compactMap { message in
+                        feed.stillAllowed(message, in: current) ? ServerMessageFactory.redacted(message, visibility: visibility) : nil
+                    })
+                }
             }
         }
     }
 
     private func recordRecent(_ messages: [DoorayNotification]) {
+        guard !messages.isEmpty else { return }
         for var message in messages {
             message.queuedMentionClassification = nil
-            recent.removeAll { $0.channelId == message.channelId && $0.channelSeq == message.channelSeq }
-            recent.append(message)
+            if let index = recent.firstIndex(where: { $0.channelId == message.channelId && $0.channelSeq == message.channelSeq }) {
+                message.restrictContent(to: recent[index].contentVisibility)
+                recent[index] = message
+            } else {
+                recent.append(message)
+            }
         }
         recent.sort { ($0.deliveredDate, $0.channelSeq ?? 0) > ($1.deliveredDate, $1.channelSeq ?? 0) }
         if recent.count > Self.maxRecent { recent.removeLast(recent.count - Self.maxRecent) }

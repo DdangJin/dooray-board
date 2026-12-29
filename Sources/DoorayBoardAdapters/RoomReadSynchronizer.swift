@@ -184,6 +184,9 @@ public protocol RoomDirectoryFetching: AnyObject, Sendable {
     /// The confirmed owner of this scope, without requesting an account profile.
     func confirmedRoomAccountDiscriminator(for scope: RoomRequestScope) -> String?
 
+    /// The confirmed member ID for this same host and account generation.
+    func confirmedRoomViewerID(for scope: RoomRequestScope) -> String?
+
     /// Fetches every joined room, or one room when `channelId` is set. Threads are omitted.
     /// An empty detail result confirms a matching thread; `nil` means the request failed.
     func fetchRooms(
@@ -212,6 +215,7 @@ public protocol RoomDirectoryFetching: AnyObject, Sendable {
 
 public extension RoomDirectoryFetching {
     func confirmedRoomAccountDiscriminator(for scope: RoomRequestScope) -> String? { nil }
+    func confirmedRoomViewerID(for scope: RoomRequestScope) -> String? { nil }
 
     func fetchHasUnreadThreads(roomScope: RoomRequestScope, completion: @escaping @Sendable (Bool) -> Void) {
         completion(false)
@@ -289,9 +293,10 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
     private let notificationContext: MessengerNotificationContext?
     private let connectionMonitor: ServerConnectionMonitor?
     private let calendar: any CalendarPort
+    private let mentionRuleProvider: @Sendable () -> MentionRule
     // Used on `queue` only.
     private lazy var feed = RoomMessageFeed(
-        fetcher: fetcher, clock: clock, calendar: calendar, scheduler: scheduler, logger: logger,
+        fetcher: fetcher, clock: clock, calendar: calendar, scheduler: scheduler, logger: logger, mentionRuleProvider: mentionRuleProvider,
         deliver: { [weak self] in self?.publish($0) },
         publishRecent: { [weak self] messages in self?.handlerLock.withLock { self?._recentNotifications = messages } },
         requestReload: { [weak self] in self?.scheduleDirectoryReload(for: .recovery) }
@@ -367,6 +372,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         notificationContext: MessengerNotificationContext? = nil,
         connectionMonitor: ServerConnectionMonitor? = nil,
         calendar: any CalendarPort = SystemCalendar(),
+        mentionRuleProvider: @escaping @Sendable () -> MentionRule = { MentionRule() },
         accountGenerationProvider: @escaping @Sendable (String?) -> UInt64?,
         apply: @escaping @Sendable (
             _ rooms: [ServerRoom], _ update: RoomDirectoryUpdate, _ tenantHost: String?, _ accountGeneration: UInt64,
@@ -383,6 +389,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         self.notificationContext = notificationContext
         self.connectionMonitor = connectionMonitor
         self.calendar = calendar
+        self.mentionRuleProvider = mentionRuleProvider
         self.accountGenerationProvider = accountGenerationProvider
         self.apply = apply
         // Catch-up counts messages from here on, not from the first connection.
@@ -607,15 +614,18 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
             ]
             let retryMissingNames = hasMissingNames
             sync.publish(served, update: .complete) { sync, accepted in
-                sync.isLoadingDirectory = false
                 guard accepted else {
+                    sync.isLoadingDirectory = false
                     sync.setDirectoryReady(false)
                     sync.scheduleDirectoryReload(for: .recovery)
                     return
                 }
                 sync.readPositions.replaceDirectory(with: served.map(\.receipt))
                 for room in served {
-                    if let through = room.receipt.through { sync.readPositions.record(through, for: room.receipt.channelId) }
+                    if let through = room.receipt.through {
+                        sync.readPositions.record(through, for: room.receipt.channelId)
+                        sync.feed.markRead(room.receipt.channelId, through: through)
+                    }
                 }
                 sync.setDirectoryReady(true)
                 sync.scheduleUnlistedRoomRecheck()
@@ -623,15 +633,21 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
                 if retryMissingNames { sync.scheduleDirectoryReload(for: .recovery) }
                 sync.updateNotificationSettings(from: rooms)
                 sync.logger?.log("read-sync", "directoryLoaded", fields: titleCounts)
-                sync.lookUpNextRead()
-                sync.findMissedChanges()
             }
         }
     }
 
     private func publish(_ messages: [DoorayNotification]) {
         guard let notify = onNotifications else { return }
-        if let callbackQueue { callbackQueue.async { notify(messages) } } else { notify(messages) }
+        guard let callbackQueue else { return notify(messages) }
+        callbackQueue.async { [notificationContext, calendar] in
+            guard let notificationContext else { return notify(messages) }
+            let current = messages.compactMap { item -> DoorayNotification? in
+                guard let visibility = notificationContext.deliveryVisibility(for: item, calendar: calendar.calendar) else { return nil }
+                return ServerMessageFactory.redacted(item, visibility: visibility)
+            }
+            if !current.isEmpty { notify(current) }
+        }
     }
 
     private func updateNotificationSettings(from rooms: [DoorayRoomSummary]) {
@@ -644,9 +660,14 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
                     rooms: Dictionary(rooms.lazy.map { ($0.channelId, $0.notification) }, uniquingKeysWith: { $1 }),
                     account: sync.notificationAccount, tenantHost: roomScope.host, accountGeneration: roomScope.accountGeneration
                 )
-                sync.feed.update(rooms: rooms, account: sync.notificationAccount)
+                sync.feed.update(
+                    rooms: rooms, account: sync.notificationAccount, confirmedViewerID: sync.fetcher.confirmedRoomViewerID(for: roomScope)
+                )
                 sync.connectionMonitor?.ready(hasRoomSettings: rooms.isEmpty || rooms.contains { $0.notification != .unknown })
                 sync.traceMissedThreads(in: rooms)
+                sync.isLoadingDirectory = false
+                sync.lookUpNextRead()
+                sync.findMissedChanges()
             }
         }
     }

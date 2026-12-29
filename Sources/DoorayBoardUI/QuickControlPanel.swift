@@ -46,6 +46,7 @@ public struct QuickControlState: Sendable {
     public var dismissedHistory: [ChannelCard]
     public var snoozedCards: [SnoozedCard]
     public var roomRuleOptions: [RoomRuleOption]
+    package var currentRoomRuleAccount: String?
     public var visibleCount: Int
     public var pausedArrivalCount: Int
     public var pausedCatchUpSummary: String?

@@ -80,6 +80,7 @@ extension AppSessionCoordinator {
             calendar: cal
         )
         state.restartableInstalledUpdate = restartableInstalledUpdate
+        state.currentRoomRuleAccount = roomDirectory.currentRoomRuleAccount
         state.isFocusAccessDenied = settings.syncWithMacOSFocus && focusWatcher.isAccessDenied
         state.bannerReplayAllCount = recent.bannerReplayAllCount
         return state
@@ -308,8 +309,9 @@ extension AppSessionCoordinator {
         callbacks.onUnmuteConversation = { [weak self] id, temporarily in
             performAction { self?.unmuteConversation(id, temporarily: temporarily) }
         }
-        callbacks.onUnmuteAllRooms = { [weak self] in
-            performAction { self?.unmuteAllRooms() }
+        callbacks.currentRoomRuleAccount = { [weak self] in self?.roomDirectory.currentRoomRuleAccount }
+        callbacks.onUnmuteAllRooms = { [weak self] account in
+            performAction { self?.unmuteAllRooms(for: account) }
         }
         callbacks.onAddVIPRoom = { [weak self] target in
             performAction {

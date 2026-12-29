@@ -110,6 +110,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let roomReadSynchronizer = RoomReadSynchronizer(
             fetcher: attachmentEnricher, clock: clock, logger: logger, directory: roomDirectory,
             notificationContext: notificationContext, connectionMonitor: connectionMonitor, calendar: calendar,
+            mentionRuleProvider: { settingsStore.load().mentionRule },
             accountGenerationProvider: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: $0) }
         ) { rooms, update, tenantHost, accountGeneration, isCurrent, published in
             roomDirectory.recordServerRooms(
@@ -185,6 +186,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             engine: engine,
             overlayCoordinator: overlayCoordinator
         )
+
+        notificationContext.bindRestrictions(engine: engine, watcher: threadReplyWatcher) { [weak sessionCoordinator] effects in
+            sessionCoordinator?.applyEffects(effects)
+        }
 
         self.settingsStore = settingsStore
         self.clock = clock

@@ -1,5 +1,8 @@
 # DoorayBoard Stage 2 → Stage 3 1:1 Parity & Refactoring Matrix
 
+> [!NOTE]
+> Historical migration record, not the current test inventory. The local notification and Messenger log watchers were retired in favor of [server delivery](ARCHITECTURE.md).
+
 > **Purpose**: Strangler-pattern migration ledger mapping every existing runtime assertion in legacy `Tests/DoorayBoardTests.swift` (**172 runtime assertions** across 167 active assertion sites) and every behavioral/operational contract in [`docs/DEVELOPMENT.md`](DEVELOPMENT.md), [`AGENTS.md`](../AGENTS.md), and [`ADR-0005`](adr/0005-zero-breakage-operational-compatibility.md) to its frozen Stage 2 target module, Stage 3 worker owner, and SwiftPM test suite.
 
 ## Overview & Coverage Dashboard

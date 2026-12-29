@@ -1,6 +1,6 @@
 import DoorayBoardCore
 
-private let uiRoomRuleAccount = String(repeating: "a", count: 64)
+let uiRoomRuleAccount = String(repeating: "a", count: 64)
 
 func uiRoomRuleKey(_ roomID: String) -> String {
     RoomRuleTarget.accountKey(roomID, accountDiscriminator: uiRoomRuleAccount)

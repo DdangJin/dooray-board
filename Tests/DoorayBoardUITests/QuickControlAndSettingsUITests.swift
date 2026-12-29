@@ -716,7 +716,11 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             XCTAssertTrue(temporary)
             unmutedTemp.append(key)
         }
-        callbacks.onUnmuteAllRooms = { unmutedAll += 1 }
+        callbacks.currentRoomRuleAccount = { uiRoomRuleAccount }
+        callbacks.onUnmuteAllRooms = { account in
+            XCTAssertEqual(account, uiRoomRuleAccount)
+            unmutedAll += 1
+        }
         callbacks.onUpdateMentionKeywords = { savedKeywords.append($0) }
         callbacks.onOpenFullDiskAccess = { openedFDA += 1 }
         callbacks.onOpenLogFile = { openedLog += 1 }
@@ -751,6 +755,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             calendar: cal
         )
         state.isFocusAccessDenied = true
+        state.currentRoomRuleAccount = uiRoomRuleAccount
 
         let controller = SettingsWindowController(state: state, callbacks: callbacks)
         defer { controller.close() }

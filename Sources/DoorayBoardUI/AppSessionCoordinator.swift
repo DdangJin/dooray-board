@@ -1343,8 +1343,8 @@ public final class AppSessionCoordinator {
         }
     }
 
-    public func unmuteAllRooms() {
-        applyEffects(engine.unmuteAllChannels())
+    func unmuteAllRooms(for account: String) {
+        guard engine.unmuteAllChannels(for: account) else { return }
         overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
         rescheduleMaintenanceIfAwake()
