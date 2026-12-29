@@ -15,7 +15,7 @@ extension BannerPanel {
                 title: title, text: text, titleLink: nil, colorHex: nil
             )
             var input = DoorayNotification(
-                id: message.id, recId: message.recId, title: CardSummaryPolicy.sanitizeForPrompt(message.title),
+                id: message.id, title: CardSummaryPolicy.sanitizeForPrompt(message.title),
                 subtitle: nil, body: body ?? "", sender: message.sender.map(CardSummaryPolicy.sanitizeForPrompt),
                 priority: message.priority, deliveredDate: message.deliveredDate, isTest: false,
                 channelId: message.channelId, attachment: attachment, repeatCount: message.repeatCount

@@ -23,7 +23,6 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
     func testBoardCardViewShimmerResumeAndTimeDiffGuard() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let msg = DoorayNotification(
-            recId: 1,
             title: "릴리즈방",
             subtitle: nil,
             body: "김개발: 배포 준비 완료되었습니다.",
@@ -32,7 +31,7 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
             priority: .group,
             deliveredDate: now,
             isTest: false,
-            channelId: "ch-shimmer"
+            channelId: "ch-shimmer", channelSeq: 1
         )
         let card = ChannelCard(
             channelId: "ch-shimmer",
@@ -67,7 +66,6 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
     func testBannerMeasureHeightHonorsPrivacyModeAndProgressTrackIsInset() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let rich = DoorayNotification(
-            recId: 2,
             title: "대외비방",
             subtitle: "긴 부제목 텍스트입니다",
             body: "이팀장: " + String(repeating: "아주 긴 본문 텍스트 내용입니다. ", count: 6),
@@ -82,7 +80,7 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
                 text: "첨부 본문 두 줄 이상 내용\n두 번째 줄 내용입니다",
                 titleLink: "https://example.dooray.com/1",
                 colorHex: "#ff0000"
-            )
+            ), channelSeq: 2
         )
 
         let fullPanel = BannerPanel(notification: rich, settings: SettingsSnapshot(displayMode: .banner))
@@ -202,14 +200,13 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
     func testBoardStandbyShowsBothFilterResetAndWakeAllCTAsTogether() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let msg = DoorayNotification(
-            recId: 10,
             title: "보류방",
             subtitle: nil,
             body: "보류 메시지",
             cleanBody: "보류 메시지",
             priority: .group,
             deliveredDate: now,
-            isTest: false
+            isTest: false, channelId: "202", channelSeq: 10
         )
         let snoozed = SnoozedCard(card: ChannelCard(channelId: "snz-1", title: "보류방", messages: [msg]), wakeAt: now.addingTimeInterval(600))
         var settings = SettingsSnapshot(displayMode: .dedicatedBoard)
@@ -240,7 +237,6 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let cards: [ChannelCard] = (0..<8).map { idx in
             let m = DoorayNotification(
-                recId: Int64(idx + 1),
                 title: "방-\(idx)",
                 subtitle: nil,
                 body: "본문 \(idx)",
@@ -248,7 +244,7 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
                 priority: .group,
                 deliveredDate: now.addingTimeInterval(TimeInterval(-idx)),
                 isTest: false,
-                channelId: "c-\(idx)"
+                channelId: "c-\(idx)", channelSeq: Int64(idx + 1)
             )
             return ChannelCard(channelId: "c-\(idx)", title: "방-\(idx)", messages: [m])
         }

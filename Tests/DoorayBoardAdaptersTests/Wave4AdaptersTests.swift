@@ -195,9 +195,9 @@ struct Wave4AdaptersTests {
             waitForTimeout: timeout.wait
         )
 
-        let msgHung = DoorayNotification(recId: 1, title: "HungRoom", subtitle: nil, body: String(repeating: "긴본문", count: 50), deliveredDate: Date(), isTest: false)
+        let msgHung = DoorayNotification(title: "HungRoom", subtitle: nil, body: String(repeating: "긴본문", count: 50), deliveredDate: Date(), isTest: false, channelId: "1", channelSeq: 1)
         let hungCard = ChannelCard(channelId: "1", title: "HungRoom", messages: [msgHung])
-        let msgOk = DoorayNotification(recId: 2, title: "HealthyRoom", subtitle: nil, body: String(repeating: "정상본문", count: 50), deliveredDate: Date(), isTest: false)
+        let msgOk = DoorayNotification(title: "HealthyRoom", subtitle: nil, body: String(repeating: "정상본문", count: 50), deliveredDate: Date(), isTest: false, channelId: "2", channelSeq: 1)
         let okCard = ChannelCard(channelId: "2", title: "HealthyRoom", messages: [msgOk])
 
         let outcomes = LockedArray<(UUID, CardSummaryOutcome)>()
@@ -258,10 +258,10 @@ struct Wave4AdaptersTests {
         releasedOwner = summarizer
 
         let message = DoorayNotification(
-            recId: 1, title: "Demo", subtitle: nil, body: "Review release checklist.",
-            deliveredDate: Date(), isTest: false
+            title: "Demo", subtitle: nil, body: "Review release checklist.",
+            deliveredDate: Date(), isTest: false, channelId: "1", channelSeq: 1
         )
-        let card = ChannelCard(channelId: "demo", title: "Demo", messages: [message])
+        let card = ChannelCard(channelId: "1", title: "Demo", messages: [message])
         let original = LockedArray<CardSummaryOutcome>()
         let joined = LockedArray<CardSummaryOutcome>()
         let finished = DispatchSemaphore(value: 0)
@@ -323,9 +323,10 @@ struct Wave4AdaptersTests {
             }
         )
         let message = DoorayNotification(
-            recId: 1, title: "개발팀", subtitle: nil, body: "승인 요청", deliveredDate: Date(), isTest: false
+            title: "개발팀", subtitle: nil, body: "승인 요청", deliveredDate: Date(), isTest: false,
+            channelId: "1", channelSeq: 1
         )
-        let approval = ChannelCard(channelId: nil, title: message.title, messages: [message])
+        let approval = ChannelCard(channelId: "1", title: message.title, messages: [message])
         var cancellation = approval
         cancellation.messages[0].cleanBody = "취소 요청"
 
@@ -377,7 +378,8 @@ struct Wave4AdaptersTests {
 
         func card(_ title: String) -> ChannelCard {
             let message = DoorayNotification(
-                recId: 1, title: title, subtitle: nil, body: "Action required", deliveredDate: wall.now(), isTest: false
+                title: title, subtitle: nil, body: "Action required", deliveredDate: wall.now(), isTest: false,
+                channelId: title, channelSeq: 1
             )
             return ChannelCard(channelId: title, title: title, messages: [message])
         }
@@ -415,10 +417,11 @@ struct Wave4AdaptersTests {
         let link = "https://example.invalid/release"
         let messages = [1, 8, 7, 6, 5, 4, 3, 2].map { id in
             DoorayNotification(
-                recId: Int64(id), title: "Release", subtitle: nil, body: "Review release stage \(id) \(link)",
-                sender: "Editor", deliveredDate: date.addingTimeInterval(Double(id)), isTest: false,
+                title: "Release", subtitle: nil, body: "Review release stage \(id) \(link)",
+                sender: "Editor", deliveredDate: date.addingTimeInterval(Double(id)), isTest: false, channelId: "1",
                 attachment: id == 8 ? NotificationAttachment(title: "Checklist \(link)", text: nil, titleLink: nil,
-                                                              colorHex: nil, previewData: Data([1])) : nil
+                                                              colorHex: nil, previewData: Data([1])) : nil,
+                channelSeq: Int64(id)
             )
         }
         var card = ChannelCard(channelId: "1", title: "Release", messages: messages)
@@ -463,7 +466,8 @@ struct Wave4AdaptersTests {
 
         func card(_ title: String) -> ChannelCard {
             let message = DoorayNotification(
-                recId: 1, title: title, subtitle: nil, body: "승인 요청", deliveredDate: Date(), isTest: false
+                title: title, subtitle: nil, body: "승인 요청", deliveredDate: Date(), isTest: false,
+                channelId: title, channelSeq: 1
             )
             return ChannelCard(channelId: title, title: title, messages: [message])
         }
@@ -523,8 +527,9 @@ struct Wave4AdaptersTests {
             observeStandbyReservation: { reservations.withLock { $0 += 1 } }
         )
 
-        let message = DoorayNotification(recId: 1, title: "Demo", subtitle: nil, body: "Review release checklist.", deliveredDate: Date(), isTest: false)
-        let card = ChannelCard(channelId: "demo", title: "Demo", messages: [message])
+        let message = DoorayNotification(title: "Demo", subtitle: nil, body: "Review release checklist.", deliveredDate: Date(),
+                                         isTest: false, channelId: "1", channelSeq: 1)
+        let card = ChannelCard(channelId: "1", title: "Demo", messages: [message])
         summarizer.summarizeWithOutcome(card: card, fingerprint: "before-purge") { _, _, outcome in
             outcomes.append(outcome)
             complete.yield(outcome)
@@ -578,9 +583,7 @@ struct Wave4AdaptersTests {
 
         let transition = ChannelTransitionRecord(
             fromChannelId: AppConstants.doorayThreadsOverviewChannelId,
-            toChannelId: "888001",
-            fromTitle: nil,
-            toKnownTitles: ["개발팀 | 첫 댓글"]
+            toChannelId: "888001"
         )
         fetcher.setPage(
             DoorayChannelLogsPage(entries: [
@@ -599,7 +602,7 @@ struct Wave4AdaptersTests {
 
         // Move away from 888001 so it becomes eligible
         watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "888001", toChannelId: "888002", fromTitle: nil, toKnownTitles: []),
+            ChannelTransitionRecord(fromChannelId: "888001", toChannelId: "888002"),
             activeChannelId: "888002"
         )
         watcher.flushForTesting()
@@ -659,8 +662,8 @@ struct Wave4AdaptersTests {
             #expect(enricher.cookieSQLiteReadCountForTesting == 1)
 
             // 2. HTTP 401 records rejected-cookie backoff for 60s so 2nd enrich does NOT repeat 401 HTTPS call
-            let n1 = DoorayNotification(recId: 1, title: "Alerts", subtitle: nil, body: "Alert 1", priority: .bot, deliveredDate: clock.now(), isTest: false, channelId: "7001")
-            let n2 = DoorayNotification(recId: 2, title: "Alerts", subtitle: nil, body: "Alert 2", priority: .bot, deliveredDate: clock.now(), isTest: false, channelId: "7002")
+            let n1 = DoorayNotification(title: "Alerts", subtitle: nil, body: "[사진] alert-1.png", deliveredDate: clock.now(), isTest: false, channelId: "7001", channelSeq: 1)
+            let n2 = DoorayNotification(title: "Alerts", subtitle: nil, body: "[사진] alert-2.png", deliveredDate: clock.now(), isTest: false, channelId: "7002", channelSeq: 1)
 
             await withCheckedContinuation { cont in
                 enricher.enrich(notification: n1, channelId: "7001") { _, _ in cont.resume() }
@@ -736,7 +739,7 @@ struct Wave4AdaptersTests {
 
             // Must NOT emit channelRead for AppConstants.doorayThreadsOverviewChannelId on 2 -> 1
             let overviewRead = events.elements.contains {
-                if case .channelRead(let chId, _, _, _, _, _) = $0 {
+                if case .channelRead(let chId, _, _, _, _) = $0 {
                     return chId == AppConstants.doorayThreadsOverviewChannelId
                 }
                 return false

@@ -3,9 +3,11 @@ import Foundation
 
 /// Preserves 100% round-trip compatibility with the legacy 27 UserDefaults keys (ADR-0005).
 public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStorePort {
-    private static let titleMappingScopeKey = "cachedTitleMappingScope"
+    // Earlier versions guessed rooms from these saved titles. Nothing reads them, and they name the user's rooms.
+    private static let obsoleteTitleKeys = [
+        "cachedTitleToChannelId", "cachedAmbiguousTitles", "cachedServerOnlyTitles", "cachedTitleMappingScope",
+    ]
     private static let knownThreadsKey = "knownThreads"
-    private static let serverOnlyTitlesKey = "cachedServerOnlyTitles"
     private let defaults: UserDefaults
     private let lock = NSRecursiveLock()
     private var cachedSnapshot: SettingsSnapshot?
@@ -16,6 +18,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        for key in Self.obsoleteTitleKeys where defaults.object(forKey: key) != nil { defaults.removeObject(forKey: key) }
         self.changeObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
             object: defaults,
@@ -126,8 +129,6 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             }
             return parsed
         }
-        let cachedTitleToChannelId = (defaults.dictionary(forKey: SettingsKey.cachedTitleToChannelId.rawValue) as? [String: String]) ?? [:]
-        let cachedAmbiguousTitles = Set(defaults.stringArray(forKey: SettingsKey.cachedAmbiguousTitles.rawValue) ?? [])
         let doorayMemberId = defaults.string(forKey: SettingsKey.doorayMemberId.rawValue)
 
         let rawTargetName = defaults.string(forKey: SettingsKey.targetDisplayName.rawValue)
@@ -201,8 +202,6 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
                 .filter(RoomMuteTarget.isValidConversationKey)),
             mutedUntilByChannelId: loadTemporaryMutes(.mutedUntilByChannelId)
                 .filter { RoomMuteTarget.isValidConversationKey($0.key) },
-            cachedTitleToChannelId: cachedTitleToChannelId,
-            cachedAmbiguousTitles: cachedAmbiguousTitles,
             doorayMemberId: doorayMemberId,
             targetDisplayName: targetDisplayName,
             targetDisplayId: targetDisplayId,
@@ -241,14 +240,6 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         )
         if boardWindowFrame != nil {
             snapshot.boardWindowReferenceVisibleFrame = readOptionalRect(forKey: SettingsKey.boardWindowReferenceVisibleFrame.rawValue)
-        }
-        snapshot.cachedServerOnlyTitles = Set(defaults.stringArray(forKey: Self.serverOnlyTitlesKey) ?? [])
-        if let encoded = defaults.dictionary(forKey: Self.titleMappingScopeKey),
-           let discriminator = encoded["discriminator"] as? String {
-            snapshot.cachedTitleMappingScope = TitleMappingScope(
-                discriminator: discriminator, historyCutoff: encoded["historyCutoff"] as? Date,
-                accountDiscriminator: encoded["accountDiscriminator"] as? String
-            )
         }
         if let encoded = defaults.dictionary(forKey: Self.knownThreadsKey),
            let account = encoded["accountDiscriminator"] as? String {
@@ -293,25 +284,6 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             let encoded = snapshot.mutedUntilByChannelId.filter { RoomMuteTarget.isValidConversationKey($0.key) }
                 .mapValues { $0.timeIntervalSince1970 }
             defaults.set(encoded, forKey: SettingsKey.mutedUntilByChannelId.rawValue)
-        }
-        if previous == nil || previous?.cachedTitleToChannelId != snapshot.cachedTitleToChannelId {
-            defaults.set(snapshot.cachedTitleToChannelId, forKey: SettingsKey.cachedTitleToChannelId.rawValue)
-        }
-        if previous == nil || previous?.cachedAmbiguousTitles != snapshot.cachedAmbiguousTitles {
-            defaults.set(snapshot.cachedAmbiguousTitles.sorted(), forKey: SettingsKey.cachedAmbiguousTitles.rawValue)
-        }
-        if previous == nil || previous?.cachedServerOnlyTitles != snapshot.cachedServerOnlyTitles {
-            defaults.set(snapshot.cachedServerOnlyTitles.sorted(), forKey: Self.serverOnlyTitlesKey)
-        }
-        if previous == nil || previous?.cachedTitleMappingScope != snapshot.cachedTitleMappingScope {
-            if let scope = snapshot.cachedTitleMappingScope {
-                var encoded: [String: Any] = ["discriminator": scope.discriminator]
-                if let cutoff = scope.historyCutoff { encoded["historyCutoff"] = cutoff }
-                if let account = scope.accountDiscriminator { encoded["accountDiscriminator"] = account }
-                defaults.set(encoded, forKey: Self.titleMappingScopeKey)
-            } else {
-                defaults.removeObject(forKey: Self.titleMappingScopeKey)
-            }
         }
         if previous == nil || previous?.knownThreads != snapshot.knownThreads {
             if let threads = snapshot.knownThreads {

@@ -77,7 +77,6 @@ final class AppSessionCoordinatorTests: XCTestCase {
             defer { h.overlay.stop() }
             h.workspace.doorayRunning = true
             h.readSyncWatcher.activeChannelId = activeRoom
-            h.readSyncWatcher.ownsTitleMappingCache = true
             h.readSyncWatcher.routingAccountGeneration = 1
 
             let snippet = "Example private bot text"
@@ -85,8 +84,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
             human.tenantHost = "example.dooray.com"
             human.roomReadAccountGeneration = 1
             var bot = DoorayNotification(
-                recId: 2, title: "Example Alerts", subtitle: nil, body: snippet,
-                sender: "Example Bot", priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "42"
+                title: "Example Alerts", subtitle: nil, body: snippet,
+                sender: "Example Bot", priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "42", channelSeq: 2
             )
             bot.tenantHost = human.tenantHost
             bot.roomReadAccountGeneration = generation
@@ -127,8 +126,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
             human.tenantHost = "example.dooray.com"
             human.roomReadAccountGeneration = 1
             var bot = DoorayNotification(
-                recId: 2, title: "Example Alerts", subtitle: nil, body: "Build finished",
-                sender: "Example Bot", priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "42"
+                title: "Example Alerts", subtitle: nil, body: "Build finished",
+                sender: "Example Bot", priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "42", channelSeq: 2
             )
             bot.tenantHost = human.tenantHost
             bot.roomReadAccountGeneration = 1
@@ -218,20 +217,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
     }
 
     func testHeldExpandedBannerFooterOpenKeepsItsDestination() throws {
-        for (verifiedRoom, optionAtRelease) in [("42", false), ("43", false), ("43", true)] {
+        for optionAtRelease in [false, true] {
             let h = makeHarness(initialSettings: SettingsSnapshot(
                 displayMode: .banner, toastDuration: 0, useDeepLinkOnCardClick: true
             ))
             defer { h.overlay.stop() }
             h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
-            h.readSyncWatcher.routingAccountGeneration = 0
-            var first = bannerNote(1, "First reply")
-            first.channelId = nil
-            first.roomReadAccountGeneration = 0
-            var latest = bannerNote(2, "Second reply")
-            latest.channelIdInferredFromTitle = true
-            latest.roomReadAccountGeneration = 0
-            h.roomFeed.deliver([first, latest])
+            h.roomFeed.deliver([bannerNote(1, "First reply"), bannerNote(2, "Second reply")])
             let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
             try XCTUnwrap(panel.onToggleExpansionRequested)(panel)
             XCTAssertTrue(panel.isExpanded)
@@ -251,30 +243,19 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 ))
             }
             open.mouseDown(with: try mouse(.leftMouseDown))
-            var verified = DoorayNotification(
-                recId: 0, title: latest.title, subtitle: nil, body: latest.body,
-                deliveredDate: latest.deliveredDate, isTest: false, channelId: verifiedRoom
-            )
-            verified.roomReadAccountGeneration = 0
-            verified.channelSeq = 101
-            h.coordinator.applyEffects(h.engine.correlateReply(verified, with: latest.id))
+            // Another reply repaints the banner under the held pointer.
+            h.roomFeed.deliver([bannerNote(3, "Third reply")])
 
             XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.first === panel)
             XCTAssertTrue(panel.isExpanded)
-            XCTAssertEqual(panel.notification.channelId, verifiedRoom)
-            XCTAssertFalse(panel.notification.channelIdInferredFromTitle)
+            XCTAssertEqual(panel.coalescedMessageCount, 3)
             XCTAssertTrue(try openButton() === open)
             view.layoutSubtreeIfNeeded()
             XCTAssertTrue(open.bounds.contains(open.convert(point, from: nil)))
             open.mouseUp(with: try mouse(.leftMouseUp, flags: optionAtRelease ? .option : []))
-            let wantedPaths = verifiedRoom == "42" ? ["/messenger/channel/42"] : []
-            XCTAssertEqual(h.workspace.openedURLs.map(\.path), wantedPaths, "Room: \(verifiedRoom); Option: \(optionAtRelease)")
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), optionAtRelease ? [] : ["/messenger/channel/42"],
+                           "Option: \(optionAtRelease)")
             XCTAssertEqual(h.workspace.activateCount, optionAtRelease ? 1 : 0)
-            if verifiedRoom == "43", !optionAtRelease, h.workspace.openedURLs.isEmpty {
-                open.mouseDown(with: try mouse(.leftMouseDown))
-                open.mouseUp(with: try mouse(.leftMouseUp))
-                XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/43"])
-            }
         }
     }
 
@@ -311,21 +292,17 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.workspace.activateCount, 0)
     }
 
-    func testHeldBannerOpenTracksVerifiedRoomAcrossRepaint() throws {
-        for changesRoom in [false, true] {
+    func testHeldBannerOpenKeepsItsRoomAcrossRepaint() throws {
+        do {
             let h = makeHarness(initialSettings: SettingsSnapshot(
                 displayMode: .banner, toastDuration: 0, useDeepLinkOnCardClick: true
             ))
             defer { h.overlay.stop() }
             h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
-            var delivery = bannerNote(1, "Review", room: "42")
-            delivery.channelIdInferredFromTitle = true
-            delivery.roomReadAccountGeneration = 0
-            h.readSyncWatcher.routingAccountGeneration = 0
+            let delivery = bannerNote(1, "[사진]", room: "42")
             h.roomFeed.deliver([delivery])
             let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
             XCTAssertEqual(panel.notification.channelId, "42")
-            XCTAssertTrue(panel.notification.channelIdInferredFromTitle)
             let view = try XCTUnwrap(panel.contentView as? BannerCardView)
             view.pointerSource = { _ in nil }
             let point = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
@@ -337,26 +314,17 @@ final class AppSessionCoordinatorTests: XCTestCase {
             }
 
             view.mouseDown(with: try mouse(.leftMouseDown))
-            let verifiedRoom = changesRoom ? "43" : "42"
-            var verified = DoorayNotification(
-                recId: 0, title: delivery.title, subtitle: nil, body: delivery.body,
-                deliveredDate: delivery.deliveredDate, isTest: false, channelId: verifiedRoom
-            )
-            verified.roomReadAccountGeneration = delivery.roomReadAccountGeneration
-            verified.channelSeq = 101
-            h.coordinator.applyEffects(h.engine.correlateReply(verified, with: delivery.id))
+            // The picture arrives while the pointer is down.
+            let preview = NotificationAttachment(title: "mockup.png", text: nil, titleLink: nil, colorHex: nil)
+            h.coordinator.applyEffects(h.engine.applyAttachment(
+                notificationId: delivery.id, channelId: delivery.channelId, attachment: preview
+            ).effects)
             XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.first === panel)
             XCTAssertTrue(panel.contentView === view)
-            XCTAssertEqual(panel.notification.channelId, verifiedRoom)
-            XCTAssertFalse(panel.notification.channelIdInferredFromTitle)
+            XCTAssertEqual(panel.notification.attachment, preview)
             view.mouseUp(with: try mouse(.leftMouseUp))
-            XCTAssertEqual(h.workspace.openedURLs.map(\.path), changesRoom ? [] : ["/messenger/channel/42"])
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/42"])
             XCTAssertEqual(h.workspace.activateCount, 0)
-            if changesRoom, h.workspace.openedURLs.isEmpty {
-                view.mouseDown(with: try mouse(.leftMouseDown))
-                view.mouseUp(with: try mouse(.leftMouseUp))
-                XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/43"])
-            }
         }
     }
 
@@ -460,8 +428,10 @@ final class AppSessionCoordinatorTests: XCTestCase {
             h.workspace.doorayRunning = running
             h.readSyncWatcher.activeChannelId = activeChannel
             h.roomFeed.deliver([
-                DoorayNotification(recId: 1, title: "Room 42", subtitle: nil, body: "Review starts after lunch",
-                                   deliveredDate: h.clock.now(), isTest: false, channelId: room)
+                // Only a test notification has no room.
+                DoorayNotification(title: "Room 42", subtitle: nil, body: "Review starts after lunch",
+                                   deliveredDate: h.clock.now(), isTest: room == nil, channelId: room,
+                                   channelSeq: room == nil ? nil : 1)
             ])
             let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
             panel.contentView?.layoutSubtreeIfNeeded()
@@ -478,13 +448,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
             if room != nil, running, activeChannel == nil, enabled {
                 h.readSyncWatcher.activeChannelId = room
                 h.coordinator.handleReadSyncEvent(.channelTransition(ChannelTransitionRecord(
-                    fromChannelId: "99", toChannelId: "42", fromTitle: "Other room", toKnownTitles: []
+                    fromChannelId: "99", toChannelId: "42"
                 )))
                 XCTAssertEqual(hint.stringValue, "클릭하여 메신저 열기")
                 XCTAssertEqual(hint.toolTip?.contains("⌥클릭"), false)
                 h.readSyncWatcher.activeChannelId = "99"
                 h.coordinator.handleReadSyncEvent(.channelTransition(ChannelTransitionRecord(
-                    fromChannelId: "42", toChannelId: "99", fromTitle: "Room 42", toKnownTitles: []
+                    fromChannelId: "42", toChannelId: "99"
                 )))
                 XCTAssertEqual(hint.stringValue, "클릭하여 대화방 열기")
                 XCTAssertEqual(hint.toolTip?.contains("⌥클릭"), true)
@@ -514,12 +484,17 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 ))
                 defer { h.overlay.stop() }
                 let title = "Weekly Updates"
-                h.readSyncWatcher.titleToChannelId[title] = "901"
+                // A room of the same name does not lend its ID.
+                h.roomFeed.deliver([DoorayNotification(
+                    title: title, subtitle: nil, body: "Agenda posted", deliveredDate: h.clock.now(),
+                    isTest: false, channelId: "901", channelSeq: 1
+                )])
                 for body in ["First sample", "Second sample"] {
                     h.coordinator.handleTestNotification(title: title, body: body, subtitle: nil,
                                                          channelId: channelID, attachment: nil)
                 }
-                let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+                let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.isTest })
+                XCTAssertEqual(panel.coalescedMessageCount, 2)
                 try XCTUnwrap(panel.onToggleExpansionRequested)(panel)
                 XCTAssertTrue(panel.isExpanded)
                 let card = try XCTUnwrap(panel.contentView as? BannerCardView)
@@ -550,10 +525,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
             displayMode: .banner, toastDuration: 0, useDeepLinkOnCardClick: true
         ))
         defer { h.overlay.stop() }
-        h.readSyncWatcher.titleToChannelId["Dooray 테스트 알림"] = "901"
+        h.roomFeed.deliver([DoorayNotification(
+            title: "Dooray 테스트 알림", subtitle: nil, body: "Agenda posted", deliveredDate: h.clock.now(),
+            isTest: false, channelId: "901", channelSeq: 1
+        )])
         h.coordinator.sendTestToast()
 
-        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.isTest })
         try XCTUnwrap(panel.onActivateRequested)(panel, false)
         XCTAssertTrue(h.workspace.openedURLs.isEmpty)
         XCTAssertEqual(h.workspace.activateCount, 1)
@@ -592,13 +570,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let url = try XCTUnwrap(URL(string: "https://example.invalid/tasks/77"))
         let items = ["First reply", "Second reply"].suffix(messageCount).enumerated().map { index, body in
             NotificationClassifier.makeNotification(
-                recId: Int64(index + 1), title: "Project", subtitle: nil, body: body,
+                title: "Project", subtitle: nil, body: body,
                 deliveredDate: h.clock.now().addingTimeInterval(Double(index - 2)),
                 isTest: false, channelId: "77",
                 attachment: index == messageCount - 1
                     ? NotificationAttachment(title: "Task #77", text: nil, titleLink: url.absoluteString, colorHex: nil)
                     : nil,
-                rule: h.settings.load().mentionRule
+                rule: h.settings.load().mentionRule, channelSeq: Int64(index + 1)
             )
         }
         h.roomFeed.deliver(items)
@@ -677,7 +655,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             XCTAssertTrue(panel.isExpanded)
             XCTAssertEqual(h.overlay.activeBannerCount, 1)
             XCTAssertEqual(h.engine.visibleCount, 1)
-            XCTAssertEqual(panel.groupedNotifications.map(\.recId), [1, 2])
+            XCTAssertEqual(panel.groupedNotifications.map(\.channelSeq), [1, 2])
             XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 0)
 
             h.workspace.openURLResult = true
@@ -691,15 +669,16 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     func testRejectedMessengerOpenKeepsBannerAvailable() throws {
         for (running, viaHotKey) in [(false, false), (false, true), (true, false), (true, true)] {
+            // Without a link to the room, only Messenger itself can be opened.
             let h = makeHarness(initialSettings: SettingsSnapshot(
                 displayMode: .banner, filterMode: .priorityAll, toastDuration: 0
-            ))
+            ), canResolveDeepLink: false)
             defer { h.overlay.stop() }
             h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
             h.workspace.doorayRunning = running
             let notification = DoorayNotification(
-                recId: 1, title: "Project", subtitle: nil, body: "Review starts after lunch",
-                deliveredDate: h.clock.now(), isTest: false, channelId: nil
+                title: "Project", subtitle: nil, body: "Review starts after lunch",
+                deliveredDate: h.clock.now(), isTest: false, channelId: "77", channelSeq: 1
             )
             h.roomFeed.deliver([notification])
             let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
@@ -742,7 +721,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.workspace.openedURLs, [url])
         XCTAssertEqual(h.overlay.activeBannerCount, 1)
         XCTAssertEqual(h.engine.visibleCount, 1)
-        XCTAssertEqual(panel.groupedNotifications.map(\.recId), [1, 2])
+        XCTAssertEqual(panel.groupedNotifications.map(\.channelSeq), [1, 2])
         XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 0)
 
         h.workspace.openURLResult = true
@@ -904,25 +883,17 @@ final class AppSessionCoordinatorTests: XCTestCase {
     private final class FakeReadSyncWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         var activeChannelId: String?
         var onEvent: (@Sendable (ReadSyncEvent) -> Void)?
-        var titleToChannelId: [String: String] = [:]
         var recordedSimulatedReads: [String?] = []
-        var ownsTitleMappingCache = false
-        var ambiguousTitles: Set<String> = []
+        var sharedTitles: Set<String> = []
         var routingAccountGeneration: UInt64?
         var simulatedReadObservation: SimulatedChannelRead?
-        var readCutoffs: [String: Date] = [:]
         func start() {}
         func stop() {}
         func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
         func setLowPowerMode(_ enabled: Bool) { _ = enabled }
-        func lookupChannelId(forTitle title: String) -> String? { titleToChannelId[title] }
-        func isTitleMappingAmbiguous(_ title: String) -> Bool { ambiguousTitles.contains(title) }
+        func isRoomTitleShared(_ title: String, besides channelId: String?) -> Bool { sharedTitles.contains(title) }
         func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool {
             accountGeneration == routingAccountGeneration
-        }
-        func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool {
-            guard let cutoff = channelId.flatMap({ readCutoffs[$0] }) else { return false }
-            return deliveredDate <= cutoff
         }
         func recordSimulatedRead(channelId: String?) -> SimulatedChannelRead? {
             recordedSimulatedReads.append(channelId)
@@ -1009,7 +980,6 @@ final class AppSessionCoordinatorTests: XCTestCase {
     private final class FakeThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
         var recentNotifications: [DoorayNotification] = []
         var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
-        var onThreadRead: (@Sendable (String, Int64, Set<String>, Date, String?, UInt64?) -> Void)?
         var onThreadReadThrough: (@Sendable (String, Int64, String?, UInt64?) -> Void)?
         var onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?, UInt64?) -> Void)?
         var transitions: [ChannelTransitionRecord] = []
@@ -1211,7 +1181,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
         var onMessageChange: (@Sendable (MessageChange, String?, UInt64?) -> Void)?
 
-        func deliver(_ items: [DoorayNotification]) {
+        func deliver(_ items: [DoorayNotification], file: StaticString = #filePath, line: UInt = #line) {
+            // The server names the room and the sequence of every message.
+            XCTAssertTrue(items.allSatisfy { $0.isTest || ($0.channelId != nil && ($0.channelSeq ?? 0) > 0) }, file: file, line: line)
             onNotifications?(items)
         }
     }
@@ -1397,7 +1369,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 h.roomFeed.deliver([note])
             }
             let shown = h.overlay.activeBannerPanelsForTesting.filter(\.isVisible)
-            XCTAssertEqual(shown.map(\.notification.recId), [3, 2], "\(position)")
+            XCTAssertEqual(shown.map(\.notification.channelSeq), [3, 2], "\(position)")
             let top = try XCTUnwrap(shown.max { $0.frame.maxY < $1.frame.maxY })
             XCTAssertEqual(top.notification.channelId, position == .bottomRight ? "101" : "102", "\(position)")
             let expectedRoom = try XCTUnwrap(top.notification.channelId)
@@ -1410,24 +1382,24 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
         defer { h.overlay.stop() }
         func note(_ id: Int64, priority: PriorityTier, room: Int64? = nil) -> DoorayNotification {
-            DoorayNotification(recId: id, title: "Room \(room ?? id)", subtitle: nil, body: "Message \(id)",
+            DoorayNotification(title: "Room \(room ?? id)", subtitle: nil, body: "Message \(id)",
                                priority: priority, deliveredDate: h.clock.now(), isTest: false,
-                               channelId: String(room ?? id))
+                               channelId: String(room ?? id), channelSeq: id)
         }
         let mentions = (1...4).map { note(Int64($0), priority: .mention) }
         h.roomFeed.deliver(mentions)
         h.roomFeed.deliver([note(5, priority: .bot)])
-        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.recId), [1, 2, 3, 4])
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.channelSeq), [1, 2, 3, 4])
 
         h.roomFeed.deliver([note(6, priority: .group, room: 2),
                                                           note(7, priority: .mention)])
-        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.recId), [6, 3, 4, 7])
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.channelSeq), [6, 3, 4, 7])
         XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.first?.notification.priority, .mention)
         XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.first?.coalescedMessageCount, 2)
 
-        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "3", knownTitles: [], observedAt: h.clock.now()))
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "3", observedAt: h.clock.now()))
         h.roomFeed.deliver([note(8, priority: .bot, room: 5)])
-        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.recId), [6, 4, 7, 8])
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.channelSeq), [6, 4, 7, 8])
     }
 
     func testVoiceOverPreservesSelectedBannerAtCapacityInEveryCorner() throws {
@@ -1440,9 +1412,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
             XCTAssertNil(h.overlay.beginBannerNavigation())
             func show(_ index: Int) {
                 h.roomFeed.deliver([
-                    DoorayNotification(recId: Int64(index), title: "Room \(index)", subtitle: nil,
+                    DoorayNotification(title: "Room \(index)", subtitle: nil,
                                        body: "Message \(index)", priority: index == 2 ? .bot : .mention,
-                                       deliveredDate: h.clock.now(), isTest: false, channelId: String(index))
+                                       deliveredDate: h.clock.now(), isTest: false, channelId: String(index), channelSeq: Int64(index))
                 ])
             }
             show(1)
@@ -1458,7 +1430,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             }
             XCTAssertTrue(target.accessibilityPerformPress())
             XCTAssertFalse(target.accessibilityPerformPress())
-            XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.recId), [3, 4, 5, 6])
+            XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.channelSeq), [3, 4, 5, 6])
             XCTAssertEqual(h.engine.visibleCount, 4)
             XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 0)
         }
@@ -1496,7 +1468,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 let note = retirement == .owner ? ownerNote : siblingNote
                 h.clock.current = ownerNote.deliveredDate
                 h.coordinator.handleReadSyncEvent(.channelRead(
-                    channelId: try XCTUnwrap(note.channelId), knownTitles: [], observedAt: h.clock.now()
+                    channelId: try XCTUnwrap(note.channelId), observedAt: h.clock.now()
                 ))
                 XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.id),
                                [retirement == .owner ? siblingNote.id : ownerNote.id])
@@ -1536,16 +1508,16 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         func deliver(_ number: Int) {
             h.roomFeed.deliver([
-                DoorayNotification(recId: Int64(number), title: "Room \(number)", subtitle: nil,
+                DoorayNotification(title: "Room \(number)", subtitle: nil,
                                    body: "Message \(number)", priority: .group,
                                    deliveredDate: h.clock.now().addingTimeInterval(Double(number) - 6),
-                                   isTest: false, channelId: "room-\(number)")
+                                   isTest: false, channelId: "room-\(number)", channelSeq: Int64(number))
             ])
         }
 
         for number in 1...4 { deliver(number) }
         func shown() -> [Int64] {
-            h.overlay.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.recId)
+            h.overlay.activeBannerPanelsForTesting.filter(\.isVisible).compactMap(\.notification.channelSeq)
         }
         XCTAssertEqual(shown(), [1, 2, 3, 4])
         _ = try XCTUnwrap(h.overlay.beginBannerNavigation())
@@ -1573,8 +1545,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
         h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
 
-        let note = DoorayNotification(recId: 1, title: "Display Test Room", subtitle: nil, body: "Example",
-                                      priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "display-test")
+        let note = DoorayNotification(title: "Display Test Room", subtitle: nil, body: "Example",
+                                      priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "display-test", channelSeq: 1)
         h.roomFeed.deliver([note])
         let initialBanner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
         XCTAssertTrue(initialBanner.isVisible)
@@ -1611,17 +1583,17 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 let oldTitle = "질문방"
                 let currentTitle = renamed ? "질문방 새이름" : oldTitle
                 let first = DoorayNotification(
-                    recId: 911, title: oldTitle, subtitle: nil, body: "첫 번째 질문",
-                    deliveredDate: h.clock.now().addingTimeInterval(-2), isTest: false, channelId: "2201"
+                    title: oldTitle, subtitle: nil, body: "첫 번째 질문",
+                    deliveredDate: h.clock.now().addingTimeInterval(-2), isTest: false, channelId: "2201", channelSeq: 911
                 )
                 let second = DoorayNotification(
-                    recId: 912, title: currentTitle, subtitle: nil, body: "두 번째 질문",
-                    deliveredDate: h.clock.now().addingTimeInterval(-1), isTest: false, channelId: "2201"
+                    title: currentTitle, subtitle: nil, body: "두 번째 질문",
+                    deliveredDate: h.clock.now().addingTimeInterval(-1), isTest: false, channelId: "2201", channelSeq: 912
                 )
                 let unrelated = bannerNote(913, "다른 대화", room: "2202")
                 h.roomFeed.deliver([first, second, unrelated])
                 let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == second.id })
-                XCTAssertEqual(panel.groupedNotifications.map(\.recId), [911, 912])
+                XCTAssertEqual(panel.groupedNotifications.map(\.channelSeq), [911, 912])
                 let menu = panel.contextMenuForTesting()
                 if temporarily {
                     let submenu = try XCTUnwrap(menu.items.first { $0.title == "이 대화방 일시 알림 끄기" }?.submenu)
@@ -1634,13 +1606,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
                     XCTAssertTrue(h.settings.load().hiddenChannelTitles.contains(currentTitle))
                 }
                 let visible = h.overlay.activeBannerPanelsForTesting
-                    .flatMap(\.groupedNotifications).map(\.recId).sorted()
+                    .flatMap(\.groupedNotifications).compactMap(\.channelSeq).sorted()
                 XCTAssertEqual(visible, [913], "renamed=\(renamed), temporary=\(temporarily)")
             }
         }
     }
 
-    func testRoomMenuMuteKeepsVerifiedSameTitleSibling() throws {
+    func testRoomMenuMuteKeepsSameTitleSibling() throws {
         for mode in [DisplayMode.banner, .dedicatedBoard] {
             for temporarily in [false, true] {
                 for duplicateTitle in [false, true] {
@@ -1651,9 +1623,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
                     h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
                     func note(_ index: Int, _ title: String, _ channel: String) -> DoorayNotification {
                         DoorayNotification(
-                            recId: Int64(index), title: title, subtitle: nil, body: "Message \(index)",
+                            title: title, subtitle: nil, body: "Message \(index)",
                             deliveredDate: h.clock.now().addingTimeInterval(Double(index - 10)),
-                            isTest: false, channelId: channel
+                            isTest: false, channelId: channel, channelSeq: Int64(index)
                         )
                     }
                     let notes = [note(1, "Room", "2201"), note(2, "Room", "2201"),
@@ -1662,9 +1634,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
                     let board = h.overlay.boardPanelForTesting
                     func visible() -> [Int64] {
                         if mode == .dedicatedBoard {
-                            return h.engine.snapshot.cards.flatMap(\.messages).map(\.recId).sorted()
+                            return h.engine.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted()
                         }
-                        return h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).map(\.recId).sorted()
+                        return h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).compactMap(\.channelSeq).sorted()
                     }
                     XCTAssertEqual(visible(), [1, 2, 3])
                     let menu: NSMenu
@@ -1701,7 +1673,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
-    func testUnverifiedOriginOmitsContextualRoomMute() throws {
+    func testSharedTitleWithoutAccountScopeOmitsContextualRoomMute() throws {
         for surface in [RoomMuteSurface.banner, .board, .botTicker, .boardVoiceOver] {
             let mode: DisplayMode = surface == .banner ? .banner : .dedicatedBoard
             let h = makeHarness(initialSettings: SettingsSnapshot(
@@ -1710,21 +1682,20 @@ final class AppSessionCoordinatorTests: XCTestCase {
             defer { h.overlay.stop() }
             h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
             let title = "Shared Room"
-            h.readSyncWatcher.ownsTitleMappingCache = true
             h.readSyncWatcher.routingAccountGeneration = 2
-            h.readSyncWatcher.ambiguousTitles = [title]
+            h.readSyncWatcher.sharedTitles = [title]
 
-            func note(_ record: Int64, _ title: String, room: String? = nil, priority: PriorityTier = .group) -> DoorayNotification {
+            func note(
+                _ record: Int64, _ title: String, room: String, scoped: Bool = true, priority: PriorityTier = .group
+            ) -> DoorayNotification {
                 var item = DoorayNotification(
-                    recId: record, title: title, subtitle: nil, body: "Message \(record)", priority: priority,
+                    title: title, subtitle: nil, body: "Message \(record)", priority: priority,
                     deliveredDate: h.clock.now().addingTimeInterval(Double(record) - 10),
-                    isTest: false, channelId: room
+                    isTest: false, channelId: room, channelSeq: record
                 )
-                if room != nil {
-                    item.tenantHost = "example.dooray.com"
-                    item.roomReadAccountGeneration = 2
-                    item.tenantDiscriminator = String(repeating: "a", count: 64)
-                }
+                item.tenantHost = "example.dooray.com"
+                item.roomReadAccountGeneration = 2
+                if scoped { item.tenantDiscriminator = String(repeating: "a", count: 64) }
                 return item
             }
 
@@ -1735,21 +1706,21 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 return Set(notes.map(\.id))
             }
 
-            var unknown = note(1, title, priority: surface == .botTicker ? .bot : .group)
-            unknown.hasUnverifiedTenantOrigin = true
+            // A rule for one room is stored under the account's scope, which this message lacks.
+            let unscoped = note(1, title, room: "2200", scoped: false, priority: surface == .botTicker ? .bot : .group)
             let witness = note(2, "Other", room: "2203")
-            h.roomFeed.deliver([unknown, witness])
-            XCTAssertEqual(visible(), [unknown.id, witness.id])
+            h.roomFeed.deliver([unscoped, witness])
+            XCTAssertEqual(visible(), [unscoped.id, witness.id])
 
             let titles: [String]
             let dismissTitle: String
             if surface == .banner {
-                let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == unknown.id })
+                let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == unscoped.id })
                 titles = panel.contextMenuForTesting().items.map(\.title)
                 dismissTitle = "배너 닫기"
             } else {
                 let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
-                let index = try XCTUnwrap(h.engine.snapshot.cards.firstIndex { $0.messages.contains { $0.id == unknown.id } })
+                let index = try XCTUnwrap(h.engine.snapshot.cards.firstIndex { $0.messages.contains { $0.id == unscoped.id } })
                 if surface == .botTicker {
                     XCTAssertNotNil(panel.botTickerViewForTesting)
                     let menu = panel.botTickerMenuForTesting(for: [h.engine.snapshot.cards[index]])
@@ -1772,36 +1743,29 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
             let rooms = [note(3, title, room: "2201"), note(4, title, room: "2202")]
             h.roomFeed.deliver(rooms)
-            XCTAssertEqual(visible(), Set(([unknown, witness] + rooms).map(\.id)), "\(surface)")
+            XCTAssertEqual(visible(), Set(([unscoped, witness] + rooms).map(\.id)), "\(surface)")
             h.coordinator.buildSettingsWindowCallbacks().onMuteRoom(title)
             XCTAssertEqual(h.settings.load().hiddenChannelTitles, [title])
             XCTAssertEqual(visible(), [witness.id], "\(surface)")
         }
     }
 
-    func testRecentRoomButtonsPreserveVerifiedTitleAndRejectStaleOrUnknownRows() throws {
-        for change in ["unchanged", "title reused", "same-host account switched", "same title received", "unknown tenant"] {
+    func testRecentRoomButtonsPreserveTitleAndRejectStaleRows() throws {
+        for change in ["unchanged", "title reused", "same-host account switched", "same title received"] {
             let h = makeHarness(initialSettings: SettingsSnapshot(
                 displayMode: .dedicatedBoard, filterMode: .priorityAll, toastDuration: 0, enableOnDeviceSummary: false
             ))
             defer { h.overlay.stop() }
             let title = "Reused Room"
-            h.readSyncWatcher.ownsTitleMappingCache = true
             h.readSyncWatcher.routingAccountGeneration = 1
-            h.readSyncWatcher.titleToChannelId[title] = "106"
 
             var note = DoorayNotification(
-                recId: 1, title: title, subtitle: nil, body: "Original message", priority: .group,
-                deliveredDate: h.clock.now(), isTest: false, channelId: "106"
+                title: title, subtitle: nil, body: "Original message", priority: .group,
+                deliveredDate: h.clock.now(), isTest: false, channelId: "106", channelSeq: 1
             )
-            if change == "unknown tenant" {
-                note.channelId = nil
-                note.hasUnverifiedTenantOrigin = true
-            } else {
-                note.tenantHost = "example.dooray.com"
-                note.roomReadAccountGeneration = 1
-                note.tenantDiscriminator = String(repeating: "a", count: 64)
-            }
+            note.tenantHost = "example.dooray.com"
+            note.roomReadAccountGeneration = 1
+            note.tenantDiscriminator = String(repeating: "a", count: 64)
             h.roomFeed.deliver([note])
 
             func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: []) }
@@ -1820,20 +1784,19 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
             XCTAssertTrue(descendants(NSTextField.self, in: page).contains { $0.stringValue == title }, change)
             let held = recentButtons()
-            XCTAssertEqual(Set(held.map(\.title)), change == "unknown tenant" ? [] : ["VIP 지정", "숨기기"], change)
+            XCTAssertEqual(Set(held.map(\.title)), ["VIP 지정", "숨기기"], change)
             if change == "title reused" {
-                h.readSyncWatcher.titleToChannelId[title] = "206"
+                h.readSyncWatcher.sharedTitles = [title]
             } else if change == "same-host account switched" {
                 h.readSyncWatcher.routingAccountGeneration = 2
             } else if change == "same title received" {
                 var sibling = DoorayNotification(
-                    recId: 2, title: title, subtitle: nil, body: "Different room", priority: .group,
-                    deliveredDate: h.clock.now(), isTest: false, channelId: "206"
+                    title: title, subtitle: nil, body: "Different room", priority: .group,
+                    deliveredDate: h.clock.now(), isTest: false, channelId: "206", channelSeq: 2
                 )
                 sibling.tenantHost = note.tenantHost
                 sibling.roomReadAccountGeneration = note.roomReadAccountGeneration
                 sibling.tenantDiscriminator = note.tenantDiscriminator
-                h.readSyncWatcher.titleToChannelId.removeValue(forKey: title)
                 h.roomFeed.deliver([sibling])
                 XCTAssertEqual(Set(h.engine.snapshot.cards.compactMap(\.channelId)), ["106", "206"])
             }
@@ -1858,27 +1821,21 @@ final class AppSessionCoordinatorTests: XCTestCase {
     }
 
     func testBoardHideChildButtonReportsRealAvailabilityAndResult() throws {
-        for origin in ["unknown", "current", "previous scoped", "previous unscoped"] {
+        for origin in ["current", "previous scoped", "previous unscoped"] {
             let h = makeHarness(initialSettings: SettingsSnapshot(
                 displayMode: .dedicatedBoard, filterMode: .priorityAll, toastDuration: 0, enableOnDeviceSummary: false
             ))
             defer { h.overlay.stop() }
             let title = "Board Room"
             let scope = String(repeating: "a", count: 64)
-            h.readSyncWatcher.ownsTitleMappingCache = true
             h.readSyncWatcher.routingAccountGeneration = 1
             var note = DoorayNotification(
-                recId: 1, title: title, subtitle: nil, body: "Message", priority: .group,
-                deliveredDate: h.clock.now(), isTest: false, channelId: "106"
+                title: title, subtitle: nil, body: "Message", priority: .group,
+                deliveredDate: h.clock.now(), isTest: false, channelId: "106", channelSeq: 1
             )
-            if origin == "unknown" {
-                note.channelId = nil
-                note.hasUnverifiedTenantOrigin = true
-            } else {
-                note.tenantHost = "example.dooray.com"
-                note.roomReadAccountGeneration = 1
-                if origin != "previous unscoped" { note.tenantDiscriminator = scope }
-            }
+            note.tenantHost = "example.dooray.com"
+            note.roomReadAccountGeneration = 1
+            if origin != "previous unscoped" { note.tenantDiscriminator = scope }
             h.roomFeed.deliver([note])
             let card = try XCTUnwrap(h.overlay.boardPanelForTesting?.cardViewsForTesting.first)
             func pill(in view: NSView) -> PillActionButton? {
@@ -1889,7 +1846,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             }
 
             let button = try XCTUnwrap(pill(in: card))
-            XCTAssertEqual(button.isEnabled, origin != "unknown", origin)
+            XCTAssertTrue(button.isEnabled, origin)
             if origin.hasPrefix("previous") { h.readSyncWatcher.routingAccountGeneration = 2 }
             let canHide = origin == "current" || origin == "previous scoped"
             XCTAssertEqual(button.isAccessibilityEnabled(), canHide, origin)
@@ -1906,20 +1863,19 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
         h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
         let title = "Shared Room"
-        h.readSyncWatcher.ownsTitleMappingCache = true
         h.readSyncWatcher.routingAccountGeneration = 1
 
-        func note(_ record: Int64, generation: UInt64, room: String? = nil) -> DoorayNotification {
+        func note(_ record: Int64, generation: UInt64, room: String) -> DoorayNotification {
             var item = DoorayNotification(
-                recId: record, title: title, subtitle: nil, body: "Message \(record)", priority: .group,
+                title: title, subtitle: nil, body: "Message \(record)", priority: .group,
                 deliveredDate: h.clock.now().addingTimeInterval(Double(record) - 10),
-                isTest: false, channelId: room
+                isTest: false, channelId: room, channelSeq: record
             )
             item.tenantHost = "example.dooray.com"
             item.roomReadAccountGeneration = generation
             return item
         }
-        let old = note(1, generation: 1)
+        let old = note(1, generation: 1, room: "901")
         h.roomFeed.deliver([old])
         let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == old.id })
         let menu = panel.contextMenuForTesting()
@@ -1978,12 +1934,6 @@ final class AppSessionCoordinatorTests: XCTestCase {
         try exerciseOpenRoomMuteAction(.boardVoiceOver, discoversSibling: true)
     }
 
-    func testMuteMenuRejectsStaleTitleWhenOriginalRoomIsVerifiedAfterOpening() throws {
-        for surface in [RoomMuteSurface.banner, .board] {
-            try exerciseOpenRoomMuteAction(surface, discoversSibling: true, verifiesOriginalAfterOpening: true)
-        }
-    }
-
     func testContextualRulesRecheckSameAccountDirectoryBeforeNewDelivery() async throws {
         let cases: [(RoomMuteSurface, ContextualRule)] = [
             (.board, .hide), (.board, .temporary), (.board, .vip), (.board, .directHide), (.board, .directTemporary),
@@ -2015,7 +1965,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         ), makeReadSyncWatcher: { clock, settings in
             let watcher = DoorayLogWatcher(
                 logDirPath: directory.path, logFilePath: directory.appendingPathComponent("log.log").path,
-                clock: clock, scheduler: InlineScheduler(), settingsStore: settings, callbackQueue: .main,
+                clock: clock, scheduler: InlineScheduler(), callbackQueue: .main,
                 apiHostProvider: { host },
                 accountScopeProvider: { _ in .init(generation: owner, discriminator: scope, session: .confirmed(1)) }
             )
@@ -2030,16 +1980,15 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let fetcher = SyntheticRoomDirectory()
         let sync = RoomReadSynchronizer(
             fetcher: fetcher, clock: h.clock, scheduler: InlineScheduler(), callbackQueue: nil,
-            directoryWatcher: watcher, accountGenerationProvider: { $0 == host ? owner : nil },
-            readClockGeneration: watcher.captureReadClockGeneration
-        ) { rooms, update, tenant, generation, clockGeneration, isCurrent, published in
+            directoryWatcher: watcher, accountGenerationProvider: { $0 == host ? owner : nil }
+        ) { rooms, update, tenant, generation, isCurrent, published in
             XCTAssertEqual(update, .complete)
             XCTAssertEqual(tenant, host)
             XCTAssertEqual(generation, owner)
             watcher.recordServerRooms(rooms, tenantHost: tenant, accountGeneration: generation, update: update,
-                                      isCurrent: isCurrent, originatingClockGeneration: clockGeneration) { result in
-                XCTAssertEqual(result, .accepted)
-                published(result)
+                                      isCurrent: isCurrent) { accepted in
+                XCTAssertTrue(accepted)
+                published(accepted)
             }
         }
         let title = "Reused"
@@ -2052,14 +2001,14 @@ final class AppSessionCoordinatorTests: XCTestCase {
             watcher.syncForTesting()
             await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
             sync.flushForTesting()
-            XCTAssertEqual(watcher.lookupChannelId(forTitle: title), id)
-            XCTAssertFalse(watcher.isTitleMappingAmbiguous(title))
+            XCTAssertFalse(watcher.isRoomTitleShared(title, besides: id))
+            XCTAssertTrue(watcher.isRoomTitleShared(title, besides: id == "106" ? "206" : "106"))
             XCTAssertTrue(watcher.isCurrentRoutingAccount(tenantHost: host, accountGeneration: owner))
         }
 
         func note(_ record: Int64, _ id: String, _ name: String) -> DoorayNotification {
             var item = DoorayNotification(
-                recId: record, title: name, subtitle: nil, body: "Message \(record)",
+                title: name, subtitle: nil, body: "Message \(record)",
                 priority: surface == .botTicker && name == title ? .bot : .group,
                 deliveredDate: h.clock.now().addingTimeInterval(Double(record) - 10),
                 isTest: false, channelId: id, channelSeq: 5
@@ -2157,8 +2106,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
     }
 
     private func exerciseOpenRoomMuteAction(
-        _ surface: RoomMuteSurface, duration: TimeInterval? = nil, discoversSibling: Bool = false,
-        verifiesOriginalAfterOpening: Bool = false
+        _ surface: RoomMuteSurface, duration: TimeInterval? = nil, discoversSibling: Bool = false
     ) throws {
         let mode: DisplayMode = surface == .banner ? .banner : .dedicatedBoard
         let botTicker = surface == .botTicker
@@ -2169,12 +2117,12 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
         h.readSyncWatcher.routingAccountGeneration = 0
 
-        func note(_ record: Int64, title: String, room: String?, bot: Bool = false) -> DoorayNotification {
+        func note(_ record: Int64, title: String, room: String, bot: Bool = false) -> DoorayNotification {
             var item = DoorayNotification(
-                recId: record, title: title, subtitle: nil, body: "Message \(record)",
+                title: title, subtitle: nil, body: "Message \(record)",
                 priority: bot ? .bot : .group,
                 deliveredDate: h.clock.now().addingTimeInterval(Double(record) - 20),
-                isTest: false, channelId: room
+                isTest: false, channelId: room, channelSeq: record
             )
             item.roomReadAccountGeneration = 0
             return item
@@ -2192,7 +2140,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             XCTAssertEqual(h.engine.snapshot.dismissedHistory.last?.channelId, sibling.channelId)
         }
         h.coordinator.selectDisplayMode(mode)
-        let target = note(7, title: title, room: verifiesOriginalAfterOpening ? nil : "2201", bot: botTicker)
+        let target = note(7, title: title, room: "2201", bot: botTicker)
         let witness = note(8, title: "Other", room: "2203")
         h.roomFeed.deliver([target, witness])
         XCTAssertEqual(h.engine.roomMuteTarget(for: target), discoversSibling ? .title(title) : .conversation("2201"))
@@ -2242,15 +2190,10 @@ final class AppSessionCoordinatorTests: XCTestCase {
             let items = mode == .banner
                 ? h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications)
                 : h.engine.snapshot.cards.flatMap(\.messages)
-            return items.map(\.recId).sorted()
+            return items.compactMap(\.channelSeq).sorted()
         }
 
         if discoversSibling {
-            if verifiesOriginalAfterOpening {
-                var verified = note(0, title: title, room: "2201")
-                verified.channelSeq = 101
-                h.coordinator.applyEffects(h.engine.correlateReply(verified, with: target.id))
-            }
             h.roomFeed.deliver([sibling])
             let current = try XCTUnwrap(h.engine.snapshot.recentNotifications.first { $0.id == target.id })
             XCTAssertEqual(current.channelId, "2201")
@@ -2303,9 +2246,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         func item(_ record: Int64, host: String, scope: String) -> DoorayNotification {
             var result = DoorayNotification(
-                recId: record, title: "Shared Room", subtitle: nil, body: "Message \(record)",
+                title: "Shared Room", subtitle: nil, body: "Message \(record)",
                 deliveredDate: h.clock.now().addingTimeInterval(Double(record)),
-                isTest: false, channelId: "901"
+                isTest: false, channelId: "901", channelSeq: record
             )
             result.tenantHost = host
             result.tenantDiscriminator = scope
@@ -2362,9 +2305,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
             ["2201", "2202", "2203"].enumerated().map { offset, channel in
                 let index = first + Int64(offset)
                 return DoorayNotification(
-                    recId: index, title: offset == 2 ? "Other" : "Room", subtitle: nil,
+                    title: offset == 2 ? "Other" : "Room", subtitle: nil,
                     body: "Message \(index)", deliveredDate: h.clock.now().addingTimeInterval(Double(index - 20)),
-                    isTest: false, channelId: channel
+                    isTest: false, channelId: channel, channelSeq: index
                 )
             }
         }
@@ -2377,7 +2320,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             menu.dispatchEnabledItem(at: index)
         }
         func visibleIDs() -> [Int64] {
-            h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).map(\.recId).sorted()
+            h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).compactMap(\.channelSeq).sorted()
         }
         h.roomFeed.deliver(deliveries(1))
         try mute("2201", preset: "1시간 동안 알림 끄기")
@@ -2433,41 +2376,35 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.settings.load().hiddenChannelTitles, ["Room"])
     }
 
-    func testRoomMenuMuteInheritsOnlyToVerifiedChildrenOfTheTargetRoom() throws {
+    func testRoomMenuMuteInheritsOnlyToThreadsOfTheTargetRoom() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: false
         ))
         defer { h.overlay.stop() }
         h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
-        func room(_ recId: Int64, _ channel: String?) -> DoorayNotification {
-            DoorayNotification(recId: recId, title: "Room", subtitle: nil, body: "Room \(recId)",
-                               deliveredDate: h.clock.now().addingTimeInterval(Double(recId - 7)),
-                               isTest: false, channelId: channel)
+        func room(_ seq: Int64, _ channel: String) -> DoorayNotification {
+            DoorayNotification(title: "Room", subtitle: nil, body: "Room \(seq)",
+                               deliveredDate: h.clock.now().addingTimeInterval(Double(seq - 7)),
+                               isTest: false, channelId: channel, channelSeq: seq)
         }
-        func thread(_ recId: Int64, _ id: String, parent: String?) -> DoorayNotification {
-            DoorayNotification(recId: recId, title: "Room | Topic", subtitle: nil, body: "Thread \(recId)",
-                               deliveredDate: h.clock.now().addingTimeInterval(Double(recId - 7)),
+        func thread(_ seq: Int64, _ id: String, parent: String?) -> DoorayNotification {
+            DoorayNotification(title: "Room | Topic", subtitle: nil, body: "Thread \(seq)",
+                               deliveredDate: h.clock.now().addingTimeInterval(Double(seq - 7)),
                                isTest: false, channelId: id,
-                               thread: ThreadIdentity(channelId: id, parentChannelId: parent, parentRoom: "Room", topic: "Topic"))
+                               thread: ThreadIdentity(channelId: id, parentChannelId: parent, parentRoom: "Room", topic: "Topic"),
+                               channelSeq: seq)
         }
         h.roomFeed.deliver([
-            room(1, "2201"), room(2, "2202"), room(3, nil),
+            room(1, "2201"), room(2, "2202"),
             thread(4, "2301", parent: "2201"), thread(5, "2302", parent: "2202")
         ])
-        let target = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first {
-            $0.groupedNotifications.contains { $0.recId == 1 }
-        })
-        XCTAssertNil(target.notification.channelId)
-        let unresolvedActions = target.contextMenuForTesting().items.map(\.title)
-        XCTAssertFalse(unresolvedActions.contains { $0.hasPrefix("이 대화방") && ($0.contains("숨기기") || $0.contains("알림 끄기")) })
-        h.roomFeed.deliver([room(6, "2201")])
-        let verified = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.channelId == "2201" })
-        let menu = verified.contextMenuForTesting()
+        let target = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.channelId == "2201" })
+        let menu = target.contextMenuForTesting()
         let index = try XCTUnwrap(menu.items.firstIndex { $0.title == "이 대화방만 숨기기" })
         menu.dispatchEnabledItem(at: index)
-        h.roomFeed.deliver([thread(7, "2303", parent: nil), thread(8, "2304", parent: "2201")])
-        let ids = h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).map(\.recId).sorted()
-        XCTAssertEqual(ids, [2, 3, 5, 7])
+        h.roomFeed.deliver([room(6, "2201"), thread(7, "2303", parent: nil), thread(8, "2304", parent: "2201")])
+        let seqs = h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).compactMap(\.channelSeq).sorted()
+        XCTAssertEqual(seqs, [2, 5, 7])
     }
 
     func testExplicitTemporaryTitleRuleStillMutesEverySameTitleRoom() {
@@ -2479,15 +2416,15 @@ final class AppSessionCoordinatorTests: XCTestCase {
             h.settings.update { $0.mutedUntilByTitle["Room"] = h.clock.now().addingTimeInterval(3_600) }
             let notes = ["2201", "2202", "2203"].enumerated().map { offset, channel in
                 DoorayNotification(
-                    recId: Int64(offset + 1), title: offset == 2 ? "Other" : "Room", subtitle: nil, body: "Message \(offset)",
-                    deliveredDate: h.clock.now(), isTest: false, channelId: channel
+                    title: offset == 2 ? "Other" : "Room", subtitle: nil, body: "Message \(offset)",
+                    deliveredDate: h.clock.now(), isTest: false, channelId: channel, channelSeq: Int64(offset + 1)
                 )
             }
             h.roomFeed.deliver(notes)
             if mode == .dedicatedBoard {
-                XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.recId), [3])
+                XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.channelSeq), [3])
             } else {
-                XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).map(\.recId), [3])
+                XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).map(\.channelSeq), [3])
             }
         }
     }
@@ -2547,8 +2484,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
 
         let item = NotificationClassifier.makeNotification(
-            recId: 1, title: "ConfidentialRoom", subtitle: nil, body: "ConfidentialMessage",
-            deliveredDate: h.clock.now(), isTest: false, rule: h.settings.load().mentionRule
+            title: "ConfidentialRoom", subtitle: nil, body: "ConfidentialMessage",
+            deliveredDate: h.clock.now(), isTest: false, channelId: "1233", rule: h.settings.load().mentionRule, channelSeq: 1
         )
         h.roomFeed.deliver([item])
         h.coordinator.applyEffects([.renderBoard(h.engine.snapshot)])
@@ -2556,8 +2493,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         h.coordinator.selectDisplayMode(.banner)
         var reply = NotificationClassifier.makeNotification(
-            recId: 2, title: "ConfidentialThread", subtitle: nil, body: "ConfidentialReply",
-            deliveredDate: h.clock.now(), isTest: false, channelId: "1234", rule: h.settings.load().mentionRule
+            title: "ConfidentialThread", subtitle: nil, body: "ConfidentialReply",
+            deliveredDate: h.clock.now(), isTest: false, channelId: "1234", rule: h.settings.load().mentionRule, channelSeq: 2
         )
         reply.thread = ThreadIdentity(channelId: "1234", parentRoom: item.title, topic: reply.title)
         reply.channelSeq = 42
@@ -2815,14 +2752,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let h = makeHarness()
         defer { h.overlay.stop() }
         let dm = NotificationClassifier.makeNotification(
-            recId: 1,
             title: "이디자인",
             subtitle: nil,
             body: "확인 부탁해요",
             deliveredDate: h.clock.now(),
             isTest: false,
             channelId: "1001",
-            rule: h.settings.load().mentionRule
+            rule: h.settings.load().mentionRule, channelSeq: 1
         )
         h.coordinator.applyEffects(h.engine.showBatch([dm], bypassFilter: false))
         let card = try XCTUnwrap(h.overlay.boardPanelForTesting?.cardViewsForTesting.first)
@@ -2839,72 +2775,41 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.settings.load().fontScalePercent, FontScale.minPercent)
     }
 
-    func testLateChannelMappingRegroupsExistingBannerPanels() throws {
-        for mappedID in ["6001", "6002"] {
-            let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner))
-            defer { h.overlay.stop() }
-
-            let older = DoorayNotification(
-                recId: 1, title: "Old room name", subtitle: nil, body: "Review starts after lunch",
-                deliveredDate: h.clock.now(), isTest: false
-            )
-            let newer = DoorayNotification(
-                recId: 2, title: "New room name", subtitle: nil, body: "Bring the latest draft",
-                deliveredDate: h.clock.now().addingTimeInterval(1), isTest: false, channelId: "6001"
-            )
-            h.roomFeed.deliver([older])
-            h.roomFeed.deliver([newer])
-            XCTAssertEqual(h.engine.visibleCount, 2)
-            XCTAssertEqual(h.overlay.activeBannerCount, 2)
-
-            h.coordinator.handleReadSyncEvent(.channelMappingDiscovered(title: older.title, channelId: mappedID))
-            let sameRoom = mappedID == newer.channelId
-            XCTAssertEqual(h.engine.visibleCount, sameRoom ? 1 : 2)
-            let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == newer.id })
-            XCTAssertEqual(panel.groupedNotifications.map(\.recId), sameRoom ? [1, 2] : [2])
-            XCTAssertEqual(h.overlay.activeBannerCount, sameRoom ? 1 : 2)
-
-            let dismiss = try XCTUnwrap(panel.onDismissRequested)
-            dismiss(panel)
-            XCTAssertEqual(h.overlay.activeBannerCount, sameRoom ? 0 : 1)
-        }
-    }
-
-    func testDisplayReconnectAppliesDurationToSplitBanner() throws {
+    func testDisplayReconnectAppliesDurationToSplitBannerRow() throws {
         for (split, manual) in [(true, false), (false, true), (true, true)] {
             let rect = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
             let display = DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: rect,
                                             visibleFrame: rect, isPrimary: true)
             var connected = true
             var uptime: TimeInterval = 0
-            let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 6),
+            let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll, toastDuration: 6),
                                 displaysProvider: { connected ? [display] : [] },
                                 bannerUptimeProvider: { uptime })
             defer { h.overlay.stop() }
             h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
             h.readSyncWatcher.routingAccountGeneration = 7
 
-            let title = "Weekly Updates"
-            func note(_ id: Int64, _ body: String, seq: Int64?) -> DoorayNotification {
-                var item = NotificationClassifier.makeNotification(
-                    recId: seq == nil ? id : 0, title: title, subtitle: nil, body: body, deliveredDate: h.clock.now(),
-                    isTest: false, channelId: seq == nil ? nil : "101", rule: h.settings.load().mentionRule,
-                    channelSeq: seq
+            let host = "example.dooray.com"
+            func alert(_ seq: Int64) -> DoorayNotification {
+                var item = DoorayNotification(
+                    title: "Build Alerts", subtitle: nil, body: "Build finished", sender: "Build Bot", priority: .bot,
+                    deliveredDate: h.clock.now().addingTimeInterval(Double(seq)), isTest: false, channelId: "101", channelSeq: seq
                 )
-                item.tenantHost = "example.dooray.com"
+                item.tenantHost = host
                 item.roomReadAccountGeneration = 7
                 return item
             }
-            let first = note(1, "Alex: Schedule posted", seq: 1)
-            // Without a room ID, the second message joins the room that its title names.
-            let second = note(2, "Blair: Notes published", seq: split ? nil : 2)
-            h.readSyncWatcher.titleToChannelId[title] = "101"
-            h.roomFeed.deliver([first, second])
+            // The same text from a bot shares one row of its card, and keeps it when the card returns as a banner.
+            h.roomFeed.deliver([alert(1), alert(2)])
+            let card = try XCTUnwrap(h.engine.snapshot.cards.first)
+            XCTAssertEqual(card.messages.map(\.repeatCount), [2])
+            h.coordinator.applyEffects(h.engine.snoozeCard(cardId: card.id, duration: 60))
+            h.coordinator.selectDisplayMode(.banner)
+            h.clock.current = h.clock.now().addingTimeInterval(61)
+            h.coordinator.applyEffects(h.engine.wakeDueSnoozedCards())
             XCTAssertEqual(h.overlay.activeBannerCount, 1)
             let original = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
-            XCTAssertEqual(Set(original.groupedNotifications.map(\.id)), [first.id, second.id])
-            XCTAssertEqual(original.groupedNotifications.map(\.channelId), ["101", "101"])
-            XCTAssertEqual(original.groupedNotifications.filter(\.channelIdInferredFromTitle).map(\.id), split ? [second.id] : [])
+            XCTAssertEqual(original.groupedNotifications.map(\.repeatCount), [2])
             XCTAssertTrue(original.isVisible)
             XCTAssertTrue(original.hasDismissTimerForTesting)
 
@@ -2915,25 +2820,16 @@ final class AppSessionCoordinatorTests: XCTestCase {
             XCTAssertFalse(original.hasDismissTimerForTesting)
             XCTAssertEqual(original.progressRemainingFractionForTesting, 2.0 / 3, accuracy: 0.001)
 
-            // Another same-title room takes back only a room guessed from the title, not a verified group.
-            h.readSyncWatcher.titleToChannelId.removeValue(forKey: title)
-            h.readSyncWatcher.ambiguousTitles.insert(title)
-            h.coordinator.handleReadSyncEvent(.channelMappingDiscovered(
-                title: title, channelId: "303", tenantHost: first.tenantHost,
-                accountGeneration: first.roomReadAccountGeneration
-            ))
-            let panels = h.overlay.activeBannerPanelsForTesting
-            XCTAssertEqual(h.engine.visibleCount, split ? 2 : 1)
-            XCTAssertTrue(panels.contains { $0 === original })
-            XCTAssertEqual(Set(panels.flatMap(\.groupedNotifications).map(\.id)), [first.id, second.id])
-            let inherited = split ? try XCTUnwrap(panels.first { $0 !== original }) : nil
-            if let inherited {
-                XCTAssertTrue(inherited.awaitingPresentation)
-                XCTAssertEqual(Set(panels.map { $0.groupedNotifications.map(\.id) }), Set([[first.id], [second.id]]))
-                let guessed = try XCTUnwrap(panels.flatMap(\.groupedNotifications).first { $0.id == second.id })
-                XCTAssertNil(guessed.channelId)
-                XCTAssertEqual(inherited.progressRemainingFractionForTesting, 2.0 / 3, accuracy: 0.001)
+            if split {
+                // An edit takes one message out of the shared row.
+                h.roomFeed.onMessageChange?(MessageChange(channelId: "101", seq: 1, kind: .edited("Build failed")), host, 7)
             }
+            let panels = h.overlay.activeBannerPanelsForTesting
+            XCTAssertEqual(panels.count, 1)
+            XCTAssertTrue(panels.first === original)
+            XCTAssertEqual(original.groupedNotifications.map(\.repeatCount), split ? [1, 1] : [2])
+            XCTAssertEqual(Set(original.groupedNotifications.compactMap(\.revision?.editedText)), split ? ["Build failed"] : [])
+            XCTAssertEqual(original.progressRemainingFractionForTesting, 2.0 / 3, accuracy: 0.001)
             XCTAssertTrue(panels.allSatisfy { !$0.isVisible && !$0.hasDismissTimerForTesting })
 
             if manual { h.coordinator.selectDuration(0) }
@@ -2941,7 +2837,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             connected = true
             h.overlay.relayoutIfNeeded()
             for panel in panels {
-                let context = "split: \(split), manual: \(manual), record: \(panel.notification.recId)"
+                let context = "split: \(split), manual: \(manual)"
                 XCTAssertFalse(panel.awaitingPresentation, context)
                 XCTAssertTrue(panel.isVisible, context)
                 XCTAssertEqual(panel.hasDismissTimerForTesting, !manual, context)
@@ -3252,8 +3148,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 defer { h.overlay.stop() }
                 h.coordinator.initializeFocusState()
                 let due = NotificationClassifier.makeNotification(
-                    recId: 1, title: "Grafana Alerts", subtitle: nil, body: "Grafana: [FIRING:1] Alert",
-                    deliveredDate: h.clock.now(), isTest: false, channelId: "101", rule: MentionRule()
+                    title: "Grafana Alerts", subtitle: nil, body: "Grafana: [FIRING:1] Alert",
+                    deliveredDate: h.clock.now(), isTest: false, channelId: "101", rule: MentionRule(), channelSeq: 1
                 )
                 XCTAssertEqual(due.priority, .bot, context)
                 h.roomFeed.deliver([due])
@@ -3287,7 +3183,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 case .keywordFilter: h.coordinator.updateMutedKeywords([removed.body])
                 case .roomRead:
                     h.coordinator.handleReadSyncEvent(.channelRead(
-                        channelId: "2", knownTitles: [removed.title], observedAt: h.clock.now()
+                        channelId: "2", observedAt: h.clock.now()
                     ))
                 }
 
@@ -3315,8 +3211,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
         h.coordinator.initializeFocusState()
         let due = NotificationClassifier.makeNotification(
-            recId: 1, title: "Grafana Alerts", subtitle: nil, body: "Grafana: [FIRING:1] Alert",
-            deliveredDate: h.clock.now(), isTest: false, channelId: "101", rule: MentionRule()
+            title: "Grafana Alerts", subtitle: nil, body: "Grafana: [FIRING:1] Alert",
+            deliveredDate: h.clock.now(), isTest: false, channelId: "101", rule: MentionRule(), channelSeq: 1
         )
         h.roomFeed.deliver([due])
         let dueCard = try XCTUnwrap(h.engine.snapshot.cards.first)
@@ -3394,14 +3290,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
 
         let dm = NotificationClassifier.makeNotification(
-            recId: 1,
             title: "이디자인",
             subtitle: nil,
             body: "확인 부탁해요",
             deliveredDate: h.clock.now(),
             isTest: false,
             channelId: "1001",
-            rule: h.settings.load().mentionRule
+            rule: h.settings.load().mentionRule, channelSeq: 1
         )
         h.coordinator.applyEffects(h.engine.showBatch([dm], bypassFilter: false))
         XCTAssertNotNil(h.overlay.boardPanelForTesting)
@@ -3432,53 +3327,6 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertNil(h.overlay.boardPanelForTesting)
     }
 
-    func testNilEnrichmentCleansUpPendingFilteredEntry() {
-        let settings = SettingsSnapshot(
-            displayMode: .dedicatedBoard,
-            filterMode: .dmAndMentionOnly,
-            mentionKeywords: ["@김개발"],
-            targetDisplayName: "Offscreen Display",
-            targetDisplayId: 1
-        )
-        let h = makeHarness(initialSettings: settings)
-        defer { h.overlay.stop() }
-
-        h.enricher.nextResult = nil
-        let bot = NotificationClassifier.makeNotification(
-            recId: 10,
-            title: "Dooray! News",
-            subtitle: nil,
-            body: "Comment",
-            deliveredDate: h.clock.now(),
-            isTest: false,
-            channelId: "2002",
-            rule: settings.mentionRule
-        )
-        h.roomFeed.deliver([bot])
-        XCTAssertEqual(h.enricher.enrichCalls.count, 1)
-
-        // Flush DispatchQueue.main.async from enrich completion
-        let flushExp = expectation(description: "main async enrich completion")
-        DispatchQueue.main.async { flushExp.fulfill() }
-        wait(for: [flushExp], timeout: 30)
-
-        XCTAssertEqual(h.engine.visibleCount, 0)
-        // Because nil completion routed an empty attachment to engine.applyAttachment,
-        // pendingFilteredForEnrichment was cleaned up so a subsequent call does not promote it.
-        let (appliedLater, _) = h.engine.applyAttachment(
-            notificationId: bot.id,
-            channelId: bot.channelId,
-            attachment: NotificationAttachment(
-                title: "늦은 첨부",
-                text: "@김개발 멘션",
-                titleLink: nil,
-                colorHex: nil
-            )
-        )
-        XCTAssertFalse(appliedLater)
-        XCTAssertEqual(h.engine.visibleCount, 0)
-    }
-
     func testRoomDismissalUndoAfterHotKeyClearRestoresNamedRoom() throws {
         try checkRoomDismissalUndoAfterHotKeyClear(useRoomToast: true, expectedRoom: "Room A")
     }
@@ -3494,16 +3342,15 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let h = makeHarness()
         defer { h.overlay.stop() }
         h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
-        let rooms = [(1, "Room A"), (2, "Room B")].map { recId, title in
+        let rooms = [(1, "Room A"), (2, "Room B")].map { seq, title in
             NotificationClassifier.makeNotification(
-                recId: Int64(recId),
                 title: title,
                 subtitle: nil,
                 body: "\(title) discussion",
-                deliveredDate: h.clock.now().addingTimeInterval(Double(recId)),
+                deliveredDate: h.clock.now().addingTimeInterval(Double(seq)),
                 isTest: false,
-                channelId: "100\(recId)",
-                rule: h.settings.load().mentionRule
+                channelId: "100\(seq)",
+                rule: h.settings.load().mentionRule, channelSeq: Int64(seq)
             )
         }
         h.roomFeed.deliver(rooms)
@@ -3658,8 +3505,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
             h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
             let human = bannerNote(1, "First room", room: "41")
             let bot = DoorayNotification(
-                recId: 2, title: "Example Alerts", subtitle: nil, body: "Build finished", sender: "Example Bot",
-                priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "42"
+                title: "Example Alerts", subtitle: nil, body: "Build finished", sender: "Example Bot",
+                priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "42", channelSeq: 2
             )
             let target = clear == .header ? human : bot
             h.roomFeed.deliver(clear == .header ? [human] : [human, bot])
@@ -3745,14 +3592,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
 
         let dm = NotificationClassifier.makeNotification(
-            recId: 1,
             title: "이디자인",
             subtitle: nil,
             body: "DM 메시지",
             deliveredDate: h.clock.now(),
             isTest: false,
             channelId: "1001",
-            rule: h.settings.load().mentionRule
+            rule: h.settings.load().mentionRule, channelSeq: 1
         )
         h.roomFeed.deliver([dm])
         XCTAssertEqual(h.engine.visibleCount, 1)
@@ -3802,14 +3648,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         // Switch back to banner mode and verify undoDismissed recalls a banner (not dead board restore)
         h.coordinator.selectDisplayMode(.banner)
         let bannerItem = NotificationClassifier.makeNotification(
-            recId: 2,
             title: "박리드",
             subtitle: nil,
             body: "@김개발 확인",
             deliveredDate: h.clock.now().addingTimeInterval(1),
             isTest: false,
             channelId: "1002",
-            rule: h.settings.load().mentionRule
+            rule: h.settings.load().mentionRule, channelSeq: 2
         )
         h.roomFeed.deliver([bannerItem])
         XCTAssertEqual(h.engine.visibleCount, 1)
@@ -3891,10 +3736,10 @@ final class AppSessionCoordinatorTests: XCTestCase {
                     let context = "\(mode), filter first: \(filterFirst), learn while mentioned: \(learnWhileMentioned)"
                     let keyword = "커스텀"
                     if learnWhileMentioned { h.coordinator.updateMentionKeywords([keyword]) }
-                    func deliver(_ recId: Int64, title: String, body: String) -> UUID {
+                    func deliver(_ seq: Int64, title: String, body: String) -> UUID {
                         let item = NotificationClassifier.makeNotification(
-                            recId: recId, title: title, subtitle: nil, body: body, deliveredDate: h.clock.now(),
-                            isTest: false, rule: h.settings.load().mentionRule
+                            title: title, subtitle: nil, body: body, deliveredDate: h.clock.now(),
+                            isTest: false, channelId: String(seq), rule: h.settings.load().mentionRule, channelSeq: seq
                         )
                         h.roomFeed.deliver([item])
                         return item.id
@@ -3926,196 +3771,6 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 }
             }
         }
-    }
-
-    func testLateAttachmentMentionRespectsPauseWithoutSilencingExplicitReplay() async throws {
-        for mode in [DisplayMode.dedicatedBoard, .banner] {
-            for pauseMinutes in [nil, -1, 15] as [Int?] {
-                let context = "\(mode), pause minutes: \(String(describing: pauseMinutes))"
-                let settings = SettingsSnapshot(
-                    displayMode: mode, filterMode: .priorityAll, mentionKeywords: ["@dev"],
-                    toastDuration: 0, playSoundOnHighPriority: true
-                )
-                let h = makeHarness(initialSettings: settings)
-                defer { h.overlay.stop() }
-
-                func mention(_ recId: Int64, channelId: String) -> DoorayNotification {
-                    NotificationClassifier.makeNotification(
-                        recId: recId, title: "Room \(recId)", subtitle: nil, body: "Sender: @dev review",
-                        deliveredDate: h.clock.now(), isTest: false, channelId: channelId,
-                        rule: settings.mentionRule
-                    )
-                }
-                func presented() -> [DoorayNotification] {
-                    mode == .banner ? h.overlay.presentedBannerDeliveries : h.engine.snapshot.cards.flatMap(\.messages)
-                }
-
-                h.roomFeed.deliver([mention(1, channelId: "9001")])
-                XCTAssertEqual(h.workspace.soundCount, 1, context)
-                h.clock.current = h.clock.now().addingTimeInterval(3)
-                h.clock.elapsedTime = .seconds(3)
-
-                let webhook = NotificationClassifier.makeNotification(
-                    recId: 2, title: "Dooray! News", subtitle: nil, body: "build-job",
-                    deliveredDate: h.clock.now(), isTest: false, channelId: "9002",
-                    rule: settings.mentionRule
-                )
-                let attachment = NotificationAttachment(title: "Build", text: "@dev review", titleLink: nil, colorHex: nil)
-                h.enricher.nextResult = attachment
-                h.roomFeed.deliver([webhook])
-                XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [webhook.id], context)
-                XCTAssertEqual(try XCTUnwrap(presented().first { $0.id == webhook.id }).priority, .bot, context)
-
-                if let pauseMinutes {
-                    h.coordinator.pause(minutes: pauseMinutes)
-                    XCTAssertTrue(h.settings.load().isEffectivelyPaused(at: h.clock.now(), calendar: h.calendar.calendar))
-                }
-                // Drain the coordinator's attachment callback, queued before the pause transition.
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.main.async { continuation.resume() }
-                }
-
-                let promoted = try XCTUnwrap(presented().first { $0.id == webhook.id })
-                XCTAssertEqual(promoted.priority, .mention, context)
-                XCTAssertEqual(promoted.attachment, attachment, context)
-                let expectedSounds = pauseMinutes == nil ? 2 : 1
-                XCTAssertEqual(h.workspace.soundCount, expectedSounds, "Late attachment cue: \(context)")
-
-                if pauseMinutes != nil {
-                    let queued = mention(3, channelId: "9003")
-                    h.roomFeed.deliver([queued])
-                    XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1, context)
-                    XCTAssertFalse(presented().contains { $0.id == queued.id }, context)
-                    let beforeReplay = h.workspace.soundCount
-
-                    h.coordinator.showPausedArrivals()
-                    XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 0, context)
-                    XCTAssertTrue(presented().contains { $0.id == queued.id }, context)
-                    XCTAssertEqual(h.workspace.soundCount, beforeReplay + 1, "Explicit replay cue: \(context)")
-                }
-            }
-        }
-    }
-
-    func testLateAttachmentMentionChecksFocusEvenWhenCallbackIsHeld() async throws {
-        for mode in [DisplayMode.dedicatedBoard, .banner] {
-            for (active, syncEnabled, focusOverride) in [
-                (true, true, false), (false, true, false), (true, false, false), (true, true, true)
-            ] {
-                let context = "\(mode), focus=\(active), sync=\(syncEnabled), override=\(focusOverride)"
-                let settings = SettingsSnapshot(
-                    displayMode: mode, filterMode: .priorityAll, mentionKeywords: ["@dev"],
-                    toastDuration: 0, syncWithMacOSFocus: syncEnabled, playSoundOnHighPriority: true
-                )
-                let h = makeHarness(initialSettings: settings)
-                defer { h.overlay.stop() }
-                h.coordinator.initializeFocusState()
-                h.enricher.deferEnrichment = true
-                let webhook = NotificationClassifier.makeNotification(
-                    recId: 1, title: "Dooray! News", subtitle: nil, body: "build-job",
-                    deliveredDate: h.clock.now(), isTest: false, channelId: "9002",
-                    rule: settings.mentionRule
-                )
-                let attachment = NotificationAttachment(title: "Build", text: "@dev review", titleLink: nil, colorHex: nil)
-                func presented() -> [DoorayNotification] {
-                    mode == .banner ? h.overlay.presentedBannerDeliveries : h.engine.snapshot.cards.flatMap(\.messages)
-                }
-
-                h.roomFeed.deliver([webhook])
-                XCTAssertEqual(presented().map(\.priority), [.bot], context)
-                let panel = h.overlay.activeBannerPanelsForTesting.first
-                let overrideUntil = h.clock.now().addingTimeInterval(300)
-                h.settings.update {
-                    $0.quietHoursOverrideUntil = overrideUntil
-                    if focusOverride { $0.focusSyncOverrideUntil = overrideUntil }
-                }
-                h.focusWatcher.publishFocusState(active, notify: false)
-                XCTAssertFalse(h.settings.load().isMacOSFocusActive, context)
-
-                try h.enricher.complete(webhook.id, with: attachment)
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.main.async { continuation.resume() }
-                }
-
-                XCTAssertEqual(presented().map(\.id), [webhook.id], context)
-                XCTAssertEqual(presented().map(\.priority), [.mention], context)
-                XCTAssertEqual(presented().first?.attachment, attachment, context)
-                let expectedSounds = active && syncEnabled && !focusOverride ? 0 : 1
-                XCTAssertEqual(h.settings.load().isMacOSFocusActive, active && syncEnabled, context)
-                XCTAssertEqual(h.workspace.soundCount, expectedSounds, context)
-                h.focusWatcher.deliverFocusCallback()
-                h.focusWatcher.publishFocusState(false)
-                XCTAssertEqual(h.workspace.soundCount, expectedSounds, context)
-                XCTAssertEqual(presented().map(\.id), [webhook.id], context)
-                if mode == .banner { XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.first === panel, context) }
-                XCTAssertEqual(h.settings.load().quietHoursOverrideUntil, overrideUntil, context)
-            }
-        }
-    }
-
-    func testPausedWebhookAttachmentMentionAppearsInCatchUpBeforeReplay() async throws {
-        for mode in [DisplayMode.dedicatedBoard, .banner] {
-            let settings = SettingsSnapshot(
-                displayMode: mode, filterMode: .priorityAll, mentionKeywords: ["@dev"],
-                isPaused: true, playSoundOnHighPriority: true
-            )
-            let h = makeHarness(initialSettings: settings)
-            defer { h.overlay.stop() }
-            let webhook = NotificationClassifier.makeNotification(
-                recId: 906, title: "Dooray! News", subtitle: nil, body: "build-job",
-                deliveredDate: h.clock.now(), isTest: false, channelId: "9006",
-                rule: settings.mentionRule
-            )
-            XCTAssertEqual(webhook.priority, .bot)
-            let attachment = NotificationAttachment(title: "Build", text: "@dev review", titleLink: nil, colorHex: nil)
-            h.enricher.nextResult = attachment
-
-            h.roomFeed.deliver([webhook])
-            h.roomFeed.deliver([webhook])
-            XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1, "\(mode)")
-            XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [webhook.id], "\(mode)")
-            XCTAssertEqual(h.enricher.enrichCalls.map(\.1), ["9006"], "\(mode)")
-
-            await withCheckedContinuation { continuation in
-                DispatchQueue.main.async { continuation.resume() }
-            }
-            XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1, "\(mode)")
-            XCTAssertTrue(try XCTUnwrap(h.engine.snapshot.pausedCatchUpSummary).contains("중요 1건"), "\(mode)")
-            XCTAssertTrue(h.engine.snapshot.cards.isEmpty, "\(mode)")
-            XCTAssertEqual(h.overlay.activeBannerCount, 0, "\(mode)")
-            XCTAssertEqual(h.workspace.soundCount, 0, "\(mode)")
-
-            h.coordinator.resumePause()
-            h.coordinator.showPausedArrivals()
-            let presented = mode == .banner
-                ? h.overlay.presentedBannerDeliveries
-                : h.engine.snapshot.cards.flatMap(\.messages)
-            XCTAssertEqual(presented.map(\.id), [webhook.id], "\(mode)")
-            XCTAssertEqual(presented.first?.priority, .mention, "\(mode)")
-            XCTAssertEqual(presented.first?.attachment, attachment, "\(mode)")
-            XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 0, "\(mode)")
-            XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [webhook.id], "\(mode)")
-        }
-    }
-
-    func testCLIClearDoesNotDiscardNotificationAwaitingEnrichment() async {
-        let h = makeHarness(initialSettings: SettingsSnapshot(
-            displayMode: .dedicatedBoard, filterMode: .dmAndMentionOnly, mentionKeywords: ["@김개발"]
-        ))
-        defer { h.overlay.stop() }
-        h.enricher.nextResult = NotificationAttachment(title: "Review", text: "@김개발 확인", titleLink: nil, colorHex: nil)
-        var pending = bannerNote(905, "New task comment", room: "9005")
-        pending.priority = .bot
-        h.roomFeed.deliver([pending])
-        XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
-        XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [pending.id])
-
-        h.coordinator.handleClearCommand()
-
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async { continuation.resume() }
-        }
-        XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [pending.id])
     }
 
     func testClearHotKeyPreservesOnlyPinnedCard() throws {
@@ -4217,7 +3872,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             excluding.mouseDown(with: try mouse(.leftMouseDown, at: heldPoint))
         }
         h.coordinator.handleReadSyncEvent(.channelRead(
-            channelId: "9002", knownTitles: [], observedAt: h.clock.now().addingTimeInterval(903)
+            channelId: "9002", observedAt: h.clock.now().addingTimeInterval(903)
         ))
         XCTAssertEqual(h.engine.snapshot.cards.map(\.id), [pinnedID])
         XCTAssertTrue(h.engine.snapshot.dismissedHistory.isEmpty)
@@ -4254,14 +3909,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
 
         let fallback = NotificationClassifier.makeNotification(
-            recId: 99,
             title: "박리드",
             subtitle: nil,
             body: "최근 놓친 알림",
             deliveredDate: h.clock.now(),
             isTest: false,
             channelId: "3003",
-            rule: initial.mentionRule
+            rule: initial.mentionRule, channelSeq: 99
         )
         h.roomFeed.recentNotifications = [fallback]
         XCTAssertFalse(h.engine.hasLatestNotification)
@@ -4285,14 +3939,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
 
         let item = NotificationClassifier.makeNotification(
-            recId: 5,
             title: "이디자인",
             subtitle: nil,
             body: "배너 위치 테스트",
             deliveredDate: h.clock.now(),
             isTest: false,
             channelId: "4004",
-            rule: h.settings.load().mentionRule
+            rule: h.settings.load().mentionRule, channelSeq: 5
         )
         h.roomFeed.deliver([item])
         let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
@@ -4508,8 +4161,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
         h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
 
-        let note = DoorayNotification(recId: 1, title: "Display Test Room", subtitle: nil, body: "Example",
-                                      priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "display-test")
+        let note = DoorayNotification(title: "Display Test Room", subtitle: nil, body: "Example",
+                                      priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "display-test", channelSeq: 1)
         h.roomFeed.deliver([note])
         XCTAssertEqual(h.coordinator.recentNotificationMenuItems().first?.isCurrentlyVisible, true)
         displays = [primary]
@@ -4687,7 +4340,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
         let probe = try autoreleasepool {
             h.coordinator.applyEffects(h.engine.show(DoorayNotification(
-                recId: 1, title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
+                title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
             ), bypassFilter: true))
             let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
             let probe = DedicatedBoardPanel.ReleaseProbe(panel)
@@ -4706,7 +4359,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let h = makeHarness(logger: logger)
         defer { h.overlay.stop() }
         h.coordinator.applyEffects(h.engine.show(DoorayNotification(
-            recId: 1, title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
+            title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
         ), bypassFilter: true))
         for _ in 0..<3 {
             let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
@@ -4727,7 +4380,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let h = makeHarness(logger: logger)
         defer { h.overlay.stop() }
         h.coordinator.applyEffects(h.engine.show(DoorayNotification(
-            recId: 1, title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
+            title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
         ), bypassFilter: true))
         let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
         func geometryCount() -> Int {
@@ -4754,7 +4407,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }, logger: logger)
         defer { h.overlay.stop() }
         h.coordinator.applyEffects(h.engine.show(DoorayNotification(
-            recId: 1, title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
+            title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
         ), bypassFilter: true))
         let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
         let followUp = "boardRelayoutFollowUp"
@@ -4781,7 +4434,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let h = makeHarness(logger: logger)
         defer { h.overlay.stop() }
         h.coordinator.applyEffects(h.engine.show(DoorayNotification(
-            recId: 1, title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
+            title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
         ), bypassFilter: true))
         h.coordinator.selectBoardPlacement(.window)
         let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
@@ -4802,7 +4455,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let h = makeHarness(logger: logger)
         defer { h.overlay.stop() }
         h.coordinator.applyEffects(h.engine.show(DoorayNotification(
-            recId: 1, title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
+            title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
         ), bypassFilter: true))
         let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
         XCTAssertEqual(panel.placement, .fullScreen)
@@ -4829,7 +4482,6 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let h = makeHarness(extraDisplays: [second])
         defer { h.overlay.stop() }
         h.coordinator.applyEffects(h.engine.show(DoorayNotification(
-            recId: 9001,
             title: "창 모드방",
             subtitle: nil,
             body: "창 모드 테스트",
@@ -5018,7 +4670,6 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let h = makeHarness(initialSettings: initial)
         defer { h.overlay.stop() }
         h.coordinator.applyEffects(h.engine.show(DoorayNotification(
-            recId: 9101,
             title: "창 초기화방",
             subtitle: nil,
             body: "창 초기화 테스트",
@@ -5096,9 +4747,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
     }
 
     private func bannerNote(_ id: Int64, _ text: String, room: String = "42", test: Bool = false) -> DoorayNotification {
-        DoorayNotification(recId: id, title: "Room \(room)", subtitle: nil, body: text,
+        DoorayNotification(title: "Room \(room)", subtitle: nil, body: text,
                            deliveredDate: Date(timeIntervalSince1970: 1_796_173_200 + Double(id)),
-                           isTest: test, channelId: room)
+                           isTest: test, channelId: room, channelSeq: id)
     }
 
     private func drainSummaryCallbacks() async {
@@ -5192,16 +4843,16 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let title = "Drafts \(link)"
         let date = h.clock.now()
         var note = DoorayNotification(
-            recId: 1, title: title, subtitle: nil,
+            title: title, subtitle: nil,
             body: "Review the draft \(link).\(detail) ![image](https://example.invalid/image.png)",
-            sender: "Editor \(link)", deliveredDate: date, isTest: false, channelId: "42"
+            sender: "Editor \(link)", deliveredDate: date, isTest: false, channelId: "42", channelSeq: 1
         )
         note.attachment = NotificationAttachment(
             title: "Draft \(link)", text: "Read \(link)", titleLink: nil, colorHex: nil
         )
         let linkOnly = DoorayNotification(
-            recId: 2, title: title, subtitle: nil, body: "  HTTPS://example.invalid/only  ",
-            deliveredDate: date.addingTimeInterval(-1), isTest: false, channelId: "42"
+            title: title, subtitle: nil, body: "  HTTPS://example.invalid/only  ",
+            deliveredDate: date.addingTimeInterval(-1), isTest: false, channelId: "42", channelSeq: 2
         )
         h.overlay.apply([.showBanner(linkOnly)])
         XCTAssertTrue(ai.calls.isEmpty)
@@ -5241,13 +4892,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.summarizer.deferred = true
         func note(_ id: Int64) -> DoorayNotification {
             let time = (32...34).contains(id) ? 32 : id == 37 ? 36 : id
-            var message = DoorayNotification(
-                recId: id, title: "Release", subtitle: nil, body: "Review deployment stage \(id)",
+            return DoorayNotification(
+                title: "Release", subtitle: nil, body: "Review deployment stage \(id)",
                 sender: "Alex", deliveredDate: h.clock.now().addingTimeInterval(Double(time)),
-                isTest: false, channelId: "42"
+                isTest: false, channelId: "42", channelSeq: id
             )
-            if id == 34 { message.channelSeq = id }
-            return message
         }
 
         h.roomFeed.deliver((1...3).map(note))
@@ -5259,15 +4908,16 @@ final class AppSessionCoordinatorTests: XCTestCase {
             AppleIntelligenceSummarizer.buildPrompt(for: card, compact: compact)
                 .split(separator: "\n").filter { $0.hasPrefix("- ") }
         }
+        // Messages sent at the same time keep the order of their sequence.
         XCTAssertEqual(promptRows(sent, compact: false).map(String.init),
-                       [32, 34, 35, 37, 36, 38].map { "- Alex: Review deployment stage \($0)" })
+                       [33, 34, 35, 36, 37, 38].map { "- Alex: Review deployment stage \($0)" })
         XCTAssertEqual(promptRows(sent, compact: true).map(String.init),
-                       [37, 36, 38].map { "- Alex: Review deployment stage \($0)" })
+                       [36, 37, 38].map { "- Alex: Review deployment stage \($0)" })
         let requestCount = h.summarizer.cards.count
 
         h.coordinator.showPausedArrivals()
         let replayed = try XCTUnwrap(h.engine.snapshot.cards.first)
-        XCTAssertEqual(replayed.messages.map(\.recId), [38, 36, 37, 35, 34, 3, 2, 1])
+        XCTAssertEqual(replayed.messages.map(\.channelSeq), [38, 37, 36, 35, 34, 3, 2, 1])
         for compact in [false, true] {
             XCTAssertEqual(promptRows(replayed, compact: compact), promptRows(sent, compact: compact))
         }
@@ -5464,7 +5114,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let third = bannerNote(6, "Share the result")
         h.overlay.apply([.showBanner(third)])
         XCTAssertEqual(h.summarizer.cards.count, 1)
-        XCTAssertEqual(h.summarizer.cards.last?.messages.map(\.recId), [third.recId, second.recId, first.recId])
+        XCTAssertEqual(h.summarizer.cards.last?.messages.map(\.id), [third.id, second.id, first.id])
     }
 
     func testBannerSummaryFiltersAndEligibilityTransitions() async throws {
@@ -5483,7 +5133,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         ai.isAvailable = true
         h.overlay.refreshBannerSummaries()
         let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
-        XCTAssertEqual(ai.cards.first?.messages.map(\.recId), [15, 14, 13, 12, 11, 10])
+        XCTAssertEqual(ai.cards.first?.messages.map(\.cleanBody), [15, 14, 13, 12, 11, 10].map { "내용 \($0)" })
         ai.isThrottled = true
         h.coordinator.handleLowPowerModeChanged(true)
         XCTAssertNil(panel.summaryInput)
@@ -5568,16 +5218,15 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
         defer { h.overlay.stop() }
         h.summarizer.deferred = true
-        let approval = NotificationAttachment(title: nil, text: "승인 요청", titleLink: nil, colorHex: nil)
-        let cancellation = NotificationAttachment(title: nil, text: "취소 요청", titleLink: nil, colorHex: nil)
         let notification = DoorayNotification(
-            recId: 301, title: "개발팀", subtitle: nil, body: String(repeating: "배포 여부를 검토합니다. ", count: 10),
+            title: "개발팀", subtitle: nil, body: String(repeating: "배포 여부를 검토합니다. ", count: 10),
             sender: "참여자 A", priority: .group, deliveredDate: h.clock.now(), isTest: false,
-            channelId: "50", attachment: approval
+            channelId: "50", channelSeq: 301
         )
         h.roomFeed.deliver([notification])
-        for attachment in [cancellation, approval] {
-            h.coordinator.applyEffects(h.engine.applyAttachment(notificationId: notification.id, channelId: notification.channelId, attachment: attachment).effects)
+        // The message is edited, and then edited back.
+        for text in [String(repeating: "배포를 취소합니다. ", count: 14), notification.cleanBody] {
+            h.roomFeed.onMessageChange?(MessageChange(channelId: "50", seq: 301, kind: .edited(text)), nil, nil)
         }
 
         let original = try XCTUnwrap(h.summarizer.replies.first)
@@ -5612,10 +5261,10 @@ final class AppSessionCoordinatorTests: XCTestCase {
         ai.deferred = true
 
         func note(_ id: Int64, keyword: String) -> DoorayNotification {
-            DoorayNotification(recId: id, title: "Release", subtitle: nil,
+            DoorayNotification(title: "Release", subtitle: nil,
                                body: "\(keyword) " + String(repeating: "Review the release plan before deployment. ", count: 4),
                                sender: "Participant", priority: .group,
-                               deliveredDate: h.clock.now().addingTimeInterval(Double(id)), isTest: false, channelId: "50")
+                               deliveredDate: h.clock.now().addingTimeInterval(Double(id)), isTest: false, channelId: "50", channelSeq: id)
         }
         func view() throws -> BoardCardView {
             try XCTUnwrap(h.overlay.boardPanelForTesting?.cardViewsForTesting.first)
@@ -5672,6 +5321,41 @@ final class AppSessionCoordinatorTests: XCTestCase {
         try expectSummary("Review the owner request", "완료")
     }
 
+    func testPhotoPreviewJoinsItsMessageWithoutAlertingAgain() async throws {
+        let settings = SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .priorityAll, mentionKeywords: ["@dev"], playSoundOnHighPriority: true
+        )
+        let h = makeHarness(initialSettings: settings)
+        defer { h.overlay.stop() }
+        h.enricher.deferEnrichment = true
+        func message(_ seq: Int64, _ body: String) -> DoorayNotification {
+            NotificationClassifier.makeNotification(
+                title: "Design Room", subtitle: nil, body: body, deliveredDate: h.clock.now().addingTimeInterval(Double(seq)),
+                isTest: false, channelId: "301", rule: settings.mentionRule, channelSeq: seq
+            )
+        }
+        let text = message(1, "build-job")
+        let photo = message(2, "Alex: [사진]")
+        h.roomFeed.deliver([text, photo])
+        // Only a picture is looked up; the text of a message arrives with it.
+        XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [photo.id])
+        XCTAssertEqual(h.enricher.enrichCalls.map(\.1), ["301"])
+
+        let before = h.engine.snapshot.cards.flatMap(\.messages)
+        let sounds = h.workspace.soundCount
+        let preview = NotificationAttachment(title: "mockup.png", text: "@dev review", titleLink: nil, colorHex: nil)
+        try h.enricher.complete(photo.id, with: preview)
+        await drainSummaryCallbacks()
+
+        let after = h.engine.snapshot.cards.flatMap(\.messages)
+        XCTAssertEqual(after.map(\.id), before.map(\.id))
+        XCTAssertEqual(after.map(\.priority), before.map(\.priority))
+        XCTAssertEqual(after.first { $0.id == photo.id }?.attachment, preview)
+        XCTAssertNil(after.first { $0.id == text.id }?.attachment)
+        XCTAssertEqual(h.workspace.soundCount, sounds)
+        XCTAssertEqual(h.engine.snapshot.recentNotifications.first { $0.id == photo.id }?.attachment, preview)
+    }
+
     func testMemoryPressureDiscardsOnlyPreCriticalAttachmentResults() async throws {
         for critical in [false, true] {
             for alreadyPosted in [false, true] {
@@ -5682,10 +5366,10 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 let h = makeHarness(initialSettings: settings)
                 defer { h.overlay.stop() }
 
-                func webhook(_ id: Int64) -> DoorayNotification {
+                func photo(_ id: Int64) -> DoorayNotification {
                     NotificationClassifier.makeNotification(
-                        recId: id, title: "Dooray! News", subtitle: nil, body: "build-\(id)",
-                        deliveredDate: h.clock.now(), isTest: false, channelId: "\(id)", rule: settings.mentionRule
+                        title: "Design Room", subtitle: nil, body: "Alex: [사진]",
+                        deliveredDate: h.clock.now(), isTest: false, channelId: "\(id)", rule: settings.mentionRule, channelSeq: id
                     )
                 }
                 func drain() async {
@@ -5697,32 +5381,26 @@ final class AppSessionCoordinatorTests: XCTestCase {
                     try XCTUnwrap(h.engine.snapshot.cards.flatMap(\.messages).first { $0.id == id })
                 }
 
-                let original = webhook(301)
-                let attachment = NotificationAttachment(title: "Build", text: "@dev review", titleLink: nil, colorHex: nil)
+                let original = photo(301)
+                let attachment = NotificationAttachment(title: "mockup.png", text: nil, titleLink: nil, colorHex: nil)
                 h.enricher.deferEnrichment = !alreadyPosted
                 h.enricher.nextResult = attachment
                 h.roomFeed.deliver([original])
                 XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [original.id])
-                XCTAssertEqual(try visible(original.id).priority, .bot)
                 XCTAssertNil(try visible(original.id).attachment)
-                XCTAssertEqual(h.workspace.soundCount, 0)
 
                 h.coordinator.handleMemoryPressure(critical: critical)
                 if !alreadyPosted { try h.enricher.complete(original.id, with: attachment) }
                 await drain()
 
-                XCTAssertEqual(try visible(original.id).priority, critical ? .bot : .mention)
                 XCTAssertEqual(try visible(original.id).attachment, critical ? nil : attachment)
-                XCTAssertEqual(h.workspace.soundCount, critical ? 0 : 1)
 
                 if critical {
-                    let fresh = webhook(302)
+                    let fresh = photo(302)
                     h.enricher.deferEnrichment = false
                     h.roomFeed.deliver([fresh])
                     await drain()
                     XCTAssertEqual(try visible(fresh.id).attachment, attachment)
-                    XCTAssertEqual(try visible(fresh.id).priority, .mention)
-                    XCTAssertEqual(h.workspace.soundCount, 1)
                     XCTAssertNil(try visible(original.id).attachment)
                 }
             }
@@ -5737,8 +5415,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
         h.summarizer.deferred = true
         let note = DoorayNotification(
-            recId: 301, title: "Release", subtitle: nil, body: String(repeating: "Review the deployment plan. ", count: 8),
-            sender: "Participant", priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "50"
+            title: "Release", subtitle: nil, body: String(repeating: "Review the deployment plan. ", count: 8),
+            sender: "Participant", priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "50", channelSeq: 301
         )
         h.roomFeed.deliver([note])
         let first = try XCTUnwrap(h.summarizer.replies.first)
@@ -5795,9 +5473,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         let rule = h.settings.load().mentionRule
         let msgs = [
-            NotificationClassifier.makeNotification(recId: 301, title: "배포 채널", subtitle: nil, body: "김개발: 빌드 시작", deliveredDate: baseNow, isTest: false, channelId: "c-sum", rule: rule),
-            NotificationClassifier.makeNotification(recId: 302, title: "배포 채널", subtitle: nil, body: "박리드: 테스트 통과", deliveredDate: baseNow.addingTimeInterval(2), isTest: false, channelId: "c-sum", rule: rule),
-            NotificationClassifier.makeNotification(recId: 303, title: "배포 채널", subtitle: nil, body: "이운영: 승인 부탁합니다", deliveredDate: baseNow.addingTimeInterval(4), isTest: false, channelId: "c-sum", rule: rule),
+            NotificationClassifier.makeNotification(title: "배포 채널", subtitle: nil, body: "김개발: 빌드 시작", deliveredDate: baseNow, isTest: false, channelId: "c-sum", rule: rule, channelSeq: 301),
+            NotificationClassifier.makeNotification(title: "배포 채널", subtitle: nil, body: "박리드: 테스트 통과", deliveredDate: baseNow.addingTimeInterval(2), isTest: false, channelId: "c-sum", rule: rule, channelSeq: 302),
+            NotificationClassifier.makeNotification(title: "배포 채널", subtitle: nil, body: "이운영: 승인 부탁합니다", deliveredDate: baseNow.addingTimeInterval(4), isTest: false, channelId: "c-sum", rule: rule, channelSeq: 303),
         ]
         h.roomFeed.deliver(msgs)
         XCTAssertEqual(h.summarizer.calls.count, 1)
@@ -6217,34 +5895,31 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         let t0 = h.clock.now()
         let n1 = NotificationClassifier.makeNotification(
-            recId: 101,
             title: "방 1",
             subtitle: nil,
             body: "김개발: 첫 번째",
             deliveredDate: t0,
             isTest: false,
             channelId: "ch1",
-            rule: h.settings.load().mentionRule
+            rule: h.settings.load().mentionRule, channelSeq: 101
         )
         let n2 = NotificationClassifier.makeNotification(
-            recId: 102,
             title: "방 2",
             subtitle: nil,
             body: "박리드: 두 번째",
             deliveredDate: t0.addingTimeInterval(1),
             isTest: false,
             channelId: "ch2",
-            rule: h.settings.load().mentionRule
+            rule: h.settings.load().mentionRule, channelSeq: 102
         )
         let n3 = NotificationClassifier.makeNotification(
-            recId: 103,
             title: "방 3",
             subtitle: nil,
             body: "이디자인",
             deliveredDate: t0.addingTimeInterval(2),
             isTest: false,
             channelId: "ch3",
-            rule: h.settings.load().mentionRule
+            rule: h.settings.load().mentionRule, channelSeq: 103
         )
 
         // 1. Cold-start fallback stepping
@@ -6323,8 +5998,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
             var expected = first
             if let incomingID {
-                let arriving = bannerNote(incomingID, "Already read before arrival", room: "43")
-                h.readSyncWatcher.readCutoffs["43"] = arriving.deliveredDate
+                var arriving = bannerNote(incomingID, "Already read before arrival", room: "43")
+                arriving.roomReadAccountGeneration = 1
+                h.coordinator.handleReadSyncEvent(.roomsRead(
+                    [RoomReadReceipt(channelId: "43", through: incomingID)], tenantHost: nil, accountGeneration: 1
+                ))
                 h.roomFeed.deliver([arriving])
                 XCTAssertTrue(h.engine.snapshot.recentNotifications.contains { $0.id == arriving.id })
                 if arriving.deliveredDate > first.deliveredDate { expected = arriving }
@@ -6356,163 +6034,6 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
-    func testBoardHeaderSkipsLateAttachmentExclusion() async throws {
-        for readBeforeCompletion in [false, true] {
-            let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard, mutedKeywords: ["[ad]"]))
-            defer { h.overlay.stop() }
-            h.enricher.deferEnrichment = true
-            let eligible = bannerNote(1, "Review", room: "41")
-            let excluded = bannerNote(2, "[사진]", room: "42")
-            h.roomFeed.recentNotifications = [excluded, eligible]
-            h.roomFeed.deliver([eligible])
-            h.coordinator.handleReadSyncEvent(.allRead)
-            let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
-
-            let button = try XCTUnwrap(boardRecallButton(in: XCTUnwrap(board.contentView)))
-            XCTAssertTrue(button.toolTip?.contains(eligible.title) == true)
-
-            h.roomFeed.deliver([excluded])
-            if readBeforeCompletion {
-                h.coordinator.handleReadSyncEvent(.allRead)
-                XCTAssertTrue(button.toolTip?.contains(excluded.title) == true)
-            } else {
-                XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [excluded.id])
-            }
-            try h.enricher.complete(excluded.id, with: NotificationAttachment(
-                title: "[ad] Renewal", text: nil, titleLink: nil, colorHex: nil
-            ))
-            await drainSummaryCallbacks()
-
-            XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
-            XCTAssertTrue(h.engine.snapshot.dismissedHistory.isEmpty)
-            for _ in 0..<2 {
-                XCTAssertEqual(h.coordinator.recentNotificationMenuItems().map(\.id), [eligible.id])
-            }
-            XCTAssertTrue(button.toolTip?.contains(eligible.title) == true, button.toolTip ?? "")
-            XCTAssertTrue(button.accessibilityPerformPress())
-            XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [eligible.id])
-        }
-    }
-
-    func testFeedFallbackKeepsLateAttachmentExclusionAcrossReplayLookups() async throws {
-        for mode in [DisplayMode.dedicatedBoard, .banner] {
-            for readBeforeCompletion in [true, false] {
-                let context = "\(mode), read=\(readBeforeCompletion)"
-                let eligible = bannerNote(1, "Review", room: "41")
-                let vip = bannerNote(2, "[사진]", room: "42")
-                let excluded = bannerNote(3, "[사진]", room: "43")
-                let hidden = bannerNote(4, "Hidden", room: "44")
-                let h = makeHarness(initialSettings: SettingsSnapshot(
-                    displayMode: mode, hiddenChannelTitles: [hidden.title], toastDuration: 0,
-                    vipChannelTitles: [vip.title], mutedKeywords: ["[ad]"]
-                ))
-                defer { h.overlay.stop() }
-                h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
-                h.enricher.deferEnrichment = true
-                var raw = excluded
-                raw.channelId = nil // The feed still holds the copy from before room confirmation.
-                h.roomFeed.recentNotifications = readBeforeCompletion
-                    ? [hidden, raw, vip, eligible] : [raw, hidden, vip, eligible]
-                let notes = [eligible, vip, excluded, hidden]
-
-                func visible() -> [DoorayNotification] {
-                    mode == .banner ? h.overlay.presentedBannerDeliveries : h.engine.snapshot.cards.flatMap(\.messages)
-                }
-                h.roomFeed.deliver(notes)
-                XCTAssertEqual(Set(visible().map(\.id)), [eligible.id, vip.id, excluded.id], context)
-                if readBeforeCompletion {
-                    h.coordinator.handleReadSyncEvent(.allRead)
-                } else if mode == .banner {
-                    for banner in h.overlay.activeBannerPanelsForTesting {
-                        try XCTUnwrap(banner.onDismissRequested)(banner)
-                    }
-                } else {
-                    h.coordinator.dismissVisible()
-                }
-                XCTAssertTrue(visible().isEmpty, context)
-
-                let panel = QuickControlPanel(
-                    callbacks: h.coordinator.buildQuickControlCallbacks(),
-                    motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
-                )
-                defer {
-                    h.coordinator.onStatusIconNeedsUpdate = nil
-                    panel.dismiss()
-                }
-                func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: []) }
-                h.coordinator.onStatusIconNeedsUpdate = { panel.update(state: state()) }
-                panel.show(
-                    anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24), state: state(),
-                    visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
-                )
-                panel.simulateRecentDrawerToggleForTesting()
-                XCTAssertEqual(state().recentItems.map(\.id), [excluded.id, vip.id, eligible.id], context)
-                let attachment = NotificationAttachment(
-                    title: "[ad] Renewal", text: "Example attachment", titleLink: nil, colorHex: nil,
-                    previewData: Data(repeating: 1, count: 1024)
-                )
-                try h.enricher.complete(vip.id, with: attachment)
-                try h.enricher.complete(excluded.id, with: attachment)
-                await drainSummaryCallbacks()
-
-                XCTAssertTrue(visible().isEmpty, context)
-                let expected = [vip.id, eligible.id]
-                XCTAssertEqual(state().recentItems.map(\.id), expected, context)
-                XCTAssertTrue(panel.recentDrawerRowLabelsListForTesting.allSatisfy { !$0.contains(excluded.title) }, context)
-                for _ in 0..<2 {
-                    XCTAssertEqual(h.coordinator.recentNotificationMenuItems().map(\.id), expected, context)
-                    XCTAssertEqual(state().recentItems.map(\.id), expected, context)
-                }
-                h.coordinator.handleMemoryPressure(critical: true)
-                XCTAssertEqual(h.coordinator.recentNotificationMenuItems().map(\.id), expected, context)
-                h.coordinator.replayNotification(id: excluded.id)
-                XCTAssertTrue(visible().isEmpty, context)
-                XCTAssertTrue(panel.recentDrawerRowLabelsListForTesting.contains("\(eligible.title) — Review"), context)
-                h.coordinator.togglePrivacyMode()
-                XCTAssertTrue(h.settings.load().privacyModeEnabled, context)
-                XCTAssertEqual(state().recentItems.map(\.id), expected, context)
-                XCTAssertEqual(panel.recentDrawerRowLabelsListForTesting, [vip.title, eligible.title], context)
-                h.coordinator.togglePrivacyMode()
-                h.coordinator.toggleHideFromScreenSharing()
-                XCTAssertEqual(panel.sharingType, .none)
-                XCTAssertEqual(state().recentItems.map(\.id), expected, context)
-                XCTAssertEqual(panel.recentDrawerRowLabelsListForTesting, [vip.title, eligible.title], context)
-                h.coordinator.toggleHideFromScreenSharing()
-
-                // A row still offered by the real drawer remains deliberately replayable.
-                panel.simulateRecentRowTapForTesting(index: 0)
-                XCTAssertEqual(visible().map(\.id), [vip.id], context)
-                XCTAssertEqual(visible().first?.attachment?.title, attachment.title, context)
-                h.coordinator.replayAllDisappeared()
-                XCTAssertEqual(Set(visible().map(\.id)), Set(expected), context)
-                h.coordinator.handleReadSyncEvent(.allRead)
-                if mode == .dedicatedBoard && !readBeforeCompletion {
-                    let undoCount = h.engine.snapshot.dismissedHistory.count
-                    XCTAssertGreaterThan(undoCount, 0, context)
-                    for _ in 0..<undoCount {
-                        h.coordinator.handleHotKeyAction(.undoDismissed)
-                        XCTAssertFalse(visible().contains { $0.id == excluded.id }, context)
-                    }
-                    XCTAssertTrue(h.engine.snapshot.dismissedHistory.isEmpty, context)
-                    h.coordinator.handleReadSyncEvent(.allRead)
-                }
-                h.coordinator.handleHotKeyAction(.undoDismissed)
-                XCTAssertEqual(visible().map(\.id), [vip.id], context)
-
-                // A settings change reevaluates the enriched input, rather than permanently blocking its ID.
-                h.coordinator.updateMutedKeywords([])
-                XCTAssertTrue(h.coordinator.recentNotificationMenuItems().contains { $0.id == excluded.id }, context)
-                h.coordinator.replayNotification(id: excluded.id)
-                let replayed = visible().first { $0.id == excluded.id }
-                XCTAssertEqual(replayed?.attachment?.title, attachment.title, context)
-                XCTAssertEqual(replayed?.attachment?.text, attachment.text, context)
-                XCTAssertNil(replayed?.attachment?.previewData, context)
-                h.coordinator.updateMutedKeywords(["[ad]"])
-                XCTAssertFalse(h.coordinator.recentNotificationMenuItems().contains { $0.id == excluded.id }, context)
-            }
-        }
-    }
-
     func testBoardHeaderRejectsRetainedTargetExcludedBeforeRedraw() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard, mutedKeywords: ["[ad]"]))
         defer { h.overlay.stop() }
@@ -6539,8 +6060,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
         let thread = ThreadIdentity(channelId: "41", parentRoom: "Example room", topic: "Example topic")
         let note = DoorayNotification(
-            recId: 1, title: "\(thread.parentRoom) | \(thread.topic)", subtitle: nil, body: "Review",
-            deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId, thread: thread
+            title: "\(thread.parentRoom) | \(thread.topic)", subtitle: nil, body: "Review",
+            deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId, thread: thread, channelSeq: 1
         )
         h.roomFeed.deliver([note])
         h.coordinator.handleReadSyncEvent(.allRead)
@@ -6571,11 +6092,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
             let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
             board.setOcclusionVisible(true)
 
-            func receiveMention(_ recId: Int64) {
+            func receiveMention(_ seq: Int64) {
                 let item = NotificationClassifier.makeNotification(
-                    recId: recId, title: "Project room", subtitle: nil, body: "Kim: @김개발 Review \(recId)",
+                    title: "Project room", subtitle: nil, body: "Kim: @김개발 Review \(seq)",
                     deliveredDate: h.clock.now(), isTest: false, channelId: "7001",
-                    rule: h.settings.load().mentionRule
+                    rule: h.settings.load().mentionRule, channelSeq: seq
                 )
                 XCTAssertEqual(item.priority, .mention)
                 h.roomFeed.deliver([item])
@@ -6737,7 +6258,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.visibleCount, 2)
         close(panel)
         h.coordinator.handleReadSyncEvent(.channelRead(
-            channelId: "43", knownTitles: [], observedAt: pending.deliveredDate
+            channelId: "43", observedAt: pending.deliveredDate
         ))
         XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 2)
 
@@ -6840,8 +6361,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
             }
 
             func deliver(_ id: Int64, room: String) {
-                let note = DoorayNotification(recId: id, title: room, subtitle: nil, body: "Message \(id)",
-                                              deliveredDate: h.clock.now(), isTest: false, channelId: "\(id)")
+                let note = DoorayNotification(title: room, subtitle: nil, body: "Message \(id)",
+                                              deliveredDate: h.clock.now(), isTest: false, channelId: "\(id)", channelSeq: id)
                 h.roomFeed.deliver([note])
             }
             func reschedule() {
@@ -6927,8 +6448,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
             func deliver(_ id: Int64, room: String) {
                 let note = DoorayNotification(
-                    recId: id, title: "Room \(room)", subtitle: nil, body: "Synthetic message \(id)",
-                    deliveredDate: h.clock.now(), isTest: false, channelId: room
+                    title: "Room \(room)", subtitle: nil, body: "Synthetic message \(id)",
+                    deliveredDate: h.clock.now(), isTest: false, channelId: room, channelSeq: id
                 )
                 h.roomFeed.deliver([note])
             }
@@ -7095,14 +6616,12 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         let transition = ChannelTransitionRecord(
             fromChannelId: "32520001",
-            toChannelId: "44830001",
-            fromTitle: "Monitor Alerts",
-            toKnownTitles: []
+            toChannelId: "44830001"
         )
         h.coordinator.handleReadSyncEvent(.channelTransition(transition))
         h.coordinator.handleReadSyncEvent(.unreadCountIncreased(oldCount: 10, newCount: 11))
         h.coordinator.handleReadSyncEvent(.threadsOverviewUnreadDecreased)
-        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "44830001", knownTitles: [], observedAt: h.clock.now()))
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "44830001", observedAt: h.clock.now()))
         h.coordinator.handleDisplaySleeping()
         h.coordinator.handleDisplayOrSystemWake()
         h.coordinator.handleLowPowerModeChanged(true)
@@ -7116,7 +6635,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.threadReplyWatcher.purgeCalls, [false])
 
         let roomMessage = NotificationClassifier.makeNotification(
-            recId: 0, title: "서버에서 받은 방", subtitle: nil, body: "서버 메시지", deliveredDate: h.clock.now(), isTest: false,
+            title: "서버에서 받은 방", subtitle: nil, body: "서버 메시지", deliveredDate: h.clock.now(), isTest: false,
             channelId: "402", rule: MentionRule(), explicitSender: "이디자인", inferSenderFromBody: false, channelSeq: 3
         )
         h.roomFeed.deliver([roomMessage])
@@ -7131,7 +6650,6 @@ final class AppSessionCoordinatorTests: XCTestCase {
             return notification
         }
         let reply5 = scoped(NotificationClassifier.makeNotification(
-            recId: 0,
             title: title,
             subtitle: nil,
             body: "박리드: RE: 정상 확인되었습니다",
@@ -7140,11 +6658,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
             channelId: thread.channelId,
             rule: h.settings.load().mentionRule,
             thread: thread,
-            channelLogId: "log-5",
             channelSeq: 5
         ))
         let reply6 = scoped(NotificationClassifier.makeNotification(
-            recId: 0,
             title: title,
             subtitle: nil,
             body: "박리드: 추가 조사 중입니다",
@@ -7153,30 +6669,29 @@ final class AppSessionCoordinatorTests: XCTestCase {
             channelId: thread.channelId,
             rule: h.settings.load().mentionRule,
             thread: thread,
-            channelLogId: "log-6",
             channelSeq: 6
         ))
-        let unknownSeq = scoped(NotificationClassifier.makeNotification(
-            recId: 501,
+        // Arrives before the server says that its channel is a thread.
+        let early = scoped(NotificationClassifier.makeNotification(
             title: title,
             subtitle: nil,
             body: "박리드: 운영 담당자에게도 알렸습니다",
             deliveredDate: h.clock.now(),
             isTest: false,
             channelId: thread.channelId,
-            rule: h.settings.load().mentionRule
+            rule: h.settings.load().mentionRule, channelSeq: 4
         ))
-        h.roomFeed.deliver([unknownSeq])
+        h.roomFeed.deliver([early])
         let engine = h.engine
         var confirmedBeforeFirstReply: Bool?
         var partialReadBeforeNewReply: Bool?
         h.coordinator.onMaintenanceScheduleNeedsUpdate = {
             let messages = engine.snapshot.cards.first { $0.channelId == thread.channelId }?.messages ?? []
             if confirmedBeforeFirstReply == nil, messages.contains(where: { $0.id == reply5.id }) {
-                confirmedBeforeFirstReply = messages.first { $0.id == unknownSeq.id }?.thread == thread
+                confirmedBeforeFirstReply = messages.first { $0.id == early.id }?.thread == thread
             }
             if partialReadBeforeNewReply == nil, messages.contains(where: { $0.id == reply6.id }) {
-                partialReadBeforeNewReply = !messages.contains { $0.id == reply5.id }
+                partialReadBeforeNewReply = !messages.contains { $0.id == reply5.id || $0.id == early.id }
             }
         }
         let watcher = h.threadReplyWatcher
@@ -7196,13 +6711,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(partialReadBeforeNewReply, true)
         let threadCard = engine.snapshot.cards.first { $0.channelId == thread.channelId }
         XCTAssertEqual(threadCard?.highestPriority, .group)
-        XCTAssertEqual(threadCard?.messages.first { $0.id == unknownSeq.id }?.thread, thread)
-        XCTAssertEqual(Set(threadCard?.messages.map(\.id) ?? []), [unknownSeq.id, reply6.id])
+        XCTAssertEqual(threadCard?.thread, thread)
+        XCTAssertEqual(threadCard?.messages.map(\.id), [reply6.id])
         XCTAssertTrue(h.readSyncWatcher.recordedSimulatedReads.isEmpty)
 
-        watcher.onThreadRead?(thread.channelId, 5, [title], reply6.deliveredDate, tenantHost, nil)
+        watcher.onThreadReadThrough?(thread.channelId, 5, tenantHost, nil)
         XCTAssertEqual(h.engine.snapshot.cards.first { $0.channelId == thread.channelId }?.messages.map(\.id), [reply6.id])
-        watcher.onThreadRead?(thread.channelId, 6, [title], reply6.deliveredDate, tenantHost, nil)
+        watcher.onThreadReadThrough?(thread.channelId, 6, tenantHost, nil)
         XCTAssertFalse(h.engine.snapshot.cards.contains(where: { $0.channelId == thread.channelId }))
         XCTAssertTrue(h.readSyncWatcher.recordedSimulatedReads.isEmpty)
     }
@@ -7226,7 +6741,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let h = makeHarness(makeReadSyncWatcher: { clock, settings in
             let watcher = DoorayLogWatcher(
                 logDirPath: directory.path, logFilePath: log.path, clock: clock,
-                scheduler: InlineScheduler(), settingsStore: settings, callbackQueue: nil,
+                scheduler: InlineScheduler(), callbackQueue: nil,
                 apiHostProvider: { resolver.apiHost },
                 accountScopeProvider: { enricher.observedLogAccount(forHost: $0) }
             )
@@ -7241,8 +6756,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         func alert(_ id: Int64, owner: UInt64?) -> DoorayNotification {
             var item = DoorayNotification(
-                recId: id, title: "Room \(id)", subtitle: nil, body: "Fixture \(id)",
-                deliveredDate: h.clock.now(), isTest: false, channelId: channel
+                title: "Room \(id)", subtitle: nil, body: "Fixture \(id)",
+                deliveredDate: h.clock.now(), isTest: false, channelId: channel, channelSeq: id
             )
             item.tenantHost = host
             item.roomReadAccountGeneration = owner
@@ -7259,8 +6774,6 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.handleSimulateRead(all: false, channelId: channel)
         XCTAssertEqual(visible(), [current.id, unknown.id])
         XCTAssertTrue(h.threadReplyWatcher.readChannelIds.isEmpty)
-        XCTAssertFalse(watcher.isAlreadyReadLocally(channelId: channel, deliveredDate: h.clock.now(),
-                                                    tenantHost: host, accountGeneration: generation))
     }
 
     func testSimulatedChannelReadUsesObservedAccountAndPreservesLocalControls() {
@@ -7269,7 +6782,6 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let host = "current.example"
         let room = "201"
         let observedAt = h.clock.now()
-        h.readSyncWatcher.ownsTitleMappingCache = true
         h.readSyncWatcher.simulatedReadObservation = SimulatedChannelRead(
             tenantHost: host, accountGeneration: 7, observedAt: observedAt, clockGeneration: 3
         )
@@ -7278,8 +6790,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func delivery(_ id: Int64, room: String = "201", host: String?, generation: UInt64?,
                       offset: TimeInterval = 0) -> DoorayNotification {
             var item = DoorayNotification(
-                recId: id, title: "Shared room", subtitle: nil, body: "Message \(id)",
-                deliveredDate: observedAt.addingTimeInterval(offset), isTest: false, channelId: room
+                title: "Shared room", subtitle: nil, body: "Message \(id)",
+                deliveredDate: observedAt.addingTimeInterval(offset), isTest: false, channelId: room, channelSeq: id
             )
             item.tenantHost = host
             item.roomReadAccountGeneration = generation
@@ -7306,7 +6818,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.threadReplyWatcher.channelReadAccounts.first?.generation, 7)
         XCTAssertEqual(h.threadReplyWatcher.channelReadAccounts.first?.clockGeneration, 3)
 
-        h.coordinator.applyEffects(h.engine.markChannelRead(channelId: room, knownTitles: []))
+        h.coordinator.applyEffects(h.engine.markChannelRead(channelId: room))
         XCTAssertEqual(visibleIDs(), [otherRoom.id], "Unscoped local control still works across account generations")
     }
 
@@ -7315,14 +6827,14 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
         let room = "201"
         var verified = DoorayNotification(
-            recId: 601, title: "Shared room", subtitle: nil, body: "Account message",
-            deliveredDate: h.clock.now(), isTest: false, channelId: room
+            title: "Shared room", subtitle: nil, body: "Account message",
+            deliveredDate: h.clock.now(), isTest: false, channelId: room, channelSeq: 601
         )
         verified.tenantHost = "previous.example"
         verified.roomReadAccountGeneration = 6
         let local = DoorayNotification(
-            recId: 602, title: "Local room", subtitle: nil, body: "Unscoped message",
-            deliveredDate: h.clock.now(), isTest: false, channelId: room
+            title: "Local room", subtitle: nil, body: "Unscoped message",
+            deliveredDate: h.clock.now(), isTest: false, channelId: room, channelSeq: 602
         )
         h.roomFeed.deliver([verified, local])
         h.coordinator.handleTestNotification(title: "Demo", body: "Demo message", subtitle: nil, channelId: room, attachment: nil)
@@ -7351,9 +6863,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let observedAt = h.clock.now()
         func notification(_ id: Int64, offset: TimeInterval) -> DoorayNotification {
             NotificationClassifier.makeNotification(
-                recId: id, title: "개발팀 | 운영", subtitle: nil, body: "김개발: 답글 \(id)",
+                title: "개발팀 | 운영", subtitle: nil, body: "김개발: 답글 \(id)",
                 deliveredDate: observedAt.addingTimeInterval(offset), isTest: false, channelId: "9101",
-                rule: MentionRule()
+                rule: MentionRule(), channelSeq: id
             )
         }
         let old = notification(601, offset: 0)
@@ -7361,10 +6873,10 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.clock.current = observedAt.addingTimeInterval(4)
         h.roomFeed.deliver([old, newer])
         h.readSyncWatcher.readClockGeneration = 1
-        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "9101", knownTitles: [], observedAt: observedAt, readClockGeneration: 0))
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "9101", observedAt: observedAt, readClockGeneration: 0))
         XCTAssertEqual(Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.id)), [old.id, newer.id])
         XCTAssertTrue(h.threadReplyWatcher.channelReadTimes.isEmpty)
-        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "9101", knownTitles: [], observedAt: observedAt, readClockGeneration: 1))
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "9101", observedAt: observedAt, readClockGeneration: 1))
 
         XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [newer.id])
         XCTAssertEqual(h.threadReplyWatcher.readChannelIds, ["9101"])
@@ -7376,7 +6888,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
         let thread = ThreadIdentity(channelId: "9101", parentRoom: "Release Room", topic: "Schedule")
         let reply = NotificationClassifier.makeNotification(
-            recId: 0, title: "Release Room | Schedule", subtitle: nil, body: "Still unread",
+            title: "Release Room | Schedule", subtitle: nil, body: "Still unread",
             deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId, rule: MentionRule(),
             thread: thread, channelSeq: 5
         )
@@ -7384,7 +6896,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(h.engine.snapshot.cards.first).messages.map(\.id), [reply.id])
 
         h.coordinator.handleReadSyncEvent(.channelRead(
-            channelId: thread.channelId, knownTitles: [], observedAt: h.clock.now()
+            channelId: thread.channelId, observedAt: h.clock.now()
         ))
 
         XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [reply.id])
@@ -7397,9 +6909,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let observedAt = h.clock.now()
         func notification(_ id: Int64, _ offset: TimeInterval) -> DoorayNotification {
             NotificationClassifier.makeNotification(
-                recId: id, title: "개발팀 | 운영", subtitle: nil, body: "김개발: 답글 \(id)",
+                title: "개발팀 | 운영", subtitle: nil, body: "김개발: 답글 \(id)",
                 deliveredDate: observedAt.addingTimeInterval(offset), isTest: false, channelId: "9101",
-                rule: MentionRule()
+                rule: MentionRule(), channelSeq: id
             )
         }
         let old = notification(601, 0)
@@ -7416,13 +6928,53 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.threadReplyWatcher.allReadCutoffs, [observedAt])
     }
 
-    func testRecentHistoryKeepsDistinctSendersAndMessagesButMergesMatchingDeliveries() {
+    func testServerReadPositionClearsMessagesUpToItAndKeepsLaterOnes() {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+        defer { h.overlay.stop() }
+        let host = "example.dooray.com"
+        h.readSyncWatcher.routingAccountGeneration = 1
+        func alert(_ seq: Int64, room: String = "101", _ body: String = "Disk usage above 90%") -> DoorayNotification {
+            var item = DoorayNotification(
+                title: "Server Alerts \(room)", subtitle: nil, body: body, sender: "Alert Bot", priority: .bot,
+                deliveredDate: h.clock.now().addingTimeInterval(Double(seq)), isTest: false, channelId: room, channelSeq: seq
+            )
+            item.tenantHost = host
+            item.roomReadAccountGeneration = 1
+            return item
+        }
+        func read(_ room: String, through seq: Int64) {
+            h.coordinator.handleReadSyncEvent(.roomsRead(
+                [RoomReadReceipt(channelId: room, through: seq)], tenantHost: host, accountGeneration: 1
+            ))
+        }
+        func rows() -> [DoorayNotification] { h.engine.snapshot.cards.flatMap(\.messages) }
+
+        // Three identical alerts share a row, but each is read at its own position.
+        h.roomFeed.deliver([alert(1), alert(2), alert(3)])
+        XCTAssertEqual(rows().map(\.repeatCount), [3])
+        read("101", through: 2)
+        XCTAssertEqual(rows().map(\.repeatCount), [1])
+        XCTAssertEqual(rows().map(\.channelSeq), [3])
+        let remaining = rows().map(\.id)
+
+        // A message already read when it arrives is kept for recall only.
+        read("102", through: 5)
+        let seen = alert(5, room: "102", "Seen on another device")
+        let unseen = alert(6, room: "102", "Not seen yet")
+        h.roomFeed.deliver([seen, unseen])
+        XCTAssertEqual(Set(rows().map(\.id)), Set(remaining + [unseen.id]))
+        XCTAssertTrue(h.coordinator.recentNotificationMenuItems().contains { $0.id == seen.id })
+
+        read("101", through: 3)
+        XCTAssertEqual(rows().map(\.id), [unseen.id])
+    }
+
+    func testRecentHistoryKeepsDistinctMessagesButMergesCopiesOfTheSameMessage() {
         let h = makeHarness()
         defer { h.overlay.stop() }
         let thread = ThreadIdentity(channelId: "thread-1", parentRoom: "개발팀", topic: "운영")
-        func os(_ id: Int64, _ sender: String, _ body: String, channelId: String = "thread-1") -> DoorayNotification {
+        func plain(_ seq: Int64, _ sender: String, _ body: String, channelId: String = "regular-room") -> DoorayNotification {
             NotificationClassifier.makeNotification(
-                recId: id,
                 title: "개발팀 | 운영",
                 subtitle: nil,
                 body: body,
@@ -7430,12 +6982,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 isTest: false,
                 channelId: channelId,
                 rule: MentionRule(),
-                explicitSender: sender
+                explicitSender: sender, channelSeq: seq
             )
         }
         func server(_ seq: Int64, _ sender: String, _ body: String) -> DoorayNotification {
             NotificationClassifier.makeNotification(
-                recId: 0,
                 title: "개발팀 | 운영",
                 subtitle: nil,
                 body: body,
@@ -7445,15 +6996,14 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 rule: MentionRule(),
                 explicitSender: sender,
                 thread: thread,
-                channelLogId: "log-\(seq)",
                 channelSeq: seq
             )
         }
-        let check = os(1, "개발자A", "확인")
-        let yes = os(2, "개발자A", "네")
-        let media = os(3, "개발자A", "사진을 보냈습니다.")
-        let otherRoom = os(4, "개발자A", "배포 결과를 다시 확인했습니다", channelId: "regular-room")
-        h.roomFeed.recentNotifications = [check, yes, media, otherRoom]
+        let yes = plain(1, "개발자A", "네")
+        let result = plain(2, "개발자A", "배포 결과를 다시 확인했습니다")
+        // The same reply as the thread's third, read before its channel was known to be a thread.
+        let media = plain(3, "개발자A", "[사진]", channelId: thread.channelId)
+        h.roomFeed.recentNotifications = [yes, result, media]
         h.threadReplyWatcher.recentNotifications = [
             server(1, "개발자A", "확인 부탁드립니다"),
             server(2, "개발자B", "네"),
@@ -7462,7 +7012,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         ]
 
         let recent = h.coordinator.recentNotificationMenuItems()
-        XCTAssertEqual(recent.count, 7)
+        XCTAssertEqual(recent.count, 6)
         XCTAssertEqual(Set(recent.filter { $0.snippet == "네" }.compactMap(\.sender)), ["개발자A", "개발자B"])
         XCTAssertEqual(recent.filter { $0.snippet == "배포 결과를 다시 확인했습니다" }.count, 2)
         XCTAssertEqual(recent.first { $0.id == media.id }?.thread, thread)
@@ -7471,10 +7021,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let live = makeHarness()
         defer { live.overlay.stop() }
         live.coordinator.wire()
+        let first = server(8, "개발자A", "네")
+        live.threadReplyWatcher.onNotifications?([first])
         live.threadReplyWatcher.onNotifications?([server(8, "개발자A", "네")])
-        live.roomFeed.deliver([yes])
+        XCTAssertEqual(live.engine.snapshot.recentNotifications.map(\.id), [first.id])
         live.threadReplyWatcher.onNotifications?([server(9, "개발자A", "네")])
         XCTAssertEqual(Set(live.engine.snapshot.recentNotifications.compactMap(\.channelSeq)), [8, 9])
+        XCTAssertEqual(live.engine.snapshot.cards.flatMap(\.messages).count, 2)
     }
 
     func testPauseTransitionWakesDueSnoozedCardsImmediately() {
@@ -7488,14 +7041,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.wire()
 
         let notif = NotificationClassifier.makeNotification(
-            recId: 700,
             title: "보류 테스트방",
             subtitle: nil,
             body: "김개발: 확인 필요",
             deliveredDate: h.clock.now(),
             isTest: false,
             channelId: "ch-snooze",
-            rule: MentionRule()
+            rule: MentionRule(), channelSeq: 700
         )
         _ = h.engine.show(notif, bypassFilter: true)
         let cardId = h.engine.snapshot.cards.first!.id
@@ -7511,99 +7063,19 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.snapshot.cards.count, 1)
     }
 
-    func testOpenRecentDrawerRefreshesAttachmentPreviewAfterAlertExpires() async throws {
-        for mode in [DisplayMode.banner, .dedicatedBoard] {
-            let settings = SettingsSnapshot(
-                displayMode: mode, filterMode: .priorityAll, toastDuration: 0, autoExpireOption: .minutes30
-            )
-            let h = makeHarness(initialSettings: settings)
-            defer { h.overlay.stop() }
-            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
-            h.enricher.deferEnrichment = true
-
-            func note(_ id: Int64, body: String) -> DoorayNotification {
-                NotificationClassifier.makeNotification(
-                    recId: id, title: "Dooray! Build \(id)", subtitle: nil, body: body, deliveredDate: h.clock.now(),
-                    isTest: false, channelId: "42", rule: settings.mentionRule
-                )
-            }
-            let unchanged = note(1, body: "")
-            let enriched = note(2, body: "")
-            h.roomFeed.deliver([unchanged, enriched])
-            XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [unchanged.id, enriched.id])
-            if mode == .banner {
-                let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
-                try XCTUnwrap(banner.onDismissRequested)(banner)
-            } else {
-                h.clock.current = h.clock.now().addingTimeInterval(AutoExpireOption.minutes30.seconds + 1)
-                h.coordinator.handleAutoExpireTick()
-            }
-            XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
-            XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
-
-            let panel = QuickControlPanel(
-                callbacks: h.coordinator.buildQuickControlCallbacks(),
-                motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
-            )
-            defer {
-                h.coordinator.onStatusIconNeedsUpdate = nil
-                panel.dismiss()
-            }
-            func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: []) }
-            h.coordinator.onStatusIconNeedsUpdate = { panel.update(state: state()) }
-            panel.show(
-                anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24), state: state(),
-                visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
-            )
-            panel.simulateRecentDrawerToggleForTesting()
-            let before = state().recentItems
-            let originalLabels = before.map(\.title)
-            XCTAssertEqual(Set(before.map(\.id)), [unchanged.id, enriched.id])
-            XCTAssertEqual(panel.recentDrawerRowLabelsListForTesting, originalLabels)
-            let initialRebuilds = panel.rebuildCountForTesting
-
-            try h.enricher.complete(unchanged.id, with: NotificationAttachment(
-                title: nil, text: "Not part of the drawer preview", titleLink: nil, colorHex: nil
-            ))
-            await drainSummaryCallbacks()
-            XCTAssertEqual(panel.recentDrawerRowLabelsListForTesting, originalLabels)
-            XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds)
-
-            let preview = "Deployment finished"
-            try h.enricher.complete(enriched.id, with: NotificationAttachment(title: preview, text: nil, titleLink: nil, colorHex: nil))
-            await drainSummaryCallbacks()
-            XCTAssertEqual(state().recentItems.map(\.id), before.map(\.id))
-            XCTAssertEqual(state().recentItems.first { $0.id == enriched.id }?.snippet, preview)
-            XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
-            XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
-            XCTAssertEqual(panel.recentDrawerRowLabelsListForTesting, before.map {
-                $0.id == enriched.id ? "\($0.title) — \(preview)" : $0.title
-            }, "\(mode)")
-            XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds + 1)
-            panel.update(state: state())
-            XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds + 1)
-
-            let index = try XCTUnwrap(before.firstIndex { $0.id == enriched.id })
-            panel.simulateRecentRowTapForTesting(index: index)
-            let replayed = mode == .banner ? h.overlay.presentedBannerDeliveries : h.engine.snapshot.cards.flatMap(\.messages)
-            XCTAssertEqual(replayed.map(\.id), [enriched.id])
-            XCTAssertEqual(replayed.first?.attachment?.title, preview)
-        }
-    }
-
-    func testLateAttachmentExclusionRefreshesOpenQuickControlSnoozes() async throws {
-        let rejected = bannerNote(1, "[사진]", room: "41")
+    func testLatePreviewOfSnoozedPhotoLeavesOpenQuickControlAsItIs() async throws {
+        let other = bannerNote(1, "[사진]", room: "41")
         let retained = bannerNote(2, "[사진]", room: "42")
         let h = makeHarness(initialSettings: SettingsSnapshot(
-            displayMode: .banner, filterMode: .priorityAll, toastDuration: 0, mutedKeywords: ["exclude-me"]
+            displayMode: .banner, filterMode: .priorityAll, toastDuration: 0
         ))
         defer { h.overlay.stop() }
         h.enricher.deferEnrichment = true
-        for note in [rejected, retained] {
+        for note in [other, retained] {
             h.roomFeed.deliver([note])
             h.coordinator.applyEffects(h.engine.snoozeCard(cardId: note.id, duration: 600))
         }
-        XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [rejected.id, retained.id])
+        XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [other.id, retained.id])
         XCTAssertEqual(h.engine.snapshot.snoozedCards.count, 2)
         XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
 
@@ -7656,39 +7128,26 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 return String(item.title.prefix(while: { $0 != "(" })).trimmingCharacters(in: .whitespaces)
             }
         }
-        let oldMenu = try openMenu()
-        XCTAssertEqual(Set(offeredRooms(oldMenu)), [rejected.title, retained.title])
-        let staleRow = try XCTUnwrap(oldMenu.items.firstIndex { $0.title.hasPrefix("\(rejected.title) (") })
+        XCTAssertEqual(Set(offeredRooms(try openMenu())), [other.title, retained.title])
 
-        try h.enricher.complete(retained.id, with: NotificationAttachment(title: "Live file", text: nil, titleLink: nil, colorHex: nil))
-        await drainSummaryCallbacks()
+        for (note, name) in [(retained, "Live file"), (other, "Other file")] {
+            try h.enricher.complete(note.id, with: NotificationAttachment(title: name, text: nil, titleLink: nil, colorHex: nil))
+            await drainSummaryCallbacks()
+        }
         XCTAssertEqual(state().snoozedCards.map(\.card.id), originalEntries.map(\.card.id))
         XCTAssertEqual(badge(in: try XCTUnwrap(panel.contentView))?.title, "보류 2건")
         XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds)
         panel.update(state: state())
         XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds, "A snooze's attachment is not part of the controls")
-        XCTAssertEqual(Set(offeredRooms(try openMenu())), [rejected.title, retained.title])
+        let menu = try openMenu()
+        XCTAssertEqual(Set(offeredRooms(menu)), [other.title, retained.title])
 
-        try h.enricher.complete(rejected.id, with: NotificationAttachment(title: "exclude-me", text: nil, titleLink: nil, colorHex: nil))
-        await drainSummaryCallbacks()
-        XCTAssertEqual(state().snoozedCards.flatMap(\.card.messages).map(\.id), [retained.id])
-        XCTAssertEqual(badge(in: try XCTUnwrap(panel.contentView))?.title, "보류 1건")
-        XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds + 1)
-        let newMenu = try openMenu()
-        XCTAssertEqual(offeredRooms(newMenu), [retained.title])
-        XCTAssertEqual(newMenu.items.count, 1)
-
-        oldMenu.dispatchEnabledItem(at: staleRow)
-        XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
-        XCTAssertEqual(state().snoozedCards.flatMap(\.card.messages).map(\.id), [retained.id])
-        XCTAssertEqual(panel.rebuildCountForTesting, initialRebuilds + 1)
-
-        let retainedRow = try XCTUnwrap(newMenu.items.firstIndex { $0.title.hasPrefix("\(retained.title) (") })
-        newMenu.dispatchEnabledItem(at: retainedRow)
+        let retainedRow = try XCTUnwrap(menu.items.firstIndex { $0.title.hasPrefix("\(retained.title) (") })
+        menu.dispatchEnabledItem(at: retainedRow)
         XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [retained.id])
         XCTAssertEqual(h.overlay.presentedBannerDeliveries.first?.attachment?.title, "Live file")
-        XCTAssertTrue(state().snoozedCards.isEmpty)
-        XCTAssertNil(badge(in: try XCTUnwrap(panel.contentView)))
+        XCTAssertEqual(state().snoozedCards.flatMap(\.card.messages).map(\.id), [other.id])
+        XCTAssertEqual(badge(in: try XCTUnwrap(panel.contentView))?.title, "보류 1건")
     }
 
     func testCriticalPressureRemovesDiscardedPausedArrivalsFromOpenRecentDrawer() throws {
@@ -7696,13 +7155,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
         h.coordinator.togglePause()
 
-        let osItem = bannerNote(600, "OS fallback", room: "os")
-        h.roomFeed.recentNotifications = [osItem]
-        h.roomFeed.deliver([osItem])
+        let earlier = bannerNote(600, "Earlier message", room: "600")
+        h.roomFeed.recentNotifications = [earlier]
+        h.roomFeed.deliver([earlier])
         let replies = (601...607).map { i in
             let item = bannerNote(Int64(i), "Server reply \(i)", room: "\(i)")
             return DoorayNotification(
-                recId: 0, title: item.title, subtitle: nil, body: item.body,
+                title: item.title, subtitle: nil, body: item.body,
                 deliveredDate: item.deliveredDate, isTest: false, channelId: item.channelId, channelSeq: 1
             )
         }
@@ -7762,14 +7221,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
 
         let pausedMsg = NotificationClassifier.makeNotification(
-            recId: 800,
             title: "정지중방",
             subtitle: nil,
             body: "이디자인: 확인 부탁",
             deliveredDate: h.clock.now(),
             isTest: false,
             channelId: "ch-paused",
-            rule: MentionRule()
+            rule: MentionRule(), channelSeq: 800
         )
         h.roomFeed.deliver([pausedMsg])
         XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
@@ -7832,8 +7290,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
             _ = button.accessibilityPerformPress()
         }
 
-        let visibleIDs = h.engine.snapshot.cards.flatMap(\.messages).map(\.recId)
-        XCTAssertEqual(visibleIDs, h.engine.snapshot.pausedArrivalCount == 0 ? [arrival.recId] : [],
+        let visibleIDs = h.engine.snapshot.cards.flatMap(\.messages).map(\.id)
+        XCTAssertEqual(visibleIDs, h.engine.snapshot.pausedArrivalCount == 0 ? [arrival.id] : [],
                        "A fading catch-up toast must not activate unrelated history")
     }
 
@@ -7841,14 +7299,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
     func testDedicatedBoardPanelSnoozeAndMuteUndoToastsUseSpecificActions() {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let msg = NotificationClassifier.makeNotification(
-            recId: 901,
             title: "리뷰방",
             subtitle: nil,
             body: "김개발: 확인 요청",
             deliveredDate: now,
             isTest: false,
             channelId: "ch-undo-toast",
-            rule: MentionRule()
+            rule: MentionRule(), channelSeq: 901
         )
         let card = ChannelCard(id: UUID(), channelId: "ch-undo-toast", title: "리뷰방", messages: [msg], isPinned: false)
         let snapshot = BoardSnapshot(cards: [card], connectionStatus: .connected, displayMode: .dedicatedBoard)
@@ -7909,8 +7366,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         _ = h.settings.update { $0.isPaused = false }
         let longBody = "김개발: " + String(repeating: "실시간 배포 이슈 대응 부탁드립니다. ", count: 5)
         let longMsg = NotificationClassifier.makeNotification(
-            recId: 910, title: "배포방", subtitle: nil, body: longBody,
-            deliveredDate: h.clock.now(), isTest: false, channelId: "ch-lpm", rule: MentionRule()
+            title: "배포방", subtitle: nil, body: longBody,
+            deliveredDate: h.clock.now(), isTest: false, channelId: "ch-lpm", rule: MentionRule(), channelSeq: 910
         )
         h.roomFeed.deliver([longMsg])
         h.summarizer.calls.removeAll()
@@ -8043,18 +7500,16 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.wire()
 
         let base = h.clock.now().addingTimeInterval(-120)
-        let osOld = NotificationClassifier.makeNotification(
-            recId: 201,
+        let roomOld = NotificationClassifier.makeNotification(
             title: "일반 대화방",
             subtitle: nil,
             body: "김개발: 안녕하세요",
             deliveredDate: base,
             isTest: false,
             channelId: "room-old",
-            rule: MentionRule()
+            rule: MentionRule(), channelSeq: 201
         )
         let threadNew = NotificationClassifier.makeNotification(
-            recId: 0,
             title: "[팀] 서비스 배포 | repo 서버 반영 확인",
             subtitle: nil,
             body: "굿",
@@ -8063,9 +7518,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
             channelId: "thread-9001",
             rule: MentionRule(),
             explicitSender: "박리드",
-            thread: ThreadIdentity(channelId: "thread-9001", parentRoom: "[팀] 서비스 배포", topic: "repo 서버 반영 확인")
+            thread: ThreadIdentity(channelId: "thread-9001", parentRoom: "[팀] 서비스 배포", topic: "repo 서버 반영 확인"), channelSeq: 1
         )
-        h.roomFeed.recentNotifications = [osOld]
+        h.roomFeed.recentNotifications = [roomOld]
         h.threadReplyWatcher.recentNotifications = [threadNew]
 
         let history = h.coordinator.recentNotificationMenuItems()
@@ -8137,7 +7592,6 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.overlay.bannerReassertCountForTesting, 0)
 
         let dm = NotificationClassifier.makeNotification(
-            recId: 101,
             title: "이디자인",
             subtitle: nil,
             body: "배너 항상 위 테스트",
@@ -8218,7 +7672,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.settings.load(), settingsBefore)
 
         h.clock.current = photo.deliveredDate
-        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "1001", knownTitles: [], observedAt: h.clock.now()))
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "1001", observedAt: h.clock.now()))
         XCTAssertEqual(h.engine.snapshot.dailyHandledCount, before.dailyHandledCount + 1)
         XCTAssertFalse(try XCTUnwrap(h.coordinator.recentNotificationMenuItems().first { $0.id == read.id }).isCurrentlyVisible)
         h.roomFeed.deliver([read, second])
@@ -8352,7 +7806,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
         h.roomFeed.deliver([read, unread])
         h.coordinator.setBannerStackHidden(true)
-        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "2001", knownTitles: [], observedAt: read.deliveredDate))
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "2001", observedAt: read.deliveredDate))
         h.coordinator.selectDuration(0)
         let historyBefore = h.engine.snapshot.recentNotifications
 
@@ -8512,7 +7966,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             XCTAssertTrue(recall.title.contains("(\(expectedIDs.count)건)"), recall.title)
             XCTAssertTrue(recall.accessibilityPerformPress())
             XCTAssertEqual(h.overlay.activeBannerCount, expectedGroupCount)
-            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.recId).sorted(), expectedIDs.map(Int64.init))
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.compactMap(\.channelSeq).sorted(), expectedIDs.map(Int64.init))
         }
     }
 
@@ -8590,12 +8044,12 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
 
         let first = DoorayNotification(
-            recId: 921, title: "질문방", subtitle: nil, body: "첫 번째 질문",
-            deliveredDate: now.addingTimeInterval(-60), isTest: false, channelId: "2201"
+            title: "질문방", subtitle: nil, body: "첫 번째 질문",
+            deliveredDate: now.addingTimeInterval(-60), isTest: false, channelId: "2201", channelSeq: 921
         )
         let second = DoorayNotification(
-            recId: 922, title: "질문방", subtitle: nil, body: "두 번째 질문",
-            deliveredDate: now, isTest: false, channelId: "2201"
+            title: "질문방", subtitle: nil, body: "두 번째 질문",
+            deliveredDate: now, isTest: false, channelId: "2201", channelSeq: 922
         )
         h.roomFeed.deliver([first, second])
         let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
@@ -8636,12 +8090,12 @@ final class AppSessionCoordinatorTests: XCTestCase {
         )
         defer { h.overlay.stop() }
         let first = DoorayNotification(
-            recId: 921, title: "질문방", subtitle: nil, body: "첫 번째 질문",
-            deliveredDate: now.addingTimeInterval(-60), isTest: false, channelId: "2201"
+            title: "질문방", subtitle: nil, body: "첫 번째 질문",
+            deliveredDate: now.addingTimeInterval(-60), isTest: false, channelId: "2201", channelSeq: 921
         )
         let second = DoorayNotification(
-            recId: 922, title: "질문방", subtitle: nil, body: "두 번째 질문",
-            deliveredDate: now, isTest: false, channelId: "2201"
+            title: "질문방", subtitle: nil, body: "두 번째 질문",
+            deliveredDate: now, isTest: false, channelId: "2201", channelSeq: 922
         )
         h.roomFeed.deliver([first, second])
         let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
@@ -8691,9 +8145,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
             defer { h.overlay.stop() }
 
             let reply = NotificationClassifier.makeNotification(
-                recId: 201, title: title, subtitle: nil, body: "배포를 확인했습니다",
+                title: title, subtitle: nil, body: "배포를 확인했습니다",
                 deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId,
-                rule: settings.mentionRule, thread: thread
+                rule: settings.mentionRule, thread: thread, channelSeq: 201
             )
             h.roomFeed.deliver([reply])
 
@@ -8734,14 +8188,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
 
         let notif1 = NotificationClassifier.makeNotification(
-            recId: 201,
             title: "시끄러운방",
             subtitle: nil,
             body: "메시지 1",
             deliveredDate: h.clock.now(),
             isTest: false,
             channelId: "2201",
-            rule: settings.mentionRule
+            rule: settings.mentionRule, channelSeq: 201
         )
         h.roomFeed.deliver([notif1])
         let banner1 = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
@@ -8759,14 +8212,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.overlay.activeBannerCount, 0)
 
         let notif2 = NotificationClassifier.makeNotification(
-            recId: 202,
             title: "영구숨김방",
             subtitle: nil,
             body: "메시지 2",
             deliveredDate: h.clock.now().addingTimeInterval(2),
             isTest: false,
             channelId: "2202",
-            rule: settings.mentionRule
+            rule: settings.mentionRule, channelSeq: 202
         )
         h.roomFeed.deliver([notif2])
         let banner2 = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
@@ -8857,47 +8309,5 @@ final class AppSessionCoordinatorTests: XCTestCase {
         // Empty undo buffer with temporarily: true still reschedules maintenance wake.
         h.overlay.onChannelUnmuteTemporary?(.title("없는방"))
         XCTAssertEqual(maintenanceUpdates, 2)
-    }
-
-    func testPausedAttachmentPromotionNotifiesStatusIconNeedsUpdate() throws {
-        let h = makeHarness(
-            initialSettings: SettingsSnapshot(
-                displayMode: .banner,
-                filterMode: .dmAndMentionOnly,
-                mentionKeywords: ["@김개발"],
-                isPaused: false
-            )
-        )
-        defer { h.overlay.stop() }
-        h.enricher.deferEnrichment = true
-        h.coordinator.wire()
-
-        let botNote = NotificationClassifier.makeNotification(
-            recId: 88,
-            title: "배포방",
-            subtitle: nil,
-            body: "Jenkins: [배포] 알림",
-            deliveredDate: h.clock.now(),
-            isTest: false,
-            channelId: "101",
-            rule: MentionRule(keywords: ["@김개발"])
-        )
-        h.roomFeed.deliver([botNote])
-        XCTAssertEqual(h.enricher.enrichCalls.count, 1)
-
-        h.settings.update { $0.isPaused = true }
-        var statusUpdates = 0
-        h.coordinator.onStatusIconNeedsUpdate = { statusUpdates += 1 }
-
-        try h.enricher.complete(
-            botNote.id,
-            with: NotificationAttachment(title: "확인", text: "@김개발 확인 요청", titleLink: nil, colorHex: nil)
-        )
-        let exp = expectation(description: "main async attachment promotion applied")
-        DispatchQueue.main.async { exp.fulfill() }
-        wait(for: [exp], timeout: 30)
-
-        XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
-        XCTAssertGreaterThanOrEqual(statusUpdates, 1)
     }
 }

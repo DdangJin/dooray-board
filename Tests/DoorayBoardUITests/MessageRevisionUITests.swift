@@ -18,7 +18,7 @@ final class MessageRevisionUITests: XCTestCase {
     private func message(_ revision: MessageRevision?, id: Int64 = 1, body: String = "회의는 3시입니다",
                          priority: PriorityTier = .group) -> DoorayNotification {
         var item = DoorayNotification(
-            id: UUID(uuidString: "00000000-0000-0000-0000-00000000000\(id)")!, recId: id, title: "개발팀", subtitle: nil,
+            id: UUID(uuidString: "00000000-0000-0000-0000-00000000000\(id)")!, title: "개발팀", subtitle: nil,
             body: body, sender: "김철수", priority: priority, deliveredDate: now.addingTimeInterval(Double(id)),
             isTest: false, channelId: "101", channelSeq: id
         )

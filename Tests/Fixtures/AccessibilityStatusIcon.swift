@@ -54,7 +54,7 @@ struct AccessibilityStatusIconFixture {
         }
 
         app.engine.updateConnectionStatus(.connected)
-        let message = DoorayNotification(recId: 1, title: "Fixture room", subtitle: nil,
+        let message = DoorayNotification(title: "Fixture room", subtitle: nil,
             body: "@fixture", cleanBody: "@fixture", priority: .mention, deliveredDate: Date(),
             isTest: true, channelId: "fixture-room")
         app.engine.show(message, bypassFilter: true)

@@ -82,14 +82,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             deepLinkResolver: deepLinkResolver,
             clock: clock,
             logger: logger,
-            mentionNormalizer: { DoorayTextNormalizer.normalizeMentions($0) },
-            isBotLike: { NotificationClassifier.isBotLike(title: $0.title, parsedSender: $0.sender, rawBody: $0.cleanBody, isThread: $0.isThread) }
+            mentionNormalizer: { DoorayTextNormalizer.normalizeMentions($0) }
         )
         let focusWatcher = FocusModeWatcher(clock: clock, logger: logger)
         let doorayLogWatcher = DoorayLogWatcher(
             clock: clock,
             readClock: readClock,
-            settingsStore: settingsStore,
             logger: logger,
             apiHostProvider: { deepLinkResolver.apiHost },
             accountScopeProvider: { attachmentEnricher.observedLogAccount(forHost: $0) }
@@ -100,9 +98,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             logsFetcher: attachmentEnricher,
             settingsStore: settingsStore,
             memberIdProvider: {
-                DoorayMemberID.resolve(
-                    configured: settingsStore.load().doorayMemberId, lookup: doorayLogWatcher.lookupChannelId(forTitle:)
-                )
+                if let configured = settingsStore.load().doorayMemberId, !configured.isEmpty { return configured }
+                return deepLinkResolver.apiHost.flatMap { attachmentEnricher.confirmedMemberId(forHost: $0.lowercased()) }
             },
             activeChannelIdProvider: { doorayLogWatcher.activeChannelId },
             clock: clock,
@@ -125,13 +122,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let roomReadSynchronizer = RoomReadSynchronizer(
             fetcher: attachmentEnricher, clock: clock, logger: logger, directoryWatcher: doorayLogWatcher,
             notificationContext: notificationContext, connectionMonitor: connectionMonitor, calendar: calendar,
-            accountGenerationProvider: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: $0) },
-            readClockGeneration: { doorayLogWatcher.captureReadClockGeneration() }
-        ) { [weak doorayLogWatcher] rooms, update, tenantHost, accountGeneration, clockGeneration, isCurrent, published in
-            guard let doorayLogWatcher else { published(.rejected); return }
+            accountGenerationProvider: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: $0) }
+        ) { [weak doorayLogWatcher] rooms, update, tenantHost, accountGeneration, isCurrent, published in
+            guard let doorayLogWatcher else { published(false); return }
             doorayLogWatcher.recordServerRooms(
                 rooms, tenantHost: tenantHost, accountGeneration: accountGeneration, update: update,
-                isCurrent: isCurrent, originatingClockGeneration: clockGeneration, published: published
+                isCurrent: isCurrent, published: published
             )
         }
         threadReplyWatcher.onRoomSyncSignal = { signal, tenantHost, socketMemberId in

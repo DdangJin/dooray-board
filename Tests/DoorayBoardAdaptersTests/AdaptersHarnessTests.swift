@@ -29,8 +29,6 @@ struct AdaptersHarnessTests {
             mutedUntilByTitle: ["임시뮤트방": mutedUntilDate],
             hiddenChannelIds: ["55502", scopedHidden],
             mutedUntilByChannelId: ["55503": mutedUntilDate, scopedTemporary: mutedUntilDate],
-            cachedTitleToChannelId: ["프로덕션 배포방": "55501"],
-            cachedAmbiguousTitles: ["동명이방"],
             doorayMemberId: "998877",
             targetDisplayName: "DELL U2723QE",
             targetDisplayId: 4242,
@@ -194,6 +192,24 @@ struct AdaptersHarnessTests {
         #expect(store.load().targetDisplayName == "External 32")
     }
 
+    @Test("Room titles saved by an earlier version are erased at launch, and other settings stay")
+    func savedRoomTitlesAreErased() {
+        let (suiteName, defaults) = makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(["개발팀": "9100"], forKey: "cachedTitleToChannelId")
+        defaults.set(["운영팀"], forKey: "cachedAmbiguousTitles")
+        defaults.set(["공지"], forKey: "cachedServerOnlyTitles")
+        defaults.set(["discriminator": "fixture"], forKey: "cachedTitleMappingScope")
+        defaults.set("External 27", forKey: SettingsKey.targetDisplayName.rawValue)
+
+        let store = UserDefaultsSettingsStore(defaults: defaults)
+
+        for key in ["cachedTitleToChannelId", "cachedAmbiguousTitles", "cachedServerOnlyTitles", "cachedTitleMappingScope"] {
+            #expect(defaults.object(forKey: key) == nil, "\(key)")
+        }
+        #expect(store.load().targetDisplayName == "External 27")
+    }
+
     @Test("UserDefaultsSettingsStore migrates the legacy fontScale enum and normalizes stored percents")
     func settingsStoreFontScalePercentMigration() {
         let legacyCases: [(String?, Int)] = [
@@ -259,7 +275,6 @@ struct AdaptersHarnessTests {
         func makeCard(title: String, priority: PriorityTier, id: UUID = UUID()) -> ChannelCard {
             let msg = DoorayNotification(
                 id: id,
-                recId: 1,
                 title: title,
                 subtitle: nil,
                 body: String(repeating: "가", count: 130),
@@ -267,7 +282,8 @@ struct AdaptersHarnessTests {
                 priority: priority,
                 deliveredDate: now,
                 isTest: false,
-                channelId: "c-\(id.uuidString)"
+                channelId: "c-\(id.uuidString)",
+                channelSeq: 1
             )
             return ChannelCard(id: id, channelId: msg.channelId, title: title, messages: [msg])
         }
@@ -346,7 +362,6 @@ struct AdaptersHarnessTests {
         )
 
         let msg = DoorayNotification(
-            recId: 1,
             title: "릴리즈방",
             subtitle: nil,
             body: String(repeating: "가", count: 130),
@@ -354,7 +369,8 @@ struct AdaptersHarnessTests {
             priority: .group,
             deliveredDate: now,
             isTest: false,
-            channelId: "c-1"
+            channelId: "c-1",
+            channelSeq: 1
         )
         let card = ChannelCard(channelId: "c-1", title: "릴리즈방", messages: [msg])
 
@@ -382,14 +398,14 @@ struct AdaptersHarnessTests {
 
         // Milestone 8: bot prompt uses "봇" fallback sender & multi-message trivial-ack filter drops noise
         let botMsg = DoorayNotification(
-            recId: 2, title: "빌드방", subtitle: nil, body: "배포 실패", cleanBody: "배포 실패",
-            priority: .bot, deliveredDate: now, isTest: false, channelId: "c-bot"
+            title: "빌드방", subtitle: nil, body: "배포 실패", cleanBody: "배포 실패",
+            priority: .bot, deliveredDate: now, isTest: false, channelId: "c-bot", channelSeq: 1
         )
         let botPrompt = AppleIntelligenceSummarizer.buildPrompt(for: ChannelCard(channelId: "c-bot", title: "빌드방", messages: [botMsg]))
         #expect(botPrompt.contains("- 봇: 배포 실패"))
 
-        let trivialAck = DoorayNotification(recId: 3, title: "대화방", subtitle: nil, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", priority: .group, deliveredDate: now, isTest: false, channelId: "c-2")
-        let meaningful = DoorayNotification(recId: 4, title: "대화방", subtitle: nil, body: "박리드: v1.12.0 QA 진행 요청드립니다", sender: "박리드", cleanBody: "v1.12.0 QA 진행 요청드립니다", priority: .group, deliveredDate: now.addingTimeInterval(1), isTest: false, channelId: "c-2")
+        let trivialAck = DoorayNotification(title: "대화방", subtitle: nil, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", priority: .group, deliveredDate: now, isTest: false, channelId: "c-2", channelSeq: 1)
+        let meaningful = DoorayNotification(title: "대화방", subtitle: nil, body: "박리드: v1.12.0 QA 진행 요청드립니다", sender: "박리드", cleanBody: "v1.12.0 QA 진행 요청드립니다", priority: .group, deliveredDate: now.addingTimeInterval(1), isTest: false, channelId: "c-2", channelSeq: 2)
         let filteredPrompt = AppleIntelligenceSummarizer.buildPrompt(for: ChannelCard(channelId: "c-2", title: "대화방", messages: [meaningful, trivialAck]))
         #expect(filteredPrompt.contains("v1.12.0 QA 진행 요청드립니다"))
         #expect(!filteredPrompt.contains("- 김개발: 확인했습니다"))

@@ -60,7 +60,6 @@ struct ThreadAndParityContractTests {
 
     private func makeMsg(
         id: UUID = UUID(),
-        recId: Int64,
         title: String,
         subtitle: String? = nil,
         body: String,
@@ -70,12 +69,13 @@ struct ThreadAndParityContractTests {
         deliveredDate: Date,
         isTest: Bool = false,
         channelId: String? = nil,
+        seq: Int64? = nil,
         confirmed: Bool = false
     ) -> DoorayNotification {
         let parts = confirmed ? ChannelTitleMatcher.splitThreadTitle(title) : nil
+        let threadChannel = channelId ?? (title == ThreadTitles.sibling ? "300301" : "300300")
         return DoorayNotification(
             id: id,
-            recId: recId,
             title: title,
             subtitle: subtitle,
             body: body,
@@ -84,171 +84,78 @@ struct ThreadAndParityContractTests {
             priority: priority,
             deliveredDate: deliveredDate,
             isTest: isTest,
-            channelId: channelId,
-            thread: parts.map { ThreadIdentity(channelId: channelId ?? (title == ThreadTitles.sibling ? "300301" : "300300"), parentRoom: $0.parentRoom, topic: $0.threadTopic) }
+            channelId: parts == nil ? channelId : threadChannel,
+            thread: parts.map { ThreadIdentity(channelId: threadChannel, parentRoom: $0.parentRoom, topic: $0.threadTopic) },
+            channelSeq: isTest ? nil : seq ?? ServerFixture.nextSequence()
         )
     }
 
-    @Test("Only confirmed IDs inherit parent rules, regardless of mapping order")
+    @Test("Only a confirmed thread inherits its parent room's rules, whether or not its reply came first")
     func lateConfirmation() throws {
         let identity = ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영")
-        for first in [true, false] {
+        for confirmedFirst in [true, false] {
             let h = makeHarness(settings: SettingsSnapshot(vipChannelTitles: ["개발팀"]))
-            let msg = makeMsg(recId: 1, title: "개발팀 | 운영", body: "내용", deliveredDate: h.clock.now())
+            let msg = makeMsg(title: "개발팀 | 운영", body: "내용", deliveredDate: h.clock.now(), channelId: "101")
+            if confirmedFirst { h.engine.confirmThreads([identity]) }
             h.engine.show(msg)
-            #expect(h.engine.snapshot.cards.first?.isThread == false)
-            #expect(h.engine.snapshot.cards.first?.isVIP == false)
-            if first { h.engine.confirmThreads([identity]) }
-            #expect(h.engine.snapshot.cards.first?.isThread == false)
-            _ = h.engine.backfillChannelId(title: msg.title, channelId: "101")
-            if !first { h.engine.confirmThreads([identity]) }
+            if !confirmedFirst {
+                #expect(h.engine.snapshot.cards.first?.isThread == false)
+                #expect(h.engine.snapshot.cards.first?.isVIP == false)
+                h.engine.confirmThreads([identity])
+            }
             let card = try #require(h.engine.snapshot.cards.first)
             #expect(card.isThread && card.isVIP)
             #expect(card.messages.first?.id == msg.id)
             #expect(h.engine.recentHistory().first?.thread == identity)
-            h.engine.show(makeMsg(recId: 2, title: msg.title, body: "내용", deliveredDate: h.clock.now(), channelId: "102"))
+            h.engine.show(makeMsg(title: msg.title, body: "내용", deliveredDate: h.clock.now(), channelId: "102"))
             #expect(h.engine.snapshot.cards.count == 2)
             h.engine.hideChannel(title: "개발팀")
             #expect(h.engine.snapshot.cards.map(\.channelId) == ["102"])
         }
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, hiddenChannelTitles: ["개발팀"]))
-        let msg = makeMsg(recId: 3, title: "개발팀 | 운영", body: "내용", deliveredDate: h.clock.now(), channelId: "101")
+        let msg = makeMsg(title: "개발팀 | 운영", body: "내용", deliveredDate: h.clock.now(), channelId: "101")
         h.engine.show(msg)
         #expect(h.engine.visibleCount == 1)
         #expect(h.engine.confirmThreads([identity]).contains(.dismissBanner(msg.id)))
         #expect(h.engine.visibleCount == 0)
     }
 
-    @Test("Dual-source merging retains one identity across banner, pause and snooze")
-    func deliveryOrders() throws {
-        for reverse in [false, true] {
-            for mode in ["banner", "paused", "snoozed", "board"] {
-                let h = makeHarness()
-                h.store.update {
-                    $0.displayMode = mode == "banner" ? .banner : .dedicatedBoard
-                    $0.isPaused = mode == "paused"
-                }
-                let os = makeMsg(recId: 8, title: "팀 | 주제", body: "네", sender: "가", deliveredDate: h.clock.now(), channelId: "8")
-                var server = makeMsg(recId: 0, title: os.title, body: "네", sender: "가", deliveredDate: h.clock.now(), channelId: "8", confirmed: true)
-                server.channelSeq = 6
-                server.channelLogId = "66"
-                let first = reverse ? server : os
-                h.engine.show(first)
-                if mode == "snoozed" {
-                    let id = try #require(h.engine.snapshot.cards.first?.id)
-                    h.engine.snoozeCard(cardId: id, duration: 600)
-                }
-                let effects = h.engine.show(reverse ? os : server)
-                let snapshot = h.engine.snapshot
-                #expect(snapshot.recentNotifications.map(\.id) == [first.id])
-                #expect(snapshot.recentNotifications.first?.channelSeq == 6)
-                #expect(snapshot.recentNotifications.first?.recId == 8)
-                switch mode {
-                case "banner":
-                    #expect(!effects.contains { if case .showBanner = $0 { return true }; return false })
-                    #expect(h.engine.dismissBanner(notificationId: first.id).count == 1)
-                case "paused": #expect(snapshot.pausedArrivalCount == 1)
-                case "snoozed": #expect(snapshot.snoozedCards.first?.card.messages.first?.channelSeq == 6)
-                default: #expect(snapshot.cards.first?.messages.map(\.id) == [first.id])
-                }
-            }
+    @Test("A reply that arrives twice keeps its first identity across banner, pause and snooze",
+          arguments: ["banner", "paused", "snoozed", "board"])
+    func repeatedDelivery(mode: String) throws {
+        let h = makeHarness()
+        h.store.update {
+            $0.displayMode = mode == "banner" ? .banner : .dedicatedBoard
+            $0.isPaused = mode == "paused"
         }
-    }
-
-    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], ["promotion", "neutral", "read", "blocked"])
-    func snoozedThreadAttachmentFromServer(mode: DisplayMode, outcome: String) throws {
-        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, mentionKeywords: ["@호출"]))
-        let os = makeMsg(recId: 8, title: "팀 | 주제", body: "확인 부탁합니다", sender: "가",
-                         deliveredDate: h.clock.now(), channelId: "8")
-        h.engine.show(os)
-        let cardID = mode == .banner ? os.id : try #require(h.engine.snapshot.cards.first?.id)
-        h.engine.snoozeCard(cardId: cardID, duration: 60)
-        let original = try #require(h.engine.snapshot.snoozedCards.first)
-        if outcome == "read" {
-            h.engine.markThreadRead(channelId: "8", through: 6)
-            try #require(h.engine.snapshot.snoozedCards.map(\.id) == [original.id])
+        let first = makeMsg(title: "팀 | 주제", body: "네", sender: "가", deliveredDate: h.clock.now(),
+                            channelId: "8", seq: 6, confirmed: true)
+        // The server sends it again, for example after a reconnect.
+        let again = makeMsg(title: first.title, body: "네", sender: "가", deliveredDate: h.clock.now().addingTimeInterval(3),
+                            channelId: "8", seq: 6, confirmed: true)
+        h.engine.show(first)
+        if mode == "snoozed" {
+            let id = try #require(h.engine.snapshot.cards.first?.id)
+            h.engine.snoozeCard(cardId: id, duration: 600)
         }
-
-        h.clock.advance(by: 1)
-        var server = makeMsg(recId: 0, title: os.title, body: os.body, sender: os.sender,
-                             deliveredDate: h.clock.now(), channelId: "8", confirmed: true)
-        server.channelSeq = 6
-        server.attachment = NotificationAttachment(title: nil, text: outcome == "neutral" ? "참고" : "@호출",
-                                                   titleLink: nil, colorHex: nil)
-        var blockingCardID: UUID?
-        if outcome == "blocked" {
-            if mode == .banner {
-                h.engine.setScreenLocked(true)
-            } else {
-                for index in 1...30 {
-                    let filler = makeMsg(recId: Int64(100 + index), title: "Room \(index)", body: "Message",
-                                         deliveredDate: h.clock.now(), channelId: String(100 + index))
-                    h.engine.show(filler)
-                    let card = try #require(h.engine.snapshot.cards.first { $0.channelId == filler.channelId })
-                    h.engine.togglePin(cardId: card.id)
-                    blockingCardID = card.id
-                }
-                try #require(h.engine.snapshot.cards.count == 30)
-            }
-        }
-
-        let effects = h.engine.correlateReply(server, with: os.id)
-        #expect(effects.filter { $0 == .notifyPromotedToMention }.count == (outcome == "promotion" ? 1 : 0))
-        if outcome != "blocked" {
-            let history = h.engine.snapshot.recentNotifications.filter { $0.title == os.title }
-            #expect(history.map(\.id) == [os.id])
-            #expect(history.first?.deliveredDate == os.deliveredDate)
-            #expect(history.first?.channelSeq == 6)
-        }
-
-        func activeRows() -> [DoorayNotification] {
-            h.engine.snapshot.cards.flatMap(\.messages).filter { $0.title == os.title }
-        }
-        let shown = effects.compactMap { effect -> UUID? in
-            if case .showBanner(let message) = effect { return message.id }
-            return nil
-        }
-        #expect(shown == (mode == .banner && outcome == "promotion" ? [os.id] : []))
-        switch outcome {
-        case "promotion":
-            let rows = activeRows()
-            #expect(rows.map(\.id) == [os.id])
-            #expect(rows.first?.deliveredDate == os.deliveredDate)
-            #expect(rows.first?.priority == .mention)
-            #expect(rows.first?.attachment == server.attachment)
-            #expect(h.engine.snapshot.snoozedCards.isEmpty)
-            #expect(!h.engine.correlateReply(server, with: os.id).contains(.notifyPromotedToMention))
-        case "read":
-            #expect(activeRows().isEmpty)
-            #expect(h.engine.snapshot.snoozedCards.isEmpty)
-        default:
-            #expect(activeRows().isEmpty)
-            let stillSnoozed = try #require(h.engine.snapshot.snoozedCards.first)
-            #expect(stillSnoozed.wakeAt == original.wakeAt)
-            #expect(stillSnoozed.card.messages.map(\.id) == [os.id])
-            #expect(stillSnoozed.card.messages.first?.deliveredDate == os.deliveredDate)
-            #expect(stillSnoozed.card.messages.first?.channelSeq == 6)
-            #expect(stillSnoozed.card.messages.first?.priority == (outcome == "blocked" ? .mention : .group))
-            if outcome == "blocked" {
-                if let blockingCardID { h.engine.dismissCard(cardId: blockingCardID) }
-                else { h.engine.setScreenLocked(false) }
-                #expect(activeRows().isEmpty)
-                h.clock.advance(by: 59)
-                let wakeEffects = h.engine.wakeDueSnoozedCards()
-                if mode == .banner {
-                    #expect(wakeEffects.contains { if case .showBanner(let message) = $0 { return message.id == os.id }; return false })
-                }
-                #expect(activeRows().map(\.id) == [os.id])
-                #expect(h.engine.snapshot.snoozedCards.isEmpty)
-            }
+        #expect(h.engine.show(again).isEmpty)
+        let snapshot = h.engine.snapshot
+        #expect(snapshot.recentNotifications == [first])
+        switch mode {
+        case "banner": #expect(h.engine.dismissBanner(notificationId: first.id).count == 1)
+        case "paused": #expect(snapshot.pausedArrivalCount == 1)
+        case "snoozed":
+            #expect(snapshot.cards.isEmpty)
+            #expect(snapshot.snoozedCards.first?.card.messages == [first])
+        default: #expect(snapshot.cards.first?.messages == [first])
         }
     }
 
     @Test("All snooze wake paths restore the group; closing removes board copies")
     func restoreGroupedBanners() throws {
-        for action in ["one", "all", "due", "mention", "new"] {
+        for action in ["one", "all", "due", "new"] {
             let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@호출"]))
-            let messages = (1...3).map { makeMsg(recId: Int64($0), title: "그룹", body: "글 \($0)", deliveredDate: h.clock.now().addingTimeInterval(Double($0)), channelId: "12") }
+            let messages = (1...3).map { makeMsg(title: "그룹", body: "글 \($0)", deliveredDate: h.clock.now().addingTimeInterval(Double($0)), channelId: "12") }
             h.engine.showBatch(Array(messages.prefix(2)))
             h.engine.snoozeCard(cardId: messages[0].id, duration: 60)
             let id = try #require(h.engine.snapshot.snoozedCards.first?.id)
@@ -259,33 +166,17 @@ struct ThreadAndParityContractTests {
             case "due":
                 h.clock.advance(by: 61)
                 effects = h.engine.wakeDueSnoozedCards()
-            case "mention":
-                effects = h.engine.applyAttachment(notificationId: messages[0].id, channelId: messages[0].channelId, attachment: NotificationAttachment(title: nil, text: "@호출", titleLink: nil, colorHex: nil)).effects
             default: effects = h.engine.show(messages[2])
             }
             let shown = effects.compactMap { effect -> UUID? in
                 if case .showBanner(let msg) = effect { return msg.id }
                 return nil
             }
-            #expect(shown == (action == "mention" ? [messages[1].id, messages[0].id] : Array(messages.prefix(action == "new" ? 3 : 2)).map(\.id)))
+            #expect(shown == Array(messages.prefix(action == "new" ? 3 : 2)).map(\.id))
             if action == "all" { h.engine.dismissVisible() }
             else { h.engine.dismissBanner(notificationId: messages[0].id) }
             #expect(h.engine.snapshot.cards.isEmpty)
             #expect(h.engine.visibleCount == 0)
-        }
-    }
-
-    @Test("A snoozed webhook reclassified as BOT is retained only for VIP")
-    func snoozedBotFilter() throws {
-        for vip in [false, true] {
-            let h = makeHarness(settings: SettingsSnapshot(filterMode: .humanOnly, vipChannelTitles: vip ? ["업무"] : []))
-            let msg = makeMsg(recId: 4, title: "업무", body: "deploy-job", priority: .dm, deliveredDate: h.clock.now(), channelId: "4")
-            h.engine.show(msg)
-            let id = try #require(h.engine.snapshot.cards.first?.id)
-            h.engine.snoozeCard(cardId: id, duration: 600)
-            let effects = h.engine.applyAttachment(notificationId: msg.id, channelId: msg.channelId, attachment: NotificationAttachment(title: "알림", text: nil, titleLink: nil, colorHex: nil)).effects
-            #expect(h.engine.snapshot.snoozedCards.count == (vip ? 1 : 0))
-            #expect(effects.contains(.scheduleNextSnoozeWake(at: nil)) == !vip)
         }
     }
 
@@ -294,7 +185,7 @@ struct ThreadAndParityContractTests {
         let h = makeHarness()
         h.store.update { $0.isPaused = true }
         for i in 1...6 {
-            h.engine.show(makeMsg(recId: Int64(i), title: "그룹 \(i)", body: "글 \(i)", deliveredDate: h.clock.now()))
+            h.engine.show(makeMsg(title: "그룹 \(i)", body: "글 \(i)", deliveredDate: h.clock.now(), channelId: String(600 + i)))
         }
         h.engine.replayAllDisappeared()
         #expect(h.engine.snapshot.pausedArrivalCount == 1)
@@ -312,7 +203,6 @@ struct ThreadAndParityContractTests {
         let unrelatedTitle = "[팀] 프론트"
 
         let parentMsg = makeMsg(
-            recId: 1,
             title: parentRoom,
             body: "박리드: 배포 확인",
             sender: "박리드",
@@ -322,7 +212,6 @@ struct ThreadAndParityContractTests {
             channelId: "100"
         )
         let childThreadMsg = makeMsg(
-            recId: 0,
             title: threadTitle,
             body: "김개발: 패치 완료",
             sender: "김개발",
@@ -332,7 +221,6 @@ struct ThreadAndParityContractTests {
             channelId: "9001", confirmed: true
         )
         let otherRoomMsg = makeMsg(
-            recId: 2,
             title: unrelatedTitle,
             body: "이디자인: 시안 공유",
             sender: "이디자인",
@@ -351,7 +239,6 @@ struct ThreadAndParityContractTests {
 
         // New child thread reply arrives from sibling thread under same parent -> blocked
         let blockedSibling = makeMsg(
-            recId: 0,
             title: siblingThreadTitle,
             body: "최테스터: 확인",
             sender: "최테스터",
@@ -395,7 +282,6 @@ struct ThreadAndParityContractTests {
         )
         let now = h.clock.now()
         let threadReply = makeMsg(
-            recId: 0,
             title: "[팀] 백엔드 | 긴급 핫픽스",
             body: "김개발: 롤백 준비",
             sender: "김개발",
@@ -418,46 +304,44 @@ struct ThreadAndParityContractTests {
         #expect(h.engine.snapshot.cards.isEmpty)
     }
 
-    @Test("Dual-source thread arrivals (recId == 0 then OS recId > 0) merge without duplicating card, message, or recent history")
-    func dualSourceThreadDeduplication() {
+    @Test("A reply the watcher still lists as recent appears once in recent history")
+    func recentCandidatesDoNotRepeatShownReply() {
         let h = makeHarness()
         let now = h.clock.now()
         let threadTitle = "[팀] 플랫폼 | 배포 점검"
 
-        let fromThreadWatcher = makeMsg(
-            recId: 0,
+        let shown = makeMsg(
             title: threadTitle,
             body: "김개발: 확인했습니다",
             sender: "김개발",
             cleanBody: "확인했습니다",
             priority: .group,
             deliveredDate: now,
-            channelId: "9200"
+            channelId: "9200",
+            seq: 4,
+            confirmed: true
         )
-        _ = h.engine.showBatch([fromThreadWatcher], bypassFilter: false)
-        #expect(h.engine.snapshot.cards.count == 1)
-        #expect(h.engine.snapshot.cards[0].messages.count == 1)
+        _ = h.engine.showBatch([shown], bypassFilter: false)
 
-        // 2s later, OS usernoted notification arrives with recId > 0 and potentially nil channelId
-        let fromUserNoted = makeMsg(
-            recId: 501,
+        // The watcher's own copy has another ID, and an older reply was never shown.
+        let listed = makeMsg(
             title: threadTitle,
             body: "김개발: 확인했습니다",
             sender: "김개발",
             cleanBody: "확인했습니다",
             priority: .group,
-            deliveredDate: now.addingTimeInterval(2.0),
-            channelId: nil
+            deliveredDate: now,
+            channelId: "9200",
+            seq: 4,
+            confirmed: true
         )
-        _ = h.engine.showBatch([fromUserNoted], bypassFilter: false)
-        #expect(h.engine.snapshot.cards.count == 1)
-        #expect(h.engine.snapshot.cards[0].messages.count == 1)
-        #expect(h.engine.snapshot.cards[0].messages[0].recId == 501)
-
-        // mergedRecentCandidatesLocked must also deduplicate OS fallback vs thread-watcher recent notification
-        let merged = h.engine.recentHistory(fallbackCandidates: [fromUserNoted, fromThreadWatcher])
-        let threadRecents = merged.filter { $0.title == threadTitle }
-        #expect(threadRecents.count == 1)
+        let earlier = makeMsg(
+            title: threadTitle, body: "이운영: 점검 시작", sender: "이운영", cleanBody: "점검 시작",
+            deliveredDate: now.addingTimeInterval(-60), channelId: "9200", seq: 3, confirmed: true
+        )
+        let merged = h.engine.recentHistory(fallbackCandidates: [listed, earlier])
+        #expect(merged.map(\.id) == [shown.id, earlier.id])
+        #expect(h.engine.snapshot.cards.flatMap(\.messages).map(\.id) == [shown.id])
     }
 
     @Test("Custom Quiet Hours with weekdaysOnly daytime window emits Sat 00:00 and Mon 00:00 weekend boundaries")
@@ -619,13 +503,12 @@ struct ThreadAndParityContractTests {
         #expect(quietHours.nextTransitionDate(after: friday, calendar: calendar, customStartMinute: noon, customEndMinute: noon) == nil)
     }
 
-    @Test("mutedKeywords immediately prunes existing cards in priorityAll, evaluates on WAPI attachment, and filters paused catch-up & recent history")
+    @Test("mutedKeywords immediately prunes existing cards in priorityAll, reads a message's attachment, and filters paused catch-up & recent history")
     func mutedKeywordsFullParity() {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
         let now = h.clock.now()
 
         let noisyMsg = makeMsg(
-            recId: 10,
             title: "[알림] CI 채널",
             body: "빌드봇: [광고] 정기 점검 안내",
             sender: "빌드봇",
@@ -635,7 +518,6 @@ struct ThreadAndParityContractTests {
             channelId: "300"
         )
         let mentionOverrideMsg = makeMsg(
-            recId: 11,
             title: "[팀] 백엔드",
             body: "박리드: [광고] @김개발 확인 필요",
             sender: "박리드",
@@ -652,9 +534,8 @@ struct ThreadAndParityContractTests {
         _ = h.engine.applyFilterChanges()
         #expect(h.engine.snapshot.cards.map(\.channelId) == ["301"])
 
-        // Attachment-delivered keyword on a new group message prunes the card cleanly
-        let attCandidate = makeMsg(
-            recId: 12,
+        // A keyword in the attachment of a new group message keeps it off the board
+        var attCandidate = makeMsg(
             title: "[팀] 디자인",
             body: "새 게시물",
             sender: nil,
@@ -663,13 +544,8 @@ struct ThreadAndParityContractTests {
             deliveredDate: now.addingTimeInterval(2),
             channelId: "302"
         )
+        attCandidate.attachment = NotificationAttachment(title: "[광고] 프로모션", text: "상세 내용", titleLink: nil, colorHex: nil)
         _ = h.engine.showBatch([attCandidate], bypassFilter: false)
-        #expect(h.engine.snapshot.cards.contains(where: { $0.channelId == "302" }))
-        _ = h.engine.applyAttachment(
-            notificationId: attCandidate.id,
-            channelId: attCandidate.channelId,
-            attachment: NotificationAttachment(title: "[광고] 프로모션", text: "상세 내용", titleLink: nil, colorHex: nil)
-        )
         #expect(!h.engine.snapshot.cards.contains(where: { $0.channelId == "302" }))
 
         // Recent history excludes muted keyword item once mutedKeywords updated
@@ -682,7 +558,6 @@ struct ThreadAndParityContractTests {
             $0.isPaused = true
         }
         let pausedMsg = makeMsg(
-            recId: 13,
             title: "[팀] 공지",
             body: "이디자인: [스팸성] 안내",
             sender: "이디자인",
@@ -705,7 +580,6 @@ struct ThreadAndParityContractTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let now = h.clock.now()
         let msg = makeMsg(
-            recId: 20,
             title: "이디자인",
             body: "확인 부탁",
             sender: nil,
@@ -743,7 +617,7 @@ struct ThreadAndParityContractTests {
         #expect(h.engine.snapshot.cards.isEmpty)
     }
 
-    @Test("Banner-mode broadcast-bot downgrade preserves VIP rooms; dismissAll clears pending enrichment; thread bot omits redundant enrich; multi-tenant Dooray! News resolves memberId")
+    @Test("Banner-mode broadcast-bot downgrade preserves VIP rooms; a paused arrival is recorded without effects")
     func remainingCoreEdgeCasesParity() {
         // 1. Broadcast-bot downgrade in .banner mode honors VIP
         let h = makeHarness(settings: SettingsSnapshot(
@@ -753,7 +627,6 @@ struct ThreadAndParityContractTests {
         ))
         let now = h.clock.now()
         let first = makeMsg(
-            recId: 30,
             title: "장애 알림방",
             body: "[배포] v1.0 완료",
             sender: nil,
@@ -763,7 +636,6 @@ struct ThreadAndParityContractTests {
             channelId: "500"
         )
         let second = makeMsg(
-            recId: 31,
             title: "장애 알림방",
             body: "[경고] 디스크 90%",
             sender: nil,
@@ -777,85 +649,10 @@ struct ThreadAndParityContractTests {
         #expect(!secondEffects.contains(.dismissBanner(first.id)))
         #expect(secondEffects.contains(where: { if case .showBanner(let n) = $0 { return n.id == second.id }; return false }))
 
-        // 2. dismissAll clears pendingFilteredForEnrichment so late attachment cannot resurrect card
-        h.store.update {
-            $0.displayMode = .dedicatedBoard
-            $0.filterMode = .dmAndMentionOnly
-            $0.mentionKeywords = ["@김개발"]
-        }
-        let filteredBot = makeMsg(
-            recId: 32,
-            title: "Dooray! News",
-            body: "새 댓글",
-            sender: nil,
-            cleanBody: "새 댓글",
-            priority: .bot,
-            deliveredDate: now.addingTimeInterval(2),
-            channelId: "501"
-        )
-        _ = h.engine.showBatch([filteredBot], bypassFilter: false)
-        _ = h.engine.dismissAll()
-        let (appliedAfterClear, _) = h.engine.applyAttachment(
-            notificationId: filteredBot.id,
-            channelId: filteredBot.channelId,
-            attachment: NotificationAttachment(title: "업무", text: "@김개발 확인", titleLink: nil, colorHex: nil)
-        )
-        #expect(!appliedAfterClear)
-        #expect(h.engine.snapshot.cards.isEmpty)
-
-        // 3. Thread WAPI bot reply (recId == 0 && isThread && attachment == nil) does not request redundant enrichment
-        h.store.update { $0.filterMode = .priorityAll }
-        var threadBot = makeMsg(
-            recId: 0,
-            title: "[팀] 개발 | CI 알람",
-            body: "Deploy Bot: Success",
-            sender: "Deploy Bot",
-            cleanBody: "Success",
-            priority: .bot,
-            deliveredDate: now.addingTimeInterval(3),
-            channelId: "9500", confirmed: true
-        )
-        threadBot.channelSeq = 4
-        let threadEffects = h.engine.showBatch([threadBot], bypassFilter: false)
-        let requestedThreadEnrich = threadEffects.contains {
-            if case .requestAttachmentEnrichment(let n, _) = $0 { return n.id == threadBot.id }
-            return false
-        }
-        #expect(!requestedThreadEnrich)
-
-        // 4. Multi-tenant '[TENANT] Dooray! News' fallback resolves memberId for deep link
-        let resolver = ContractDeepLinkResolver(apiHost: "example.dooray.com")
-        let hMT = makeHarness(
-            settings: SettingsSnapshot(
-                cachedTitleToChannelId: ["[TENANT] Dooray! News": "777888"],
-                useDeepLinkOnCardClick: true
-            ),
-            deepLinkResolver: resolver
-        )
-        let cardMsg = makeMsg(
-            recId: 40,
-            title: "이디자인",
-            body: "링크 테스트",
-            sender: "이디자인",
-            cleanBody: "링크 테스트",
-            priority: .dm,
-            deliveredDate: now,
-            channelId: "888999"
-        )
-        _ = hMT.engine.showBatch([cardMsg], bypassFilter: false)
-        let cardId = hMT.engine.snapshot.cards[0].id
-        let activateEffects = hMT.engine.activateCard(cardId: cardId, optionPressed: false)
-        let openedURL = activateEffects.compactMap { effect -> URL? in
-            if case .executeActivation(.openDeepLink(let url)) = effect { return url }
-            return nil
-        }.first
-        #expect(openedURL?.absoluteString.contains("memberId=777888") == true)
-
-        // 5. Paused showBatch records pausedArrivalCount & summary cleanly without spurious effects
-        hMT.store.update { $0.isPaused = true }
-        let pausedEffects = hMT.engine.showBatch([
+        // 2. Paused showBatch records pausedArrivalCount & summary cleanly without spurious effects
+        let paused = makeHarness(settings: SettingsSnapshot(isPaused: true))
+        let pausedEffects = paused.engine.showBatch([
             makeMsg(
-                recId: 41,
                 title: "이디자인",
                 body: "일시정지 도착",
                 sender: "이디자인",
@@ -866,13 +663,13 @@ struct ThreadAndParityContractTests {
             )
         ], bypassFilter: false)
         #expect(pausedEffects.isEmpty)
-        #expect(hMT.engine.snapshot.pausedArrivalCount == 1)
-        #expect(hMT.engine.snapshot.pausedCatchUpSummary?.contains("1건") == true)
+        #expect(paused.engine.snapshot.pausedArrivalCount == 1)
+        #expect(paused.engine.snapshot.pausedCatchUpSummary?.contains("1건") == true)
     }
 
-    // MARK: - Thread read-sync with OS-truncated titles
+    // MARK: - Thread titles and read sync
 
-    /// One thread seen through its three title sources: the macOS banner (raw root text, cut at 128 UTF-16),
+    /// One thread under the three forms its title has been stored in: cut at 128 UTF-16 (old macOS banners),
     /// Dooray's `노티 ::` log line (full text, but `$$` logged as `$`), and the thread feed (60-char topic snippet).
     private enum ThreadTitles {
         static let parent = "개발팀 공지방"
@@ -894,10 +691,6 @@ struct ThreadAndParityContractTests {
         #expect(ThreadTitles.osFull.utf16.count > 128)
         #expect(ThreadTitles.osBanner.utf16.count == 128)
         #expect(ChannelTitleMatcher.titlesMatch(ThreadTitles.osBanner, ThreadTitles.noti))
-        #expect(ChannelTitleMatcher.lookupChannelId(
-            forTitle: ThreadTitles.osBanner,
-            in: [ThreadTitles.parent: ThreadTitles.parentChannelId, ThreadTitles.noti: ThreadTitles.threadChannelId]
-        ) == ThreadTitles.threadChannelId)
 
         #expect(ChannelTitleMatcher.threadTitlesMatch(ThreadTitles.osBanner, ThreadTitles.feedSnippet))
         #expect(ChannelTitleMatcher.threadTitlesMatch(ThreadTitles.noti, ThreadTitles.feedSnippet))
@@ -919,13 +712,8 @@ struct ThreadAndParityContractTests {
         // A thread hidden under its pre-marker snippet title keeps matching the marked title.
         let legacySnippet = String(ThreadTitles.feedSnippet.dropLast())
         #expect(ChannelTitleMatcher.threadTitlesMatch(legacySnippet, ThreadTitles.feedSnippet))
-        // Room names ending in an ellipsis are different rooms, for matching and for banner coalescing.
+        // Room names ending in an ellipsis are different rooms.
         #expect(!ChannelTitleMatcher.titlesMatch("개발팀 공지", "개발팀 공지…"))
-        #expect(ChannelTitleMatcher.lookupChannelId(forTitle: "개발팀 공지…", in: ["개발팀 공지": "100200"]) == nil)
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let roomA = DoorayNotification(recId: 1, title: "개발팀 공지", subtitle: nil, body: "김개발: 확인", deliveredDate: now, isTest: false)
-        let roomB = DoorayNotification(recId: 2, title: "개발팀 공지…", subtitle: nil, body: "이운영: 확인", deliveredDate: now, isTest: false)
-        #expect(!roomA.isSameBannerConversation(as: roomB))
     }
 
     @Test("Hiding a thread with a literal ellipsis does not hide its siblings")
@@ -933,7 +721,7 @@ struct ThreadAndParityContractTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, filterMode: .priorityAll))
         let now = h.clock.now()
         let hidden = makeMsg(
-            recId: 1, title: "개발팀 | 점검…", body: "첫 답글", deliveredDate: now,
+            title: "개발팀 | 점검…", body: "첫 답글", deliveredDate: now,
             channelId: "300300", confirmed: true
         )
         _ = h.engine.showBatch([hidden], bypassFilter: false)
@@ -943,7 +731,7 @@ struct ThreadAndParityContractTests {
 
         let siblings = ["점검", "점검 결과"].enumerated().map { offset, topic in
             makeMsg(
-                recId: Int64(offset + 2), title: "개발팀 | \(topic)", body: "다른 글타래 \(offset)",
+                title: "개발팀 | \(topic)", body: "다른 글타래 \(offset)",
                 deliveredDate: now.addingTimeInterval(Double(offset + 1)), channelId: String(300301 + offset),
                 confirmed: true
             )
@@ -966,8 +754,8 @@ struct ThreadAndParityContractTests {
         #expect(!ChannelTitleMatcher.threadTitlesMatch(String(fullTitle.prefix(129)), fullTitle))
     }
 
-    @Test("The OS notification parser preserves the contents of fenced JSON")
-    func osNotificationPreservesFencedJSONContent() {
+    @Test("The message parser preserves the contents of fenced JSON")
+    func parserPreservesFencedJSONContent() {
         let json = #"{"type":0,"text":"[@팀](dooray://123/members/45)"}"#
         let parsed = MessageParser.parse(body: "예시: ```json\n{\n  \"text\": \(json)\n}\n```\n[@팀](dooray://123/members/45)")
         #expect(parsed.sender == "예시")
@@ -975,24 +763,20 @@ struct ThreadAndParityContractTests {
         #expect(MessageParser.parse(body: "예시: [@팀](dooray://123/members/45)").cleanBody == "@팀")
     }
 
-    @Test("Thread banner resolves the thread channelId from the `$`-collapsed log title, so click opens the thread and thread read dismisses it")
-    func osThreadBannerResolvesThreadChannelId() {
+    @Test("A thread banner opens its thread, and reading the thread dismisses it")
+    func threadBannerOpensItsThread() {
         let h = makeHarness(
             settings: SettingsSnapshot(
                 displayMode: .banner,
-                cachedTitleToChannelId: [
-                    ThreadTitles.parent: ThreadTitles.parentChannelId,
-                    ThreadTitles.noti: ThreadTitles.threadChannelId,
-                ],
                 doorayMemberId: "123456",
                 useDeepLinkOnCardClick: true
             ),
             deepLinkResolver: ContractDeepLinkResolver(apiHost: "example.dooray.com")
         )
         let now = h.clock.now()
-        let clicked = makeMsg(recId: 50, title: ThreadTitles.osBanner, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", deliveredDate: now, confirmed: true)
-        let pending = makeMsg(recId: 51, title: ThreadTitles.osBanner, body: "이운영: 저도 확인", sender: "이운영", cleanBody: "저도 확인", deliveredDate: now.addingTimeInterval(1), confirmed: true)
-        let grouped = makeMsg(recId: 52, title: ThreadTitles.osBanner, body: "박리드: 결과 첨부", sender: "박리드", cleanBody: "결과 첨부", deliveredDate: now, confirmed: true)
+        let clicked = makeMsg(title: ThreadTitles.feedSnippet, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", deliveredDate: now, seq: 1, confirmed: true)
+        let grouped = makeMsg(title: ThreadTitles.feedSnippet, body: "박리드: 결과 첨부", sender: "박리드", cleanBody: "결과 첨부", deliveredDate: now, seq: 2, confirmed: true)
+        let pending = makeMsg(title: ThreadTitles.feedSnippet, body: "이운영: 저도 확인", sender: "이운영", cleanBody: "저도 확인", deliveredDate: now.addingTimeInterval(1), seq: 3, confirmed: true)
         _ = h.engine.showBatch([clicked, grouped], bypassFilter: false)
 
         let clickEffects = h.engine.activateCard(cardId: clicked.id, optionPressed: false)
@@ -1008,63 +792,62 @@ struct ThreadAndParityContractTests {
         h.engine.replayNotification(id: grouped.id)
         #expect(h.engine.visibleCount == 1)
         _ = h.engine.showBatch([pending], bypassFilter: false)
-        let readEffects = h.engine.markChannelRead(channelId: ThreadTitles.threadChannelId, knownTitles: [ThreadTitles.feedSnippet])
+        let readEffects = h.engine.markThreadRead(channelId: ThreadTitles.threadChannelId, through: 3)
         #expect(readEffects.contains(.dismissBanner(grouped.id)))
         #expect(readEffects.contains(.dismissBanner(pending.id)))
     }
 
-    @Test("Thread read dismisses unresolved OS-truncated thread banner, card, snoozed card, and paused arrival but keeps parent room and sibling thread")
-    func threadReadDismissesUnresolvedThreadItemsOnly() {
-        let unresolvedSettings = SettingsSnapshot(cachedTitleToChannelId: [ThreadTitles.parent: ThreadTitles.parentChannelId])
+    @Test("A thread read dismisses that thread's banner, card, snoozed card, and paused arrival but keeps parent room and sibling thread")
+    func threadReadDismissesOnlyItsThread() {
+        let id = ThreadTitles.threadChannelId
 
-        // Banner mode: thread-watcher remote read (feed snippet title)
-        let hb = makeHarness(settings: { var s = unresolvedSettings; s.displayMode = .banner; return s }())
+        // Banner mode
+        let hb = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let now = hb.clock.now()
-        let threadBanner = makeMsg(recId: 60, title: ThreadTitles.osBanner, body: "김개발: 확인", sender: "김개발", cleanBody: "확인", deliveredDate: now, confirmed: true)
-        let siblingBanner = makeMsg(recId: 61, title: ThreadTitles.sibling, body: "이운영: 결과 첨부", sender: "이운영", cleanBody: "결과 첨부", deliveredDate: now, confirmed: true)
-        let parentBanner = makeMsg(recId: 62, title: ThreadTitles.parent, body: "박리드: 공지 확인", sender: "박리드", cleanBody: "공지 확인", deliveredDate: now)
+        let threadBanner = makeMsg(title: ThreadTitles.feedSnippet, body: "김개발: 확인", sender: "김개발", cleanBody: "확인", deliveredDate: now, seq: 1, confirmed: true)
+        let siblingBanner = makeMsg(title: ThreadTitles.sibling, body: "이운영: 결과 첨부", sender: "이운영", cleanBody: "결과 첨부", deliveredDate: now, seq: 1, confirmed: true)
+        let parentBanner = makeMsg(title: ThreadTitles.parent, body: "박리드: 공지 확인", sender: "박리드", cleanBody: "공지 확인", deliveredDate: now, channelId: ThreadTitles.parentChannelId, seq: 1)
         _ = hb.engine.showBatch([threadBanner], bypassFilter: false)
         _ = hb.engine.showBatch([siblingBanner], bypassFilter: false)
         _ = hb.engine.showBatch([parentBanner], bypassFilter: false)
-        let bannerRead = hb.engine.markChannelRead(channelId: ThreadTitles.threadChannelId, knownTitles: [ThreadTitles.feedSnippet])
+        let bannerRead = hb.engine.markThreadRead(channelId: id, through: 1)
         #expect(bannerRead.contains(.dismissBanner(threadBanner.id)))
         #expect(!bannerRead.contains(.dismissBanner(siblingBanner.id)))
         #expect(!bannerRead.contains(.dismissBanner(parentBanner.id)))
 
         // Board mode: snoozed + live cards
-        let h = makeHarness(settings: unresolvedSettings)
-        let first = makeMsg(recId: 70, title: ThreadTitles.osBanner, body: "김개발: 1차", sender: "김개발", cleanBody: "1차", deliveredDate: now, confirmed: true)
+        let h = makeHarness()
+        let first = makeMsg(title: ThreadTitles.feedSnippet, body: "김개발: 1차", sender: "김개발", cleanBody: "1차", deliveredDate: now, seq: 1, confirmed: true)
         _ = h.engine.showBatch([first], bypassFilter: false)
         let snoozeTarget = h.engine.snapshot.cards[0]
-        #expect(snoozeTarget.channelId == nil)
+        #expect(snoozeTarget.channelId == id)
         _ = h.engine.snoozeCard(cardId: snoozeTarget.id, duration: 1800)
         #expect(h.engine.snapshot.snoozedCards.count == 1)
-        let sibling = makeMsg(recId: 71, title: ThreadTitles.sibling, body: "이운영: 결과", sender: "이운영", cleanBody: "결과", deliveredDate: now.addingTimeInterval(1), confirmed: true)
-        let parent = makeMsg(recId: 72, title: ThreadTitles.parent, body: "박리드: 공지", sender: "박리드", cleanBody: "공지", deliveredDate: now.addingTimeInterval(2), channelId: ThreadTitles.parentChannelId)
+        let sibling = makeMsg(title: ThreadTitles.sibling, body: "이운영: 결과", sender: "이운영", cleanBody: "결과", deliveredDate: now.addingTimeInterval(1), seq: 1, confirmed: true)
+        let parent = makeMsg(title: ThreadTitles.parent, body: "박리드: 공지", sender: "박리드", cleanBody: "공지", deliveredDate: now.addingTimeInterval(2), channelId: ThreadTitles.parentChannelId, seq: 1)
         _ = h.engine.showBatch([sibling, parent], bypassFilter: false)
         #expect(h.engine.snapshot.cards.count == 2)
 
-        h.engine.markChannelRead(channelId: ThreadTitles.threadChannelId, knownTitles: [ThreadTitles.feedSnippet])
+        h.engine.markThreadRead(channelId: id, through: 1)
         #expect(h.engine.snapshot.snoozedCards.isEmpty)
         #expect(Set(h.engine.snapshot.cards.map(\.title)) == [ThreadTitles.sibling, ThreadTitles.parent])
 
-        // Reading the parent room keeps the thread's own card (unchanged parent-read behavior)
-        let second = makeMsg(recId: 73, title: ThreadTitles.osBanner, body: "김개발: 2차", sender: "김개발", cleanBody: "2차", deliveredDate: now.addingTimeInterval(3), confirmed: true)
+        // Messenger's log reports the parent room as read: the thread keeps its own card
+        let second = makeMsg(title: ThreadTitles.feedSnippet, body: "김개발: 2차", sender: "김개발", cleanBody: "2차", deliveredDate: now.addingTimeInterval(3), seq: 2, confirmed: true)
         _ = h.engine.showBatch([second], bypassFilter: false)
-        h.engine.markChannelRead(channelId: ThreadTitles.parentChannelId, knownTitles: [ThreadTitles.parent])
-        #expect(Set(h.engine.snapshot.cards.map(\.title)) == [ThreadTitles.sibling, ThreadTitles.osBanner])
+        h.engine.markChannelRead(channelId: ThreadTitles.parentChannelId)
+        #expect(Set(h.engine.snapshot.cards.map(\.title)) == [ThreadTitles.sibling, ThreadTitles.feedSnippet])
 
-        // Opening the thread in the messenger (`channel opened`, knownTitles from the `노티 ::` log)
-        h.engine.markChannelRead(channelId: ThreadTitles.threadChannelId, knownTitles: [ThreadTitles.noti])
+        h.engine.markThreadRead(channelId: id, through: 2)
         #expect(h.engine.snapshot.cards.map(\.title) == [ThreadTitles.sibling])
 
         // Paused arrivals
         h.store.update { $0.isPaused = true }
-        let pausedThread = makeMsg(recId: 74, title: ThreadTitles.osBanner, body: "김개발: 3차", sender: "김개발", cleanBody: "3차", deliveredDate: now.addingTimeInterval(4), confirmed: true)
-        let pausedSibling = makeMsg(recId: 75, title: ThreadTitles.sibling, body: "이운영: 추가", sender: "이운영", cleanBody: "추가", deliveredDate: now.addingTimeInterval(5), confirmed: true)
+        let pausedThread = makeMsg(title: ThreadTitles.feedSnippet, body: "김개발: 3차", sender: "김개발", cleanBody: "3차", deliveredDate: now.addingTimeInterval(4), seq: 3, confirmed: true)
+        let pausedSibling = makeMsg(title: ThreadTitles.sibling, body: "이운영: 추가", sender: "이운영", cleanBody: "추가", deliveredDate: now.addingTimeInterval(5), seq: 2, confirmed: true)
         _ = h.engine.showBatch([pausedThread, pausedSibling], bypassFilter: false)
         #expect(h.engine.snapshot.pausedArrivalCount == 2)
-        h.engine.markChannelRead(channelId: ThreadTitles.threadChannelId, knownTitles: [ThreadTitles.feedSnippet])
+        h.engine.markThreadRead(channelId: id, through: 3)
         #expect(h.engine.snapshot.pausedArrivalCount == 1)
     }
 
@@ -1086,42 +869,39 @@ struct ThreadAndParityContractTests {
     func rawMultiLineHiddenTitleStillMatches() {
         let hidden = makeHarness(settings: SettingsSnapshot(hiddenChannelTitles: [ThreadTitles.osFull]))
         let now = hidden.clock.now()
-        _ = hidden.engine.showBatch([makeMsg(recId: 80, title: ThreadTitles.osFull, body: "김개발: 확인", deliveredDate: now)], bypassFilter: false)
+        _ = hidden.engine.showBatch([makeMsg(title: ThreadTitles.osFull, body: "김개발: 확인", deliveredDate: now, confirmed: true)], bypassFilter: false)
         #expect(hidden.engine.snapshot.cards.isEmpty)
 
         let muted = makeHarness(settings: SettingsSnapshot(mutedUntilByTitle: [ThreadTitles.osFull: now.addingTimeInterval(3600)]))
-        _ = muted.engine.showBatch([makeMsg(recId: 81, title: ThreadTitles.osFull, body: "김개발: 확인", deliveredDate: now)], bypassFilter: false)
+        _ = muted.engine.showBatch([makeMsg(title: ThreadTitles.osFull, body: "김개발: 확인", deliveredDate: now, confirmed: true)], bypassFilter: false)
         #expect(muted.engine.snapshot.cards.isEmpty)
     }
 
-    // MARK: - Thread banner coalescing across title sources
+    // MARK: - Thread banner coalescing across title forms
 
-    @Test("Thread banners coalesce across OS-truncated and feed-snippet titles unless channelIds differ")
-    func threadBannerConversationMatchesAcrossTitleSources() {
+    @Test("A thread's replies are one conversation under any title, and another thread's never are")
+    func threadConversationIgnoresTitleForm() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        func msg(_ title: String, _ channelId: String?, isTest: Bool = false) -> DoorayNotification {
-            makeMsg(recId: 1, title: title, body: "김개발: 확인", deliveredDate: now, isTest: isTest, channelId: channelId, confirmed: true)
+        func msg(_ title: String, _ channelId: String, isTest: Bool = false) -> DoorayNotification {
+            makeMsg(title: title, body: "김개발: 확인", deliveredDate: now, isTest: isTest, channelId: channelId, confirmed: true)
         }
         let id = ThreadTitles.threadChannelId
-        #expect(msg(ThreadTitles.osBanner, id).isSameBannerConversation(as: msg(ThreadTitles.feedSnippet, id)))
-        #expect(msg(ThreadTitles.feedSnippet, id).isSameBannerConversation(as: msg(ThreadTitles.osBanner, id)))
-        #expect(!msg(ThreadTitles.sibling, "300301").isSameBannerConversation(as: msg(ThreadTitles.osBanner, id)))
-        #expect(!msg(ThreadTitles.osBanner, id).isSameBannerConversation(as: msg(ThreadTitles.osBanner, "300301")))
-        #expect(!msg(ThreadTitles.osBanner, id).isSameBannerConversation(as: msg(ThreadTitles.feedSnippet, "300301")))
-        #expect(msg(ThreadTitles.osBanner, nil).isSameBannerConversation(as: msg(ThreadTitles.feedSnippet, nil)))
-        #expect(msg(ThreadTitles.noti, nil).isSameBannerConversation(as: msg(ThreadTitles.feedSnippet, id)))
-        #expect(!msg(ThreadTitles.sibling, nil).isSameBannerConversation(as: msg(ThreadTitles.feedSnippet, nil)))
-        #expect(!msg(ThreadTitles.osBanner, nil, isTest: true).isSameBannerConversation(as: msg(ThreadTitles.feedSnippet, nil)))
-        #expect(!msg(ThreadTitles.parent, ThreadTitles.parentChannelId).isSameBannerConversation(as: msg(ThreadTitles.feedSnippet, id)))
+        #expect(msg(ThreadTitles.osBanner, id).isSameConversation(as: msg(ThreadTitles.feedSnippet, id)))
+        #expect(msg(ThreadTitles.feedSnippet, id).isSameConversation(as: msg(ThreadTitles.osBanner, id)))
+        #expect(!msg(ThreadTitles.sibling, "300301").isSameConversation(as: msg(ThreadTitles.osBanner, id)))
+        #expect(!msg(ThreadTitles.osBanner, id).isSameConversation(as: msg(ThreadTitles.osBanner, "300301")))
+        #expect(!msg(ThreadTitles.osBanner, id).isSameConversation(as: msg(ThreadTitles.feedSnippet, "300301")))
+        #expect(!msg(ThreadTitles.osBanner, id, isTest: true).isSameConversation(as: msg(ThreadTitles.osBanner, id)))
+        #expect(!msg(ThreadTitles.parent, ThreadTitles.parentChannelId).isSameConversation(as: msg(ThreadTitles.feedSnippet, id)))
     }
 
-    @Test("Banner mode shows one banner for a thread delivered with OS-truncated and feed-snippet titles")
+    @Test("Banner mode shows one banner for a thread delivered under two forms of its title")
     func threadBannerCoalescesAcrossTitleSources() {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let now = h.clock.now()
-        let osBanner = makeMsg(recId: 90, title: ThreadTitles.osBanner, body: "김개발: 1차", deliveredDate: now, channelId: ThreadTitles.threadChannelId, confirmed: true)
-        let feedReply = makeMsg(recId: 91, title: ThreadTitles.feedSnippet, body: "이운영: 2차", deliveredDate: now.addingTimeInterval(1), channelId: ThreadTitles.threadChannelId, confirmed: true)
-        let sibling = makeMsg(recId: 92, title: ThreadTitles.sibling, body: "박리드: 다른 글타래", deliveredDate: now.addingTimeInterval(2), channelId: "300301", confirmed: true)
+        let osBanner = makeMsg(title: ThreadTitles.osBanner, body: "김개발: 1차", deliveredDate: now, channelId: ThreadTitles.threadChannelId, confirmed: true)
+        let feedReply = makeMsg(title: ThreadTitles.feedSnippet, body: "이운영: 2차", deliveredDate: now.addingTimeInterval(1), channelId: ThreadTitles.threadChannelId, confirmed: true)
+        let sibling = makeMsg(title: ThreadTitles.sibling, body: "박리드: 다른 글타래", deliveredDate: now.addingTimeInterval(2), channelId: "300301", confirmed: true)
         _ = h.engine.showBatch([osBanner], bypassFilter: false)
         _ = h.engine.showBatch([feedReply], bypassFilter: false)
         #expect(h.engine.visibleCount == 1)
@@ -1144,13 +924,13 @@ struct ThreadAndParityContractTests {
         #expect(!ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: "개발팀 공지…", targetTitle: "개발팀 공지"))
     }
 
-    @Test("Muting, unmuting, or toggling VIP on a coalesced OS+feed thread banner operates symmetrically across both title forms")
+    @Test("Muting, unmuting, or toggling VIP on a thread banner operates symmetrically across the cut and feed forms of its title")
     func coalescedThreadBannerMuteUnmuteAndVIPParity() {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let now = h.clock.now()
 
-        let osMsg = makeMsg(recId: 95, title: ThreadTitles.osBanner, body: "김개발: 1차", sender: "김개발", cleanBody: "1차", deliveredDate: now, channelId: nil, confirmed: true)
-        let feedMsg = makeMsg(recId: 96, title: ThreadTitles.feedSnippet, body: "이운영: 2차", sender: "이운영", cleanBody: "2차", deliveredDate: now.addingTimeInterval(1), channelId: nil, confirmed: true)
+        let osMsg = makeMsg(title: ThreadTitles.osBanner, body: "김개발: 1차", sender: "김개발", cleanBody: "1차", deliveredDate: now, channelId: nil, confirmed: true)
+        let feedMsg = makeMsg(title: ThreadTitles.feedSnippet, body: "이운영: 2차", sender: "이운영", cleanBody: "2차", deliveredDate: now.addingTimeInterval(1), channelId: nil, confirmed: true)
         _ = h.engine.showBatch([osMsg], bypassFilter: false)
         _ = h.engine.showBatch([feedMsg], bypassFilter: false)
         #expect(h.engine.visibleCount == 1)
@@ -1161,7 +941,7 @@ struct ThreadAndParityContractTests {
         #expect(hideEffects.contains(.dismissBanner(feedMsg.id)))
         #expect(h.engine.visibleCount == 0)
 
-        let mutedArrival = makeMsg(recId: 97, title: ThreadTitles.osBanner, body: "박리드: 3차", sender: "박리드", cleanBody: "3차", deliveredDate: now.addingTimeInterval(2), channelId: nil, confirmed: true)
+        let mutedArrival = makeMsg(title: ThreadTitles.osBanner, body: "박리드: 3차", sender: "박리드", cleanBody: "3차", deliveredDate: now.addingTimeInterval(2), channelId: nil, confirmed: true)
         let mutedEffects = h.engine.showBatch([mutedArrival], bypassFilter: false)
         #expect(!mutedEffects.contains(where: { if case .showBanner = $0 { return true }; return false }))
 
@@ -1170,8 +950,8 @@ struct ThreadAndParityContractTests {
         #expect(h.store.load().hiddenChannelTitles.isEmpty)
 
         // Temporary mute / unmute symmetry across feed-snippet and OS-truncated titles.
-        let tempBanner1 = makeMsg(recId: 98, title: ThreadTitles.osBanner, body: "김개발: 4차", sender: "김개발", cleanBody: "4차", deliveredDate: now.addingTimeInterval(3), channelId: nil, confirmed: true)
-        let tempBanner2 = makeMsg(recId: 99, title: ThreadTitles.feedSnippet, body: "이운영: 5차", sender: "이운영", cleanBody: "5차", deliveredDate: now.addingTimeInterval(4), channelId: nil, confirmed: true)
+        let tempBanner1 = makeMsg(title: ThreadTitles.osBanner, body: "김개발: 4차", sender: "김개발", cleanBody: "4차", deliveredDate: now.addingTimeInterval(3), channelId: nil, confirmed: true)
+        let tempBanner2 = makeMsg(title: ThreadTitles.feedSnippet, body: "이운영: 5차", sender: "이운영", cleanBody: "5차", deliveredDate: now.addingTimeInterval(4), channelId: nil, confirmed: true)
         _ = h.engine.showBatch([tempBanner1, tempBanner2], bypassFilter: false)
         let tempMuteEffects = h.engine.muteChannelTemporarily(title: ThreadTitles.feedSnippet, duration: 3600)
         #expect(tempMuteEffects.contains(.dismissBanner(tempBanner1.id)))

@@ -723,40 +723,8 @@ public enum NotificationClassifier {
         return true
     }
 
-    public static func looksLikeAttachmentOnlyWebhookCandidate(_ rawBody: String) -> Bool {
-        let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard hasNonConversationalSingleLineShape(trimmed, maxLength: 40) else {
-            return false
-        }
-        let words = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-        if trimmed.contains("-") || trimmed.contains("_") || trimmed.contains("/") || trimmed.contains("[") || trimmed.contains("]") {
-            return true
-        }
-        let hasAsciiLetter = trimmed.unicodeScalars.contains {
-            ($0.value >= 65 && $0.value <= 90) || ($0.value >= 97 && $0.value <= 122)
-        }
-        let hasKoreanHangul = trimmed.unicodeScalars.contains {
-            ($0.value >= 0xAC00 && $0.value <= 0xD7AF) || ($0.value >= 0x3131 && $0.value <= 0x318E)
-        }
-        if hasAsciiLetter && hasKoreanHangul && words.count <= 2 {
-            return true
-        }
-        if trimmed.count >= 5 {
-            let scalars = Array(trimmed.unicodeScalars)
-            for idx in 1..<scalars.count {
-                let prev = scalars[idx - 1].value
-                let curr = scalars[idx].value
-                if prev >= 97 && prev <= 122 && curr >= 65 && curr <= 90 {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
     public static func makeNotification(
         id: UUID = UUID(),
-        recId: Int64,
         title: String,
         subtitle: String?,
         body: String,
@@ -768,7 +736,6 @@ public enum NotificationClassifier {
         explicitSender: String? = nil,
         inferSenderFromBody: Bool = true,
         thread: ThreadIdentity? = nil,
-        channelLogId: String? = nil,
         channelSeq: Int64? = nil,
         originalBody: String? = nil
     ) -> DoorayNotification {
@@ -784,10 +751,10 @@ public enum NotificationClassifier {
             resolvedCleanBody = MessageParser.cleanBodyPreservingPrefix(body)
         }
         var result = DoorayNotification(
-            id: id, recId: recId, title: title, subtitle: subtitle, body: originalBody ?? body,
+            id: id, title: title, subtitle: subtitle, body: originalBody ?? body,
             sender: resolvedSender, cleanBody: resolvedCleanBody, deliveredDate: deliveredDate,
             isTest: isTest, channelId: channelId, attachment: attachment, thread: thread,
-            channelLogId: channelLogId, channelSeq: channelSeq
+            channelSeq: channelSeq
         )
         result.priority = priority(for: result, rule: rule)
         return result
@@ -813,20 +780,10 @@ public enum NotificationClassifier {
         return base
     }
 
+    /// Whether the message shows a picture that still has to be downloaded.
     public static func shouldEnrich(_ notification: DoorayNotification) -> Bool {
-        guard !notification.isTest, !notification.hasUnverifiedTenantOrigin,
-              notification.attachment == nil,
-              DeepLinkValidator.isStrictAsciiDigits(notification.channelId) else {
-            return false
-        }
-        if notification.mediaKind != nil || notification.priority == .bot
-            || isBotLike(
-                title: notification.title, parsedSender: notification.sender,
-                rawBody: notification.cleanBody, isThread: notification.isThread
-            ) {
-            return true
-        }
-        return notification.sender == nil && looksLikeAttachmentOnlyWebhookCandidate(notification.cleanBody)
+        !notification.isTest && notification.attachment == nil && notification.mediaKind != nil
+            && (notification.channelSeq ?? 0) > 0 && DeepLinkValidator.isStrictAsciiDigits(notification.channelId)
     }
 }
 
@@ -1037,18 +994,6 @@ public enum ChannelTitleMatcher {
         return (parentRoom: parent, threadTopic: topic.isEmpty ? "글타래" : topic)
     }
 
-    /// Every reading of the parent in an unverified thread title, longest first: a room name can contain the separator.
-    package static func possibleParentTitles(fromThreadTitle title: String) -> [String] {
-        var parents: [String] = []
-        var end = title.endIndex
-        while let separator = title.range(of: " | ", options: .backwards, range: title.startIndex..<end) {
-            let parent = title[..<separator.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !parent.isEmpty { parents.append(parent) }
-            end = separator.lowerBound
-        }
-        return parents
-    }
-
     public static func parentRoomTitle(fromThreadTitle title: String) -> String? {
         splitThreadTitle(title)?.parentRoom
     }
@@ -1172,97 +1117,6 @@ public enum ChannelTitleMatcher {
         return isTruncatedPrefixMatch(rawA: lhs, normA: normA, infoA: infoA, rawB: rhs, normB: normB, infoB: infoB)
     }
 
-    enum CachedTitleMapping: Equatable {
-        case unique(String), ambiguous
-
-        var id: String? {
-            if case .unique(let id) = self { return id }
-            return nil
-        }
-    }
-
-    static func cachedTitleMapping(
-        forTitle title: String, in ids: [String: String], ambiguousTitles: Set<String>
-    ) -> CachedTitleMapping? {
-        guard !ids.isEmpty || !ambiguousTitles.isEmpty else { return nil }
-        let norm = comparisonKey(title)
-        guard !norm.isEmpty else { return nil }
-        let info = stripTenantInfo(from: norm)
-        let boundary = isOSTruncatedTitle(title)
-        let visibleLength = info.stripped.utf16.count
-        var qualified: CachedTitleMapping?
-        var normalized: CachedTitleMapping?
-        var prefix: CachedTitleMapping?
-        var longerPrefix: CachedTitleMapping?
-
-        func combine(_ candidate: CachedTitleMapping, into current: inout CachedTitleMapping?) {
-            current = current == nil || current == candidate ? candidate : .ambiguous
-        }
-
-        func collect(_ key: String, _ candidate: CachedTitleMapping) {
-            let keyNorm = comparisonKey(key)
-            guard !keyNorm.isEmpty else { return }
-            let keyInfo = stripTenantInfo(from: keyNorm)
-            if info.hadPrefix && norm == keyNorm {
-                combine(candidate, into: &qualified)
-            } else if isExactNormalizedMatch(normA: norm, infoA: info, normB: keyNorm, infoB: keyInfo) {
-                combine(candidate, into: &normalized)
-            } else if isTruncatedPrefixMatch(rawA: title, normA: norm, infoA: info, rawB: key, normB: keyNorm, infoB: keyInfo) {
-                combine(candidate, into: &prefix)
-                if boundary && keyInfo.stripped.utf16.count > visibleLength {
-                    combine(candidate, into: &longerPrefix)
-                }
-            }
-        }
-
-        for (key, id) in ids { collect(key, .unique(id)) }
-        for key in ambiguousTitles { collect(key, .ambiguous) }
-        // Match the seeded watcher's precedence: only a qualified exact title
-        // can outrank an unqualified alias, and an OS-cut title may still be incomplete.
-        if let exact = qualified ?? normalized {
-            return longerPrefix != nil && longerPrefix != exact ? .ambiguous : exact
-        }
-        return prefix
-    }
-
-    public static func lookupChannelId(
-        forTitle title: String,
-        in titleToChannelId: [String: String],
-        lastSeenAt: [String: Date] = [:]
-    ) -> String? {
-        if let exact = titleToChannelId[title] {
-            return exact
-        }
-        let normTitle = comparisonKey(title)
-        guard !normTitle.isEmpty else { return nil }
-        let titleInfo = stripTenantInfo(from: normTitle)
-        let titleUTF16Count = title.utf16.count
-
-        let normMatches = titleToChannelId.keys.filter { key in
-            isExactNormalizedMatch(normA: normTitle, infoA: titleInfo, rhs: key)
-        }
-        if let best = bestKey(from: normMatches, lastSeenAt: lastSeenAt) {
-            return titleToChannelId[best]
-        }
-        let prefixMatches = titleToChannelId.keys.filter { key in
-            guard max(titleUTF16Count, key.utf16.count) >= osTruncatedTitleUTF16Length else { return false }
-            let normB = comparisonKey(key)
-            guard !normB.isEmpty else { return false }
-            return isTruncatedPrefixMatch(
-                rawA: title,
-                normA: normTitle,
-                infoA: titleInfo,
-                rawB: key,
-                normB: normB,
-                infoB: stripTenantInfo(from: normB)
-            )
-        }
-        if let best = bestKey(from: prefixMatches, lastSeenAt: lastSeenAt) {
-            return titleToChannelId[best]
-        }
-        return nil
-    }
-
     private static func isExactNormalizedMatch(
         normA: String,
         infoA: (stripped: String, hadPrefix: Bool),
@@ -1315,15 +1169,5 @@ public enum ChannelTitleMatcher {
             : (rawB, normB, normA)
         // A long title alone is not evidence that its shorter prefix was cut.
         return isOSTruncatedTitle(shortRaw) && longNorm.hasPrefix(shortNorm)
-    }
-
-    private static func bestKey(from candidates: [String], lastSeenAt: [String: Date]) -> String? {
-        candidates.max { a, b in
-            let dateA = lastSeenAt[a] ?? Date.distantPast
-            let dateB = lastSeenAt[b] ?? Date.distantPast
-            if dateA != dateB { return dateA < dateB }
-            if a.utf16.count != b.utf16.count { return a.utf16.count < b.utf16.count }
-            return a < b
-        }
     }
 }

@@ -24,7 +24,6 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
     func testBoardCardViewPatchesSummaryPinVIPInPlaceAndMultipliesDecayPressAlpha() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let msg = DoorayNotification(
-            recId: 100,
             title: "플랫폼팀",
             subtitle: nil,
             body: "김개발: \(String(repeating: "긴 업무 논의 내용입니다. ", count: 8))",
@@ -33,7 +32,7 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
             priority: .group,
             deliveredDate: now,
             isTest: false,
-            channelId: "1001"
+            channelId: "1001", channelSeq: 100
         )
         var card = ChannelCard(channelId: "1001", title: "플랫폼팀", messages: [msg], isPinned: false, isVIP: false)
         let cardView = BoardCardView(
@@ -146,7 +145,7 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
             channelId: "c1",
             title: "백엔드팀",
             messages: [
-                DoorayNotification(recId: 1, title: "백엔드팀", subtitle: nil, body: "메시지", priority: .group, deliveredDate: clock, isTest: false, channelId: "c1"),
+                DoorayNotification(title: "백엔드팀", subtitle: nil, body: "메시지", priority: .group, deliveredDate: clock, isTest: false, channelId: "c1", channelSeq: 1),
             ]
         )
         panel.update(snapshot: BoardSnapshot(cards: [card], connectionStatus: .connected), settings: settings, highlightedCardId: nil, pulseHighPriority: false)
@@ -162,7 +161,6 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
 
     func testBannerPanelPatchesEnrichedAttachmentInPlaceWithoutRebuildingTitleLabel() {
         let base = DoorayNotification(
-            recId: 10,
             title: "Jenkins",
             subtitle: nil,
             body: "build-job",
@@ -170,7 +168,7 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
             priority: .bot,
             deliveredDate: Date(timeIntervalSince1970: 1_800_000_000),
             isTest: false,
-            channelId: "10"
+            channelId: "10", channelSeq: 10
         )
         let panel = BannerPanel(notification: base, settings: SettingsSnapshot(displayMode: .banner))
         let initialBuilds = panel.contentRebuildCountForTesting
@@ -202,7 +200,7 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
 
         let card = ChannelCard(channelId: "pulse", title: "배포방", messages: [
             DoorayNotification(
-                recId: 1, title: "배포방", subtitle: nil, body: "확인 요청",
+                title: "배포방", subtitle: nil, body: "확인 요청",
                 priority: .mention, deliveredDate: now, isTest: true, channelId: "pulse"
             )
         ])
@@ -236,7 +234,7 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
         let wakeAt = try XCTUnwrap(calendar.date(bySettingHour: 9, minute: 0, second: 0, of: now))
         let card = ChannelCard(channelId: "review", title: "업무방", messages: [
             DoorayNotification(
-                recId: 1, title: "업무방", subtitle: nil, body: "확인 요청",
+                title: "업무방", subtitle: nil, body: "확인 요청",
                 priority: .group, deliveredDate: beforeMidnight, isTest: true, channelId: "review"
             )
         ])

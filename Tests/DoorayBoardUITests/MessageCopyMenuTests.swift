@@ -28,11 +28,11 @@ final class MessageCopyMenuTests: XCTestCase {
     private let link = "https://example.com/review/77"
     private let message = "[Review Room] Taylor: Please review the draft.\nDraft\nRevision two"
 
-    private func notification(link: String?, recId: Int64 = 77) -> DoorayNotification {
+    private func notification(link: String?, offset: Int64 = 77) -> DoorayNotification {
         DoorayNotification(
-            recId: recId, title: "Review Room", subtitle: nil, body: "Taylor: Please review the draft.",
+            title: "Review Room", subtitle: nil, body: "Taylor: Please review the draft.",
             sender: "Taylor", cleanBody: "Please review the draft.", priority: .group,
-            deliveredDate: Date(timeIntervalSince1970: Double(923 + recId)), isTest: true, channelId: "77",
+            deliveredDate: Date(timeIntervalSince1970: Double(923 + offset)), isTest: true, channelId: "77",
             attachment: NotificationAttachment(title: "Draft", text: "Revision two", titleLink: link, colorHex: nil)
         )
     }
@@ -100,7 +100,7 @@ final class MessageCopyMenuTests: XCTestCase {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let first = notification(link: nil)
         let attachmentOnly = DoorayNotification(
-            recId: 78, title: first.title, subtitle: nil, body: "",
+            title: first.title, subtitle: nil, body: "",
             sender: first.sender, cleanBody: "", priority: .group,
             deliveredDate: first.deliveredDate.addingTimeInterval(1), isTest: true, channelId: first.channelId,
             attachment: NotificationAttachment(title: nil, text: "Approved without changes", titleLink: nil, colorHex: nil)
@@ -138,7 +138,7 @@ final class MessageCopyMenuTests: XCTestCase {
                 ? NotificationAttachment(title: "Revision note", text: "Approved without changes", titleLink: nil, colorHex: nil)
                 : nil
             return DoorayNotification(
-                recId: Int64(number), title: "Review Room", subtitle: nil, body: "Update \(number)",
+                title: "Review Room", subtitle: nil, body: "Update \(number)",
                 sender: "Taylor", cleanBody: "Update \(number)", priority: .group,
                 deliveredDate: Date(timeIntervalSince1970: Double(1_000 + number)),
                 isTest: true, channelId: "77", attachment: attachment
@@ -218,7 +218,7 @@ final class MessageCopyMenuTests: XCTestCase {
         let thread = ThreadIdentity(channelId: "77", parentRoom: "Review Room", topic: "Draft Approval")
         func reply(_ id: Int64, body: String) -> DoorayNotification {
             DoorayNotification(
-                recId: id, title: "Review Room > Draft Approval", subtitle: nil, body: body,
+                title: "Review Room > Draft Approval", subtitle: nil, body: body,
                 sender: "Taylor", cleanBody: body, priority: .group,
                 deliveredDate: Date(timeIntervalSince1970: Double(id)), isTest: true, channelId: thread.channelId,
                 attachment: NotificationAttachment(title: "Draft", text: "Revision two", titleLink: link, colorHex: nil),
@@ -364,7 +364,7 @@ final class MessageCopyMenuTests: XCTestCase {
         let card = ChannelCard(channelId: "77", title: "Review Room", messages: [notification(link: link)],
                                summaryText: "Needs review")
         let other = ChannelCard(channelId: "80", title: "Other Room", messages: [
-            DoorayNotification(recId: 80, title: "Other Room", subtitle: nil, body: "Other notification",
+            DoorayNotification(title: "Other Room", subtitle: nil, body: "Other notification",
                                deliveredDate: Date(timeIntervalSince1970: 1_000), isTest: true, channelId: "80"),
         ])
         panel.update(snapshot: BoardSnapshot(cards: [card, other]), settings: SettingsSnapshot())
@@ -392,7 +392,7 @@ final class MessageCopyMenuTests: XCTestCase {
         let panel = BannerPanel(notification: notification(link: link),
                                 settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
         defer { panel.close() }
-        panel.coalesce(notification(link: nil, recId: 76))
+        panel.coalesce(notification(link: nil, offset: 76))
         panel.setFrameOrigin(NSPoint(x: -5000, y: -5000))
         panel.showWithoutActivating()
         XCTAssertTrue(panel.isVisible)
@@ -448,11 +448,11 @@ final class MessageCopyMenuTests: XCTestCase {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let newest = notification(link: link)
         let tied = DoorayNotification(
-            recId: 78, title: newest.title, subtitle: nil, body: "Ready for review.", sender: "Jordan",
+            title: newest.title, subtitle: nil, body: "Ready for review.", sender: "Jordan",
             cleanBody: "Ready for review.", deliveredDate: newest.deliveredDate, isTest: true, channelId: newest.channelId
         )
         let earlier = DoorayNotification(
-            recId: 79, title: newest.title, subtitle: nil, body: "First draft.", sender: "Avery",
+            title: newest.title, subtitle: nil, body: "First draft.", sender: "Avery",
             cleanBody: "First draft.", deliveredDate: newest.deliveredDate.addingTimeInterval(-60), isTest: true,
             channelId: newest.channelId,
             attachment: NotificationAttachment(title: "First file", text: nil, titleLink: "https://example.com/old", colorHex: nil)
@@ -524,7 +524,7 @@ final class MessageCopyMenuTests: XCTestCase {
     func testOpenBannerAndCardContextMenusWithdrawWhenPrivacyTurnsOn() {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let first = notification(link: link)
-        let second = notification(link: nil, recId: 76)
+        let second = notification(link: nil, offset: 76)
 
         // 1. BannerPanel withdraws open trackingContextMenu when privacyModeEnabled becomes true.
         let panel = BannerPanel(notification: first, settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))

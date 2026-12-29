@@ -27,7 +27,6 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
         for idx in 0..<12 {
             messages.append(
                 DoorayNotification(
-                    recId: Int64(200 - idx),
                     title: "배포알림방",
                     subtitle: nil,
                     body: "김개발: 메시지 내용 \(idx) " + String(repeating: "긴 본문 텍스트 ", count: 5),
@@ -44,7 +43,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
                         colorHex: "#00cc66",
                         extraCount: 2
                     ) : nil,
-                    repeatCount: idx == 0 ? 3 : 1
+                    repeatCount: idx == 0 ? 3 : 1, channelSeq: Int64(200 - idx)
                 )
             )
         }
@@ -96,14 +95,13 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
                 title: "대화방 \(index)",
                 messages: [
                     DoorayNotification(
-                        recId: Int64(index + 1),
                         title: "대화방 \(index)",
                         subtitle: nil,
                         body: "메시지 \(index)",
                         priority: .group,
                         deliveredDate: now.addingTimeInterval(TimeInterval(-index * 10)),
                         isTest: false,
-                        channelId: "c-\(index)"
+                        channelId: "c-\(index)", channelSeq: Int64(index + 1)
                     ),
                 ]
             )
@@ -173,7 +171,6 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         var settings = SettingsSnapshot(displayMode: .dedicatedBoard, privacyModeEnabled: true)
         let msg = DoorayNotification(
-            recId: 10,
             title: "기밀프로젝트방",
             subtitle: "대외비 스레드",
             body: "김개발: 중요한 비밀번호 1234",
@@ -188,7 +185,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
                 text: "본문",
                 titleLink: "https://docs.example.dooray.com/1",
                 colorHex: "#ff0000"
-            )
+            ), channelSeq: 10
         )
         let card = ChannelCard(
             channelId: "sec-1",
@@ -378,7 +375,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
         let opaqueBackdrop = BoardColors.backdrop(opacity: .translucent, reduceTransparency: true)
         XCTAssertEqual(opaqueBackdrop.alphaComponent, 1.0, accuracy: 0.001)
 
-        let botMsg = DoorayNotification(recId: 1, title: "Jenkins", subtitle: nil, body: "성공", priority: .bot, deliveredDate: now, isTest: false, channelId: "b1")
+        let botMsg = DoorayNotification(title: "Jenkins", subtitle: nil, body: "성공", priority: .bot, deliveredDate: now, isTest: false, channelId: "b1", channelSeq: 1)
         let ticker = BotTickerBarView(
             frame: NSRect(x: 0, y: 0, width: 600, height: 38),
             botCards: [ChannelCard(channelId: "b1", title: "Jenkins", messages: [botMsg])],

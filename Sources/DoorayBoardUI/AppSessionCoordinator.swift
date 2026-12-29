@@ -302,17 +302,6 @@ public final class AppSessionCoordinator {
         }
         threadReplyWatcher?.onMessageChange = applyMessageChange
         roomFeed?.onMessageChange = applyMessageChange
-        threadReplyWatcher?.onThreadRead = { [weak self] channelId, seq, knownTitles, cutoff, tenantHost, accountGeneration in
-            Self.dispatchToMain { [weak self] in
-                guard let self else { return }
-                self.applyNotificationEffects {
-                    self.engine.markThreadRead(
-                        channelId: channelId, through: seq, knownTitles: knownTitles,
-                        unsequencedThrough: cutoff, tenantHost: tenantHost, accountGeneration: accountGeneration
-                    )
-                }
-            }
-        }
         threadReplyWatcher?.onThreadReadThrough = { [weak self] channelId, seq, tenantHost, accountGeneration in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
@@ -422,7 +411,7 @@ public final class AppSessionCoordinator {
             case .cancelCardSummary(let cardId):
                 boardSummaryRequests.removeValue(forKey: cardId)
                 summarizer?.cancelSummary(forCardId: cardId)
-            case .notifyActiveCountChanged, .notifyPromotedToMention:
+            case .notifyActiveCountChanged:
                 statusNeedsUpdate = true
             case .renderBoard, .showBanner, .updateBanner, .replaceBannerReceiptRow, .dismissBanner, .dismissAllBanners:
                 didChangeBoardOrBanners = true
@@ -495,13 +484,7 @@ public final class AppSessionCoordinator {
 
     public func handleReadSyncEvent(_ event: ReadSyncEvent) {
         switch event {
-        case .channelMappingDiscovered(let title, let channelId, let tenantHost, let accountGeneration):
-            applyNotificationEffects {
-                engine.backfillChannelId(title: title, channelId: channelId, tenantHost: tenantHost,
-                                         accountGeneration: accountGeneration).effects
-            }
-            refreshOpeningDestinations()
-        case .channelRead(let channelId, let knownTitles, let observedAt, let tenantHost, let accountGeneration, let clockGeneration):
+        case .channelRead(let channelId, let observedAt, let tenantHost, let accountGeneration, let clockGeneration):
             if let clockGeneration, clockGeneration != doorayLogWatcher.captureReadClockGeneration() { return }
             guard !engine.hasRetainedVerifiedThread(channelId: channelId, tenantHost: tenantHost,
                                                      accountGeneration: accountGeneration) else { return }
@@ -510,8 +493,7 @@ public final class AppSessionCoordinator {
                 originatingClockGeneration: clockGeneration
             )
             applyAdmissionEffects(engine.markObservedChannelRead(
-                channelId: channelId, knownTitles: knownTitles, observedAt: observedAt,
-                tenantHost: tenantHost, accountGeneration: accountGeneration
+                channelId: channelId, observedAt: observedAt, tenantHost: tenantHost, accountGeneration: accountGeneration
             ))
         case .roomsRead(let receipts, let tenantHost, let accountGeneration, let replacesDirectory):
             applyAdmissionEffects(engine.markRoomsRead(
@@ -747,9 +729,7 @@ public final class AppSessionCoordinator {
         attachmentEnricher.purgeCachesOnMemoryPressure(critical: critical)
         threadReplyWatcher?.purgeCachesOnMemoryPressure(critical: critical)
         summarizer?.purgeCachesOnMemoryPressure(critical: critical)
-        applyEffects(engine.purgeCachesOnMemoryPressure(
-            critical: critical, retainingAttachmentsFor: critical ? Set(recentServerMessages.lazy.map(\.id)) : []
-        ))
+        applyEffects(engine.purgeCachesOnMemoryPressure(critical: critical))
         if critical { onStatusIconNeedsUpdate?() }
         logger?.log("app", "memoryPressureHandled", level: .warning, fields: ["critical": .bool(critical)])
     }
@@ -840,7 +820,6 @@ public final class AppSessionCoordinator {
         unhideBoardIfNeeded()
         let settings = settingsStore.load()
         let item = NotificationClassifier.makeNotification(
-            recId: 0,
             title: "Dooray 테스트 알림",
             subtitle: "Dooray Messenger",
             body: "지정한 모니터에서 두레이 신규 알림이 정상 표시됩니다.",
@@ -1718,7 +1697,6 @@ public final class AppSessionCoordinator {
         unhideBoardIfNeeded()
         let settings = settingsStore.load()
         let testItem = NotificationClassifier.makeNotification(
-            recId: 0,
             title: title,
             subtitle: subtitle,
             body: body,

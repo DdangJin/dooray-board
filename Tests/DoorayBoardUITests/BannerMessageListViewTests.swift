@@ -222,8 +222,8 @@ final class BannerMessageListViewTests: XCTestCase {
     private func makeMessages(count: Int, startingAt start: Int = 0) -> [DoorayNotification] {
         (start..<(start + count)).map {
             DoorayNotification(
-                recId: Int64($0 + 1), title: "Example", subtitle: nil, body: "Original message \($0)",
-                sender: "Example Sender", deliveredDate: Date(timeIntervalSince1970: 1_800_000_000 + Double($0)), isTest: false
+                title: "Example", subtitle: nil, body: "Original message \($0)",
+                sender: "Example Sender", deliveredDate: Date(timeIntervalSince1970: 1_800_000_000 + Double($0)), isTest: false, channelId: "224", channelSeq: Int64($0 + 1)
             )
         }
     }

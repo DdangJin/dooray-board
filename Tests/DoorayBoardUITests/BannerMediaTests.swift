@@ -257,14 +257,13 @@ final class BannerMediaTests: XCTestCase {
 
     private func makeNotification(body: String, sender: String? = nil, rec: Int64 = 1) -> DoorayNotification {
         DoorayNotification(
-            recId: rec,
             title: "예제 대화방",
             subtitle: nil,
             body: body,
             sender: sender,
             deliveredDate: Date(timeIntervalSince1970: 1_800_000_000 + Double(rec)),
             isTest: false,
-            channelId: "demo-media"
+            channelId: "demo-media", channelSeq: rec
         )
     }
 }

@@ -19,15 +19,6 @@ func threadWatcherSnapshot(
     ])
 }
 
-func threadWatcherOSNotification(
-    _ channelId: String?, title: String, body: String, at date: Date, recId: Int64 = 1
-) -> DoorayNotification {
-    NotificationClassifier.makeNotification(
-        recId: recId, title: title, subtitle: nil, body: body, deliveredDate: date,
-        isTest: false, channelId: channelId, rule: MentionRule()
-    )
-}
-
 @Suite("DoorayThreadReplyWatcher Parity & WAPI Integration", .serialized)
 struct DoorayThreadReplyWatcherTests {
     private final class StubLogsFetcher: @unchecked Sendable, ChannelLogsFetching {
@@ -264,9 +255,9 @@ struct DoorayThreadReplyWatcherTests {
         // A short channel with our own posts is not evidence of a thread, even next to the overview.
         let overview = AppConstants.doorayThreadsOverviewChannelId
         watcher.seedRecentTransitions([
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId, fromTitle: "Monitor Alerts", toKnownTitles: []),
-            ChannelTransitionRecord(fromChannelId: threadId, toChannelId: overview, fromTitle: nil, toKnownTitles: []),
-            ChannelTransitionRecord(fromChannelId: overview, toChannelId: threadId, fromTitle: nil, toKnownTitles: []),
+            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId),
+            ChannelTransitionRecord(fromChannelId: threadId, toChannelId: overview),
+            ChannelTransitionRecord(fromChannelId: overview, toChannelId: threadId),
         ], activeChannelId: nil)
         watcher.flushForTesting()
         #expect(watcher.trackedThreadIdsForTesting.isEmpty)
@@ -274,7 +265,7 @@ struct DoorayThreadReplyWatcherTests {
 
         activeChannel.value = threadId
         watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId, fromTitle: "Monitor Alerts", toKnownTitles: ["Monitor Alerts | 메모리 읽기 에러 발생"]),
+            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId),
             activeChannelId: threadId
         )
         watcher.flushForTesting()
@@ -299,7 +290,7 @@ struct DoorayThreadReplyWatcherTests {
 
         activeChannel.value = "32520001"
         watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: threadId, toChannelId: "32520001", fromTitle: nil, toKnownTitles: ["Monitor Alerts"]),
+            ChannelTransitionRecord(fromChannelId: threadId, toChannelId: "32520001"),
             activeChannelId: "32520001"
         )
         watcher.flushForTesting()
@@ -392,7 +383,7 @@ struct DoorayThreadReplyWatcherTests {
             for: bigRoomId
         )
         watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: bigRoomId, fromTitle: "Monitor Alerts", toKnownTitles: []),
+            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: bigRoomId),
             activeChannelId: bigRoomId
         )
         watcher.flushForTesting()
@@ -449,7 +440,7 @@ struct DoorayThreadReplyWatcherTests {
             for: threadId
         )
         watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId, fromTitle: "백엔드팀방", toKnownTitles: ["백엔드팀방 | 초기 스레드"]),
+            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId),
             activeChannelId: threadId
         )
         watcher.flushForTesting()
@@ -620,7 +611,6 @@ struct DoorayThreadReplyWatcherTests {
             #expect(reply.priority == .group)
             #expect(reply.thread?.parentChannelId == "32520001")
             #expect(reply.thread?.topic == "장애 확인 스레드")
-            #expect(reply.channelLogId == "11")
             #expect(emitted.elements.map(\.channelSeq) == [2, 5])
             #expect(Set(watcher.recentNotifications.map(\.cleanBody)) == Set(emitted.elements.map(\.cleanBody)))
         }
@@ -666,7 +656,7 @@ struct DoorayThreadReplyWatcherTests {
             for: threadId
         )
         watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId, fromTitle: "개발방", toKnownTitles: ["개발방 | 스레드 시작"]),
+            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId),
             activeChannelId: "32520001"
         )
         watcher.flushForTesting()
@@ -746,7 +736,7 @@ struct DoorayThreadReplyWatcherTests {
             for: threadB
         )
         watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadB, fromTitle: "방B", toKnownTitles: ["방B | 스레드B 시작"]),
+            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadB),
             activeChannelId: "32520001"
         )
         watcher.flushForTesting()
@@ -829,12 +819,12 @@ struct DoorayThreadReplyWatcherTests {
             safetyPollInterval: 60.0
         )
         let emitted = LockedArray<DoorayNotification>()
-        let readSyncs = LockedArray<(String, Set<String>)>()
+        let readSyncs = LockedArray<(String, Int64)>()
         watcher.onNotifications = { items in
             for item in items { emitted.append(item) }
         }
-        watcher.onThreadRead = { chId, _, titles, _, _, _ in
-            readSyncs.append((chId, titles))
+        watcher.onThreadReadThrough = { chId, seq, _, _ in
+            readSyncs.append((chId, seq))
         }
 
         watcher.start()
@@ -968,7 +958,7 @@ struct DoorayThreadReplyWatcherTests {
 
         #expect(readSyncs.elements.count == 1)
         #expect(readSyncs.elements[0].0 == threadA)
-        #expect(readSyncs.elements[0].1.contains("[팀] 서비스 배포 | repo 서버 반영 확인"))
+        #expect(readSyncs.elements[0].1 == 3)
 
         // Advance threadC from seq 1 to seq 3 with only seq 3 in recentEntries -> backfills via fetchRecentChannelLogs!
         clock.advance(by: 60.0)

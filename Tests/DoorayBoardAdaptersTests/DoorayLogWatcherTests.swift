@@ -79,171 +79,6 @@ struct DoorayLogWatcherTests {
         }
     }
 
-    @Test(arguments: [false, true])
-    func clockRollbackDoesNotSuppressFreshArrivals(allRead: Bool) throws {
-        try withTempDirectory { dir in
-            let log = dir.appendingPathComponent("log.log")
-            try Data().write(to: log)
-            let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-            let settings = InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard))
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: log.path, clock: clock,
-                scheduler: scheduler, callbackQueue: nil
-            )
-            let engine = BoardEngine(
-                clock: clock, calendar: SystemCalendar(), settingsStore: settings,
-                scheduler: scheduler, readSyncWatcher: watcher
-            )
-            watcher.seedForTesting()
-            try append("[info] 노티 :: {\"channelId\":\"201\",\"title\":\"Room\"}\n", to: log.path)
-            let readLine = allRead
-                ? "[info] CountStore.data :: Set\n1 -> 0\n"
-                : "[info] TenantDataStore.data :: Set\n\"\" -> \"201\"\n"
-            try append(readLine, to: log.path)
-            watcher.readIncrementalForTesting()
-            if allRead { scheduler.advance(by: 1.2, drain: watcher.syncForTesting) }
-
-            func arrival(_ recId: Int64, _ body: String) -> DoorayNotification {
-                DoorayNotification(recId: recId, title: "Room", subtitle: nil, body: body,
-                                   deliveredDate: clock.now(), isTest: false)
-            }
-
-            engine.show(arrival(1, "Already read, arrived late"))
-            #expect(engine.snapshot.cards.isEmpty)
-
-            clock.advance(by: -3_600)
-            let fresh = arrival(2, "Unread after rollback")
-            engine.show(fresh)
-            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [fresh.id])
-
-            // Current-clock receipts still suppress genuinely late deliveries, but
-            // do not inherit the upper bound from the previous clock.
-            clock.advance(by: 5)
-            let newReadLine = allRead ? readLine : "[info] CountStore.data :: Set\n2 -> 1\n"
-            try append(newReadLine, to: log.path)
-            watcher.readIncrementalForTesting()
-            if allRead { scheduler.advance(by: 1.2, drain: watcher.syncForTesting) }
-            engine.show(arrival(3, "Already read on the current clock"))
-            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [fresh.id])
-
-            clock.advance(by: 5)
-            let newer = arrival(4, "Unread after the new receipt")
-            engine.show(newer)
-            #expect(Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) == [fresh.id, newer.id])
-        }
-    }
-
-    enum LateRoomReadEvidence {
-        case localLog, rolledBackLog, newerSequence, confirmedSequenceAfterRollback, serverCutoffOnly
-    }
-
-    @Test(arguments: [LateRoomReadEvidence.localLog, .rolledBackLog, .newerSequence,
-                      .confirmedSequenceAfterRollback, .serverCutoffOnly])
-    func lateOrdinaryCorrelationUsesTheOwningRoomsReadEvidence(evidence: LateRoomReadEvidence) throws {
-        try withTempDirectory { dir in
-            let log = dir.appendingPathComponent("log.log")
-            try Data().write(to: log)
-            let host = "fixture.dooray.com"
-            let channel = "201"
-            let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: log.path, clock: clock,
-                scheduler: scheduler, callbackQueue: nil, apiHostProvider: { host },
-                accountScopeProvider: { _ in .init(generation: 1) }
-            )
-            let engine = BoardEngine(
-                clock: clock, calendar: SystemCalendar(),
-                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll)),
-                scheduler: scheduler, readSyncWatcher: watcher
-            )
-            let logReads = LockedArray<String>()
-            watcher.onEvent = { event in
-                guard case .channelRead(let id, let titles, let observedAt, let tenantHost, let generation, _) = event else { return }
-                engine.markObservedChannelRead(channelId: id, knownTitles: titles, observedAt: observedAt,
-                                               tenantHost: tenantHost, accountGeneration: generation)
-                logReads.append(id)
-            }
-            watcher.seedForTesting()
-
-            func delivery(_ recId: Int64, generation: UInt64 = 1, tenant: String = host) -> DoorayNotification {
-                var item = DoorayNotification(recId: recId, title: "Shared", subtitle: nil, body: "Message \(recId)",
-                                              deliveredDate: clock.now(), isTest: false)
-                item.tenantHost = tenant
-                item.roomReadAccountGeneration = generation
-                return item
-            }
-            func correlate(_ delivery: DoorayNotification, in room: String = channel, generation: UInt64 = 1, seq: Int64 = 5) {
-                var match = DoorayNotification(recId: 0, title: delivery.title, subtitle: nil, body: delivery.body,
-                                               deliveredDate: delivery.deliveredDate.addingTimeInterval(-10), isTest: false,
-                                               channelId: room, channelSeq: seq)
-                match.tenantHost = delivery.tenantHost
-                match.roomReadAccountGeneration = generation
-                _ = engine.correlateReply(match, with: delivery.id)
-            }
-            func visible() -> Set<UUID> { Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) }
-
-            let target = delivery(1)
-            let otherRoom = delivery(2)
-            let previousAccount = delivery(3, generation: 0)
-            let otherTenant = delivery(4, tenant: "other.example.invalid")
-            let replayed = delivery(5)
-            let original = Set([target.id, otherRoom.id, previousAccount.id, otherTenant.id, replayed.id])
-            engine.showBatch([target, otherRoom, previousAccount, otherTenant, replayed])
-            try #require(visible() == original)
-
-            if evidence == .serverCutoffOnly {
-                // The watcher has cached the cutoff but Core has not received the sequence receipt.
-                watcher.recordServerRooms([
-                    ServerRoom(title: "Shared", updatedAt: clock.now(),
-                               receipt: RoomReadReceipt(channelId: channel, through: 4, unsequencedThrough: clock.now())),
-                ], tenantHost: host, accountGeneration: 1)
-                watcher.syncForTesting()
-                try #require(watcher.isAlreadyRead(channelId: channel, title: target.title, deliveredDate: target.deliveredDate,
-                                                   tenantHost: host, accountGeneration: 1))
-            } else {
-                try append("[info] ViewUrlStore.data :: Set\n[info] TenantDataStore.data :: Set\n\"\" -> \"201\"\n", to: log.path)
-                watcher.readIncrementalForTesting()
-                try #require(watcher.activeChannelId == channel)
-                try append("[info] CountStore.data :: Set\n2 -> 1\n", to: log.path)
-                watcher.readIncrementalForTesting()
-                try #require(logReads.elements == [channel])
-            }
-            if evidence == .newerSequence || evidence == .confirmedSequenceAfterRollback {
-                engine.markRoomsRead([
-                    RoomReadReceipt(channelId: channel, through: evidence == .newerSequence ? 4 : 5, unsequencedThrough: nil),
-                ], tenantHost: host, accountGeneration: 1)
-            }
-            try #require(visible() == original, "Reads cannot guess the room of an unresolved delivery")
-
-            let replayedCard = try #require(engine.snapshot.cards.first { $0.messages.map(\.id) == [replayed.id] })
-            engine.dismissCard(cardId: replayedCard.id)
-            engine.replayNotification(id: replayed.id)
-            try #require(visible() == original)
-            clock.advance(by: 5)
-            let afterCutoff = delivery(6)
-            engine.show(afterCutoff)
-
-            if evidence == .rolledBackLog || evidence == .confirmedSequenceAfterRollback {
-                clock.advance(by: -3_600)
-            }
-            correlate(target)
-            correlate(otherRoom, in: "202")
-            correlate(previousAccount)
-            #expect(engine.snapshot.recentNotifications.first { $0.id == previousAccount.id }?.channelSeq == nil)
-            correlate(previousAccount, generation: 0)
-            correlate(otherTenant)
-            correlate(replayed, seq: 4)
-            correlate(afterCutoff, seq: 7)
-
-            let retireTarget = evidence == .localLog || evidence == .confirmedSequenceAfterRollback
-            let expected = retireTarget ? original.subtracting([target.id]) : original
-            #expect(visible() == expected.union([afterCutoff.id]))
-            #expect(engine.snapshot.recentNotifications.first { $0.id == target.id }?.channelSeq == 5)
-        }
-    }
-
     @Test("A delayed legacy read retires older replays but preserves a newer explicit replay", arguments: [false, true], [false, true])
     func delayedLegacyReadPreservesNewerReplay(allRead: Bool, rollsBackBeforeLaterRead: Bool) throws {
         try withTempDirectory { dir in
@@ -274,17 +109,18 @@ struct DoorayLogWatcherTests {
                 case .allReadBefore(let before, let tenantHost, let accountGeneration, _):
                     engine.markObservedAllRead(before: before, tenantHost: tenantHost, accountGeneration: accountGeneration)
                     receipts.append(before)
-                case .channelRead(let id, let titles, let observedAt, let tenantHost, let accountGeneration, _):
-                    engine.markObservedChannelRead(channelId: id, knownTitles: titles, observedAt: observedAt,
+                case .channelRead(let id, let observedAt, let tenantHost, let accountGeneration, _):
+                    engine.markObservedChannelRead(channelId: id, observedAt: observedAt,
                                                    tenantHost: tenantHost, accountGeneration: accountGeneration)
                     receipts.append(observedAt)
                 default: break
                 }
             }
 
-            func delivery(_ recId: Int64, generation: UInt64 = 1, offset: TimeInterval = 0) -> DoorayNotification {
-                var item = DoorayNotification(recId: recId, title: "Fixture Room", subtitle: nil, body: "Message \(recId)",
-                                              deliveredDate: clock.now().addingTimeInterval(offset), isTest: false, channelId: "201")
+            func delivery(_ seq: Int64, generation: UInt64 = 1, offset: TimeInterval = 0) -> DoorayNotification {
+                var item = DoorayNotification(title: "Fixture Room", subtitle: nil, body: "Message \(seq)",
+                                              deliveredDate: clock.now().addingTimeInterval(offset), isTest: false,
+                                              channelId: "201", channelSeq: seq)
                 item.tenantHost = host
                 item.roomReadAccountGeneration = generation
                 return item
@@ -369,8 +205,8 @@ struct DoorayLogWatcherTests {
                 clock.set(originalTime.addingTimeInterval(-3_600))
                 // The discovery path can see the rollback before any receipt callbacks run.
                 watcher.readIncrementalForTesting()
-                let fresh = DoorayNotification(recId: 1, title: "Room", subtitle: nil, body: "Fresh unread",
-                                               deliveredDate: clock.now(), isTest: false)
+                let fresh = DoorayNotification(title: "Room", subtitle: nil, body: "Fresh unread",
+                                               deliveredDate: clock.now(), isTest: false, channelId: "201", channelSeq: 1)
                 engine.show(fresh, bypassFilter: true)
                 return fresh
             }
@@ -405,8 +241,8 @@ struct DoorayLogWatcherTests {
                 case .roomsRead(let receipts, let tenantHost, let generation, let replacesDirectory):
                     engine.markRoomsRead(receipts, tenantHost: tenantHost, accountGeneration: generation,
                                          replacesDirectory: replacesDirectory)
-                case .channelRead(let id, let titles, let observedAt, let tenantHost, let generation, _):
-                    engine.markObservedChannelRead(channelId: id, knownTitles: titles, observedAt: observedAt,
+                case .channelRead(let id, let observedAt, let tenantHost, let generation, _):
+                    engine.markObservedChannelRead(channelId: id, observedAt: observedAt,
                                                    tenantHost: tenantHost, accountGeneration: generation)
                 default:
                     break
@@ -417,28 +253,28 @@ struct DoorayLogWatcherTests {
             watcher.readIncrementalForTesting()
             try #require(watcher.activeChannelId == room)
 
-            func delivery(_ id: Int64, sequence: Int64?) -> DoorayNotification {
-                var item = DoorayNotification(recId: id, title: "Room", subtitle: nil, body: "Message \(id)",
+            func delivery(sequence: Int64) -> DoorayNotification {
+                var item = DoorayNotification(title: "Room", subtitle: nil, body: "Message \(sequence)",
                                               deliveredDate: clock.now(), isTest: false, channelId: room, channelSeq: sequence)
                 item.tenantHost = host
                 item.roomReadAccountGeneration = 0
                 return item
             }
-            let unread = delivery(1, sequence: 5)
-            let legacy = delivery(2, sequence: nil)
-            engine.showBatch([unread, legacy], bypassFilter: true)
+            let read = delivery(sequence: 4)
+            let unread = delivery(sequence: 5)
+            engine.showBatch([read, unread], bypassFilter: true)
             func visible() -> Set<UUID> { Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) }
-            try #require(visible() == [unread.id, legacy.id])
+            try #require(visible() == [read.id, unread.id])
 
             func publishRoomRead(through sequence: Int64) {
                 watcher.recordServerRooms([
                     ServerRoom(title: "Room", updatedAt: clock.now(),
-                               receipt: RoomReadReceipt(channelId: room, through: sequence, unsequencedThrough: nil)),
+                               receipt: RoomReadReceipt(channelId: room, through: sequence)),
                 ], tenantHost: host, accountGeneration: 0)
                 watcher.syncForTesting()
             }
             publishRoomRead(through: 4)
-            try #require(visible() == [unread.id, legacy.id])
+            try #require(visible() == [unread.id])
 
             try append("[info] CountStore.data :: Set\n3 -> 2\n", to: log.path)
             watcher.readIncrementalForTesting()
@@ -477,17 +313,17 @@ struct DoorayLogWatcherTests {
                 callbacks.suspend()
                 defer { callbacks.resume() }
                 let cutoff = clock.now()
-                let receipt = RoomReadReceipt(channelId: "201", through: 5, unsequencedThrough: cutoff)
+                let receipt = RoomReadReceipt(channelId: "201", through: 5)
                 watcher.recordServerRooms([ServerRoom(title: "Room", updatedAt: cutoff, receipt: receipt)],
                                           tenantHost: host, accountGeneration: 0)
                 watcher.syncForTesting()
                 clock.advance(by: -3_600)
 
-                var fresh = DoorayNotification(recId: 1, title: "Room", subtitle: nil, body: "Fresh unread",
-                                               deliveredDate: clock.now(), isTest: false)
+                var fresh = DoorayNotification(title: "Room", subtitle: nil, body: "Fresh unread",
+                                               deliveredDate: clock.now(), isTest: false, channelId: "201", channelSeq: 6)
                 fresh.tenantHost = host
                 fresh.roomReadAccountGeneration = 0
-                var sequenced = DoorayNotification(recId: 2, title: "Room", subtitle: nil, body: "Known read",
+                var sequenced = DoorayNotification(title: "Room", subtitle: nil, body: "Known read",
                                                    deliveredDate: clock.now(), isTest: false)
                 sequenced.tenantHost = host
                 sequenced.roomReadAccountGeneration = 0
@@ -506,7 +342,7 @@ struct DoorayLogWatcherTests {
     }
 
     @Test(arguments: [false, true])
-    func delayedLogReadFromBeforeRollbackDoesNotSuppressCurrentDelivery(allRead: Bool) throws {
+    func logReadFromBeforeRollbackIsNotReported(allRead: Bool) throws {
         try withTempDirectory { dir in
             let log = dir.appendingPathComponent("log.log")
             try Data().write(to: log)
@@ -519,6 +355,14 @@ struct DoorayLogWatcherTests {
                 logDirPath: dir.path, logFilePath: log.path, clock: clock,
                 calendar: LogCalendar(current: LockedBox(calendar)), scheduler: scheduler, callbackQueue: nil
             )
+            let reads = LockedArray<Date>()
+            watcher.onEvent = { event in
+                switch event {
+                case .channelRead(_, let observedAt, _, _, _): reads.append(observedAt)
+                case .allReadBefore(let date, _, _, _): reads.append(date)
+                default: break
+                }
+            }
             watcher.seedForTesting()
             watcher.readIncrementalForTesting()
 
@@ -527,12 +371,13 @@ struct DoorayLogWatcherTests {
             clock.advance(by: -3_600)
             watcher.readIncrementalForTesting()
             if allRead { scheduler.advance(by: 1.2, drain: watcher.syncForTesting) }
-            #expect(!watcher.isAlreadyRead(channelId: "201", title: "Room", deliveredDate: clock.now()))
+            #expect(watcher.activeChannelId == (allRead ? nil : "201"))
+            #expect(reads.isEmpty)
         }
     }
 
-    @Test("Buffers split multi-byte UTF-8 line until newline and emits mapping")
-    func splitUtf8LineAndMapping() throws {
+    @Test("Buffers a line split inside a multi-byte character until its newline arrives")
+    func splitUtf8Line() throws {
         try withTempDirectory { dir in
             let logPath = dir.appendingPathComponent("log.log").path
             FileManager.default.createFile(atPath: logPath, contents: Data())
@@ -547,338 +392,25 @@ struct DoorayLogWatcherTests {
                 callbackQueue: nil
             )
 
-            let discovered = LockedArray<(String, String)>()
+            let opened = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let chId, _, _) = event {
-                    discovered.append((title, chId))
-                }
+                if case .channelTransition(let transition) = event { opened.append(transition.toChannelId) }
             }
             watcher.seedForTesting()
 
-            let title = "코어 CountStore.data :: Set"
-            let utf8Line = "[2026-12-02 10:00:00.000] [info] 노티 :: {\"channelId\":\"55501\",\"title\":\"\(title)\"}\n"
-            let utf8Data = Data(utf8Line.utf8)
-            let titleMarker = try #require(utf8Line.range(of: "코어")?.lowerBound)
-            let byteOffset = utf8Line.utf8.distance(from: utf8Line.startIndex, to: titleMarker) + 1
+            let record = "[2026-12-02 10:00:00.000] [info] 코어 TenantDataStore.data :: Set\n\"\" -> \"55501\"\n"
+            let utf8Data = Data(record.utf8)
+            let marker = try #require(record.range(of: "코어")?.lowerBound)
+            let byteOffset = record.utf8.distance(from: record.startIndex, to: marker) + 1
 
             try appendData(Data(utf8Data.prefix(byteOffset)), to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
-            // PARITY_MATRIX §1.8 L660
-            #expect(watcher.lookupChannelId(forTitle: title) == nil)
+            #expect(watcher.activeChannelId == nil)
 
             try appendData(Data(utf8Data.dropFirst(byteOffset)), to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
-            // PARITY_MATRIX §1.8 L670-671
-            #expect(watcher.lookupChannelId(forTitle: title) == "55501")
-            #expect(discovered.elements.contains(where: { $0.0 == title && $0.1 == "55501" }))
-        }
-    }
-
-    @Test("Startup keeps the valid room mapping when a later notification ID is not ASCII digits",
-          arguments: ["undefined", "５５５０２"])
-    func rejectsInvalidSeededNotificationMapping(channelId: String) throws {
-        try withTempDirectory { dir in
-            let logFile = dir.appendingPathComponent("log.log")
-            let lines = """
-            [info] 노티 :: {"channelId":"55501","title":"Release Room"}
-            [info] 노티 :: {"channelId":"\(channelId)","title":"Release Room"}
-
-            """
-            try lines.write(to: logFile, atomically: true, encoding: .utf8)
-            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: logFile.path, callbackQueue: nil)
-
-            watcher.seedForTesting()
-
-            #expect(watcher.lookupChannelId(forTitle: "Release Room") == "55501")
-        }
-    }
-
-    @Test("An existing card opens the room even if a malformed log ID precedes the valid ID",
-          arguments: [false, true])
-    func invalidNotificationMappingDoesNotPoisonExistingCard(injectInvalid: Bool) throws {
-        try withTempDirectory { dir in
-            let logFile = dir.appendingPathComponent("log.log")
-            let configFile = dir.appendingPathComponent("config.json")
-            try Data().write(to: logFile)
-            try #"{"tenantDomains":[{"id":"t-1","default":true,"domain":"alpha.dooray.com"}]}"#
-                .write(to: configFile, atomically: true, encoding: .utf8)
-
-            let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-            let store = InMemorySettingsStore(initial: SettingsSnapshot(
-                displayMode: .dedicatedBoard, filterMode: .priorityAll,
-                doorayMemberId: "998877", useDeepLinkOnCardClick: true
-            ))
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: logFile.path,
-                clock: clock, scheduler: scheduler, settingsStore: store, callbackQueue: nil
-            )
-            let engine = BoardEngine(
-                clock: clock, calendar: SystemCalendar(), settingsStore: store, scheduler: scheduler,
-                deepLinkResolver: DoorayDeepLinkResolver(configPath: configFile.path), readSyncWatcher: watcher
-            )
-            let title = "Release Room"
-            let discovered = LockedArray<String>()
-            watcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let channelId, _, _) = event {
-                    discovered.append(channelId)
-                    _ = engine.backfillChannelId(title: title, channelId: channelId)
-                }
-            }
-            watcher.seedForTesting()
-            _ = engine.show(NotificationClassifier.makeNotification(
-                recId: 1, title: title, subtitle: nil, body: "Alex: Release is ready",
-                deliveredDate: clock.now(), isTest: false, channelId: nil, rule: store.load().mentionRule
-            ))
-            let card = try #require(engine.snapshot.cards.first)
-            try #require(card.channelId == nil)
-
-            if injectInvalid {
-                try append("[info] 노티 :: {\"channelId\":\"undefined\",\"title\":\"Release Room\"}\n", to: logFile.path)
-                watcher.readIncrementalForTesting()
-                #expect(watcher.lookupChannelId(forTitle: title) == nil)
-            }
-
-            try append("[info] 노티 :: {\"channelId\":\"55501\",\"title\":\"Release Room\"}\n", to: logFile.path)
-            watcher.readIncrementalForTesting()
-            #expect(watcher.lookupChannelId(forTitle: title) == "55501")
-            #expect(discovered.elements == ["55501"])
-            #expect(engine.snapshot.cards.first?.channelId == "55501")
-
-            let url = try #require(URL(string: "dooray-messenger-pubo://alpha.dooray.com/messenger/channel/55501?memberId=998877"))
-            let activation = engine.activateCard(cardId: card.id)
-            #expect(activation.contains(.executeActivation(.openDeepLink(url))))
-        }
-    }
-
-    @Test("First launch opens only Messenger until a fresh mapping can be attributed",
-          arguments: [DisplayMode.dedicatedBoard, .banner])
-    func firstLaunchDoesNotAttributeUnknownLogHistory(mode: DisplayMode) throws {
-        try assertFirstLaunchMapping(mode: mode, initialLog: .existing)
-    }
-
-    @Test("A log created after verified absence records the first room candidate",
-          arguments: [DisplayMode.dedicatedBoard, .banner])
-    func firstLaunchLearnsFromFirstCreatedLog(mode: DisplayMode) throws {
-        try assertFirstLaunchMapping(mode: mode, initialLog: .missing)
-    }
-
-    @Test("A permission failure at startup does not verify the existing log",
-          arguments: [DisplayMode.dedicatedBoard, .banner])
-    func firstLaunchSkipsInitiallyInaccessibleLog(mode: DisplayMode) throws {
-        try assertFirstLaunchMapping(mode: mode, initialLog: .inaccessible)
-    }
-
-    private enum InitialLog {
-        case existing, missing, inaccessible
-    }
-
-    private func assertFirstLaunchMapping(mode: DisplayMode, initialLog: InitialLog) throws {
-        try withTempDirectory { dir in
-            let log = dir.appendingPathComponent("log.log")
-            let archivedLog = dir.appendingPathComponent("2026-12-01.log")
-            let config = dir.appendingPathComponent("config.json")
-            let liveTitle = "Shared Room"
-            let archivedTitle = "Archived Room"
-            if initialLog != .missing {
-                try Data("[info] 노티 :: {\"channelId\":\"201\",\"title\":\"Shared Room\"}\n".utf8).write(to: log)
-            }
-            if initialLog == .inaccessible {
-                try #require(chmod(log.path, 0) == 0)
-                let fd = open(log.path, O_RDONLY)
-                let openError = errno
-                if fd >= 0 { close(fd) }
-                try #require(fd == -1 && openError == EACCES)
-            }
-            try Data("[info] 노티 :: {\"channelId\":\"202\",\"title\":\"Archived Room\"}\n".utf8).write(to: archivedLog)
-            try writeTenant("beta", to: config)
-            let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-            let settings = InMemorySettingsStore(initial: SettingsSnapshot(
-                displayMode: mode, filterMode: .priorityAll, doorayMemberId: "42", useDeepLinkOnCardClick: true
-            ))
-            let resolver = DoorayDeepLinkResolver(configPath: config.path)
-            func makeWatcher() -> DoorayLogWatcher {
-                DoorayLogWatcher(
-                    logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
-                    settingsStore: settings, callbackQueue: nil, apiHostProvider: { resolver.apiHost }
-                )
-            }
-            func makeEngine(_ watcher: DoorayLogWatcher) -> BoardEngine {
-                BoardEngine(clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
-                            deepLinkResolver: resolver, readSyncWatcher: watcher)
-            }
-            func deliver(_ id: Int64, title: String, channelId: String? = nil, to engine: BoardEngine) -> DoorayNotification {
-                var item = NotificationClassifier.makeNotification(
-                    recId: id, title: title, subtitle: nil, body: "Alex: Message \(id)",
-                    deliveredDate: clock.now(), isTest: false, channelId: channelId, rule: settings.load().mentionRule
-                )
-                item.tenantHost = resolver.apiHost
-                _ = engine.show(item)
-                return item
-            }
-            func activates(_ item: DoorayNotification, as action: ActivationAction, in engine: BoardEngine) -> Bool {
-                let effects = engine.activateNotification(notificationId: item.id)
-                return effects.contains(.executeActivation(action))
-                    || effects.contains(.executeBannerActivation(action, notificationId: item.id))
-            }
-
-            let watcher = makeWatcher()
-            watcher.seedForTesting()
-            #expect(settings.load().cachedTitleToChannelId.isEmpty)
-            let engine = makeEngine(watcher)
-            for (id, title) in [(1, liveTitle), (2, archivedTitle)] {
-                #expect(watcher.lookupChannelId(forTitle: title) == nil)
-                #expect(activates(deliver(Int64(id), title: title, to: engine), as: .activateMessenger, in: engine))
-            }
-
-            let fresh = deliver(3, title: liveTitle, to: engine)
-            watcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let id, let tenantHost, let accountGeneration) = event {
-                    _ = engine.backfillChannelId(title: title, channelId: id, tenantHost: tenantHost, accountGeneration: accountGeneration)
-                }
-            }
-            if initialLog == .inaccessible {
-                watcher.readIncrementalForTesting()
-                try #require(chmod(log.path, 0o600) == 0)
-                watcher.readIncrementalForTesting()
-                #expect(watcher.lookupChannelId(forTitle: liveTitle) == nil)
-                #expect(activates(fresh, as: .activateMessenger, in: engine))
-            }
-
-            let record = "[info] 노티 :: {\"channelId\":\"301\",\"title\":\"Shared Room\"}\n"
-            if initialLog == .missing {
-                try Data(record.utf8).write(to: log)
-            } else {
-                try append(record, to: log.path)
-            }
-            watcher.readIncrementalForTesting()
-            let freshURL = try #require(URL(string: "dooray-messenger-pubo://beta.dooray.com/messenger/channel/301?memberId=42"))
-            #expect(watcher.lookupChannelId(forTitle: liveTitle) == "301")
-            #expect(activates(fresh, as: .openDeepLink(freshURL), in: engine))
-            #expect(activates(deliver(5, title: liveTitle, channelId: "301", to: engine), as: .openDeepLink(freshURL), in: engine))
-
-            let restarted = makeWatcher()
-            restarted.seedForTesting()
-            #expect(settings.load().cachedTitleToChannelId == [liveTitle: "301"])
-            #expect(restarted.lookupChannelId(forTitle: liveTitle) == "301")
-            #expect(restarted.lookupChannelId(forTitle: archivedTitle) == nil)
-            let restartedEngine = makeEngine(restarted)
-            #expect(activates(deliver(4, title: liveTitle, to: restartedEngine), as: .openDeepLink(freshURL), in: restartedEngine))
-            #expect(activates(deliver(6, title: liveTitle, channelId: "301", to: restartedEngine),
-                              as: .openDeepLink(freshURL), in: restartedEngine))
-        }
-    }
-
-    @Test("A timestamp after the baseline does not verify startup history",
-          arguments: [false, true])
-    func scopedRestartRejectsFutureDatedUnknownHistory(rotated: Bool) throws {
-        try withTempDirectory { dir in
-            let log = dir.appendingPathComponent("log.log")
-            let oldFile = rotated ? dir.appendingPathComponent("2026-12-01.log") : log
-            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 0))
-            let host = "alpha.dooray.com"
-            var initial = SettingsSnapshot(cachedTitleToChannelId: ["Verified Room": "301"])
-            initial.cachedTitleMappingScope = TitleMappingScope(
-                discriminator: alphaMappingDiscriminator, historyCutoff: clock.now()
-            )
-            let settings = InMemorySettingsStore(initial: initial)
-            try Data("[2026-12-01 00:00:00.000] [info] 노티 :: {\"channelId\":\"201\",\"title\":\"Unknown Room\"}\n".utf8)
-                .write(to: oldFile)
-            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: log.path, clock: clock,
-                                           settingsStore: settings, callbackQueue: nil, apiHostProvider: { host })
-            watcher.seedForTesting()
-
-            #expect(watcher.lookupChannelId(forTitle: "Verified Room") == "301")
-            #expect(watcher.lookupChannelId(forTitle: "Unknown Room") == nil)
-            #expect(settings.load().cachedTitleToChannelId == ["Verified Room": "301"])
-        }
-    }
-
-    // SHA-256 of the synthetic Alpha host, as stored in existing preferences.
-    private var alphaMappingDiscriminator: String {
-        "ce03b4642250b0430fae4f2d1803ac979f474a21ef5883c91d35f6b6dbc2b420"
-    }
-
-    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
-    func tenantSwitchDoesNotOpenOldTitleMapping(mode: DisplayMode, sameHost: Bool) throws {
-        try withTempDirectory { dir in
-            let log = dir.appendingPathComponent("log.log")
-            let config = dir.appendingPathComponent("config.json")
-            let title = "Shared Room"
-            try Data("[info] 노티 :: {\"channelId\":\"201\",\"title\":\"Shared Room\"}\n".utf8).write(to: log)
-            try writeTenant("alpha", to: config)
-            let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-            var initial = SettingsSnapshot(
-                displayMode: mode, filterMode: .priorityAll,
-                doorayMemberId: "42", useDeepLinkOnCardClick: true
-            )
-            initial.cachedTitleMappingScope = TitleMappingScope(discriminator: alphaMappingDiscriminator, historyCutoff: nil)
-            let settings = InMemorySettingsStore(initial: initial)
-            let resolver = DoorayDeepLinkResolver(configPath: config.path)
-            let generation = LockedBox(UInt64(0))
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: log.path, clock: clock,
-                scheduler: scheduler, settingsStore: settings, callbackQueue: nil,
-                apiHostProvider: { resolver.apiHost }, accountScopeProvider: { _ in .init(generation: generation.value) }
-            )
-            watcher.seedForTesting()
-            let engine = BoardEngine(
-                clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
-                deepLinkResolver: resolver, readSyncWatcher: watcher
-            )
-            let discoveries = LockedArray<ReadSyncEvent>()
-            watcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let id, let tenantHost, let accountGeneration) = event {
-                    discoveries.append(event)
-                    _ = engine.backfillChannelId(title: title, channelId: id, tenantHost: tenantHost, accountGeneration: accountGeneration)
-                }
-            }
-            func deliver(_ id: Int64, channelId: String? = nil) -> DoorayNotification {
-                var item = NotificationClassifier.makeNotification(
-                    recId: id, title: title, subtitle: nil, body: "Alex: Message \(id)",
-                    deliveredDate: clock.now(), isTest: false, channelId: channelId, rule: settings.load().mentionRule
-                )
-                item.tenantHost = resolver.apiHost
-                item.roomReadAccountGeneration = generation.value
-                _ = engine.show(item)
-                return item
-            }
-            func activated(_ item: DoorayNotification, as action: ActivationAction) -> Bool {
-                let effects = engine.activateNotification(notificationId: item.id)
-                return effects.contains(.executeActivation(action))
-                    || effects.contains(.executeBannerActivation(action, notificationId: item.id))
-            }
-
-            let existing = deliver(1, channelId: "201")
-            let oldURL = try #require(URL(string: "dooray-messenger-pubo://alpha.dooray.com/messenger/channel/201?memberId=42"))
-            try #require(activated(existing, as: .openDeepLink(oldURL)))
-
-            if sameHost { generation.value = 1 } else { try writeTenant("beta", to: config) }
-            let host = try #require(resolver.apiHost)
-            try #require(host == (sameHost ? "alpha.dooray.com" : "beta.dooray.com"))
-            #expect(activated(existing, as: .activateMessenger))
-            #expect(watcher.lookupChannelId(forTitle: title) == nil)
-            let arriving = deliver(2)
-            #expect(activated(arriving, as: .activateMessenger))
-            watcher.readIncrementalForTesting()
-            #expect(settings.load().cachedTitleToChannelId[title] == nil)
-
-            try append("[info] 노티 :: {\"channelId\":\"301\",\"title\":\"Shared Room\"}\n", to: log.path)
-            watcher.readIncrementalForTesting()
-            let newURL = try #require(URL(string: "dooray-messenger-pubo://\(host)/messenger/channel/301?memberId=42"))
-            #expect(discoveries.elements == [
-                .channelMappingDiscovered(title: title, channelId: "301", tenantHost: host, accountGeneration: generation.value)
-            ])
-            #expect(watcher.lookupChannelId(forTitle: title) == "301")
-            #expect(activated(arriving, as: .openDeepLink(newURL)))
-            #expect(activated(existing, as: .activateMessenger))
-            #expect(engine.snapshot.recentNotifications.first { $0.id == existing.id }?.channelId == "201")
-            #expect(engine.visibleCount == 2)
-            #expect(activated(deliver(3, channelId: "301"), as: .openDeepLink(newURL)))
-            #expect(engine.visibleCount == 3)
-            #expect(settings.load().cachedTitleToChannelId[title] == "301")
+            #expect(watcher.activeChannelId == "55501")
+            #expect(opened.elements == ["55501"])
         }
     }
 
@@ -901,7 +433,7 @@ struct DoorayLogWatcherTests {
             let allReads = LockedArray<Date>()
             watcher.onEvent = { event in
                 switch event {
-                case .channelRead(let id, _, _, _, _, _): reads.append(id)
+                case .channelRead(let id, _, _, _, _): reads.append(id)
                 case .allReadBefore(let date, _, _, _): allReads.append(date)
                 default: break
                 }
@@ -911,14 +443,11 @@ struct DoorayLogWatcherTests {
             try append("[info] CountStore.data :: Set\n1 -> 0\n[info] TenantDataStore.data :: Set\n", to: log.path)
             watcher.readIncrementalForTesting()
             try #require(reads.elements == ["201"])
-            try #require(watcher.isAlreadyRead(channelId: "201", title: "Shared Room", deliveredDate: clock.now()))
             watcher.recordSimulatedRead(channelId: nil)
 
             try writeTenant("beta", to: config)
             try #require(resolver.apiHost == "beta.dooray.com")
             #expect(watcher.activeChannelId == nil)
-            #expect(!watcher.isAlreadyRead(channelId: "201", title: "Shared Room", deliveredDate: clock.now()))
-            #expect(!watcher.isAlreadyRead(channelId: nil, title: "", deliveredDate: clock.now()))
             try append("\"201\" -> \"202\"\n", to: log.path)
             watcher.readIncrementalForTesting()
             scheduler.advance(by: 1.2, drain: watcher.syncForTesting)
@@ -965,7 +494,8 @@ struct DoorayLogWatcherTests {
             watcher.readIncrementalForTesting()
             let oldZero = clock.now()
             let previous = DoorayNotification(
-                recId: 2, title: "Room", subtitle: nil, body: "Previous account alert", deliveredDate: oldZero, isTest: false
+                title: "Room", subtitle: nil, body: "Previous account alert", deliveredDate: oldZero, isTest: false,
+                channelId: "201", channelSeq: 1
             )
             var oldArrival = previous
             oldArrival.tenantHost = host
@@ -978,8 +508,8 @@ struct DoorayLogWatcherTests {
 
             if changesAccount { accountGeneration.withLock { $0 += 1 } }
             var arrival = DoorayNotification(
-                recId: 1, title: "Room", subtitle: nil, body: "Incoming alert",
-                deliveredDate: oldZero, isTest: false
+                title: "Room", subtitle: nil, body: "Incoming alert",
+                deliveredDate: oldZero, isTest: false, channelId: "201", channelSeq: 2
             )
             arrival.tenantHost = host
             arrival.roomReadAccountGeneration = accountGeneration.value
@@ -1031,14 +561,7 @@ struct DoorayLogWatcherTests {
                 try append("[info] CountStore.data :: Set\n2 -> 0\n", to: log.path)
                 watcher.readIncrementalForTesting()
                 scheduler.advance(by: 1.2, drain: watcher.syncForTesting)
-                try #require(watcher.isAlreadyRead(
-                    channelId: nil, title: "", deliveredDate: clock.now(), tenantHost: host, accountGeneration: 0
-                ))
                 accountGeneration.withLock { $0 += 1 }
-                let suppressed = watcher.isAlreadyRead(
-                    channelId: nil, title: "", deliveredDate: clock.now(), tenantHost: host, accountGeneration: 0
-                )
-                #expect(!suppressed)
             }
 
             try enqueueReceiptAndChangeAccount()
@@ -1071,8 +594,8 @@ struct DoorayLogWatcherTests {
             )
             watcher.onEvent = { event in
                 switch event {
-                case .channelRead(let id, let titles, let observedAt, let tenantHost, let accountGeneration, _):
-                    engine.markObservedChannelRead(channelId: id, knownTitles: titles, observedAt: observedAt,
+                case .channelRead(let id, let observedAt, let tenantHost, let accountGeneration, _):
+                    engine.markObservedChannelRead(channelId: id, observedAt: observedAt,
                                                    tenantHost: tenantHost, accountGeneration: accountGeneration)
                 case .allReadBefore(let before, let tenantHost, let accountGeneration, _):
                     engine.markObservedAllRead(before: before, tenantHost: tenantHost, accountGeneration: accountGeneration)
@@ -1083,6 +606,7 @@ struct DoorayLogWatcherTests {
                 engine?.hasRetainedVerifiedThread(channelId: id, tenantHost: host, accountGeneration: account) == true
             }
             let channel = "201"
+            let sequence = LockedBox(Int64(0))
             func delivery(
                 _ body: String, host: String?, channelId: String = "201", account: UInt64? = nil, previousOwner: Bool = false
             ) -> DoorayNotification {
@@ -1090,8 +614,12 @@ struct DoorayLogWatcherTests {
                 let thread = allRead || previousOwner
                     ? ThreadIdentity(channelId: channelId, parentRoom: "Shared Room", topic: "Shared Topic") : nil
                 let title = thread == nil ? "Shared Room" : "Shared Room | Shared Topic"
-                var item = DoorayNotification(recId: 0, title: title, subtitle: nil, body: body,
-                                              deliveredDate: clock.now(), isTest: false, channelId: channelId, thread: thread)
+                let seq = sequence.withLock { value -> Int64 in
+                    value += 1
+                    return value
+                }
+                var item = DoorayNotification(title: title, subtitle: nil, body: body, deliveredDate: clock.now(),
+                                              isTest: false, channelId: channelId, thread: thread, channelSeq: seq)
                 item.tenantHost = host
                 item.roomReadAccountGeneration = account
                 return item
@@ -1113,10 +641,6 @@ struct DoorayLogWatcherTests {
             let betaOther = delivery("beta other room", host: resolver.apiHost, channelId: "202", account: sameHost ? generation.value : nil)
             engine.showBatch([beta, betaOther])
             try #require(visibleIDs() == [alpha.id, beta.id, betaOther.id])
-            let lateAlpha = delivery("late alpha", host: alpha.tenantHost,
-                                     account: alpha.roomReadAccountGeneration, previousOwner: true)
-            let lateBeta = delivery("late beta", host: beta.tenantHost, account: beta.roomReadAccountGeneration)
-            let unowned = delivery("unowned", host: beta.tenantHost)
 
             try append("[info] CountStore.data :: Set\n3 -> \(allRead ? 0 : 2)\n", to: log.path)
             watcher.readIncrementalForTesting()
@@ -1124,9 +648,6 @@ struct DoorayLogWatcherTests {
             let expected: Set<UUID> = allRead ? [alpha.id] : [alpha.id, betaOther.id]
             #expect(visibleIDs() == expected, "A local read removes only matching Beta alerts")
 
-            engine.showBatch(sameHost ? [lateAlpha, lateBeta, unowned] : [lateAlpha, lateBeta])
-            let retainedLate: Set<UUID> = sameHost ? [lateAlpha.id, unowned.id] : [lateAlpha.id]
-            #expect(visibleIDs() == expected.union(retainedLate), "Read suppression also follows the original owner")
             engine.markAllRead(includeTest: true)
             #expect(visibleIDs().isEmpty, "Explicit read-all is not scoped to the current tenant")
         }
@@ -1157,12 +678,6 @@ struct DoorayLogWatcherTests {
             #expect(read.accountGeneration == 7)
             #expect(read.observedAt == observedAt)
             #expect(read.clockGeneration == watcher.captureReadClockGeneration())
-            #expect(watcher.isAlreadyRead(channelId: channel, title: "", deliveredDate: observedAt,
-                                          tenantHost: host, accountGeneration: 7))
-            #expect(!watcher.isAlreadyRead(channelId: channel, title: "", deliveredDate: observedAt,
-                                           tenantHost: host, accountGeneration: 6))
-            #expect(!watcher.isAlreadyRead(channelId: "202", title: "", deliveredDate: observedAt,
-                                           tenantHost: host, accountGeneration: 7))
         }
     }
 
@@ -1192,9 +707,7 @@ struct DoorayLogWatcherTests {
                 defer { callbacks.resume() }
                 try append("[info] CountStore.data :: Set\n1 -> 0\n", to: log.path)
                 watcher.readIncrementalForTesting()
-                let observedAt = clock.now()
                 scheduler.advance(by: 1.2, drain: watcher.syncForTesting)
-                try #require(watcher.isAlreadyRead(channelId: nil, title: "", deliveredDate: observedAt))
                 try writeTenant("beta", to: config)
                 watcher.readIncrementalForTesting()
             }
@@ -1209,50 +722,6 @@ struct DoorayLogWatcherTests {
             scheduler.advance(by: 1.2, drain: watcher.syncForTesting)
             callbacks.sync {}
             #expect(receipts.elements == [observedAt])
-        }
-    }
-
-    @Test(arguments: [false, true])
-    func tenantScopedCacheAfterRestart(switchesTenant: Bool) throws {
-        try withTempDirectory { dir in
-            let (suiteName, defaults) = makeIsolatedUserDefaults()
-            defer { defaults.removePersistentDomain(forName: suiteName) }
-            let log = dir.appendingPathComponent("log.log")
-            let config = dir.appendingPathComponent("config.json")
-            try writeTenant("alpha", to: config)
-            try Data().write(to: log)
-            let clock = FakeClock()
-
-            func reopenSettings() throws -> UserDefaultsSettingsStore {
-                UserDefaultsSettingsStore(defaults: try #require(UserDefaults(suiteName: suiteName)))
-            }
-            func makeWatcher(settings: UserDefaultsSettingsStore) -> DoorayLogWatcher {
-                let resolver = DoorayDeepLinkResolver(configPath: config.path)
-                return DoorayLogWatcher(logDirPath: dir.path, logFilePath: log.path, clock: clock,
-                                       settingsStore: settings, callbackQueue: nil,
-                                       apiHostProvider: { resolver.apiHost })
-            }
-            do {
-                let watcher = makeWatcher(settings: try reopenSettings())
-                watcher.seedForTesting()
-                try append("[info] 노티 :: {\"channelId\":\"201\",\"title\":\"Old Room\"}\n", to: log.path)
-                watcher.readIncrementalForTesting()
-                try #require(watcher.lookupChannelId(forTitle: "Old Room") == "201")
-            }
-            // Keep the old records on disk as well as in preferences.
-            if switchesTenant { try writeTenant("beta", to: config) }
-            let settings = try reopenSettings()
-            let restarted = makeWatcher(settings: settings)
-            restarted.seedForTesting()
-            #expect(restarted.lookupChannelId(forTitle: "Old Room") == (switchesTenant ? nil : "201"))
-            #expect(settings.load().cachedTitleToChannelId["Old Room"] == (switchesTenant ? nil : "201"))
-            guard switchesTenant else { return }
-            try append("[info] 노티 :: {\"channelId\":\"301\",\"title\":\"New Room\"}\n", to: log.path)
-            restarted.readIncrementalForTesting()
-            let secondRestart = makeWatcher(settings: try reopenSettings())
-            secondRestart.seedForTesting()
-            #expect(secondRestart.lookupChannelId(forTitle: "Old Room") == nil)
-            #expect(secondRestart.lookupChannelId(forTitle: "New Room") == "301")
         }
     }
 
@@ -1330,7 +799,7 @@ struct DoorayLogWatcherTests {
             let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: file.path, logger: logger, callbackQueue: nil)
             let readChannels = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelRead(let channelId, _, _, _, _, _) = event {
+                if case .channelRead(let channelId, _, _, _, _) = event {
                     readChannels.append(channelId)
                 }
             }
@@ -1351,13 +820,12 @@ struct DoorayLogWatcherTests {
     }
 
     enum ReloadMarkerPlacement: Sendable {
-        case recentSeed, staleSeed, recentDailySeed, staleDailySeed, live, expiredLive, absent
+        case recentSeed, staleSeed, live, expiredLive, absent
     }
 
     @Test("Protects the first room hydration across the seed boundary only for a recent reload",
           arguments: [
-              ReloadMarkerPlacement.recentSeed, .staleSeed, .recentDailySeed, .staleDailySeed,
-              .live, .expiredLive, .absent,
+              ReloadMarkerPlacement.recentSeed, .staleSeed, .live, .expiredLive, .absent,
           ])
     func reloadGuardForSplitStartupHydration(_ placement: ReloadMarkerPlacement) throws {
         try withTempDirectory { dir in
@@ -1376,7 +844,7 @@ struct DoorayLogWatcherTests {
             let allReads = LockedArray<Date>()
             watcher.onEvent = { event in
                 switch event {
-                case .channelRead(let channelId, _, _, _, _, _): reads.append(channelId)
+                case .channelRead(let channelId, _, _, _, _): reads.append(channelId)
                 case .allReadBefore(let at, _, _, _): allReads.append(at)
                 default: break
                 }
@@ -1388,13 +856,6 @@ struct DoorayLogWatcherTests {
             case .recentSeed, .staleSeed:
                 try Data((marker + header).utf8).write(to: file)
                 clock.advance(by: placement == .recentSeed ? 1 : 6)
-                watcher.seedForTesting()
-            case .recentDailySeed, .staleDailySeed:
-                let archive = marker + "[info] TenantDataStore.data :: Set\n\"\" -> \"55502\"\n"
-                    + "[info] CountStore.data :: Set\n3 -> 0\n"
-                try Data(archive.utf8).write(to: dir.appendingPathComponent("2026-12-02.log"))
-                try Data(header.utf8).write(to: file)
-                clock.advance(by: placement == .recentDailySeed ? 1 : 6)
                 watcher.seedForTesting()
             case .live, .expiredLive, .absent:
                 try Data().write(to: file)
@@ -1410,9 +871,8 @@ struct DoorayLogWatcherTests {
             watcher.readIncrementalForTesting()
             #expect(watcher.activeChannelId == "55501")
 
-            let isHydration = placement == .recentSeed || placement == .recentDailySeed || placement == .live
+            let isHydration = placement == .recentSeed || placement == .live
             #expect(reads.elements == (isHydration ? [] : ["55501"]))
-            #expect(watcher.isAlreadyRead(channelId: "55501", title: "room", deliveredDate: clock.now()) == !isHydration)
 
             try append("[info] CountStore.data :: Set\n5 -> 3\n", to: file.path)
             watcher.readIncrementalForTesting()
@@ -1428,15 +888,12 @@ struct DoorayLogWatcherTests {
         }
     }
 
-    @Test("Does not pair a transition value with a header from a daily or replaced log")
+    @Test("Does not pair a transition value with a header from a replaced log")
     func discardsBlocksAcrossLogFiles() throws {
         try withTempDirectory { dir in
             let file = dir.appendingPathComponent("log.log")
-            let daily = dir.appendingPathComponent("2026-12-01.log")
             let replacement = dir.appendingPathComponent("log.next")
             let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: file.path, callbackQueue: nil)
-            let header = Data("[info] TenantDataStore.data :: Set\n".utf8)
-            try header.write(to: daily)
             try Data("\"\" -> \"55501\"\n".utf8).write(to: file)
             watcher.seedForTesting()
             #expect(watcher.activeChannelId == nil)
@@ -1454,7 +911,7 @@ struct DoorayLogWatcherTests {
         }
     }
 
-    @Test("TenantDataStore read sync, no-op A->A suppression, 1.5s grace window, and null clear")
+    @Test("TenantDataStore read sync, no-op A->A suppression, and null clear")
     func tenantDataStoreReadSyncAndSuppression() throws {
         try withTempDirectory { dir in
             let logPath = dir.appendingPathComponent("log.log").path
@@ -1478,14 +935,11 @@ struct DoorayLogWatcherTests {
 
             let readChannels = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelRead(let chId, _, _, _, _, _) = event {
+                if case .channelRead(let chId, _, _, _, _) = event {
                     readChannels.append(chId)
                 }
             }
             watcher.seedForTesting()
-
-            try append("[2026-12-02 10:00:00.000] [info] 노티 :: {\"channelId\":\"55501\",\"title\":\"코어플랫폼\"}\n", to: logPath)
-            watcher.readIncrementalForTesting(emitEvents: true)
 
             try append("[2026-12-02 10:00:01.000] [info] TenantDataStore.data :: Set\n\"\" -> \"55501\"\n", to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
@@ -1498,10 +952,6 @@ struct DoorayLogWatcherTests {
             watcher.readIncrementalForTesting(emitEvents: true)
             // PARITY_MATRIX §1.8 L689
             #expect(readChannels.count == readsAfterOpen)
-
-            // PARITY_MATRIX §1.8 L692-693
-            #expect(watcher.isAlreadyRead(channelId: "55501", title: "코어플랫폼", deliveredDate: readMoment.addingTimeInterval(1.0)))
-            #expect(!watcher.isAlreadyRead(channelId: "55501", title: "코어플랫폼", deliveredDate: readMoment.addingTimeInterval(3.0)))
 
             let prevReadCount = readChannels.count
             try append("[2026-12-02 10:00:02.000] [info] TenantDataStore.data :: Set\n\"55501\" -> \"null\"\n", to: logPath)
@@ -1520,8 +970,8 @@ struct DoorayLogWatcherTests {
         }
     }
 
-    @Test("A delayed room transition does not suppress a notification delivered after leaving")
-    func delayedRoomOpenPreservesNewerNotification() throws {
+    @Test("A delayed room transition does not clear a message delivered after leaving")
+    func delayedRoomOpenPreservesNewerMessage() throws {
         try withTempDirectory { dir in
             let file = dir.appendingPathComponent("log.log")
             var calendar = Calendar(identifier: .gregorian)
@@ -1530,12 +980,31 @@ struct DoorayLogWatcherTests {
                 year: 2026, month: 12, day: 2, hour: 10
             )))
             let clock = FakeClock(initialDate: openedAt)
+            let scheduler = FakeScheduler(clock: clock)
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: file.path, clock: clock,
-                scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+                scheduler: scheduler, callbackQueue: nil
             )
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(),
+                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+                scheduler: scheduler, readSyncWatcher: watcher
+            )
+            watcher.onEvent = { event in
+                guard case .channelRead(let id, let observedAt, let tenantHost, let accountGeneration, _) = event else { return }
+                engine.markObservedChannelRead(channelId: id, observedAt: observedAt,
+                                               tenantHost: tenantHost, accountGeneration: accountGeneration)
+            }
             try Data().write(to: file)
             watcher.seedForTesting()
+            func message(_ seq: Int64, after interval: TimeInterval) -> DoorayNotification {
+                DoorayNotification(title: "Room A", subtitle: nil, body: "Message \(seq)",
+                                   deliveredDate: openedAt.addingTimeInterval(interval), isTest: false,
+                                   channelId: "55501", channelSeq: seq)
+            }
+            let seen = message(1, after: 0)
+            let newer = message(2, after: 3)
+            engine.showBatch([seen, newer], bypassFilter: true)
 
             try append("[2026-12-02 10:00:00.000] [info] TenantDataStore.data :: Set\n\"\" -> \"55501\"\n", to: file.path)
             clock.advance(by: 1)
@@ -1544,11 +1013,8 @@ struct DoorayLogWatcherTests {
             watcher.readIncrementalForTesting()
 
             #expect(watcher.activeChannelId == "55502")
-            #expect(watcher.isAlreadyRead(channelId: "55501", title: "Room A", deliveredDate: openedAt))
-            let newerIsRead = watcher.isAlreadyRead(
-                channelId: "55501", title: "Room A", deliveredDate: openedAt.addingTimeInterval(3)
-            )
-            #expect(!newerIsRead, "A delivery at open +3s is newer than the 1.5s room-read grace")
+            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [newer.id],
+                    "A delivery at open +3s is newer than the 1.5s room-read grace")
         }
     }
 
@@ -1557,8 +1023,8 @@ struct DoorayLogWatcherTests {
         var calendar: Calendar { current.value }
     }
 
-    @Test("Read cutoffs use the new local zone without changing previously parsed records")
-    func readCutoffsFollowLocalTimeZoneChanges() throws {
+    @Test("Read times use the new local zone without changing previously parsed records")
+    func readTimesFollowLocalTimeZoneChanges() throws {
         try withTempDirectory { dir in
             let file = dir.appendingPathComponent("log.log")
             try Data().write(to: file)
@@ -1576,7 +1042,7 @@ struct DoorayLogWatcherTests {
             let allReads = LockedArray<Date>()
             watcher.onEvent = { event in
                 switch event {
-                case .channelRead(_, _, let observedAt, _, _, _): roomReads.append(observedAt)
+                case .channelRead(_, let observedAt, _, _, _): roomReads.append(observedAt)
                 case .allReadBefore(let before, _, _, _): allReads.append(before)
                 default: break
                 }
@@ -1594,17 +1060,11 @@ struct DoorayLogWatcherTests {
             watcher.readIncrementalForTesting()
 
             #expect(roomReads.elements == [openedAt, openedAt.addingTimeInterval(2)])
-            #expect(watcher.isAlreadyRead(channelId: "55501", title: "First room", deliveredDate: openedAt))
-            #expect(!watcher.isAlreadyRead(channelId: "55501", title: "First room", deliveredDate: openedAt.addingTimeInterval(2)))
-            #expect(watcher.isAlreadyRead(channelId: "55502", title: "Second room", deliveredDate: openedAt.addingTimeInterval(3)))
-            #expect(!watcher.isAlreadyRead(channelId: "55502", title: "Second room", deliveredDate: openedAt.addingTimeInterval(4)))
 
             try append("[2026-12-02 19:00:05.000] [info] CountStore.data :: Set\n2 -> 0\n", to: file.path)
             watcher.readIncrementalForTesting()
             scheduler.advance(by: 1.2)
             #expect(allReads.elements == [openedAt.addingTimeInterval(5)])
-            #expect(watcher.isAlreadyRead(channelId: "55503", title: "Other room", deliveredDate: openedAt.addingTimeInterval(6)))
-            #expect(!watcher.isAlreadyRead(channelId: "55503", title: "Other room", deliveredDate: openedAt.addingTimeInterval(7)))
         }
     }
 
@@ -1630,9 +1090,7 @@ struct DoorayLogWatcherTests {
             let allReadCount = LockedBox(0)
             watcher.onEvent = { event in
                 switch event {
-                case .channelMappingDiscovered:
-                    break
-                case .channelRead(let chId, _, _, _, _, _):
+                case .channelRead(let chId, _, _, _, _):
                     readChannels.append(chId)
                 case .allRead, .allReadBefore:
                     allReadCount.withLock { $0 += 1 }
@@ -1659,7 +1117,6 @@ struct DoorayLogWatcherTests {
             scheduler.advance(by: 3.5)
             // PARITY_MATRIX §1.8 L711-712
             #expect(allReadCount.value == allReadBeforeTransient)
-            #expect(!watcher.isAlreadyRead(channelId: "55599", title: "안읽은방", deliveredDate: clock.now()))
 
             // Genuine 3 -> 0 without reload marker confirms allRead after 1.2s
             try append("[info] CountStore.data :: Set\n3 -> 0\n", to: logPath)
@@ -1744,7 +1201,6 @@ struct DoorayLogWatcherTests {
 
             scheduler.advance(to: confirmationTime, drain: watcher.syncForTesting)
             #expect(confirmations.elements.isEmpty)
-            #expect(!watcher.isAlreadyRead(channelId: "55599", title: "Fixture room", deliveredDate: zeroTime))
 
             scheduler.advance(to: confirmationTime.addingTimeInterval(0.06), drain: watcher.syncForTesting)
             #expect(restoredCounts.elements == [107])
@@ -1798,7 +1254,6 @@ struct DoorayLogWatcherTests {
             watcher.readIncrementalForTesting()
             #expect(confirmations.elements == (rebounds ? [] : [zeroTime]))
             #expect(restoredCounts.elements == (rebounds ? [107] : []))
-            #expect(watcher.isAlreadyRead(channelId: "55599", title: "Other room", deliveredDate: zeroTime) == !rebounds)
             watcher.readIncrementalForTesting()
             #expect(confirmations.elements == (rebounds ? [] : [zeroTime]))
         }
@@ -1848,8 +1303,6 @@ struct DoorayLogWatcherTests {
 
             scheduler.advance(to: deadline, drain: watcher.syncForTesting)
             #expect(confirmations.elements.isEmpty)
-            let alreadyRead = watcher.isAlreadyRead(channelId: "55599", title: "Fixture room", deliveredDate: zeroTime)
-            #expect(!alreadyRead)
             #expect(restoredCounts.elements.isEmpty)
 
             // The original deadline can pass without the writer finishing either line.
@@ -1935,7 +1388,7 @@ struct DoorayLogWatcherTests {
             )
             let reads = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelRead(let channelID, _, _, _, _, _) = event { reads.append(channelID) }
+                if case .channelRead(let channelID, _, _, _, _) = event { reads.append(channelID) }
             }
             watcher.seedForTesting()
             try #require(watcher.activeChannelId == "55501")
@@ -1987,7 +1440,7 @@ struct DoorayLogWatcherTests {
             let transitions = LockedArray<String>()
             watcher.onEvent = { event in
                 switch event {
-                case .channelRead(let id, _, _, _, _, _): reads.append(id)
+                case .channelRead(let id, _, _, _, _): reads.append(id)
                 case .channelTransition(let transition): transitions.append(transition.toChannelId)
                 default: break
                 }
@@ -2023,7 +1476,6 @@ struct DoorayLogWatcherTests {
             #expect(watcher.activeChannelId == "55502")
             #expect(transitions.elements == (placement == .consumed ? ["55501", "55502"] : ["55502"]))
             #expect(reads.elements == (isHydration ? [] : ["55502"]))
-            #expect(watcher.isAlreadyRead(channelId: "55502", title: "Room", deliveredDate: roomTime) == !isHydration)
 
             try append("[info] CountStore.data :: Set\n5 -> 3\n", to: live.path)
             try append("[info] TenantDataStore.data :: Set\n\"55502\" -> \"55503\"\n", to: live.path)
@@ -2084,8 +1536,6 @@ struct DoorayLogWatcherTests {
             }
             scheduler.advance(to: confirmationTime, drain: watcher.syncForTesting)
             #expect(confirmations.elements.isEmpty)
-            let alreadyRead = watcher.isAlreadyRead(channelId: "55599", title: "Fixture room", deliveredDate: zeroTime)
-            #expect(!alreadyRead)
 
             if replacementKind != .immediate {
                 if replacementKind == .directory { try FileManager.default.removeItem(at: log) }
@@ -2135,16 +1585,12 @@ struct DoorayLogWatcherTests {
             scheduler.advance(to: oldZero.addingTimeInterval(1.2), drain: watcher.syncForTesting)
             let expected = revokeReadPermission ? [] : [oldZero]
             #expect(confirmations.elements == expected)
-            #expect(watcher.isAlreadyRead(channelId: "55599", title: "Fixture room", deliveredDate: oldZero)
-                    == !revokeReadPermission)
 
             try #require(chmod(log.path, 0o600) == 0)
             try FileHandle(forReadingFrom: log).close()
             watcher.readIncrementalForTesting()
             scheduler.advance(by: 2, drain: watcher.syncForTesting)
             #expect(confirmations.elements == expected)
-            #expect(watcher.isAlreadyRead(channelId: "55599", title: "Fixture room", deliveredDate: oldZero)
-                    == !revokeReadPermission)
 
             let newZero = clock.now()
             try append("[info] CountStore.data :: Set\n0 -> 107\n[info] CountStore.data :: Set\n107 -> 0\n", to: log.path)
@@ -2154,8 +1600,8 @@ struct DoorayLogWatcherTests {
         }
     }
 
-    @Test("Inode rotation, truncation reset, and startup seeding from YYYY-MM-DD.log")
-    func rotationTruncationAndDailySeeding() throws {
+    @Test("Inode rotation and truncation restart reading from the beginning of the file")
+    func rotationAndTruncation() throws {
         try withTempDirectory { dir in
             let logPath = dir.appendingPathComponent("log.log").path
             FileManager.default.createFile(atPath: logPath, contents: Data())
@@ -2170,52 +1616,29 @@ struct DoorayLogWatcherTests {
                 callbackQueue: nil
             )
             watcher.seedForTesting()
+            func opening(_ channelId: String) -> String { "[info] TenantDataStore.data :: Set\n\"\" -> \"\(channelId)\"\n" }
 
-            try append("[info] 노티 :: {\"channelId\":\"55501\",\"title\":\"기존방\"}\n", to: logPath)
+            try append(opening("55501"), to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
+            try #require(watcher.activeChannelId == "55501")
 
             // APFS rename() inode rotation
             let rotatedNext = dir.appendingPathComponent("log.log.next").path
             let longPadding = String(repeating: "a", count: 250)
-            let rotatedContent = "[info] # \(longPadding)\n[info] 노티 :: {\"channelId\":\"55502\",\"title\":\"회전방\"}\n"
-            try rotatedContent.write(toFile: rotatedNext, atomically: false, encoding: .utf8)
+            try "[info] # \(longPadding)\n\(opening("55502"))".write(toFile: rotatedNext, atomically: false, encoding: .utf8)
             #expect(rename(rotatedNext, logPath) == 0)
 
             watcher.readIncrementalForTesting(emitEvents: true)
-            // PARITY_MATRIX §1.8 L749
-            #expect(watcher.lookupChannelId(forTitle: "회전방") == "55502")
+            #expect(watcher.activeChannelId == "55502")
 
             // File truncation (size < offset)
-            let shrunkContent = "[info] 노티 :: {\"channelId\":\"55503\",\"title\":\"축소방\"}\n"
             let fh = try #require(FileHandle(forWritingAtPath: logPath))
             try fh.truncate(atOffset: 0)
-            try fh.write(contentsOf: Data(shrunkContent.utf8))
+            try fh.write(contentsOf: Data(opening("55503").utf8))
             try fh.close()
 
             watcher.readIncrementalForTesting(emitEvents: true)
-            // PARITY_MATRIX §1.8 L759
-            #expect(watcher.lookupChannelId(forTitle: "축소방") == "55503")
-
-            // Startup seeding from newest YYYY-MM-DD.log
-            try withTempDirectory { seedDir in
-                let dailyPath = seedDir.appendingPathComponent("2026-12-01.log").path
-                try "[info] 노티 :: {\"channelId\":\"55509\",\"title\":\"어제대화방\"}\n"
-                    .write(toFile: dailyPath, atomically: true, encoding: .utf8)
-
-                let settings = InMemorySettingsStore()
-                let seedWatcher = DoorayLogWatcher(
-                    logDirPath: seedDir.path,
-                    logFilePath: seedDir.appendingPathComponent("log.log").path,
-                    clock: clock,
-                    scheduler: scheduler,
-                    settingsStore: settings,
-                    callbackQueue: nil
-                )
-                seedWatcher.seedForTesting()
-                // PARITY_MATRIX §1.8 L769
-                #expect(seedWatcher.lookupChannelId(forTitle: "어제대화방") == "55509")
-                #expect(settings.load().cachedTitleToChannelId["어제대화방"] == "55509")
-            }
+            #expect(watcher.activeChannelId == "55503")
         }
     }
 
@@ -2224,142 +1647,60 @@ struct DoorayLogWatcherTests {
     func truncationFollowedByRegrowth(addTail: Bool) throws {
         try withTempDirectory { dir in
             let logPath = dir.appendingPathComponent("log.log").path
-            let initial = Data("[info] 노티 :: {\"channelId\":\"55501\",\"title\":\"Old room\"}\n".utf8)
-            let replacement = Data("[info] 노티 :: {\"channelId\":\"55502\",\"title\":\"New room\"}\n".utf8)
+            func opening(_ channelId: String, from previous: String = "") -> Data {
+                Data("[info] TenantDataStore.data :: Set\n\"\(previous)\" -> \"\(channelId)\"\n".utf8)
+            }
+            let initial = opening("55501")
+            let replacement = opening("55502")
             try #require(initial.count == replacement.count)
             FileManager.default.createFile(atPath: logPath, contents: initial)
 
             let clock = FakeClock()
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: logPath, clock: clock,
-                scheduler: FakeScheduler(clock: clock), settingsStore: InMemorySettingsStore(),
-                callbackQueue: nil
+                scheduler: FakeScheduler(clock: clock), callbackQueue: nil
             )
-            let discoveries = LockedArray<String>()
+            let opened = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(_, let id, _, _) = event { discoveries.append(id) }
+                if case .channelTransition(let transition) = event { opened.append(transition.toChannelId) }
             }
             watcher.seedForTesting()
-            try #require(watcher.lookupChannelId(forTitle: "Old room") == "55501")
+            try #require(watcher.activeChannelId == "55501")
 
             let file = try #require(FileHandle(forWritingAtPath: logPath))
             try file.truncate(atOffset: 0)
             try file.write(contentsOf: replacement)
-            if addTail {
-                try file.write(contentsOf: Data("[info] 노티 :: {\"channelId\":\"55503\",\"title\":\"Tail room\"}\n".utf8))
-            }
+            if addTail { try file.write(contentsOf: opening("55503", from: "55502")) }
             try file.close()
 
             watcher.readIncrementalForTesting()
-            #expect(watcher.lookupChannelId(forTitle: "New room") == "55502")
-            #expect(discoveries.elements == (addTail ? ["55502", "55503"] : ["55502"]))
+            #expect(opened.elements == (addTail ? ["55502", "55503"] : ["55502"]))
         }
     }
 
-    @Test(arguments: [false, true])
-    func restartPreservesKnownTitleAmbiguity(retainOlderEvidence: Bool) throws {
-        try withTempDirectory { dir in
-            let (suiteName, defaults) = makeIsolatedUserDefaults()
-            defer { defaults.removePersistentDomain(forName: suiteName) }
-
-            let log = dir.appendingPathComponent("log.log")
-            let title = "Team | Shared Topic"
-            let first = "[info] 노티 :: {\"channelId\":\"201\",\"title\":\"\(title)\"}\n"
-            let second = "[info] 노티 :: {\"channelId\":\"202\",\"title\":\"\(title)\"}\n"
-            let unique = "[info] 노티 :: {\"channelId\":\"203\",\"title\":\"Control Room\"}\n"
-            let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-
-            func makeWatcher(defaults: UserDefaults) -> DoorayLogWatcher {
-                DoorayLogWatcher(logDirPath: dir.path, logFilePath: log.path,
-                                 clock: clock, scheduler: scheduler,
-                                 settingsStore: UserDefaultsSettingsStore(defaults: defaults),
-                                 callbackQueue: nil)
-            }
-
-            do {
-                try (first + unique).write(to: log, atomically: true, encoding: .utf8)
-                let watcher = makeWatcher(defaults: defaults)
-                watcher.seedForTesting()
-                try #require(watcher.lookupChannelId(forTitle: title) == "201")
-
-                try append(second, to: log.path)
-                watcher.readIncrementalForTesting()
-                try #require(watcher.lookupChannelId(forTitle: title) == nil)
-
-                if retainOlderEvidence {
-                    let daily = dir.appendingPathComponent("2026-12-01.log")
-                    try first.write(to: daily, atomically: true, encoding: .utf8)
-                }
-                try second.write(to: log, atomically: true, encoding: .utf8)
-                watcher.readIncrementalForTesting()
-                try #require(watcher.lookupChannelId(forTitle: title) == nil)
-            }
-
-            let reopenedDefaults = try #require(UserDefaults(suiteName: suiteName))
-            let restarted = makeWatcher(defaults: reopenedDefaults)
-            restarted.seedForTesting()
-            #expect(restarted.lookupChannelId(forTitle: "Control Room") == "203")
-            #expect(restarted.lookupChannelId(forTitle: title) == nil)
-        }
-    }
-
-    @Test("1 MB partial buffer cap, 500-entry title prune keeping Dooray! News, and 200-entry read prune")
-    func bufferCapAndPrunes() throws {
+    @Test("A line over 1 MB without a newline is dropped without poisoning the next record")
+    func oversizedPartialLineIsDropped() throws {
         try withTempDirectory { dir in
             let logPath = dir.appendingPathComponent("log.log").path
             FileManager.default.createFile(atPath: logPath, contents: Data())
 
             let clock = FakeClock()
             let scheduler = FakeScheduler(clock: clock)
-            let settings = InMemorySettingsStore()
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path,
                 logFilePath: logPath,
                 clock: clock,
                 scheduler: scheduler,
-                settingsStore: settings,
                 callbackQueue: nil
             )
             watcher.seedForTesting()
 
-            // 1. Over-1MB line without newline is dropped cleanly without poisoning subsequent valid lines
             let oversized = Data(repeating: 0x41, count: 1_048_577)
             try appendData(oversized, to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
-            try append("\n[info] 노티 :: {\"channelId\":\"77701\",\"title\":\"오버플로우이후방\"}\n", to: logPath)
+            try append("\n[info] TenantDataStore.data :: Set\n\"\" -> \"77701\"\n", to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
-            #expect(watcher.lookupChannelId(forTitle: "오버플로우이후방") == "77701")
-
-            // 2. 500-entry title cache prune preserves "Dooray! News" even if oldest
-            try append("[info] 노티 :: {\"channelId\":\"10000\",\"title\":\"Dooray! News\"}\n", to: logPath)
-            watcher.readIncrementalForTesting(emitEvents: true)
-            for idx in 1...520 {
-                clock.advance(by: 1)
-                try append("[info] 노티 :: {\"channelId\":\"\(20_000 + idx)\",\"title\":\"채널-\(idx)\"}\n", to: logPath)
-            }
-            try append("[info] 노티 :: {\"channelId\":\"77702\",\"title\":\"채널-520\"}\n", to: logPath)
-            watcher.readIncrementalForTesting(emitEvents: true)
-            #expect(watcher.lookupChannelId(forTitle: "Dooray! News") == "10000")
-            #expect(watcher.lookupChannelId(forTitle: "채널-1") == nil)
-            #expect(watcher.lookupChannelId(forTitle: "채널-519") == "20519")
-            #expect(watcher.isTitleMappingAmbiguous("채널-520"))
-            let cached = settings.load()
-            #expect(cached.cachedAmbiguousTitles == ["채널-520"])
-            #expect(cached.cachedTitleToChannelId.count + cached.cachedAmbiguousTitles.count == 500)
-
-            // 3. Prune legacy room hints older than 12 hours after 200 entries.
-            let oldTime = clock.now()
-            try append("[info] TenantDataStore.data :: Set\n\"\" -> \"90001\"\n", to: logPath)
-            watcher.readIncrementalForTesting(emitEvents: true)
-            try #require(watcher.isAlreadyRead(channelId: "90001", title: "없는방", deliveredDate: oldTime))
-            clock.advance(by: 43_201) // > 12h
-            for idx in 1...205 {
-                try append("[info] TenantDataStore.data :: Set\n\"\" -> \"\(80_000 + idx)\"\n", to: logPath)
-                watcher.readIncrementalForTesting(emitEvents: true)
-            }
-            #expect(!watcher.isAlreadyRead(channelId: "90001", title: "없는방", deliveredDate: oldTime))
-            #expect(watcher.isAlreadyRead(channelId: "80205", title: "없는방", deliveredDate: clock.now()))
+            #expect(watcher.activeChannelId == "77701")
         }
     }
 
@@ -2384,8 +1725,8 @@ struct DoorayLogWatcherTests {
         }
     }
 
-    @Test("Truncated 128-char thread title resolves thread channelId and read-suppression instead of parent room")
-    func truncatedThreadTitleLookupAndReadSuppression() throws {
+    @Test("All-read is dated when zero was observed, and a block does not swallow an interleaved timestamped line")
+    func zeroObservedAtAndInterleavedLineGuard() throws {
         try withTempDirectory { dir in
             let logPath = dir.appendingPathComponent("log.log").path
             FileManager.default.createFile(atPath: logPath, contents: Data())
@@ -2399,166 +1740,35 @@ struct DoorayLogWatcherTests {
                 scheduler: scheduler,
                 callbackQueue: nil
             )
-            watcher.seedForTesting()
-
-            let parentRoom = "서버 배포 도구 (DEPLOY/CI)"
-            let fullThreadTitle = "서버 배포 도구 (DEPLOY/CI) | [릴리즈 작업 TASK-412](https://example.dooray.com/task/412)에서 배포 전 검증이 정상적으로 완료되었는지 담당자 확인 요청드립니다. 추가 세부 내역이 이어지는 매우 긴 글타래 제목입니다."
-            let truncated128 = String(fullThreadTitle.prefix(128))
-
-            try append("[info] 노티 :: {\"channelId\":\"9001000000000001001\",\"title\":\"\(parentRoom)\"}\n", to: logPath)
-            try append("[info] 노티 :: {\"channelId\":\"9001000000000002002\",\"title\":\"\(fullThreadTitle)\"}\n", to: logPath)
-            watcher.readIncrementalForTesting(emitEvents: true)
-
-            #expect(watcher.lookupChannelId(forTitle: truncated128) == "9001000000000002002")
-            #expect(watcher.lookupChannelId(forTitle: parentRoom) == "9001000000000001001")
-
-            try append("[info] TenantDataStore.data :: Set\n\"\" -> \"9001000000000002002\"\n", to: logPath)
-            watcher.readIncrementalForTesting(emitEvents: true)
-            #expect(watcher.isAlreadyRead(channelId: nil, title: truncated128, deliveredDate: clock.now()))
-            #expect(!watcher.isAlreadyRead(channelId: nil, title: parentRoom, deliveredDate: clock.now()))
-        }
-    }
-
-    @Test(arguments: [false, true])
-    func completePrefixRoomTitleDoesNotInheritAnotherRoomsReadState(mapLongerTitle: Bool) throws {
-        try withTempDirectory { dir in
-            let path = dir.appendingPathComponent("log.log").path
-            let short = String(repeating: "a", count: 80)
-            let long = short + String(repeating: "b", count: 41)
-            let (mapped, unknown) = mapLongerTitle ? (long, short) : (short, long)
-            try """
-            [info] 노티 :: {"channelId":"201","title":"\(mapped)"}
-
-            """.write(toFile: path, atomically: true, encoding: .utf8)
-
-            let clock = FakeClock()
-            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: path, clock: clock,
-                                           scheduler: FakeScheduler(clock: clock), callbackQueue: nil)
-            watcher.seedForTesting()
-            try append("[info] TenantDataStore.data :: Set\n\"\" -> \"201\"\n", to: path)
-            watcher.readIncrementalForTesting(emitEvents: true)
-
-            #expect(watcher.lookupChannelId(forTitle: unknown) == nil)
-            #expect(!watcher.isAlreadyRead(channelId: nil, title: unknown, deliveredDate: clock.now()))
-            #expect(watcher.isAlreadyRead(channelId: nil, title: mapped, deliveredDate: clock.now()))
-        }
-    }
-
-    @Test("A 128-unit title shared by an exact and a truncated candidate cannot suppress unread alerts",
-          arguments: [false, true])
-    func exactAndTruncatedThreadTitleCollision(hasTenantPrefix: Bool) throws {
-        try withTempDirectory { dir in
-            let path = dir.appendingPathComponent("log.log").path
-            let bareTitle = "Team | " + String(repeating: "x", count: 121)
-            let boundary = (hasTenantPrefix ? "[TENANT] " : "") + bareTitle
-            let longer = bareTitle + " II"
-            try """
-            [info] 노티 :: {"channelId":"202","title":"\(longer)"}
-
-            """.write(toFile: path, atomically: true, encoding: .utf8)
-
-            let clock = FakeClock()
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path,
-                logFilePath: path,
-                clock: clock,
-                scheduler: FakeScheduler(clock: clock),
-                callbackQueue: nil
-            )
-            watcher.seedForTesting()
-            #expect(watcher.lookupChannelId(forTitle: boundary) == "202")
-
-            try append("[info] 노티 :: {\"channelId\":\"201\",\"title\":\"\(boundary)\"}\n", to: path)
-            try append("[info] TenantDataStore.data :: Set\n\"\" -> \"201\"\n", to: path)
-            watcher.readIncrementalForTesting(emitEvents: true)
-
-            #expect(watcher.lookupChannelId(forTitle: boundary) == nil)
-            #expect(watcher.isTitleMappingAmbiguous(boundary))
-            #expect(!watcher.isAlreadyRead(channelId: nil, title: boundary, deliveredDate: clock.now()))
-            #expect(watcher.isAlreadyRead(channelId: "201", title: boundary, deliveredDate: clock.now()))
-            #expect(!watcher.isAlreadyRead(channelId: "202", title: boundary, deliveredDate: clock.now()))
-            #expect(watcher.lookupChannelId(forTitle: longer) == "202")
-        }
-    }
-
-    @Test("OS-truncated thread title with `$$` resolves the thread channelId although the `노티 ::` log line records `$`")
-    func dollarCollapsedThreadTitleLookup() throws {
-        try withTempDirectory { dir in
-            let logPath = dir.appendingPathComponent("log.log").path
-            FileManager.default.createFile(atPath: logPath, contents: Data())
-
-            let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path,
-                logFilePath: logPath,
-                clock: clock,
-                scheduler: scheduler,
-                callbackQueue: nil
-            )
-            watcher.seedForTesting()
-
-            let parentRoom = "개발팀 공지방"
-            let osFullTitle = "\(parentRoom) | ★☆긴급 점검 안내☆★ 배포 비용 $$절감$$ 관련\n☞오늘 18시 이후☜ 서버 재시작 예정이며 관련 서비스가 잠시 중단됩니다 ♬참고♬ 바랍니다!!\n※주의※ 작업 중 배포 금지 ◈문의는 담당자에게◈\n☞ https://example.com/notice/maintenance-2026 ☜"
-            let osBannerTitle = String(decoding: Array(osFullTitle.utf16.prefix(128)), as: UTF16.self)
-            let loggedTitle = osFullTitle.replacingOccurrences(of: "$$", with: "$")
-
-            func notiLine(channelId: String, title: String) throws -> String {
-                let json = try JSONSerialization.data(withJSONObject: ["channelId": channelId, "title": title])
-                return "[info] 노티 :: \(String(decoding: json, as: UTF8.self))\n"
+            let allReads = LockedArray<Date>()
+            let increases = LockedArray<Int>()
+            let candidates = LockedArray<String>()
+            watcher.onEvent = { event in
+                switch event {
+                case .allReadBefore(let date, _, _, _): allReads.append(date)
+                case .unreadCountIncreased(_, let newCount): increases.append(newCount)
+                default: break
+                }
             }
-            try append(try notiLine(channelId: "9001000000000001001", title: parentRoom), to: logPath)
-            try append(try notiLine(channelId: "9001000000000003003", title: loggedTitle), to: logPath)
-            watcher.readIncrementalForTesting(emitEvents: true)
-
-            #expect(watcher.lookupChannelId(forTitle: osBannerTitle) == "9001000000000003003")
-            #expect(watcher.lookupChannelId(forTitle: osFullTitle) == "9001000000000003003")
-            #expect(watcher.lookupChannelId(forTitle: parentRoom) == "9001000000000001001")
-
-            try append("[info] TenantDataStore.data :: Set\n\"\" -> \"9001000000000003003\"\n", to: logPath)
-            watcher.readIncrementalForTesting(emitEvents: true)
-            #expect(watcher.isAlreadyRead(channelId: nil, title: osBannerTitle, deliveredDate: clock.now()))
-        }
-    }
-
-    @Test("Step 4 audit: allRead stamps zeroObservedAt, clears on unread increase, and does not swallow interleaved timestamped lines")
-    func zeroObservedAtClearOnIncreaseAndInterleavedLineGuard() throws {
-        try withTempDirectory { dir in
-            let logPath = dir.appendingPathComponent("log.log").path
-            FileManager.default.createFile(atPath: logPath, contents: Data())
-
-            let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path,
-                logFilePath: logPath,
-                clock: clock,
-                scheduler: scheduler,
-                callbackQueue: nil
-            )
+            watcher.onThreadCandidates = { ids, _ in candidates.append(contentsOf: ids) }
             watcher.seedForTesting()
 
             let tZero = clock.now()
             try append("[info] CountStore.data :: Set\n2 -> 0\n", to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
 
-            // Confirm at tZero + 1.2s: lastAllReadAt must be anchored at tZero (not tZero + 1.2s),
-            // so a fresh alert delivered at tZero + 2.0s (past tZero + 1.5s grace) is NOT suppressed.
+            // Confirmed at tZero + 1.2s, but dated tZero: a message delivered in between was not read.
             scheduler.advance(by: 1.2)
-            let postGraceArrival = tZero.addingTimeInterval(2.0)
-            #expect(!watcher.isAlreadyRead(channelId: "1234", title: "신규방", deliveredDate: postGraceArrival))
+            #expect(allReads.elements == [tZero])
 
-            // Even within tZero + 1.0s, once CountStore jumps 0 -> 1, lastAllReadAt clears so new unread alert isn't suppressed.
-            let midGraceArrival = tZero.addingTimeInterval(1.0)
-            #expect(watcher.isAlreadyRead(channelId: "1234", title: "신규방", deliveredDate: midGraceArrival))
             try append("[info] CountStore.data :: Set\n0 -> 1\n", to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
-            #expect(!watcher.isAlreadyRead(channelId: "1234", title: "신규방", deliveredDate: midGraceArrival))
+            #expect(increases.elements == [1])
 
             // Interleaved timestamped line containing " -> " after CountStore.data :: Set must NOT be swallowed
-            try append("[info] CountStore.data :: Set\n[info] 노티 :: {\"channelId\":\"55577\",\"title\":\"끼어든방 -> 테스트\"}\n", to: logPath)
+            try append("[info] CountStore.data :: Set\n[info] 노티 :: {\"channelId\":\"55577\",\"title\":\"끼어든방 | 가 -> 나\"}\n", to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
-            #expect(watcher.lookupChannelId(forTitle: "끼어든방 -> 테스트") == "55577")
+            #expect(candidates.elements == ["55577"])
         }
     }
 
@@ -2584,11 +1794,11 @@ struct DoorayLogWatcherTests {
             let overviewDecreasedCount = LockedBox(0)
             watcher.onEvent = { event in
                 switch event {
-                case .channelMappingDiscovered, .allRead, .allReadBefore, .roomsRead:
+                case .allRead, .allReadBefore, .roomsRead:
                     break
                 case .threadsOverviewUnreadDecreased:
                     overviewDecreasedCount.withLock { $0 += 1 }
-                case .channelRead(let chId, _, _, _, _, _):
+                case .channelRead(let chId, _, _, _, _):
                     readChannels.append(chId)
                 case .channelTransition(let tr):
                     transitions.append(tr)
@@ -2598,7 +1808,6 @@ struct DoorayLogWatcherTests {
             }
             watcher.seedForTesting()
 
-            try append("[info] 노티 :: {\"channelId\":\"32520001\",\"title\":\"Monitor Alerts\"}\n", to: logPath)
             try append("[info] TenantDataStore.data :: Set\n\"32520001\" -> \"44830001\"\n", to: logPath)
             try append("[info] TenantDataStore.data :: Set\n\"44830001\" -> \"\(AppConstants.doorayThreadsOverviewChannelId)\"\n", to: logPath)
             try append("[info] CountStore.data :: Set\n10 -> 11\n", to: logPath)
@@ -2608,15 +1817,11 @@ struct DoorayLogWatcherTests {
             #expect(transitions.elements.count == 2)
             #expect(transitions.elements[0] == ChannelTransitionRecord(
                 fromChannelId: "32520001",
-                toChannelId: "44830001",
-                fromTitle: "Monitor Alerts",
-                toKnownTitles: []
+                toChannelId: "44830001"
             ))
             #expect(transitions.elements[1] == ChannelTransitionRecord(
                 fromChannelId: "44830001",
-                toChannelId: AppConstants.doorayThreadsOverviewChannelId,
-                fromTitle: nil,
-                toKnownTitles: []
+                toChannelId: AppConstants.doorayThreadsOverviewChannelId
             ))
             #expect(readChannels.elements == ["44830001"])
             #expect(!readChannels.elements.contains(AppConstants.doorayThreadsOverviewChannelId))
@@ -2627,27 +1832,8 @@ struct DoorayLogWatcherTests {
         }
     }
 
-    @Test("O(1) normalized and tenant-stripped lookup index resolves quickly and prunes cleanly")
-    func indexedLookupParityAndPrune() throws {
-        try withTempDirectory { dir in
-            let logPath = dir.appendingPathComponent("log.log").path
-            FileManager.default.createFile(atPath: logPath, contents: Data())
-
-            let clock = FakeClock()
-            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: logPath, clock: clock, callbackQueue: nil)
-            watcher.seedForTesting()
-
-            try append("[info] 노티 :: {\"channelId\":\"9001\",\"title\":\"[CORP]   개발   대화방\"}\n", to: logPath)
-            watcher.readIncrementalForTesting(emitEvents: true)
-
-            #expect(watcher.lookupChannelId(forTitle: "개발 대화방") == "9001")
-            #expect(watcher.lookupChannelId(forTitle: "[CORP] 개발\n대화방") == "9001")
-            #expect(watcher.lookupChannelId(forTitle: "[OTHER] 개발 대화방") == nil)
-        }
-    }
-
-    @Test("Milestone 8: longTitleKeys guard and streaming-only seed transitions excluding rotated YYYY-MM-DD.log")
-    func longTitleGuardAndStreamingOnlySeedTransitions() throws {
+    @Test("Seeded transitions come from the live log only, not from a rotated YYYY-MM-DD.log")
+    func seedTransitionsComeFromLiveLog() throws {
         try withTempDirectory { dir in
             let rotatedPath = dir.appendingPathComponent("2026-12-01.log").path
             let logPath = dir.appendingPathComponent("log.log").path
@@ -2675,14 +1861,6 @@ struct DoorayLogWatcherTests {
             // Only streaming log.log transitions should be emitted; rotated daily log transitions are excluded
             #expect(seededTransitions.elements.count == 1)
             #expect(seededTransitions.elements.first?.toChannelId == "4444")
-
-            // Long title (>120 UTF-16 code units) still resolves via O(1) longTitleKeys guard
-            let longTitle = "스레드 부모 대화방 | " + String(repeating: "긴스레드제목", count: 25)
-            try append("[info] 노티 :: {\"channelId\":\"9002\",\"title\":\"\(longTitle)\"}\n", to: logPath)
-            watcher.readIncrementalForTesting(emitEvents: true)
-
-            let truncatedQuery = String(longTitle.prefix(128))
-            #expect(watcher.lookupChannelId(forTitle: truncatedQuery) == "9002")
         }
     }
 }

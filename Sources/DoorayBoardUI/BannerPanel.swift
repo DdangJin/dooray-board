@@ -587,20 +587,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     private func rebuildDisplayMessages() {
-        enum Key: Hashable { case record(Int64), sequence(Int64), log(String) }
         let previousLatest = displayMessages.last
-        var candidates: [Key: [Int]] = [:]
+        var candidates: [Int64: [Int]] = [:]
         displayMessages.removeAll(keepingCapacity: true)
         // UUID is already unique in groupedNotifications. Only surviving representatives own keys.
         for message in groupedNotifications {
-            var keys: [Key] = []
-            if message.recId > 0 { keys.append(.record(message.recId)) }
-            if let seq = message.channelSeq, seq > 0 { keys.append(.sequence(seq)) }
-            if let log = message.channelLogId, !log.isEmpty { keys.append(.log(log)) }
-            if keys.contains(where: { key in
-                candidates[key]?.contains { displayMessages[$0].hasSameDeliveryIdentity(as: message) } == true
-            }) { continue }
-            for key in keys { candidates[key, default: []].append(displayMessages.count) }
+            if let seq = message.channelSeq, seq > 0 {
+                guard candidates[seq]?.contains(where: { displayMessages[$0].isSameMessage(as: message) }) != true else { continue }
+                candidates[seq, default: []].append(displayMessages.count)
+            }
             displayMessages.append(message)
         }
         // Swift's stable sort preserves arrival order for identical delivery dates.
@@ -611,7 +606,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
         summaryNeedsRefresh = true
         guard let latest = displayMessages.last, let previousLatest,
-              latest.id == previousLatest.id, latest.isSameBannerConversation(as: previousLatest) else {
+              latest.id == previousLatest.id, latest.isSameConversation(as: previousLatest) else {
             // Even unchanged prompt text must not accept a result from another conversation.
             summaryLatestID = nil
             displayedSummary = nil
@@ -698,23 +693,13 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
     }
 
-    func inheritDismissLifetime(from source: BannerPanel) {
-        guard source.hasDismissLifetime else { return }
-        hasDismissLifetime = true
-        currentDuration = source.currentDuration
-        totalDismissDuration = source.totalDismissDuration
-        remainingDismissDuration = max(0, source.remainingDismissDuration - source.elapsedDismissTime)
-        pausedProgressFraction = totalDismissDuration > 0 ? remainingDismissDuration / totalDismissDuration : 0
-    }
-
     func startPresentationLifetime(duration: Double) {
         if hasDismissLifetime { syncPauseState() }
         else { scheduleDismiss(after: duration) }
     }
 
     public func scheduleDismiss(after duration: Double) {
-        // A split-off banner already has a lifetime, even before its first presentation.
-        guard !awaitingPresentation || hasDismissLifetime else { return }
+        guard !awaitingPresentation else { return }
         hasDismissLifetime = true
         dismissTimer.invalidate()
         currentDuration = duration

@@ -164,6 +164,24 @@ final class FakeScheduler: @unchecked Sendable, SchedulerPort {
     }
 }
 
+/// Sequences for fixtures that do not care which one they use. Later messages get larger ones;
+/// a repeated sequence in one room would be the same message.
+enum ServerFixture {
+    private final class State: @unchecked Sendable {
+        let lock = NSLock()
+        var sequence: Int64 = 0
+    }
+
+    private static let state = State()
+
+    static func nextSequence() -> Int64 {
+        state.lock.withLock {
+            state.sequence += 1
+            return state.sequence
+        }
+    }
+}
+
 final class InMemorySettingsStore: @unchecked Sendable, SettingsStorePort {
     private let lock = NSLock()
     private var snapshot: SettingsSnapshot

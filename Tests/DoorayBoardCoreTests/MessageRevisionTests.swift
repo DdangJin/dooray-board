@@ -19,12 +19,13 @@ struct MessageRevisionTests {
     }
 
     private func message(
-        _ seq: Int64?, room: String? = "101", body: String = "회의는 3시입니다", recId: Int64 = 0, thread: ThreadIdentity? = nil
+        _ seq: Int64, room: String = "101", body: String = "회의는 3시입니다", priority: PriorityTier = .group,
+        thread: ThreadIdentity? = nil
     ) -> DoorayNotification {
         var item = DoorayNotification(
-            recId: recId, title: thread == nil ? "개발팀" : "개발팀 | 점검", subtitle: nil, body: body, sender: "김철수",
-            priority: .group, deliveredDate: now.addingTimeInterval(Double(seq ?? recId)), isTest: false,
-            channelId: room, thread: thread, channelLogId: seq.map { "m\($0)" }, channelSeq: seq
+            title: thread == nil ? "개발팀" : "개발팀 | 점검", subtitle: nil, body: body, sender: "김철수",
+            priority: priority, deliveredDate: now.addingTimeInterval(Double(seq)), isTest: false,
+            channelId: room, thread: thread, channelSeq: seq
         )
         item.tenantHost = Self.host
         item.roomReadAccountGeneration = 1
@@ -66,15 +67,13 @@ struct MessageRevisionTests {
         #expect(card.id == before.id && card.totalMessageCount == 2 && card.highestPriority == before.highestPriority)
 
         // Reading the room still clears the marked message.
-        engine.markThreadRead(channelId: "101", through: 6, tenantHost: Self.host, accountGeneration: 1)
+        engine.markRoomsRead([RoomReadReceipt(channelId: "101", through: 6)], tenantHost: Self.host, accountGeneration: 1)
         #expect(engine.snapshot.cards.isEmpty)
     }
 
     @Test("A change reaches only the same message of the same account")
     func changeIsScoped() {
         let (engine, _) = makeEngine()
-        var guessed = message(5)
-        guessed.channelIdInferredFromTitle = true
         engine.showBatch([message(5), message(5, room: "102", body: "다른 방")], bypassFilter: false)
         #expect(apply(.deleted, room: "103", to: engine).isEmpty)
         #expect(apply(.deleted, 7, to: engine).isEmpty)
@@ -94,25 +93,20 @@ struct MessageRevisionTests {
         #expect(rendered(apply(.deleted, room: "880", to: engine))?.cards.first?.messages.first?.revision?.isDeleted == true)
     }
 
-    @Test("A change that arrives before its message is identified still marks it", arguments: [false, true])
-    func changeBeforeIdentification(isPaused: Bool) throws {
+    @Test("A change that arrives before its message still marks it", arguments: [false, true])
+    func changeBeforeMessage(isPaused: Bool) {
         let (engine, store) = makeEngine(paused: isPaused)
-        let delivery = message(nil, room: nil, recId: 1)
-        engine.showBatch([delivery], bypassFilter: false)
         apply(.edited("회의는 4시입니다"), to: engine)
-        var match = message(5)
-        match.sender = "김철수"
-        _ = engine.correlateReply(match, with: delivery.id)
+        apply(.deleted, 9, to: engine)
+        let item = message(5)
+        engine.showBatch([item, message(9, body: "바로 지운 말")], bypassFilter: false)
         if isPaused {
             store.update { $0.isPaused = false }
             engine.openPausedArrivals()
         }
-        let shown = try #require(engine.snapshot.cards.first?.messages.first)
-        #expect(shown.id == delivery.id && shown.revision?.editedText == "회의는 4시입니다")
-
-        apply(.deleted, 9, to: engine)
-        engine.showBatch([message(9, body: "바로 지운 말")], bypassFilter: false)
-        #expect(engine.snapshot.cards.first?.messages.first { $0.channelSeq == 9 }?.revision?.isDeleted == true)
+        let shown = engine.snapshot.cards.flatMap(\.messages)
+        #expect(shown.first { $0.id == item.id }?.revision?.editedText == "회의는 4시입니다")
+        #expect(shown.first { $0.channelSeq == 9 }?.revision?.isDeleted == true)
     }
 
     @Test("Snoozed, dismissed and recent copies carry the mark when they return")
@@ -146,6 +140,29 @@ struct MessageRevisionTests {
             return nil
         }
         #expect(updates.map(\.id) == [item.id] && updates.first?.revision?.isDeleted == true)
+        #expect(!effects.contains { if case .showBanner = $0 { true } else if case .playHighPrioritySound = $0 { true } else { false } })
+    }
+
+    @Test("An edit to one of the repeats in a banner row gives it a row of its own")
+    func bannerRepeat() throws {
+        let (engine, _) = makeEngine()
+        engine.showBatch([Int64(1), 2, 3].map { message($0, body: "디스크 사용량 90% 초과", priority: .bot) }, bypassFilter: false)
+        let card = try #require(engine.snapshot.cards.first)
+        try #require(card.messages.map(\.repeatCount) == [3])
+        // A banner row holds repeats only when a card returns as a banner.
+        engine.snoozeCard(cardId: card.id, duration: 600)
+        engine.setDisplayMode(.banner)
+        engine.wakeSnoozedCard(cardId: card.id)
+        let row = try #require(engine.bannerNotifications.first)
+        try #require(engine.bannerNotifications.count == 1 && row.repeatCount == 3)
+
+        let effects = apply(.edited("디스크 정리 완료"), 2, to: engine)
+        let rows = engine.bannerNotifications
+        #expect(rows.map(\.repeatCount).sorted() == [1, 2])
+        #expect(rows.first { $0.repeatCount == 1 }?.channelSeq == 2)
+        #expect(rows.first { $0.repeatCount == 1 }?.revision?.editedText == "디스크 정리 완료")
+        #expect(rows.first { $0.repeatCount == 2 }?.revision == nil)
+        #expect(effects.contains(.replaceBannerReceiptRow(row.id, with: rows)))
         #expect(!effects.contains { if case .showBanner = $0 { true } else if case .playHighPrioritySound = $0 { true } else { false } })
     }
 

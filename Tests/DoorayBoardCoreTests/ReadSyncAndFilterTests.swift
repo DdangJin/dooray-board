@@ -30,9 +30,9 @@ struct ReadSyncAndFilterTests {
             displayMode: .dedicatedBoard, filterMode: .priorityAll, mentionKeywords: initialKeywords
         ))
         let item = NotificationClassifier.makeNotification(
-            recId: 1, title: "Release room", subtitle: nil, body: "Sender: Review \(keyword)",
+            title: "Release room", subtitle: nil, body: "Sender: Review \(keyword)",
             deliveredDate: now, isTest: false, channelId: "101", attachment: nil,
-            rule: MentionRule(keywords: initialKeywords)
+            rule: MentionRule(keywords: initialKeywords), channelSeq: 1
         )
         engine.show(item)
         try #require(engine.snapshot.cards.first?.highestPriority == (removeKeyword ? .mention : .group))
@@ -58,16 +58,13 @@ struct ReadSyncAndFilterTests {
         #expect(engine.snapshot.cards.flatMap(\.messages).map(\.priority) == (removeKeyword ? [] : [.mention]))
     }
 
-    enum KeywordUndoPath: CaseIterable {
+    enum AwayPath: CaseIterable {
         case active, dismissed, hidden, temporarilyMuted
     }
 
-    @Test(arguments: KeywordUndoPath.allCases, [false, true])
-    func lateAttachmentRespectsMutedKeywordDuringUndo(path: KeywordUndoPath, containsMutedKeyword: Bool) throws {
-        let keyword = "[ad]"
-        let (engine, store) = makeEngine(SettingsSnapshot(
-            displayMode: .dedicatedBoard, filterMode: .priorityAll, mutedKeywords: [keyword]
-        ))
+    @Test("A picture downloaded while its card is away is there when the card returns", arguments: AwayPath.allCases)
+    func pictureDownloadedWhileCardIsAway(path: AwayPath) throws {
+        let (engine, store) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
         let candidate = message(1, body: "사진을 보냈습니다.")
         let sibling = message(2, body: "Deployment finished")
         let shown = engine.showBatch([candidate, sibling], bypassFilter: false)
@@ -85,11 +82,11 @@ struct ReadSyncAndFilterTests {
             try #require(engine.snapshot.cards.isEmpty)
         }
 
-        let attachmentTitle = containsMutedKeyword ? "[ad] Renewal" : "Release notes"
-        engine.applyAttachment(
-            notificationId: candidate.id, channelId: candidate.channelId,
-            attachment: NotificationAttachment(title: attachmentTitle, text: nil, titleLink: nil, colorHex: nil)
-        )
+        let preview = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: Data([1, 2, 3]))
+        let change = engine.applyAttachment(notificationId: candidate.id, channelId: candidate.channelId, attachment: preview)
+        // Nothing on screen changes while the card is away.
+        #expect(change.applied == (path == .active))
+        #expect(change.effects.isEmpty == (path != .active))
 
         switch path {
         case .active: break
@@ -98,58 +95,49 @@ struct ReadSyncAndFilterTests {
         case .temporarilyMuted: engine.undoTemporaryMuteChannel(title: room)
         }
         #expect(store.load().hiddenChannelTitles.isEmpty && store.load().mutedUntilByTitle.isEmpty)
-        #expect(store.load().mutedKeywords == [keyword])
         #expect(engine.snapshot.cards.map(\.id) == [card.id])
-        let visible = engine.snapshot.cards.flatMap(\.messages).map { $0.attachment?.title ?? $0.cleanBody }
-        #expect(visible == (containsMutedKeyword ? [sibling.cleanBody] : [sibling.cleanBody, attachmentTitle]))
+        let rows = engine.snapshot.cards.flatMap(\.messages)
+        #expect(rows.map(\.id) == [sibling.id, candidate.id])
+        #expect(rows.map(\.attachment) == [nil, preview])
     }
 
-    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
-    func lateCorrelationAppliesConfirmedParentHiding(mode: DisplayMode) {
+    @Test("A reply shown before its thread was confirmed follows the parent room's hiding once it is",
+          arguments: [DisplayMode.dedicatedBoard, .banner])
+    func lateConfirmationAppliesParentHiding(mode: DisplayMode) {
         let parent = "개발팀"
         let (engine, _) = makeEngine(SettingsSnapshot(displayMode: mode, hiddenChannelTitles: [parent]))
-        let os = DoorayNotification(
-            recId: 1, title: room, subtitle: nil, body: "배포 완료",
-            priority: .group, deliveredDate: now, isTest: false
-        )
-        let first = engine.show(os)
+        let reply = message(1, body: "배포 완료")
+        let first = engine.show(reply)
         if mode == .dedicatedBoard {
-            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [os.id])
+            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [reply.id])
         } else {
-            #expect(first.contains(.showBanner(os)))
+            #expect(first.contains(.showBanner(reply)))
         }
 
         let thread = ThreadIdentity(channelId: "101", parentChannelId: "100", parentRoom: parent, topic: "운영")
-        let confirmation = engine.confirmThreads([thread])
-        #expect(!confirmation.contains(.dismissBanner(os.id)))
-        let reply = DoorayNotification(
-            recId: 0, title: os.title, subtitle: nil, body: os.body,
-            priority: .group, deliveredDate: now, isTest: false, thread: thread, channelSeq: 5
-        )
-
-        let effects = engine.correlateReply(reply, with: os.id)
+        // Another account's thread with the same ID says nothing about this reply.
+        #expect(engine.confirmThreads([thread], tenantHost: Self.host, accountGeneration: 2).isEmpty)
+        let effects = engine.confirmThreads([thread], tenantHost: Self.host, accountGeneration: 1)
         if mode == .dedicatedBoard {
-            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.body).isEmpty)
+            #expect(engine.snapshot.cards.isEmpty)
         } else {
-            #expect(effects.contains(.dismissBanner(os.id)))
+            #expect(effects.contains(.dismissBanner(reply.id)))
             #expect(!effects.contains {
-                if case .updateBanner(let item) = $0 { return item.id == os.id }
+                if case .updateBanner(let item) = $0 { return item.id == reply.id }
                 return false
             })
         }
     }
 
-    @Test(arguments: [false, true], [false, true])
-    func muteUndoKeepsOnlyUnreadReplies(temporary: Bool, correlateWhileMuted: Bool) {
+    @Test(arguments: [false, true])
+    func muteUndoKeepsOnlyUnreadReplies(temporary: Bool) {
         let (engine, store) = makeEngine()
         let thread = ThreadIdentity(channelId: "101", parentRoom: "Example", topic: "Topic")
         let title = "Example | Topic"
-        let os = message(1, title: title, body: "Older reply")
         let older = message(1, title: title, seq: 5, thread: thread, body: "Older reply")
         let newer = message(2, title: title, seq: 6, thread: thread, body: "Newer reply")
-        engine.showBatch([os, newer], bypassFilter: false)
-        #expect(Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) == [os.id, newer.id])
-        if !correlateWhileMuted { _ = engine.correlateReply(older, with: os.id) }
+        engine.showBatch([older, newer], bypassFilter: false)
+        #expect(Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) == [older.id, newer.id])
 
         if temporary {
             engine.muteChannelTemporarily(title: title, duration: 600)
@@ -157,8 +145,7 @@ struct ReadSyncAndFilterTests {
             engine.hideChannel(title: title)
         }
         #expect(engine.snapshot.cards.isEmpty)
-        if correlateWhileMuted { _ = engine.correlateReply(older, with: os.id) }
-        engine.markThreadRead(channelId: thread.channelId, through: 5)
+        readThread(engine, through: 5)
 
         if temporary {
             engine.undoTemporaryMuteChannel(title: title)
@@ -182,6 +169,9 @@ struct ReadSyncAndFilterTests {
         )
     }
 
+    private static let host = "board.example.invalid"
+
+    /// A message of the fixture account. Its sequence is its ordinal unless the test reads by sequence.
     private func message(
         _ n: Int64,
         title: String? = nil,
@@ -191,53 +181,25 @@ struct ReadSyncAndFilterTests {
         priority: PriorityTier = .group,
         body: String? = nil
     ) -> DoorayNotification {
-        DoorayNotification(
-            recId: seq == nil ? n : 0, title: title ?? room, subtitle: nil,
+        var item = DoorayNotification(
+            title: title ?? room, subtitle: nil,
             body: body ?? "기록 \(n)", priority: priority,
             deliveredDate: now.addingTimeInterval(TimeInterval(n)), isTest: false,
-            channelId: channelId, thread: thread, channelSeq: seq
+            channelId: channelId, thread: thread, channelSeq: seq ?? n
         )
+        item.tenantHost = Self.host
+        item.roomReadAccountGeneration = 1
+        return item
     }
 
-    @Test(arguments: [false, true])
-    func pausedCatchUpCountsOnlyEligibleLateAttachments(excluded: Bool) throws {
-        let keyword = "[ad]"
-        let (engine, store) = makeEngine(SettingsSnapshot(
-            displayMode: .dedicatedBoard, filterMode: .humanOnly,
-            mentionKeywords: ["@dev"], isPaused: true, mutedKeywords: [keyword]
-        ))
-        let candidate = message(1, priority: .bot, body: "Build complete")
-        let request = try #require(engine.show(candidate).compactMap { effect -> (DoorayNotification, String)? in
-            guard case .requestAttachmentEnrichment(let item, let channelId) = effect else { return nil }
-            return (item, channelId)
-        }.first)
-        try #require(request.0.id == candidate.id && request.1 == candidate.channelId)
-        try #require(engine.snapshot.pausedArrivalCount == 0)
+    @discardableResult
+    private func readThread(_ engine: BoardEngine, _ channelId: String = "101", through seq: Int64) -> [BoardEffect] {
+        engine.markThreadRead(channelId: channelId, through: seq, tenantHost: Self.host, accountGeneration: 1)
+    }
 
-        // Keep the requested response in flight while the updated filter admits a redelivery.
-        store.update { $0.filterMode = .priorityAll }
-        engine.applyFilterChanges()
-        engine.show(candidate)
-        try #require(engine.snapshot.pausedArrivalCount == 1)
-        try #require(engine.snapshot.pausedCatchUpSummary != nil)
-        try #require(engine.snapshot.cards.isEmpty)
-
-        let title = excluded ? "\(keyword) Renewal" : "Release notes"
-        let change = engine.applyAttachment(
-            notificationId: request.0.id, channelId: request.1,
-            attachment: NotificationAttachment(title: title, text: nil, titleLink: nil, colorHex: nil)
-        )
-
-        #expect(change.effects.contains(.notifyActiveCountChanged(0)) == excluded)
-        #expect(engine.snapshot.pausedArrivalCount == (excluded ? 0 : 1))
-        #expect(engine.snapshot.pausedCatchUpSummary == (excluded ? nil : "일시정지 중 알림 1건 · 주요: \(room)"))
-
-        store.update { $0.isPaused = false }
-        engine.openPausedArrivals()
-        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == (excluded ? [] : [candidate.id]))
-        #expect(engine.snapshot.cards.flatMap(\.messages).compactMap(\.attachment?.title) == (excluded ? [] : [title]))
-        #expect(engine.snapshot.pausedArrivalCount == 0)
-        #expect(engine.snapshot.pausedCatchUpSummary == nil)
+    @discardableResult
+    private func readRoom(_ engine: BoardEngine, _ channelId: String = "101", through seq: Int64) -> [BoardEffect] {
+        engine.markRoomsRead([RoomReadReceipt(channelId: channelId, through: seq)], tenantHost: Self.host, accountGeneration: 1)
     }
 
     @Test(arguments: [false, true])
@@ -261,27 +223,45 @@ struct ReadSyncAndFilterTests {
         #expect(after.totalMessageCount == (oldestIsBot ? 8 : 9))
     }
 
-    @Test func partialReadKeepsNewerAndUnknownMessagesInTheSameCard() {
+    @Test("A message the account had already read stays off the board and only in recent history", arguments: [false, true])
+    func alreadyReadOnArrival(isThread: Bool) {
+        let (engine, _) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+        let thread = isThread ? ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영") : nil
+        // A position reported late does not move the read position back.
+        for through: Int64 in [5, 3] {
+            if isThread { readThread(engine, through: through) } else { readRoom(engine, through: through) }
+        }
+        let read = message(1, seq: 5, thread: thread)
+        let unread = message(2, seq: 6, thread: thread)
+        let elsewhere = message(3, channelId: "102", seq: 4)
+        engine.showBatch([read, unread, elsewhere], bypassFilter: false)
+        #expect(Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) == [unread.id, elsewhere.id])
+        #expect(Set(engine.snapshot.recentNotifications.map(\.id)) == [read.id, unread.id, elsewhere.id])
+        #expect(engine.snapshot.dailyHandledCount == 0)
+    }
+
+    @Test func partialReadKeepsNewerMessagesInTheSameCard() {
         let (engine, _) = makeEngine()
         let thread = ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영")
         let old = message(1, seq: 5, thread: thread)
         let new = message(2, seq: 6, thread: thread)
-        let unknown = message(3, thread: thread)
+        let later = message(3, seq: 7, thread: thread)
         let other = message(4, channelId: "102", seq: 5)
-        engine.showBatch([old, new, unknown, other], bypassFilter: false)
+        engine.showBatch([old, new, later, other], bypassFilter: false)
         let original = engine.snapshot.cards.first { $0.channelId == "101" }
 
-        let effects = engine.markThreadRead(channelId: "101", through: 5)
+        let effects = readThread(engine, through: 5)
         let remaining = engine.snapshot.cards.first { $0.channelId == "101" }
         #expect(remaining?.id == original?.id)
-        #expect(remaining?.messages.map(\.id) == [unknown.id, new.id])
+        #expect(remaining?.messages.map(\.id) == [later.id, new.id])
         #expect(engine.snapshot.cards.first { $0.channelId == "102" }?.messages.map(\.id) == [other.id])
         #expect(engine.snapshot.dailyHandledCount == 1)
         #expect(effects.contains(.renderBoard(engine.snapshot)))
 
-        engine.markThreadRead(channelId: "101", through: 5)
+        readThread(engine, through: 5)
         #expect(engine.snapshot.dailyHandledCount == 1)
-        engine.markChannelRead(channelId: "101", knownTitles: [room])
+        // Messenger's log reports a whole conversation as read, without a sequence.
+        engine.markChannelRead(channelId: "101", tenantHost: Self.host, accountGeneration: 1)
         #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [other.id])
         #expect(engine.snapshot.dailyHandledCount == 3)
     }
@@ -303,38 +283,14 @@ struct ReadSyncAndFilterTests {
             return try #require(snoozed ? snapshot.snoozedCards.first?.card : snapshot.cards.first)
         }
 
-        engine.markThreadRead(channelId: thread.channelId, through: 1)
+        readThread(engine, through: 1)
         let remaining = try card()
         #expect(remaining.totalMessageCount == 9)
         #expect(remaining.messages.map(\.id) == original.messages.map(\.id))
-        engine.markThreadRead(channelId: thread.channelId, through: 1)
+        readThread(engine, through: 1)
         #expect(try card().totalMessageCount == 9)
-        engine.markThreadRead(channelId: thread.channelId, through: 2)
+        readThread(engine, through: 2)
         #expect(try card().totalMessageCount == 8)
-    }
-
-    @Test(arguments: [false, true])
-    func snoozedPromotionDuringPause(paused: Bool) throws {
-        let (engine, store) = makeEngine(SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@dev"]))
-        let item = message(1, body: "사진을 보냈습니다.")
-        let shown = engine.show(item)
-        try #require(shown.contains(.requestAttachmentEnrichment(notification: item, channelId: "101")))
-        engine.snoozeCard(cardId: item.id, duration: 600)
-        let wakeAt = try #require(engine.snapshot.snoozedCards.first?.wakeAt)
-        store.update { $0.isPaused = paused }
-        let effects = engine.applyAttachment(
-            notificationId: item.id, channelId: "101",
-            attachment: NotificationAttachment(title: "@dev", text: nil, titleLink: nil, colorHex: nil)
-        ).effects
-        #expect(engine.snapshot.snoozedCards.count == (paused ? 1 : 0))
-        #expect(engine.visibleCount == (paused ? 0 : 1))
-        #expect(effects.contains(.notifyPromotedToMention) == !paused)
-        if paused {
-            let waiting = try #require(engine.snapshot.snoozedCards.first)
-            #expect(waiting.wakeAt == wakeAt)
-            #expect(waiting.card.messages.first?.priority == .mention)
-            #expect(waiting.card.messages.first?.attachment?.title == "@dev")
-        }
     }
 
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
@@ -376,44 +332,28 @@ struct ReadSyncAndFilterTests {
         let replies = (1...count).map { message(Int64($0), seq: Int64($0), thread: thread) }
         engine.showBatch(replies, bypassFilter: false)
         try #require(engine.snapshot.cards.first?.totalMessageCount == count)
-        engine.markThreadRead(channelId: thread.channelId, through: 1)
+        readThread(engine, through: 1)
         #expect(engine.snapshot.cards.first?.totalMessageCount == count - 1)
-        engine.markThreadRead(channelId: thread.channelId, through: Int64(count - 8))
+        readThread(engine, through: Int64(count - 8))
         #expect(engine.snapshot.cards.first?.totalMessageCount == 8)
     }
 
     @Test(arguments: [8, 9])
-    func lateReadAndKeywordOverflow(count: Int) throws {
+    func readAndKeywordOverflow(count: Int) throws {
         let thread = ThreadIdentity(channelId: "101", parentRoom: "Example", topic: "Review")
-        for lateRead in [false, true] {
+        for read in [false, true] {
             let (engine, store) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
             let items = (1...count).map { message(Int64($0), thread: thread) }
             engine.showBatch(items, bypassFilter: false)
             try #require(engine.snapshot.cards.first?.totalMessageCount == count)
-            if lateRead {
-                engine.show(message(1, seq: 1, thread: thread))
-                try #require(engine.snapshot.recentNotifications.contains { $0.id == items[0].id && $0.channelSeq == 1 })
-                engine.markThreadRead(channelId: thread.channelId, through: 1)
+            if read {
+                readThread(engine, through: 1)
             } else {
                 store.update { $0.mutedKeywords = [items.last!.body] }
                 engine.applyFilterChanges()
             }
-            #expect(engine.snapshot.cards.first?.totalMessageCount == count - 1, "lateRead=\(lateRead)")
+            #expect(engine.snapshot.cards.first?.totalMessageCount == count - 1, "read=\(read)")
         }
-    }
-
-    @Test(arguments: [8, 9])
-    func selectiveReadKeepsUnsequencedOldest(count: Int) throws {
-        let (engine, _) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
-        let thread = ThreadIdentity(channelId: "101", parentRoom: "Example", topic: "Review")
-        let unknown = message(1, thread: thread)
-        let replies = (2...count).map { message(Int64($0), seq: Int64($0), thread: thread) }
-        engine.showBatch([unknown] + replies, bypassFilter: false)
-        try #require(engine.snapshot.cards.first?.totalMessageCount == count)
-        engine.markThreadRead(channelId: thread.channelId, through: Int64(count))
-        #expect(engine.snapshot.cards.first?.messages.map(\.id) == [unknown.id])
-        engine.markChannelRead(channelId: thread.channelId, knownTitles: [])
-        #expect(engine.snapshot.dailyHandledCount == count)
     }
 
     @Test(arguments: [8, 9])
@@ -453,7 +393,7 @@ struct ReadSyncAndFilterTests {
         #expect(card.messages.map(\.channelSeq) == expectedSequences)
         #expect(card.totalMessageCount == 256)
 
-        engine.markThreadRead(channelId: thread.channelId, through: 5)
+        readThread(engine, through: 5)
         #expect(engine.snapshot.cards.first?.totalMessageCount == 255)
         #expect(engine.snapshot.dailyHandledCount == 1)
         engine.markAllRead()
@@ -493,20 +433,22 @@ struct ReadSyncAndFilterTests {
         #expect(engine.visibleHighPriorityCount == 1)
     }
 
-    @Test func partialReadKeepsLaterIdenticalSequencedThreadBotReply() {
+    @Test func partialReadKeepsLaterRepeatOfFoldedThreadBotReply() {
         let settings = SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll)
         let (engine, _) = makeEngine(settings)
         let thread = ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영")
 
         func reply(_ seq: Int64) -> DoorayNotification {
             let body = "The deployment has completed and the service is ready."
-            return NotificationClassifier.makeNotification(
-                recId: 0, title: room, subtitle: nil, body: body,
+            var item = NotificationClassifier.makeNotification(
+                title: room, subtitle: nil, body: body,
                 deliveredDate: now.addingTimeInterval(TimeInterval(seq)), isTest: false,
                 channelId: thread.channelId, rule: settings.mentionRule, explicitSender: "DeployBot",
-                inferSenderFromBody: false, thread: thread, channelLogId: "\(seq)",
-                channelSeq: seq, originalBody: body
+                inferSenderFromBody: false, thread: thread, channelSeq: seq, originalBody: body
             )
+            item.tenantHost = Self.host
+            item.roomReadAccountGeneration = 1
+            return item
         }
 
         let first = reply(1)
@@ -515,15 +457,14 @@ struct ReadSyncAndFilterTests {
         #expect(second.priority == .bot)
         engine.showBatch([first], bypassFilter: false)
         engine.showBatch([second], bypassFilter: false)
+        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.repeatCount) == [2])
 
-        let messages = engine.snapshot.cards.flatMap(\.messages)
-        #expect(messages.compactMap(\.channelSeq) == [2, 1])
-
-        engine.markThreadRead(channelId: thread.channelId, through: 1)
-
-        let unread = engine.snapshot.cards.flatMap(\.messages)
-        #expect(unread.map(\.id) == [second.id])
-        #expect(unread.compactMap(\.channelSeq) == [2])
+        readThread(engine, through: 1)
+        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.repeatCount) == [1])
+        #expect(engine.snapshot.dailyHandledCount == 1)
+        readThread(engine, through: 2)
+        #expect(engine.snapshot.cards.isEmpty)
+        #expect(engine.snapshot.dailyHandledCount == 2)
     }
 
     @Test func partialReadPreservesSnoozeUntilItsLastMessageIsRead() throws {
@@ -535,10 +476,10 @@ struct ReadSyncAndFilterTests {
         engine.snoozeCard(cardId: id, duration: 600)
         let wake = try #require(engine.snapshot.snoozedCards.first?.wakeAt)
 
-        engine.markThreadRead(channelId: "101", through: 5)
+        readRoom(engine, through: 5)
         #expect(engine.snapshot.snoozedCards.first?.card.messages.map(\.id) == [new.id])
         #expect(engine.snapshot.snoozedCards.first?.wakeAt == wake)
-        let effects = engine.markThreadRead(channelId: "101", through: 6)
+        let effects = readRoom(engine, through: 6)
         #expect(engine.snapshot.snoozedCards.isEmpty)
         #expect(effects.contains(.scheduleNextSnoozeWake(at: nil)))
         #expect(engine.snapshot.dailyHandledCount == 2)
@@ -548,18 +489,18 @@ struct ReadSyncAndFilterTests {
         let (engine, store) = makeEngine(SettingsSnapshot(displayMode: .banner))
         let old = message(1, seq: 5)
         let new = message(2, seq: 6)
-        let unknown = message(3)
-        engine.showBatch([old, new, unknown], bypassFilter: false)
-        let effects = engine.markThreadRead(channelId: "101", through: 5)
+        let later = message(3, seq: 9)
+        engine.showBatch([old, new, later], bypassFilter: false)
+        let effects = readRoom(engine, through: 5)
         #expect(effects.contains(.dismissBanner(old.id)))
         #expect(!effects.contains(.dismissBanner(new.id)))
-        #expect(!effects.contains(.dismissBanner(unknown.id)))
+        #expect(!effects.contains(.dismissBanner(later.id)))
 
         store.update { $0.isPaused = true }
         let pausedOld = message(4, seq: 7)
         let pausedNew = message(5, seq: 8)
         engine.showBatch([pausedOld, pausedNew], bypassFilter: false)
-        engine.markThreadRead(channelId: "101", through: 7)
+        readRoom(engine, through: 7)
         #expect(engine.snapshot.pausedArrivalCount == 1)
         store.update { $0.isPaused = false }
         let replay = engine.openPausedArrivals()
@@ -567,17 +508,17 @@ struct ReadSyncAndFilterTests {
         #expect(!replay.contains(.showBanner(pausedOld)))
     }
 
-    @Test func partialReadPreventsLateEnrichmentFromRevivingAReadReply() {
-        let (engine, _) = makeEngine(SettingsSnapshot(filterMode: .dmAndMentionOnly, mentionKeywords: ["@담당"]))
+    @Test func pictureForAReadReplyDoesNotBringItBack() {
+        let (engine, _) = makeEngine()
         let thread = ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영")
         let old = message(1, seq: 5, thread: thread, body: "사진을 보냈습니다.")
         let new = message(2, seq: 6, thread: thread, body: "사진을 보냈습니다.")
         let shown = engine.showBatch([old, new], bypassFilter: false)
         #expect(shown.contains(.requestAttachmentEnrichment(notification: old, channelId: "101")))
         #expect(shown.contains(.requestAttachmentEnrichment(notification: new, channelId: "101")))
-        engine.markThreadRead(channelId: "101", through: 5)
+        readThread(engine, through: 5)
 
-        let attachment = NotificationAttachment(title: "@담당 확인", text: nil, titleLink: nil, colorHex: nil)
+        let attachment = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: Data([1, 2, 3]))
         #expect(!engine.applyAttachment(notificationId: old.id, channelId: old.channelId, attachment: attachment).applied)
         #expect(engine.applyAttachment(notificationId: new.id, channelId: new.channelId, attachment: attachment).applied)
         #expect(engine.snapshot.cards.first?.messages.map(\.id) == [new.id])
@@ -595,7 +536,7 @@ struct ReadSyncAndFilterTests {
         engine.undoMuteChannel(title: parent)
 
         let identity = ThreadIdentity(channelId: "101", parentChannelId: "100", parentRoom: parent, topic: "운영")
-        engine.confirmThreads([identity])
+        engine.confirmThreads([identity], tenantHost: Self.host, accountGeneration: 1)
         #expect(engine.snapshot.cards.first?.isVIP == true)
         engine.hideChannel(title: parent)
         #expect(engine.snapshot.cards.isEmpty)
@@ -625,14 +566,14 @@ struct ReadSyncAndFilterTests {
         #expect(store.load().vipChannelTitles == [snippet, longTitle])
     }
 
-    @Test func channelReadDuringTemporaryMutePreventsUndoFromRestoringTheCard() {
+    @Test func roomReadDuringTemporaryMutePreventsUndoFromRestoringTheCard() {
         let (engine, store) = makeEngine()
         let item = message(1)
         engine.show(item)
         engine.muteChannelTemporarily(title: room, duration: 600)
         #expect(engine.snapshot.cards.isEmpty)
 
-        engine.markChannelRead(channelId: "101", knownTitles: [room])
+        readRoom(engine, through: 1)
         engine.undoTemporaryMuteChannel(title: room)
 
         #expect(store.load().mutedUntilByTitle[room] == nil)
@@ -644,17 +585,17 @@ struct ReadSyncAndFilterTests {
         let thread = ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영")
         let old = message(1, seq: 5, thread: thread)
         let new = message(2, seq: 6, thread: thread)
-        let unknown = message(3, thread: thread)
-        engine.showBatch([old, new, unknown], bypassFilter: false)
+        let later = message(3, seq: 7, thread: thread)
+        engine.showBatch([old, new, later], bypassFilter: false)
         let original = try #require(engine.snapshot.cards.first)
         engine.hideChannel(title: room)
 
-        engine.markThreadRead(channelId: "101", through: 5)
+        readThread(engine, through: 5)
         engine.undoMuteChannel(title: room)
 
         #expect(store.load().hiddenChannelTitles.isEmpty)
         #expect(engine.snapshot.cards.first?.id == original.id)
-        #expect(engine.snapshot.cards.first?.messages.map(\.id) == [unknown.id, new.id])
+        #expect(engine.snapshot.cards.first?.messages.map(\.id) == [later.id, new.id])
     }
 
     @Test(arguments: [false, true])
@@ -704,25 +645,6 @@ struct ReadSyncAndFilterTests {
         #expect(engine.snapshot.cards.first?.isVIP == true)
     }
 
-    @Test(arguments: [false, true]) func snoozedWebhookReclassificationUsesHumanFilter(isVIP: Bool) throws {
-        let (engine, _) = makeEngine(SettingsSnapshot(filterMode: .humanOnly, vipChannelTitles: isVIP ? [room] : []))
-        let item = message(1, priority: .dm, body: "Grafana")
-        engine.show(item)
-        let id = try #require(engine.snapshot.cards.first?.id)
-        engine.snoozeCard(cardId: id, duration: 600)
-        let result = engine.applyAttachment(
-            notificationId: item.id,
-            channelId: item.channelId,
-            attachment: NotificationAttachment(title: "Alert", text: nil, titleLink: nil, colorHex: nil)
-        )
-        if isVIP {
-            #expect(engine.snapshot.snoozedCards.first?.card.messages.first?.priority == .bot)
-        } else {
-            #expect(engine.snapshot.snoozedCards.isEmpty)
-            #expect(result.effects.contains(.scheduleNextSnoozeWake(at: nil)))
-        }
-    }
-
     @Test func truncatedNormalRoomRulesApplyAndUndoAgainstFullTitle() {
         let roomFull = String(repeating: "가", count: 140)
         let room128 = String(roomFull.prefix(128))
@@ -732,7 +654,7 @@ struct ReadSyncAndFilterTests {
         engine.show(truncatedMsg)
         #expect(engine.snapshot.cards.count == 1)
 
-        // Hide using OS-truncated room title, then deliver full-title room & child thread.
+        // Hide using a title stored cut at 128 UTF-16, then deliver the full-title room & child thread.
         engine.hideChannel(title: room128)
         #expect(engine.snapshot.cards.isEmpty)
 
@@ -761,61 +683,5 @@ struct ReadSyncAndFilterTests {
         #expect(store.load().isVIPChannel(title: threadMsg.title, thread: childThread))
         engine.toggleVIPChannel(title: roomFull)
         #expect(store.load().vipChannelTitles.isEmpty)
-    }
-
-    @Test func conversationMuteSplitRequestsSummaryForRemainingCardAndReorders() throws {
-        let (engine, store) = makeEngine(SettingsSnapshot(
-            displayMode: .dedicatedBoard,
-            filterMode: .priorityAll,
-            enableOnDeviceSummary: true
-        ))
-        let verifiedHigh = DoorayNotification(
-            recId: 0, title: "동명이인방", subtitle: nil, body: "김: 긴급 장애 확인 부탁드립니다",
-            priority: .mention, deliveredDate: now.addingTimeInterval(30), isTest: false,
-            channelId: "101", channelSeq: 1
-        )
-        let inferred1 = DoorayNotification(
-            recId: 11, title: "동명이인방", subtitle: nil, body: "박: 현재 원인 분석 및 로그 확인을 계속 진행하고 있습니다",
-            priority: .group, deliveredDate: now.addingTimeInterval(1), isTest: false, channelId: nil
-        )
-        let inferred2 = DoorayNotification(
-            recId: 12, title: "동명이인방", subtitle: nil, body: "이: 영향 범위 정리해서 공유드리겠습니다 조금만 기다려주세요",
-            priority: .group, deliveredDate: now.addingTimeInterval(2), isTest: false, channelId: nil
-        )
-        let inferred3 = DoorayNotification(
-            recId: 13, title: "동명이인방", subtitle: nil, body: "최: 추가 모니터링 지표도 이상 없는지 같이 보고 있습니다",
-            priority: .group, deliveredDate: now.addingTimeInterval(3), isTest: false, channelId: nil
-        )
-        let newerRoom = DoorayNotification(
-            recId: 0, title: "다른일반방", subtitle: nil, body: "정: 최신 일반 메시지",
-            priority: .group, deliveredDate: now.addingTimeInterval(20), isTest: false,
-            channelId: "103", channelSeq: 1
-        )
-
-        engine.showBatch([inferred1, inferred2, inferred3, verifiedHigh, newerRoom], bypassFilter: false)
-        try #require(engine.snapshot.cards.count == 2)
-        try #require(engine.snapshot.cards[0].title == "동명이인방")
-
-        let muteEffects = engine.muteRoom(.conversation("101"))
-        let remainingCard = try #require(engine.snapshot.cards.first { $0.title == "동명이인방" })
-        #expect(muteEffects.contains {
-            if case .requestCardSummary(let card, _) = $0 { return card.id == remainingCard.id }
-            return false
-        })
-        #expect(engine.snapshot.cards.map(\.title) == ["다른일반방", "동명이인방"])
-
-        // When hidden/locked/banner mode, splitting should not emit requestCardSummary.
-        store.update { $0.isBoardHidden = true }
-        let verified2 = DoorayNotification(
-            recId: 0, title: "숨김테스트방", subtitle: nil, body: "김: 검증됨",
-            priority: .group, deliveredDate: now.addingTimeInterval(40), isTest: false,
-            channelId: "102", channelSeq: 1
-        )
-        let infA = DoorayNotification(recId: 21, title: "숨김테스트방", subtitle: nil, body: String(repeating: "가", count: 45), priority: .group, deliveredDate: now.addingTimeInterval(5), isTest: false, channelId: nil)
-        let infB = DoorayNotification(recId: 22, title: "숨김테스트방", subtitle: nil, body: String(repeating: "나", count: 45), priority: .group, deliveredDate: now.addingTimeInterval(6), isTest: false, channelId: nil)
-        let infC = DoorayNotification(recId: 23, title: "숨김테스트방", subtitle: nil, body: String(repeating: "다", count: 45), priority: .group, deliveredDate: now.addingTimeInterval(7), isTest: false, channelId: nil)
-        engine.showBatch([infA, infB, infC, verified2], bypassFilter: false)
-        let hiddenEffects = engine.muteRoom(.conversation("102"))
-        #expect(!hiddenEffects.contains { if case .requestCardSummary = $0 { return true }; return false })
     }
 }

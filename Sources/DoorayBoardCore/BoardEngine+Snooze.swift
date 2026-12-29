@@ -9,7 +9,7 @@ extension BoardEngine {
     func retainLockedSnoozedDeliveryLocked(_ item: DoorayNotification) -> Bool {
         guard !canPresentBackgroundAlertsLocked,
               let index = _snapshot.snoozedCards.firstIndex(where: {
-                  matchesCardConversationLocked($0.card, item: item)
+                  $0.card.isSameConversation(as: item)
               }) else { return false }
         mergeIntoSnoozedCardLocked(item, at: index)
         return true
@@ -57,7 +57,7 @@ extension BoardEngine {
                     }
                 }
             } else if let visible = bannerNotifications.first(where: { $0.id == message.id && $0.foldedReceipts.isEmpty }) {
-                restored = message.mergingDelivery(visible, rule: settingsStore.load().mentionRule)
+                restored = message.mergingCopy(visible, rule: settingsStore.load().mentionRule)
             }
             guard let banner = upsertBannerLocked(restored, groupPriority: priority, userRequested: userRequested,
                                                   preserving: preserved, to: &effects) else { return false }
@@ -154,7 +154,7 @@ extension BoardEngine {
         if let existingIdx = _snapshot.snoozedCards.firstIndex(where: { entry in
             if entry.card.id == card.id { return true }
             guard let message = card.conversationAnchor else { return false }
-            return matchesCardConversationLocked(entry.card, item: message)
+            return entry.card.isSameConversation(as: message)
         }) {
             let existing = _snapshot.snoozedCards.remove(at: existingIdx).card
             mergeCardData(into: &card, from: existing, updateTitleFromLatest: false)
@@ -290,66 +290,6 @@ extension BoardEngine {
                                               mirrorUnpinned: true, preserving: recovered, to: &effects)
         }
         return admitBoardRecoveryLocked(card, preserving: recovered, to: &effects)
-    }
-
-    func wakeSnoozesForVerifiedRoomArrivalLocked(
-        _ message: DoorayNotification, mode: DisplayMode, to effects: inout [BoardEffect]
-    ) -> Bool {
-        guard let room = message.verifiedMuteChannelId, let sequence = message.channelSeq else { return false }
-        var woke = false
-        for index in _snapshot.snoozedCards.indices.reversed() {
-            let card = _snapshot.snoozedCards[index].card
-            guard card.conversationAnchor?.verifiedMuteChannelId == room,
-                  matchesCardConversationLocked(card, item: message),
-                  card.retainedMessages.allSatisfy({ retained in
-                      guard !retained.containsLocalReceipt(matching: message) else { return false }
-                      // Sequence orders verified messages even when OS notification dates tie.
-                      if let previous = retained.channelSeq, previous > 0 { return previous < sequence }
-                      return retained.deliveredDate < message.deliveredDate
-                  }) else { continue }
-            if mode == .banner {
-                guard restoreSnoozedBannerLocked(card, groupPriority: min(card.highestPriority, message.priority),
-                                                preserving: [message.id], to: &effects) != nil else { continue }
-            } else {
-                guard admitBoardRecoveryLocked(card, to: &effects) != nil else { continue }
-            }
-            _snapshot.snoozedCards.remove(at: index)
-            logMessagesLocked(card.retainedMessages, category: "board", event: "snoozeWoke", reason: "newMessage")
-            woke = true
-        }
-        if woke {
-            sortAndCapCardsLocked(effects: &effects)
-            effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked()))
-        }
-        return woke
-    }
-
-    @discardableResult
-    func wakeSnoozedMentionLocked(
-        at index: Int, message: DoorayNotification, settings: SettingsSnapshot, to effects: inout [BoardEffect]
-    ) -> Bool {
-        guard canPresentBackgroundAlertsLocked,
-              let wokenID = restoreSnoozedCardLocked(_snapshot.snoozedCards[index].card,
-                                                      mode: settings.displayMode, preferredID: message.id,
-                                                      to: &effects) else { return false }
-
-        let entry = _snapshot.snoozedCards.remove(at: index)
-        logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "mentionPromotion")
-        let nextWake = rescheduleSnoozeWakeLocked()
-        sortAndCapCardsLocked(effects: &effects)
-        effects.append(.scheduleNextSnoozeWake(at: nextWake))
-        if settings.displayMode == .dedicatedBoard {
-            _snapshot.highlightedCardId = wokenID
-            _snapshot.pulseHighPriority = true
-            if !settings.isBoardHidden {
-                syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
-                effects.append(.renderBoard(_snapshot))
-            }
-        }
-        effects.append(.notifyActiveCountChanged(visibleCountLocked))
-        effects.append(.notifyPromotedToMention)
-        appendHighPrioritySoundIfNeededLocked(isTest: message.isTest, settings: settings, to: &effects)
-        return true
     }
 
     private func recordRecoveredIDsLocked(_ card: ChannelCard, targetId: UUID, mode: DisplayMode, in recovered: inout Set<UUID>) {

@@ -116,12 +116,12 @@ struct CoreBaselineTests {
             vipChannelTitles: [parent]
         )
         let room = NotificationClassifier.makeNotification(
-            recId: 0, title: title, subtitle: nil, body: "확인", deliveredDate: now,
-            isTest: false, channelId: "41", rule: MentionRule()
+            title: title, subtitle: nil, body: "확인", deliveredDate: now,
+            isTest: false, channelId: "41", rule: MentionRule(), channelSeq: 1
         )
         let thread = NotificationClassifier.makeNotification(
-            recId: 0, title: title, subtitle: nil, body: "확인", deliveredDate: now,
-            isTest: false, channelId: "42", rule: MentionRule(), thread: identity
+            title: title, subtitle: nil, body: "확인", deliveredDate: now,
+            isTest: false, channelId: "42", rule: MentionRule(), thread: identity, channelSeq: 1
         )
         #expect(!room.isThread)
         #expect(room.priority == .group)
@@ -137,13 +137,13 @@ struct CoreBaselineTests {
         #expect(!ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: "개발팀", thread: identity))
 
         let sameThreadNewTitle = DoorayNotification(
-            recId: 0, title: "변경된 제목", subtitle: nil, body: "다음 답글",
-            deliveredDate: now, isTest: false, channelId: "42", thread: identity
+            title: "변경된 제목", subtitle: nil, body: "다음 답글",
+            deliveredDate: now, isTest: false, channelId: "42", thread: identity, channelSeq: 2
         )
         let otherThread = DoorayNotification(
-            recId: 0, title: title, subtitle: nil, body: "다른 답글",
+            title: title, subtitle: nil, body: "다른 답글",
             deliveredDate: now, isTest: false, channelId: "43",
-            thread: ThreadIdentity(channelId: "43", parentRoom: parent, topic: topic)
+            thread: ThreadIdentity(channelId: "43", parentRoom: parent, topic: topic), channelSeq: 1
         )
         let snapshot = BoardSnapshot(cards: [
             ChannelCard(channelId: "42", title: title, messages: [thread]),
@@ -162,88 +162,40 @@ struct CoreBaselineTests {
             candidateTitle: "\(parent) | \(shortened)", targetTitle: "\(parent) | \(full)"
         ))
         #expect(!ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: "개발 | 공지…", targetTitle: "개발 | 공지"))
-
-        let os = DoorayNotification(
-            recId: 7, title: "\(parent) | \(full)", subtitle: nil, body: "확인",
-            deliveredDate: now, isTest: false
-        )
-        let reply = DoorayNotification(
-            recId: 0, title: "\(parent) | \(shortened)", subtitle: nil, body: "확인", sender: "김 테스트",
-            deliveredDate: now, isTest: false, channelId: "43", thread: shortenedIdentity, channelSeq: 9
-        )
-        #expect(os.matchesDelivery(of: reply, within: 5))
-        #expect(reply.matchesDelivery(of: os, within: 5))
-        #expect(!reply.isSameBannerConversation(as: os))
     }
 
-    @Test("Delivery matching does not collapse distinct messages with shared content")
-    func deliveryMatchingUsesConversationSourceAndFullContent() {
+    @Test("The same message is the same room and sequence for the same account, whatever its text")
+    func sameMessageUsesRoomSequenceAndAccount() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         func message(
-            _ body: String, rec: Int64 = 0, channel: String? = "42", sender: String? = "김 테스트",
-            offset: TimeInterval = 0, log: String? = nil, seq: Int64? = nil
+            _ body: String = "확인", channel: String = "42", seq: Int64 = 5, host: String = "board.example.invalid",
+            account: UInt64 = 1, offset: TimeInterval = 0, isTest: Bool = false
         ) -> DoorayNotification {
-            DoorayNotification(
-                recId: rec, title: "테스트방", subtitle: nil, body: body, sender: sender,
-                deliveredDate: now.addingTimeInterval(offset), isTest: false, channelId: channel,
-                channelLogId: log, channelSeq: seq
+            var item = DoorayNotification(
+                title: "테스트방", subtitle: nil, body: body, sender: "김 테스트",
+                deliveredDate: now.addingTimeInterval(offset), isTest: isTest, channelId: channel, channelSeq: seq
             )
+            item.tenantHost = host
+            item.roomReadAccountGeneration = account
+            return item
         }
 
-        let os = message("확인", rec: 1)
-        let log = message("확인", sender: " 김  테스트 ", offset: 5, log: "100", seq: 5)
-        #expect(os.hasSameDeliveryIdentity(as: os))
-        #expect(os.hasSameDeliveryIdentity(as: message("edited", rec: 1)))
-        #expect(!os.hasSameDeliveryIdentity(as: message("확인", rec: 2)))
-        #expect(!os.hasSameDeliveryIdentity(as: log))
-        #expect(!log.hasSameDeliveryIdentity(as: os))
-        #expect(log.hasSameDeliveryIdentity(as: message("edited", seq: 5)))
-        #expect(log.hasSameDeliveryIdentity(as: message("edited", log: "100")))
-        #expect(!log.hasSameDeliveryIdentity(as: message("확인", channel: "43", seq: 5)))
-        #expect(!log.hasSameDeliveryIdentity(as: message("확인", log: "101", seq: 5)))
-        #expect(!log.hasSameDeliveryIdentity(as: message("확인", log: "100", seq: 6)))
-        #expect(os.matchesDelivery(of: log, within: 5))
-        #expect(log.matchesDelivery(of: os, within: 5))
-        #expect(!os.matchesDelivery(of: message("확인 부탁드립니다"), within: 5))
-        #expect(!os.matchesDelivery(of: message("확인", sender: "박 테스트"), within: 5))
-        #expect(!os.matchesDelivery(of: message("확인", channel: "43"), within: 5))
-        #expect(!os.matchesDelivery(of: message("확인", offset: 5.01), within: 5))
-        #expect(!os.matchesDelivery(of: message("확인", rec: 2), within: 5))
-        #expect(!message("", rec: 1).matchesDelivery(of: message(""), within: 5))
-        #expect(message("사진을 보냈습니다.", rec: 1).matchesDelivery(of: message("[사진] a.png"), within: 5))
-        #expect(!message("[사진] b.png", rec: 1).matchesDelivery(of: message("[사진] a.png"), within: 5))
-        #expect(message("파일을 보냈습니다.", rec: 1).matchesDelivery(of: message("[파일] report.pdf"), within: 5))
-        #expect(log.matchesDelivery(of: message("정리된 다른 본문", log: "100", seq: 5), within: 5))
-        #expect(log.matchesDelivery(of: message("확인", seq: 5), within: 5))
-        #expect(!log.matchesDelivery(of: message("확인", log: "101", seq: 5), within: 5))
-        #expect(!log.matchesDelivery(of: message("확인", seq: 6), within: 5))
-        #expect(!log.matchesDelivery(of: message("확인", channel: nil, log: "100", seq: 5), within: 5))
+        let original = message()
+        #expect(original.isSameMessage(as: original))
+        #expect(original.isSameMessage(as: message("수정된 본문", offset: 60)))
+        #expect(!original.isSameMessage(as: message(seq: 6)))
+        #expect(!original.isSameMessage(as: message(channel: "43")))
+        #expect(!original.isSameMessage(as: message(host: "other.example.invalid")))
+        #expect(!original.isSameMessage(as: message(account: 2)))
+        // Test notifications carry no server identity, so only the same copy is the same message.
+        let test = message(isTest: true)
+        #expect(test.isSameMessage(as: test))
+        #expect(!test.isSameMessage(as: message(isTest: true)))
+        #expect(!test.isSameMessage(as: original))
 
-        let alreadyMerged = message("확인", rec: 1, log: "100", seq: 5)
-        #expect(alreadyMerged.matchesDelivery(of: log, within: 5))
-        #expect(!alreadyMerged.matchesDelivery(of: message("확인", log: "101", seq: 6), within: 5))
-        #expect(!alreadyMerged.matchesDelivery(of: message("확인"), within: 5))
-    }
-
-    @Test("A generic upload notification cannot claim one of two nearby attachments by time alone")
-    func ambiguousAttachmentDelivery() {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        func item(_ text: String, _ seq: Int64?, rec: Int64 = 0, offset: Double = 0) -> DoorayNotification {
-            DoorayNotification(recId: rec, title: "공유", subtitle: nil, body: text, sender: "김개발",
-                               deliveredDate: now.addingTimeInterval(offset), isTest: false, channelId: "42", channelSeq: seq)
-        }
-        for (prefix, phrase) in [("[사진]", "이미지를 전송했습니다."), ("[파일]", "파일을 보냈습니다.")] {
-            let a = item("\(prefix) a", 1, offset: -1.5)
-            let b = item("\(prefix) b", 2, offset: -0.1)
-            let os = item(phrase, nil, rec: 1)
-            #expect(os.matchingDeliveryIndex(in: [a, b]) == nil)
-            #expect(os.matchingDeliveryIndex(in: [b, a]) == nil)
-            #expect(os.matchingDeliveryIndex(in: [a]) == 0)
-            #expect(item("\(prefix) a", nil, rec: 1).matchingDeliveryIndex(in: [b, a]) == 1)
-            #expect(a.matchingDeliveryIndex(in: [os, item(phrase, nil, rec: 2, offset: -1.4)]) == nil)
-            #expect(a.matchingDeliveryIndex(in: [os, item("\(prefix) a", nil, rec: 2)]) == 1)
-            #expect(item(phrase, 1, rec: 2).matchingDeliveryIndex(in: [b, a]) == 1)
-        }
+        #expect(original.isSameConversation(as: message("다른 말", seq: 6)))
+        #expect(!original.isSameConversation(as: message(channel: "43")))
+        #expect(!original.isSameConversation(as: message(account: 2)))
     }
 
     @Test("Legacy fullScreen displayStyle maps cleanly to dedicatedBoard")
@@ -420,7 +372,6 @@ struct CoreBaselineTests {
         #expect(engine.snapshot.connectionStatus == .connected)
 
         let bot = DoorayNotification(
-            recId: 1,
             title: "GitHub Actions",
             subtitle: nil,
             body: "build passed",
@@ -429,10 +380,10 @@ struct CoreBaselineTests {
             priority: .bot,
             deliveredDate: clock.now(),
             isTest: false,
-            channelId: "100"
+            channelId: "100",
+            channelSeq: 1
         )
         let dm = DoorayNotification(
-            recId: 2,
             title: "이디자인",
             subtitle: nil,
             body: "DM 확인",
@@ -441,7 +392,8 @@ struct CoreBaselineTests {
             priority: .dm,
             deliveredDate: clock.now().addingTimeInterval(1),
             isTest: false,
-            channelId: "200"
+            channelId: "200",
+            channelSeq: 1
         )
         let batchEffects = engine.showBatch([bot, dm], bypassFilter: false)
         #expect(engine.snapshot.cards.count == 2)

@@ -106,22 +106,10 @@ package struct AnomalyCounter {
 
 public extension DoorayNotification {
     var logFields: [String: LogValue] {
-        var context: [String: LogValue] = ["source": isTest ? "test" : (recId > 0 ? "os" : "server")]
+        var context: [String: LogValue] = ["source": isTest ? "test" : "server"]
         if let thread { context["threadId"] = .id(thread.channelId) }
         else if let channelId { context["channelId"] = .id(channelId) }
         if let channelSeq { context["seq"] = .number(channelSeq) }
         return context
-    }
-}
-
-extension DoorayNotification {
-    /// The room reason counts first admissions, not presentations of existing receipts.
-    func acceptedLogFields(isDelivery: Bool, hasTitleCandidate: @autoclosure () -> Bool) -> [String: LogValue] {
-        var fields = logFields
-        if isDelivery, recId > 0, !isTest, thread == nil, channelId == nil {
-            fields["room"] = hasAmbiguousConversationTitle ? "sharedTitle"
-                : hasTitleCandidate() ? "unverifiedTitle" : "unknownTitle"
-        }
-        return fields
     }
 }

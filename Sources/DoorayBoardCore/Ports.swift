@@ -70,25 +70,15 @@ public protocol ConnectionStatusPort: AnyObject, Sendable {
 public struct ChannelTransitionRecord: Equatable, Sendable {
     public let fromChannelId: String?
     public let toChannelId: String
-    public let fromTitle: String?
-    public let toKnownTitles: Set<String>
 
-    public init(
-        fromChannelId: String?,
-        toChannelId: String,
-        fromTitle: String?,
-        toKnownTitles: Set<String>
-    ) {
+    public init(fromChannelId: String?, toChannelId: String) {
         self.fromChannelId = fromChannelId
         self.toChannelId = toChannelId
-        self.fromTitle = fromTitle
-        self.toKnownTitles = toKnownTitles
     }
 }
 
 public enum ReadSyncEvent: Equatable, Sendable {
-    case channelMappingDiscovered(title: String, channelId: String, tenantHost: String? = nil, accountGeneration: UInt64? = nil)
-    case channelRead(channelId: String, knownTitles: Set<String>, observedAt: Date, tenantHost: String? = nil,
+    case channelRead(channelId: String, observedAt: Date, tenantHost: String? = nil,
                      accountGeneration: UInt64? = nil, readClockGeneration: UInt64? = nil)
     case roomsRead([RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64, replacesDirectory: Bool = false)
     case allRead
@@ -102,7 +92,6 @@ public protocol ThreadReplyWatcherPort: AnyObject {
     var recentNotifications: [DoorayNotification] { get }
     var onNotifications: (@Sendable ([DoorayNotification]) -> Void)? { get set }
     var onThreadsConfirmed: (@Sendable (_ threads: [ThreadIdentity], _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
-    var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
     var onMessageChange: (@Sendable (_ change: MessageChange, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
     var onThreadReadThrough: (@Sendable (_ channelId: String, _ seq: Int64, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
 
@@ -123,11 +112,6 @@ public protocol ThreadReplyWatcherPort: AnyObject {
 
 public extension ThreadReplyWatcherPort {
     var recentNotifications: [DoorayNotification] { [] }
-
-    var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? {
-        get { nil }
-        set {}
-    }
 
     var onMessageChange: (@Sendable (_ change: MessageChange, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? {
         get { nil }
@@ -159,8 +143,6 @@ public struct SimulatedChannelRead: Sendable {
 
 public protocol ReadSyncWatcherPort: AnyObject {
     var activeChannelId: String? { get }
-    /// The watcher validates title mappings against the current account, including cache hits.
-    var ownsTitleMappingCache: Bool { get }
     /// A passive check of the account that owns the routing data.
     func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool
     var onEvent: (@Sendable (ReadSyncEvent) -> Void)? { get set }
@@ -169,13 +151,8 @@ public protocol ReadSyncWatcherPort: AnyObject {
     func stop()
     func setDisplaySleeping(_ sleeping: Bool)
     func setLowPowerMode(_ enabled: Bool)
-    func lookupChannelId(forTitle title: String) -> String?
-    func isTitleMappingAmbiguous(_ title: String) -> Bool
-    func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool
-    /// Checks local room and all-read records without using server cutoffs for unsequenced deliveries.
-    func isAlreadyReadLocally(channelId: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool
-    /// Checks explicit local channel reads and all-read records, not automatic room evidence.
-    func isAlreadyReadInVerifiedThread(channelId: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool
+    /// Whether another listed room uses this title, or the room list cannot rule it out.
+    func isRoomTitleShared(_ title: String, besides channelId: String?) -> Bool
     /// Returns the account and clock that owned a simulated channel read, if known.
     @discardableResult
     func recordSimulatedRead(channelId: String?) -> SimulatedChannelRead?
@@ -184,16 +161,7 @@ public protocol ReadSyncWatcherPort: AnyObject {
 
 public extension ReadSyncWatcherPort {
     func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool { accountGeneration == nil }
-    func isTitleMappingAmbiguous(_ title: String) -> Bool { false }
-    func isAlreadyReadLocally(channelId: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool {
-        false
-    }
-    func isAlreadyReadInVerifiedThread(channelId: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool {
-        // Without separate channel evidence, only a global read can cover a verified thread.
-        isAlreadyRead(channelId: nil, title: "", deliveredDate: deliveredDate,
-                      tenantHost: tenantHost, accountGeneration: accountGeneration)
-    }
-    var ownsTitleMappingCache: Bool { false }
+    func isRoomTitleShared(_ title: String, besides channelId: String?) -> Bool { false }
 }
 
 /// Supplies the messages of ordinary rooms.

@@ -28,7 +28,7 @@ extension BoardEngine {
         case .deleted: revision.isDeleted = true
         }
         guard revision != previous else { return [] }
-        // The system delivers a notification seconds after its message, so the change can arrive first.
+        // The change can arrive before its message, which waits for the read position of its room.
         messageRevisions[key] = revision
         messageRevisionOrder.removeAll { $0 == key }
         messageRevisionOrder.append(key)
@@ -46,9 +46,12 @@ extension BoardEngine {
         var sequences: [String: Set<Int64>] = [:]
         func collect(_ messages: [DoorayNotification]) {
             for message in messages where message.revision?.isDeleted != true {
-                guard let key = Self.messageKey(of: message), key.conversation.tenantHost == tenantHost,
-                      key.conversation.accountGeneration == accountGeneration else { continue }
-                sequences[key.conversation.channelId, default: []].insert(key.seq)
+                guard !message.isTest, let channelId = message.conversationChannelId else { continue }
+                message.forEachReceipt { receipt in
+                    guard let seq = receipt.channelSeq, receipt.tenantHost == tenantHost,
+                          receipt.roomReadAccountGeneration == accountGeneration else { return }
+                    sequences[channelId, default: []].insert(seq)
+                }
             }
         }
         for card in _snapshot.cards { collect(card.retainedMessages) }
@@ -65,7 +68,7 @@ extension BoardEngine {
     }
 
     private static func messageKey(of message: DoorayNotification) -> MessageKey? {
-        guard !message.isTest, !message.channelIdInferredFromTitle, let seq = message.channelSeq,
+        guard !message.isTest, let seq = message.channelSeq,
               let channelId = message.conversationChannelId else { return nil }
         return MessageKey(
             conversation: ThreadAccountChannelKey(
@@ -75,17 +78,34 @@ extension BoardEngine {
         )
     }
 
+    /// The message's own receipt in a row, which repeated bot messages share.
+    private static func receiptID(in message: DoorayNotification, for key: MessageKey) -> UUID? {
+        guard !message.isTest, message.conversationChannelId == key.conversation.channelId else { return nil }
+        var id: UUID?
+        message.forEachReceipt { receipt in
+            if receipt.channelSeq == key.seq, receipt.tenantHost == key.conversation.tenantHost,
+               receipt.roomReadAccountGeneration == key.conversation.accountGeneration { id = receipt.id }
+        }
+        return id
+    }
+
     private func markRevisedMessagesLocked(_ key: MessageKey) -> [BoardEffect] {
         var marked: DoorayNotification?
+        var split: FoldedReceiptSplit?
         func mark(_ messages: inout [DoorayNotification]) -> Bool {
-            guard let index = messages.firstIndex(where: { Self.messageKey(of: $0) == key }) else { return false }
-            applyKnownRevisionLocked(to: &messages[index])
-            marked = messages[index]
-            return true
+            for index in messages.indices {
+                guard let id = Self.receiptID(in: messages[index], for: key) else { continue }
+                // Only one of the repeats changed, so it needs a row of its own.
+                split = isolateFoldedReceiptLocked(in: &messages, at: index, id: id)
+                applyKnownRevisionLocked(to: &messages[index])
+                marked = messages[index]
+                return true
+            }
+            return false
         }
         func mark(_ card: inout ChannelCard) -> Bool {
             guard mark(&card.retainedMessages) else { return false }
-            boundCardRetentionLocked(&card)
+            if split == nil { boundCardRetentionLocked(&card) } else { sortAndCapMessagesLocked(in: &card) }
             return true
         }
 
@@ -98,8 +118,13 @@ extension BoardEngine {
         }
 
         var effects: [BoardEffect] = []
-        if mark(&bannerNotifications), let marked, canPresentBackgroundAlertsLocked, !_snapshot.isBannerStackHidden {
-            effects.append(.updateBanner(marked))
+        if mark(&bannerNotifications), let marked {
+            if let split {
+                inheritBannerAdmissionLocked(split)
+                presentSplitBannerLocked(split, to: &effects)
+            } else if canPresentBackgroundAlertsLocked, !_snapshot.isBannerStackHidden {
+                effects.append(.updateBanner(marked))
+            }
         }
         var boardChanged = false
         for index in _snapshot.cards.indices {

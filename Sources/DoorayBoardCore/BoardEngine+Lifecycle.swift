@@ -20,18 +20,6 @@ package struct CardRoomOpening: Equatable {
     }
 }
 
-public enum DoorayMemberID {
-    private static let newsTitles = ["Dooray! News", "Dooray! 뉴스", "두레이! 뉴스"]
-
-    public static func resolve(configured: String?, lookup: (String) -> String?) -> String? {
-        if let configured, !configured.isEmpty { return configured }
-        for title in newsTitles {
-            if let id = lookup(title) { return id }
-        }
-        return nil
-    }
-}
-
 extension BoardEngine {
     public static func shouldUseDeepLink(
         channelId: String?,
@@ -77,7 +65,7 @@ extension BoardEngine {
     }
 
     package func cardRoomOpening(cardId: UUID) -> CardRoomOpening {
-        guard let context = prepareActivationContext(cardId: cardId, backfillCard: false) else {
+        guard let context = prepareActivationContext(cardId: cardId) else {
             return CardRoomOpening(click: false, optionClick: false)
         }
         let prefersDeepLink = context.settings.useDeepLinkOnCardClick
@@ -97,147 +85,41 @@ extension BoardEngine {
         let channelSeq: Int64?
         let memberId: String?
         let settings: SettingsSnapshot
-        let mappingHost: String?
         let originHost: String?
         let accountGeneration: UInt64?
         let bannerNotificationId: UUID?
-        let boardCardsMutated: Bool
-        let cancelledEffects: [BoardEffect]
-        let visibleCountAfter: Int
-        let snapshotAfter: BoardSnapshot
     }
 
-    private func prepareActivationContext(cardId: UUID, backfillCard: Bool = true) -> ActivationContext? {
+    private func prepareActivationContext(cardId: UUID) -> ActivationContext? {
         lock.lock()
         defer { lock.unlock() }
 
+        if let card = _snapshot.cards.first(where: { $0.id == cardId }) {
+            return card.retainedMessages.first.map { activationContextLocked(for: $0) }
+        }
+        return bannerNotifications.first { $0.id == cardId }.map { activationContextLocked(for: $0, bannerNotificationId: cardId) }
+    }
+
+    private func activationContextLocked(for item: DoorayNotification, bannerNotificationId: UUID? = nil) -> ActivationContext {
         let settings = settingsStore.load()
-        var channelId: String?
-        let mappingHost = deepLinkResolver?.apiHost?.lowercased()
-        let originHost: String?
-        let accountGeneration: UInt64?
-        let mayNavigate: Bool
-        let cardTitle: String
-        let anchor: DoorayNotification?
-        let thread: ThreadIdentity?
-        let channelSeq: Int64?
-        var bannerNotificationId: UUID?
-        var boardCardsMutated = false
-        var preEffects: [BoardEffect] = []
-
-        if let cardIdx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) {
-            thread = _snapshot.cards[cardIdx].thread
-            channelSeq = _snapshot.cards[cardIdx].retainedMessages.first?.channelSeq
-            cardTitle = _snapshot.cards[cardIdx].title
-            anchor = _snapshot.cards[cardIdx].conversationAnchor
-            originHost = anchor?.tenantHost
-            accountGeneration = anchor?.roomReadAccountGeneration
-            mayNavigate = anchor.map(canUseCurrentTitleMapping(for:)) ?? false
-            if mayNavigate, let anchor {
-                channelId = _snapshot.cards[cardIdx].channelId.flatMap { validatedActivationChannelId($0, for: anchor) }
-                    ?? unverifiedRoomLocked(for: anchor, settings: settings)
-            }
-            if mayNavigate, !requiresVerifiedRoomIdentity, _snapshot.cards[cardIdx].channelId == nil,
-               !_snapshot.cards[cardIdx].containsOnlyTest,
-               let resolved = lookupChannelIdForTitleLocked(cardTitle, settings: settings),
-               !resolved.isEmpty {
-                channelId = resolved
-                if backfillCard, isCurrentRoutingAccount(tenantHost: originHost, accountGeneration: accountGeneration) {
-                    let beforeCount = _snapshot.cards.count
-                    let beforeIds = _snapshot.cards.map(\.id)
-                    _snapshot.cards[cardIdx].channelId = resolved
-                    for j in _snapshot.cards[cardIdx].retainedMessages.indices where _snapshot.cards[cardIdx].retainedMessages[j].channelId == nil {
-                        _snapshot.cards[cardIdx].retainedMessages[j].channelId = resolved
-                        _snapshot.cards[cardIdx].retainedMessages[j].channelIdInferredFromTitle = true
-                    }
-                    mergeCardsWithSameChannelIdLocked(to: &preEffects)
-                    sortAndCapCardsLocked(effects: &preEffects)
-                    if settings.displayMode == .dedicatedBoard, _snapshot.cards.count < beforeCount,
-                       !transferBannersToBoardLocked(settings: settings, to: &preEffects).isEmpty,
-                       !_snapshot.isScreenLocked, !settings.isBoardHidden {
-                        syncSummaryAndAppendRequestsLocked(settings: settings, to: &preEffects)
-                    }
-                    boardCardsMutated = (_snapshot.cards.count != beforeCount) || (_snapshot.cards.map(\.id) != beforeIds)
-                }
-            }
-        } else if let banner = bannerNotifications.first(where: { $0.id == cardId }) {
-            thread = banner.thread
-            channelSeq = banner.channelSeq
-            cardTitle = banner.title
-            anchor = banner
-            originHost = banner.tenantHost
-            accountGeneration = banner.roomReadAccountGeneration
-            mayNavigate = canUseCurrentTitleMapping(for: banner)
-            if mayNavigate {
-                if let id = banner.channelId {
-                    channelId = validatedActivationChannelId(id, for: banner)
-                } else if !requiresVerifiedRoomIdentity, !banner.isTest {
-                    channelId = lookupChannelIdForTitleLocked(cardTitle, settings: settings)
-                }
-                if channelId == nil { channelId = unverifiedRoomLocked(for: banner, settings: settings) }
-            }
-            bannerNotificationId = cardId
-        } else {
-            return nil
-        }
-
-        var navChannelId = channelId
-        if mayNavigate, navChannelId == nil, requiresVerifiedRoomIdentity {
-            navChannelId = thread?.parentChannelId ?? anchor.flatMap { unverifiedParentRoomLocked(for: $0, settings: settings) }
-        } else if mayNavigate, navChannelId == nil, let parentTitle = thread?.parentRoom {
-            navChannelId = lookupChannelIdForTitleLocked(parentTitle, settings: settings)
-            if navChannelId == nil {
-                let strippedParent = ChannelTitleMatcher.strippingMultiTenantPrefix(parentTitle)
-                if strippedParent != parentTitle {
-                    navChannelId = lookupChannelIdForTitleLocked(strippedParent, settings: settings)
-                }
-            }
-        }
-
+        let mayNavigate = isCurrentRoutingAccount(for: item)
+        let channelId = mayNavigate ? item.channelId : nil
         return ActivationContext(
-            navChannelId: navChannelId,
+            navChannelId: mayNavigate ? channelId ?? item.thread?.parentChannelId : nil,
             directChannelId: channelId,
-            threadId: thread?.channelId,
-            channelSeq: channelSeq,
+            threadId: item.thread?.channelId,
+            channelSeq: item.channelSeq,
             memberId: mayNavigate ? activationMemberIDLocked(settings: settings) : nil,
             settings: settings,
-            mappingHost: mappingHost,
-            originHost: originHost,
-            accountGeneration: accountGeneration,
-            bannerNotificationId: bannerNotificationId,
-            boardCardsMutated: boardCardsMutated,
-            cancelledEffects: preEffects,
-            visibleCountAfter: visibleCountLocked,
-            snapshotAfter: _snapshot
+            originHost: item.tenantHost,
+            accountGeneration: item.roomReadAccountGeneration,
+            bannerNotificationId: bannerNotificationId
         )
     }
 
-    /// The only listed room the title names. It identifies where to go, not which message was
-    /// delivered, so it never becomes the notification's own room.
-    private func unverifiedRoomLocked(for item: DoorayNotification, settings: SettingsSnapshot) -> String? {
-        // Without a known tenant, the title may belong to another organization's directory.
-        guard requiresVerifiedRoomIdentity, !item.isTest, item.tenantHost != nil, item.thread == nil,
-              item.channelId == nil || item.channelIdInferredFromTitle else { return nil }
-        return lookupChannelIdForTitleLocked(item.title, settings: settings)
-    }
-
-    private func unverifiedParentRoomLocked(for item: DoorayNotification, settings: SettingsSnapshot) -> String? {
-        guard !item.isTest, item.tenantHost != nil, item.thread == nil else { return nil }
-        return ChannelTitleMatcher.possibleParentTitles(fromThreadTitle: item.title).lazy
-            .compactMap { self.lookupChannelIdForTitleLocked($0, settings: settings) }.first
-    }
-
-    private func validatedActivationChannelId(_ id: String, for item: DoorayNotification) -> String? {
-        requiresVerifiedRoomIdentity && item.channelIdInferredFromTitle ? nil : id
-    }
-
     private func activationMemberIDLocked(settings: SettingsSnapshot) -> String? {
-        // The title is only a fallback: losing the directory must not disable links to verified rooms.
-        let accountMember = deepLinkResolver?.apiHost.flatMap { accountMemberId?($0.lowercased()) }
-        let configured = settings.doorayMemberId.flatMap { $0.isEmpty ? nil : $0 }
-        return DoorayMemberID.resolve(configured: configured ?? accountMember) { title in
-            lookupChannelIdForTitleLocked(title, settings: settings)
-        }
+        if let configured = settings.doorayMemberId, !configured.isEmpty { return configured }
+        return deepLinkResolver?.apiHost.flatMap { accountMemberId?($0.lowercased()) }
     }
 
     private func activationURL(
@@ -253,7 +135,6 @@ extension BoardEngine {
         guard let url = deepLinkResolver?.buildChannelURL(channelId: context.navChannelId, memberId: context.memberId) else { return nil }
         let urlHost = url.host?.lowercased()
         if let originHost = context.originHost, urlHost != originHost { return nil }
-        if readSyncWatcher?.ownsTitleMappingCache == true, urlHost != context.mappingHost { return nil }
         guard isCurrentRoutingAccount(tenantHost: context.originHost, accountGeneration: context.accountGeneration) else { return nil }
         return url
     }
@@ -298,21 +179,8 @@ extension BoardEngine {
             ])
         }
 
-        var effects = context.cancelledEffects
-        if let action {
-            if let id = context.bannerNotificationId {
-                effects.append(.executeBannerActivation(action, notificationId: id))
-            } else {
-                effects.append(.executeActivation(action))
-            }
-        }
-        if context.boardCardsMutated {
-            effects.append(.notifyActiveCountChanged(context.visibleCountAfter))
-            if context.settings.displayMode == .dedicatedBoard && !context.snapshotAfter.isScreenLocked && !context.settings.isBoardHidden {
-                effects.append(.renderBoard(context.snapshotAfter))
-            }
-        }
-        return effects
+        guard let action else { return [] }
+        return [context.bannerNotificationId.map { .executeBannerActivation(action, notificationId: $0) } ?? .executeActivation(action)]
     }
 
     @discardableResult
@@ -339,46 +207,7 @@ extension BoardEngine {
             guard let recent = candidates.first(where: { $0.id == notificationId }) else {
                 return nil
             }
-            let mappingHost = deepLinkResolver?.apiHost?.lowercased()
-            let mayNavigate = canUseCurrentTitleMapping(for: recent)
-            var directChannelId = mayNavigate ? recent.channelId.flatMap { validatedActivationChannelId($0, for: recent) } : nil
-            if mayNavigate, !requiresVerifiedRoomIdentity, recent.channelId == nil,
-               !recent.isTest,
-               let mapped = lookupChannelIdForTitleLocked(recent.title, settings: settings),
-               !mapped.isEmpty {
-                directChannelId = mapped
-            }
-            if mayNavigate, directChannelId == nil { directChannelId = unverifiedRoomLocked(for: recent, settings: settings) }
-            var navChannelId = directChannelId
-            if mayNavigate, navChannelId == nil, requiresVerifiedRoomIdentity {
-                navChannelId = recent.thread?.parentChannelId
-                    ?? unverifiedParentRoomLocked(for: recent, settings: settings)
-            } else if mayNavigate, navChannelId == nil, let parentTitle = recent.thread?.parentRoom {
-                navChannelId = lookupChannelIdForTitleLocked(parentTitle, settings: settings)
-                if navChannelId == nil {
-                    let strippedParent = ChannelTitleMatcher.strippingMultiTenantPrefix(parentTitle)
-                    if strippedParent != parentTitle {
-                        navChannelId = lookupChannelIdForTitleLocked(strippedParent, settings: settings)
-                    }
-                }
-            }
-            let context = ActivationContext(
-                navChannelId: navChannelId,
-                directChannelId: directChannelId,
-                threadId: recent.thread?.channelId,
-                channelSeq: recent.channelSeq,
-                memberId: mayNavigate ? activationMemberIDLocked(settings: settings) : nil,
-                settings: settings,
-                mappingHost: mappingHost,
-                originHost: recent.tenantHost,
-                accountGeneration: recent.roomReadAccountGeneration,
-                bannerNotificationId: nil,
-                boardCardsMutated: false,
-                cancelledEffects: [],
-                visibleCountAfter: visibleCountLocked,
-                snapshotAfter: _snapshot
-            )
-            return .recentContext(context)
+            return .recentContext(activationContextLocked(for: recent))
         }
         switch resolved {
         case .cardOrBanner(let targetId):
@@ -819,10 +648,6 @@ extension BoardEngine {
 
     @discardableResult
     public func purgeCachesOnMemoryPressure(critical: Bool) -> [BoardEffect] {
-        purgeCachesOnMemoryPressure(critical: critical, retainingAttachmentsFor: [])
-    }
-
-    package func purgeCachesOnMemoryPressure(critical: Bool, retainingAttachmentsFor fallbackIDs: Set<UUID>) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
@@ -874,19 +699,8 @@ extension BoardEngine {
                 summaryDisplayChanged = true
             }
             clearSummaryFailuresLocked()
-            // Watcher history can replay a receipt even after its engine history row was filtered out.
-            var liveIds = fallbackIDs
-            for card in _snapshot.cards { liveIds.formUnion(card.retainedMessages.map(\.id)) }
-            for entry in _snapshot.snoozedCards { liveIds.formUnion(entry.card.retainedMessages.map(\.id)) }
-            for card in _snapshot.dismissedHistory { liveIds.formUnion(card.retainedMessages.map(\.id)) }
-            for msg in _snapshot.recentNotifications { liveIds.insert(msg.id) }
-            for msg in bannerNotifications { liveIds.insert(msg.id) }
-            attachmentCache = attachmentCache.filter { liveIds.contains($0.key) }
-            attachmentCacheOrder.removeAll { attachmentCache[$0] == nil }
             let liveCardIds = Set(_snapshot.cards.map(\.id))
             autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveCardIds.contains($0.key) }
-            pendingFilteredForEnrichment.removeAll()
-            pendingFilteredOrder.removeAll()
             observedSendersByChannelKey.removeAll()
             observedSendersChannelKeyOrder.removeAll()
         }

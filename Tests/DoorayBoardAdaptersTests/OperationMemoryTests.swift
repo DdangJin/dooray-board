@@ -104,11 +104,11 @@ struct OperationMemoryTests {
     @Test("A photo preview cannot change the text selected for summary or its fingerprint")
     func previewIndependentSelection() {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
-        var photo = DoorayNotification(recId: 1, title: "Sample", subtitle: nil, body: "확인", cleanBody: "확인",
-                                       deliveredDate: date, isTest: false)
+        var photo = DoorayNotification(title: "Sample", subtitle: nil, body: "확인", cleanBody: "확인",
+                                       deliveredDate: date, isTest: false, channelId: "1", channelSeq: 2)
         photo.isCaptionedPhoto = true
-        let text = DoorayNotification(recId: 2, title: "Sample", subtitle: nil, body: "Review the release schedule.",
-                                      deliveredDate: date, isTest: false)
+        let text = DoorayNotification(title: "Sample", subtitle: nil, body: "Review the release schedule.",
+                                      deliveredDate: date, isTest: false, channelId: "1", channelSeq: 1)
         var card = ChannelCard(channelId: "1", title: "Sample", messages: [photo, text])
         let fingerprint = CardSummaryPolicy.fingerprint(for: card)
         card.messages[0].attachment = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil,
@@ -127,18 +127,19 @@ struct OperationMemoryTests {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
         let attachment = NotificationAttachment(title: "Report", text: "Review", titleLink: nil, colorHex: nil,
                                                 previewData: Data([1, 2, 3]))
+        // A card lists its newest message first.
         let rows = (1...15).map { (index: Int) -> DoorayNotification in
             let body = index <= 8 ? "OK" : "Release step \(index)"
             let priority: PriorityTier = index == 1 ? .mention : .bot
-            return DoorayNotification(recId: Int64(index), title: "Sample", subtitle: nil,
+            return DoorayNotification(title: "Sample", subtitle: nil,
                                       body: body, priority: priority, deliveredDate: date, isTest: false,
-                                      attachment: index == 9 ? attachment : nil)
+                                      channelId: "1", attachment: index == 9 ? attachment : nil, channelSeq: Int64(16 - index))
         }
         var card = ChannelCard(channelId: "1", title: "Sample", messages: rows)
         card.messageDisplayLimit = displayLimit
         let input = card
         let ai = AppleIntelligenceSummarizer(availabilityOverride: .available, inferencer: { request, _ in
-            #expect(request.card.messages.map(\.recId) == [9, 10, 11, 12, 13, 14])
+            #expect(request.card.messages.map(\.channelSeq) == [7, 6, 5, 4, 3, 2])
             #expect(request.card.overflowMessageCount == 0)
             #expect(request.card.messages.allSatisfy { $0.attachment?.previewData == nil })
             #expect(request.priority == .mention)
@@ -159,7 +160,7 @@ struct OperationMemoryTests {
     func summaryPayload() async throws {
         let attachment = NotificationAttachment(title: "Report", text: "Review", titleLink: nil, colorHex: nil,
                                                 previewData: Data(repeating: 7, count: 65_536))
-        let msg = DoorayNotification(recId: 1, title: "Sample", subtitle: nil, body: "Review this item.",
+        let msg = DoorayNotification(title: "Sample", subtitle: nil, body: "Review this item.",
                                      deliveredDate: Date(), isTest: true, attachment: attachment)
         var card = ChannelCard(channelId: "1", title: "Sample", messages: [msg, msg])
         card.messageDisplayLimit = 1
@@ -358,8 +359,8 @@ struct OperationMemoryTests {
             let summarizer = AppleIntelligenceSummarizer(logger: logger, availabilityOverride: .available,
                 inferencer: { _, _ in throw URLError(.cannotLoadFromNetwork) })
             let card = ChannelCard(channelId: "9876543210", title: "private-room", messages: [
-                DoorayNotification(recId: 1, title: "private-room", subtitle: nil, body: "private-body",
-                                   deliveredDate: Date(), isTest: false)
+                DoorayNotification(title: "private-room", subtitle: nil, body: "private-body",
+                                   deliveredDate: Date(), isTest: false, channelId: "9876543210", channelSeq: 1)
             ])
             let outcome: CardSummaryOutcome = await withCheckedContinuation { continuation in
                 summarizer.summarizeWithOutcome(card: card, fingerprint: "private-key") { _, _, result in

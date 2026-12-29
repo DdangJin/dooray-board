@@ -84,31 +84,29 @@ final class IntegrationWiringTests: XCTestCase {
 
         let rule = settings.load().mentionRule
         let dm = NotificationClassifier.makeNotification(
-            recId: 1,
             title: "이디자인",
             subtitle: nil,
             body: "확인 부탁해요",
             deliveredDate: now,
             isTest: false,
             channelId: "1001",
-            rule: rule
+            rule: rule, channelSeq: 1
         )
         let bot = NotificationClassifier.makeNotification(
-            recId: 2,
             title: "Dooray! News",
             subtitle: nil,
             body: "Comment",
             deliveredDate: now.addingTimeInterval(-5),
             isTest: false,
             channelId: "1002",
-            rule: rule
+            rule: rule, channelSeq: 2
         )
 
         coordinator.apply(engine.showBatch([dm, bot], bypassFilter: false))
         let board = try XCTUnwrap(coordinator.boardPanelForTesting)
         XCTAssertEqual(board.cardViewsForTesting.count, 1) // Dooray! News folded into Bot Ticker
 
-        // Attachment promotion moves Dooray! News out of Bot Ticker to main cards
+        // A picture that arrives later, even one that mentions the user, leaves Dooray! News in the Bot Ticker
         let mentionAtt = NotificationAttachment(
             title: "플랫폼개발팀/101",
             text: "@김개발 검토 요청",
@@ -118,7 +116,8 @@ final class IntegrationWiringTests: XCTestCase {
         let (applied, attEffects) = engine.applyAttachment(notificationId: bot.id, channelId: bot.channelId, attachment: mentionAtt)
         XCTAssertTrue(applied)
         coordinator.apply(attEffects)
-        XCTAssertEqual(board.cardViewsForTesting.count, 2)
+        XCTAssertEqual(board.cardViewsForTesting.count, 1)
+        XCTAssertEqual(engine.snapshot.cards.first { $0.channelId == "1002" }?.highestPriority, .bot)
 
         // Snooze Dooray! News, switch to banner mode, wake snoozed card -> banner appears
         let newsCardId = try XCTUnwrap(engine.snapshot.cards.first(where: { $0.channelId == "1002" })?.id)
@@ -132,7 +131,7 @@ final class IntegrationWiringTests: XCTestCase {
 
         // Switch back to board & markChannelRead clears without undo history
         coordinator.apply(engine.setDisplayMode(.dedicatedBoard))
-        coordinator.apply(engine.markChannelRead(channelId: "1002", knownTitles: []))
+        coordinator.apply(engine.markChannelRead(channelId: "1002"))
         XCTAssertEqual(engine.snapshot.cards.count, 1)
         XCTAssertTrue(engine.snapshot.dismissedHistory.isEmpty)
     }
@@ -161,10 +160,10 @@ final class IntegrationWiringTests: XCTestCase {
         coordinator.onBoardWindowFrameCommitted = { frame, _, _ in committedFrames.append(frame) }
         defer { coordinator.stop() }
 
-        func notification(_ recId: Int64, body: String, channelId: String = "1001") -> DoorayNotification {
+        func notification(_ seq: Int64, body: String, channelId: String = "1001") -> DoorayNotification {
             DoorayNotification(
-                recId: recId, title: "Room \(channelId)", subtitle: nil, body: body, priority: .group,
-                deliveredDate: clock.now(), isTest: false, channelId: channelId
+                title: "Room \(channelId)", subtitle: nil, body: body, priority: .group,
+                deliveredDate: clock.now(), isTest: false, channelId: channelId, channelSeq: seq
             )
         }
 
@@ -239,9 +238,9 @@ final class IntegrationWiringTests: XCTestCase {
         }
 
         func note(_ id: Int64, room: String, _ body: String, priority: PriorityTier = .dm) -> DoorayNotification {
-            DoorayNotification(recId: id, title: "Room \(room)", subtitle: nil, body: body,
+            DoorayNotification(title: "Room \(room)", subtitle: nil, body: body,
                                cleanBody: body, priority: priority, deliveredDate: clock.now(),
-                               isTest: false, channelId: room)
+                               isTest: false, channelId: room, channelSeq: id)
         }
         func shown(_ effects: [BoardEffect]) -> [UUID] {
             effects.compactMap { if case .showBanner(let note) = $0 { return note.id }; return nil }
@@ -297,7 +296,7 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertNil(originalA.summaryResult)
         XCTAssertNil(card.onHideBannerStack)
 
-        applyWhileHidden(engine.markChannelRead(channelId: "101", knownTitles: []))
+        applyWhileHidden(engine.markChannelRead(channelId: "101"))
         XCTAssertEqual(engine.visibleCount, 1)
         let afterRead = engine.snapshot
         XCTAssertEqual(afterRead.dailyHandledCount, beforeHide.dailyHandledCount + 2)
@@ -306,15 +305,13 @@ final class IntegrationWiringTests: XCTestCase {
         clock.current = now.addingTimeInterval(4)
         clock.elapsedTime = .seconds(4)
         let duplicateA = DoorayNotification(
-            recId: 0, title: a.title, subtitle: nil, body: a.body, cleanBody: a.cleanBody,
-            priority: .dm, deliveredDate: a.deliveredDate, isTest: false, channelId: a.channelId,
-            channelLogId: "201", channelSeq: 1
+            title: a.title, subtitle: nil, body: a.body, cleanBody: a.cleanBody,
+            priority: .dm, deliveredDate: a.deliveredDate, isTest: false, channelId: a.channelId, channelSeq: 1
         )
         let duplicateEffects = engine.showBatch([duplicateA, b])
         XCTAssertTrue(enrichmentRequests(duplicateEffects).isEmpty)
         applyWhileHidden(duplicateEffects)
         XCTAssertEqual(engine.snapshot.recentNotifications.map(\.id), afterRead.recentNotifications.map(\.id))
-        XCTAssertEqual(engine.snapshot.recentNotifications.first { $0.id == a.id }?.channelLogId, "201")
         XCTAssertEqual(engine.visibleCount, 1)
 
         let metadata = NotificationAttachment(title: "sample.png", text: nil, titleLink: nil, colorHex: nil)
@@ -434,8 +431,8 @@ final class IntegrationWiringTests: XCTestCase {
         defer { overlay.stop() }
 
         let note = DoorayNotification(
-            recId: 101, title: "Room", subtitle: nil, body: "Message",
-            cleanBody: "Message", priority: .dm, deliveredDate: now, isTest: false, channelId: "101"
+            title: "Room", subtitle: nil, body: "Message",
+            cleanBody: "Message", priority: .dm, deliveredDate: now, isTest: false, channelId: "101", channelSeq: 101
         )
         let bounds = NSRect(displayRect: targetFrame)
         switch mode {
@@ -532,9 +529,9 @@ final class IntegrationWiringTests: XCTestCase {
         defer { overlay.stop() }
 
         func note(_ id: Int64) -> DoorayNotification {
-            DoorayNotification(recId: id, title: "Room \(id)", subtitle: nil, body: "Message \(id)",
+            DoorayNotification(title: "Room \(id)", subtitle: nil, body: "Message \(id)",
                                cleanBody: "Message \(id)", priority: .dm, deliveredDate: clock.now(),
-                               isTest: false, channelId: "\(id)")
+                               isTest: false, channelId: "\(id)", channelSeq: id)
         }
         let a = note(101)
         overlay.apply(engine.show(a))
@@ -618,8 +615,8 @@ final class IntegrationWiringTests: XCTestCase {
         )
         let rooms = RoomReadSynchronizer(
             fetcher: server, clock: clock, scheduler: InlineScheduler(), callbackQueue: nil, notificationContext: context,
-            calendar: FixedCalendar(), accountGenerationProvider: { _ in 1 }, readClockGeneration: { 0 }
-        ) { _, _, _, _, _, _, published in published(.accepted) }
+            calendar: FixedCalendar(), accountGenerationProvider: { _ in 1 }
+        ) { _, _, _, _, _, published in published(true) }
         threads.onRoomSyncSignal = { signal, tenantHost, _ in
             rooms.handle(signal, tenantHost: tenantHost, connectedAccountGeneration: 1)
         }
@@ -678,15 +675,7 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertEqual(Set(engine.snapshot.recentNotifications.compactMap(\.sender)), ["홍길동"])
     }
 
-    func testThreadDeliveryMergesWhenOSArrivesFirst() throws {
-        try assertThreadDeliveryMerges(osFirst: true)
-    }
-
-    func testThreadDeliveryMergesWhenServerArrivesFirst() throws {
-        try assertThreadDeliveryMerges(osFirst: false)
-    }
-
-    private func assertThreadDeliveryMerges(osFirst: Bool) throws {
+    func testRepeatedThreadReplyKeepsItsFirstCopy() throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         let clock = FixedClock(now)
         let calendar = FixedCalendar()
@@ -712,21 +701,17 @@ final class IntegrationWiringTests: XCTestCase {
         let title = "개발 | 공유"
         let sender = "예시"
         let rule = settings.load().mentionRule
-        let os = NotificationClassifier.makeNotification(
-            recId: 42, title: title, subtitle: nil, body: "예시: 검토 완료",
-            deliveredDate: now.addingTimeInterval(0.3), isTest: false, channelId: thread.channelId, rule: rule
-        )
-        func reply(seq: Int64, logId: String? = nil, date: Date) -> DoorayNotification {
+        func reply(seq: Int64, date: Date) -> DoorayNotification {
             NotificationClassifier.makeNotification(
-                recId: 0, title: title, subtitle: nil, body: text, deliveredDate: date,
+                title: title, subtitle: nil, body: text, deliveredDate: date,
                 isTest: false, channelId: thread.channelId, rule: rule, explicitSender: sender,
-                thread: thread, channelLogId: logId, channelSeq: seq
+                thread: thread, channelSeq: seq
             )
         }
 
-        let server = reply(seq: 1, logId: "201", date: now)
-        let first = osFirst ? os : server
-        let duplicate = osFirst ? server : os
+        let first = reply(seq: 1, date: now)
+        // A reconnect reads the same reply again, with the time of the second read.
+        let duplicate = reply(seq: 1, date: now.addingTimeInterval(0.3))
         overlay.apply(engine.show(first))
         let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
         XCTAssertEqual(sounds, 1)
@@ -746,11 +731,9 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertEqual(panel.notification.id, first.id)
         XCTAssertEqual(panel.notification.deliveredDate, first.deliveredDate)
         XCTAssertEqual(panel.notification.channelSeq, 1)
-        XCTAssertEqual(panel.notification.channelLogId, "201")
-        XCTAssertEqual(panel.notification.recId, os.recId)
         XCTAssertEqual(engine.snapshot.recentNotifications.map(\.id), [first.id])
 
-        // A different sequence distinguishes this reply even without a second log ID.
+        // A different sequence distinguishes a reply with the same text.
         let next = reply(seq: 2, date: clock.now())
         overlay.apply(engine.show(next))
         XCTAssertEqual(sounds, 2)
@@ -783,8 +766,8 @@ final class IntegrationWiringTests: XCTestCase {
             overlay.onBannerActivated = { _, _ in actions += 1 }
             overlay.onBannerDismissed = { _ in actions += 1 }
             func show(_ id: Int) {
-                let note = DoorayNotification(recId: Int64(id), title: "Room \(id)", subtitle: nil, body: "Text \(id)",
-                                              deliveredDate: now, isTest: false, channelId: String(id))
+                let note = DoorayNotification(title: "Room \(id)", subtitle: nil, body: "Text \(id)",
+                                              deliveredDate: now, isTest: false, channelId: String(id), channelSeq: Int64(id))
                 overlay.apply(engine.showBatch([note], bypassFilter: true))
             }
             show(1)
@@ -796,7 +779,7 @@ final class IntegrationWiringTests: XCTestCase {
             let originalButtonFrame = target.convert(target.bounds, to: nil)
             let originalParent = target.superview
             show(3)
-            overlay.apply(allRead ? engine.markAllRead() : engine.markChannelRead(channelId: "2", knownTitles: []))
+            overlay.apply(allRead ? engine.markAllRead() : engine.markChannelRead(channelId: "2"))
             show(4)
             overlay.refreshAppearance()
             overlay.bringBannersToFrontIfNeeded()
@@ -808,7 +791,7 @@ final class IntegrationWiringTests: XCTestCase {
             XCTAssertEqual(window.accessibilityActionsForTesting, ["탐색 끝내기"])
             XCTAssertEqual(window.accessibilitySummaryForTesting, "알림이 사라졌습니다")
             XCTAssertEqual(target.accessibilityLabel(), "알림이 사라졌습니다 · 탐색 끝내기")
-            let visible = { overlay.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.recId) }
+            let visible = { overlay.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.channelSeq) }
             XCTAssertEqual(visible(), allRead ? [] : [1])
             XCTAssertTrue(target.accessibilityPerformPress())
             XCTAssertFalse(target.accessibilityPerformPress())
@@ -831,16 +814,16 @@ final class IntegrationWiringTests: XCTestCase {
         defer { overlay.stop() }
 
         let link = try XCTUnwrap(URL(string: "https://example.com/newer"))
-        let newer = DoorayNotification(recId: 2, title: "Review Room", subtitle: nil, body: "Latest draft",
+        let newer = DoorayNotification(title: "Review Room", subtitle: nil, body: "Latest draft",
                                       deliveredDate: now, isTest: false, channelId: "1001",
                                       attachment: NotificationAttachment(title: "Latest file", text: nil,
-                                                                         titleLink: link.absoluteString, colorHex: nil))
-        let older = DoorayNotification(recId: 1, title: newer.title, subtitle: nil, body: "Earlier draft",
+                                                                         titleLink: link.absoluteString, colorHex: nil), channelSeq: 2)
+        let older = DoorayNotification(title: newer.title, subtitle: nil, body: "Earlier draft",
                                       deliveredDate: now.addingTimeInterval(-60), isTest: false, channelId: "1001",
                                       attachment: NotificationAttachment(title: "Earlier file", text: nil,
-                                                                         titleLink: "https://example.com/older", colorHex: nil))
-        let other = DoorayNotification(recId: 3, title: "Another Room", subtitle: nil, body: "Keep this",
-                                      deliveredDate: now, isTest: false, channelId: "1002")
+                                                                         titleLink: "https://example.com/older", colorHex: nil), channelSeq: 1)
+        let other = DoorayNotification(title: "Another Room", subtitle: nil, body: "Keep this",
+                                      deliveredDate: now, isTest: false, channelId: "1002", channelSeq: 3)
         for note in [newer, older, other] { overlay.apply(engine.show(note, bypassFilter: true)) }
 
         let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first { $0.containsNotification(id: newer.id) })
@@ -913,8 +896,8 @@ final class IntegrationWiringTests: XCTestCase {
                 overlay?.apply(engine.bannerActivationDidSucceed(notificationId: id))
             }
             let notes = (1...2).map { id in
-                DoorayNotification(recId: Int64(id), title: "Room \(id)", subtitle: nil, body: "Message",
-                                   deliveredDate: now, isTest: false, channelId: String(id))
+                DoorayNotification(title: "Room \(id)", subtitle: nil, body: "Message",
+                                   deliveredDate: now, isTest: false, channelId: String(id), channelSeq: Int64(id))
             }
             overlay.apply(engine.showBatch([notes[0]], bypassFilter: true))
             let button = try XCTUnwrap(overlay.beginBannerNavigation())
@@ -925,7 +908,7 @@ final class IntegrationWiringTests: XCTestCase {
             XCTAssertFalse(panel.isVisible)
             XCTAssertFalse(button.isEnabled)
             XCTAssertEqual(engine.snapshot.snoozedCards.count, snooze ? 1 : 0)
-            XCTAssertEqual(overlay.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.recId), [2])
+            XCTAssertEqual(overlay.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.channelSeq), [2])
         }
     }
 
@@ -960,8 +943,8 @@ final class IntegrationWiringTests: XCTestCase {
                 let clock = FixedClock(sample.opened)
                 let settings = MemorySettings(SettingsSnapshot(displayMode: mode, toastDuration: 0))
                 let engine = BoardEngine(clock: clock, calendar: cal, settingsStore: settings, scheduler: InlineScheduler())
-                let note = DoorayNotification(recId: 1, title: "Room", subtitle: nil, body: "Message",
-                                              deliveredDate: sample.opened, isTest: false, channelId: "1")
+                let note = DoorayNotification(title: "Room", subtitle: nil, body: "Message",
+                                              deliveredDate: sample.opened, isTest: false, channelId: "1", channelSeq: 1)
                 _ = engine.showBatch([note], bypassFilter: true)
 
                 func select(_ menu: NSMenu) throws {
@@ -1024,8 +1007,8 @@ final class IntegrationWiringTests: XCTestCase {
             )
             defer { overlay.stop() }
 
-            let note = DoorayNotification(recId: 1, title: "Room", subtitle: nil, body: "Message",
-                                          deliveredDate: opened, isTest: false, channelId: "1")
+            let note = DoorayNotification(title: "Room", subtitle: nil, body: "Message",
+                                          deliveredDate: opened, isTest: false, channelId: "1", channelSeq: 1)
             var dispatches = 0
             overlay.onCardSnooze = { [weak overlay] id, schedule in
                 dispatches += 1
@@ -1063,7 +1046,7 @@ final class IntegrationWiringTests: XCTestCase {
         let screenRect = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
         let display = DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: screenRect, visibleFrame: screenRect, isPrimary: true)
 
-        enum WakeMode: CaseIterable { case manual, all, due, mention }
+        enum WakeMode: CaseIterable { case manual, all, due }
         for wakeMode in WakeMode.allCases {
             let settings = MemorySettings(SettingsSnapshot(displayMode: .dedicatedBoard, toastDuration: 0))
             let engine = BoardEngine(clock: clock, calendar: cal, settingsStore: settings, scheduler: InlineScheduler())
@@ -1081,9 +1064,9 @@ final class IntegrationWiringTests: XCTestCase {
 
             clock.current = now
             let notes = ["첫 메시지", "다음 메시지"].enumerated().map { index, body in
-                DoorayNotification(recId: Int64(index + 1), title: "개발팀", subtitle: nil, body: body,
+                DoorayNotification(title: "개발팀", subtitle: nil, body: body,
                     cleanBody: body, priority: .group, deliveredDate: now.addingTimeInterval(Double(index - 5)),
-                    isTest: false, channelId: "1001")
+                    isTest: false, channelId: "1001", channelSeq: Int64(index + 1))
             }
             coordinator.apply(engine.showBatch(notes, bypassFilter: false))
             let card = try XCTUnwrap(engine.snapshot.cards.first)
@@ -1098,18 +1081,13 @@ final class IntegrationWiringTests: XCTestCase {
             case .due:
                 clock.current = now.addingTimeInterval(1801)
                 coordinator.apply(engine.wakeDueSnoozedCards())
-            case .mention:
-                let attachment = NotificationAttachment(title: nil, text: "@개발자 확인 요청", titleLink: nil, colorHex: nil)
-                settings.update { $0.mentionKeywords = ["@개발자"] }
-                coordinator.apply(engine.applyAttachment(notificationId: notes[0].id, channelId: notes[0].channelId, attachment: attachment).1)
             }
 
             XCTAssertEqual(coordinator.activeBannerCount, 1)
             let banner = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first)
             XCTAssertEqual(banner.coalescedMessageCount, 2)
             XCTAssertTrue(notes.allSatisfy { banner.containsNotification(id: $0.id) })
-            XCTAssertEqual(banner.notification.id, notes[1].id,
-                           "A mention in an older restored receipt does not change the message on display.")
+            XCTAssertEqual(banner.notification.id, notes[1].id)
             if wakeMode == .all {
                 coordinator.apply(engine.dismissVisible())
             } else {
@@ -1146,8 +1124,8 @@ final class IntegrationWiringTests: XCTestCase {
         let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0)
         let motion = MotionFixture()
         func note(_ id: Int64) -> DoorayNotification {
-            DoorayNotification(recId: id, title: "Synthetic Room", subtitle: nil, body: "Message \(id)",
-                               deliveredDate: now.addingTimeInterval(Double(id)), isTest: false, channelId: "room")
+            DoorayNotification(title: "Synthetic Room", subtitle: nil, body: "Message \(id)",
+                               deliveredDate: now.addingTimeInterval(Double(id)), isTest: false, channelId: "room", channelSeq: id)
         }
         // Use the fallback surface so the offscreen layer tree does not depend on native glass.
         let panel = BannerPanel(notification: note(1), settings: settings, motionInputProvider: {
@@ -1188,8 +1166,8 @@ final class IntegrationWiringTests: XCTestCase {
                 motionInputProvider: { AccessibilityMotionInput(reduceMotion: reduceMotion) }
             )
             defer { overlay.stop() }
-            let note = DoorayNotification(recId: 1, title: "Synthetic Room", subtitle: nil,
-                                         body: "Synthetic private text", deliveredDate: Date(), isTest: false)
+            let note = DoorayNotification(title: "Synthetic Room", subtitle: nil,
+                                         body: "Synthetic private text", deliveredDate: Date(), isTest: false, channelId: "1169", channelSeq: 1)
             overlay.apply([.showBanner(note)])
             let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
             defer { if panel.isVisible { panel.orderOut(nil) } }
@@ -1230,9 +1208,9 @@ final class IntegrationWiringTests: XCTestCase {
         defer { overlay.stop() }
         let attachment = NotificationAttachment(title: "Synthetic report", text: "Synthetic attachment description",
                                                 titleLink: "https://example.invalid/report", colorHex: nil)
-        let note = DoorayNotification(recId: 1, title: "Synthetic Room", subtitle: nil, body: "Synthetic transport payload",
+        let note = DoorayNotification(title: "Synthetic Room", subtitle: nil, body: "Synthetic transport payload",
                                      cleanBody: "", deliveredDate: Date(), isTest: false, channelId: "1",
-                                     attachment: attachment)
+                                     attachment: attachment, channelSeq: 1)
         overlay.apply([.showBanner(note)])
         let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
         let card = try XCTUnwrap(panel.contentView as? BannerCardView)
@@ -1244,8 +1222,8 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertTrue(spokenLabels().joined().contains("Synthetic attachment description"))
         // Both banners still fit after compaction; the attachment description must remain accessible.
         display.height = 205
-        let sibling = DoorayNotification(recId: 2, title: "Other Room", subtitle: nil, body: "Other text",
-                                        deliveredDate: Date(), isTest: false, channelId: "2")
+        let sibling = DoorayNotification(title: "Other Room", subtitle: nil, body: "Other text",
+                                        deliveredDate: Date(), isTest: false, channelId: "2", channelSeq: 2)
         overlay.apply([.showBanner(sibling)])
         let panels = overlay.activeBannerPanelsForTesting
         let visibleFrame = NSRect(x: -5000, y: -5000, width: 1280, height: display.height)
@@ -1308,7 +1286,6 @@ final class IntegrationWiringTests: XCTestCase {
 
         let link = try XCTUnwrap(URL(string: "https://example.invalid/task/77"))
         let banner = NotificationClassifier.makeNotification(
-            recId: 10,
             title: "Dooray! News",
             subtitle: nil,
             body: "Comment",
@@ -1316,7 +1293,7 @@ final class IntegrationWiringTests: XCTestCase {
             isTest: false,
             channelId: "1009",
             attachment: NotificationAttachment(title: "태스크 #77", text: "내용", titleLink: link.absoluteString, colorHex: "#6a7dd0"),
-            rule: settings.load().mentionRule
+            rule: settings.load().mentionRule, channelSeq: 10
         )
         coordinator.apply(engine.showBatch([banner], bypassFilter: false))
         XCTAssertEqual(engine.visibleCount, 1)

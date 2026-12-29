@@ -547,9 +547,9 @@ final class BannerExpansionPlacementTests: XCTestCase {
             let attachment = detailed ? NotificationAttachment(title: "Attached note", text: "First line\nSecond line\nThird line",
                                                                titleLink: nil, colorHex: nil) : nil
             let body = detailed ? "A longer message with details.\nThe second detail line.\nThe third detail line." : "Message \(id)"
-            return DoorayNotification(recId: Int64(id), title: room, subtitle: nil, body: body, priority: priority,
+            return DoorayNotification(title: room, subtitle: nil, body: body, priority: priority,
                                       deliveredDate: now.addingTimeInterval(Double(id)), isTest: false,
-                                      channelId: room, attachment: attachment)
+                                      channelId: room, attachment: attachment, channelSeq: Int64(id))
         }
     }
 }

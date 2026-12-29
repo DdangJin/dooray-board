@@ -65,7 +65,7 @@ final class BannerAndBoardUITests: XCTestCase {
 
     func testVoiceOverFallbackClickCannotOpenBannerButExplicitActionsStillWork() throws {
         let panel = BannerPanel(notification: DoorayNotification(
-            recId: 1, title: "Example", subtitle: nil, body: "Message", deliveredDate: Date(), isTest: true
+            title: "Example", subtitle: nil, body: "Message", deliveredDate: Date(), isTest: true
         ))
         defer { panel.close() }
         panel.setFrameOrigin(NSPoint(x: -5000, y: -5000))
@@ -144,7 +144,7 @@ final class BannerAndBoardUITests: XCTestCase {
     func testInitialBannerFocusWaitsForActivationAndIsDeliveredOnce() throws {
         let coordinator = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 10))
         defer { coordinator.stop() }
-        let note = DoorayNotification(recId: 1, title: "Example", subtitle: nil, body: "Message",
+        let note = DoorayNotification(title: "Example", subtitle: nil, body: "Message",
                                       deliveredDate: Date(), isTest: true)
         coordinator.apply([.showBanner(note)])
         XCTAssertNil(coordinator.takeBannerFocusTarget(applicationActive: true))
@@ -178,12 +178,12 @@ final class BannerAndBoardUITests: XCTestCase {
         let coordinator = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
         defer { coordinator.stop() }
         var opened = 0
-        var dismissed: [Int64] = []
+        var dismissed: [String] = []
         coordinator.onBannerActivated = { _, _ in opened += 1 }
-        coordinator.onBannerDismissed = { dismissed.append($0.recId) }
+        coordinator.onBannerDismissed = { dismissed.append($0.title) }
         for id in 1...2 {
             let message = DoorayNotification(
-                recId: Int64(id), title: "Example \(id)", subtitle: nil, body: "Message",
+                title: "Example \(id)", subtitle: nil, body: "Message",
                 sender: nil, cleanBody: "Message", deliveredDate: Date(), isTest: true
             )
             coordinator.apply([.showBanner(message)])
@@ -195,7 +195,7 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertFalse(card.accessibilityPerformPress())
         XCTAssertTrue(card.accessibilityCustomActions()?.contains { $0.name == "대화방 열기" } == true)
         coordinator.apply([.showBanner(DoorayNotification(
-            recId: 3, title: "Another", subtitle: nil, body: "New",
+            title: "Another", subtitle: nil, body: "New",
             sender: nil, cleanBody: "New", deliveredDate: Date(), isTest: true
         ))])
         let pending = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.last)
@@ -205,9 +205,9 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertFalse(pending.isVisible)
         XCTAssertTrue(target.accessibilityPerformPress())
         XCTAssertTrue(pending.isVisible)
-        XCTAssertEqual(dismissed, [2])
+        XCTAssertEqual(dismissed, ["Example 2"])
         XCTAssertEqual(opened, 0)
-        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.map(\.notification.recId), [1, 3])
+        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.map(\.notification.title), ["Example 1", "Another"])
         XCTAssertFalse(target.isEnabled)
     }
 
@@ -215,7 +215,7 @@ final class BannerAndBoardUITests: XCTestCase {
         let coordinator = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 10))
         defer { coordinator.stop() }
         let notes = (1...3).map { id in
-            DoorayNotification(recId: Int64(id), title: "Room \(id)", subtitle: nil,
+            DoorayNotification(title: "Room \(id)", subtitle: nil,
                                body: "Message", deliveredDate: Date(), isTest: true)
         }
         coordinator.apply([.showBanner(notes[0])])
@@ -226,15 +226,15 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertFalse(pending.hasDismissTimerForTesting)
         coordinator.endBannerNavigation()
         XCTAssertTrue(pending.hasDismissTimerForTesting)
-        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.recId), [1, 3])
+        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.title), ["Room 1", "Room 3"])
     }
 
     func testOlderBannerRetainsItsOwnVoiceOverActionWhenRead() throws {
         let coordinator = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 10))
         defer { coordinator.stop() }
         let notes = (1...3).map { id in
-            DoorayNotification(recId: Int64(id), title: "Room \(id)", subtitle: nil, body: "Message",
-                               deliveredDate: Date(), isTest: false, channelId: String(id))
+            DoorayNotification(title: "Room \(id)", subtitle: nil, body: "Message",
+                               deliveredDate: Date(), isTest: false, channelId: String(id), channelSeq: Int64(id))
         }
         coordinator.apply([.showBanner(notes[0]), .showBanner(notes[1])])
         let latest = try XCTUnwrap(coordinator.beginBannerNavigation())
@@ -251,7 +251,7 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertTrue(button.accessibilityPerformPress())
         XCTAssertFalse(older.isVisible)
         XCTAssertTrue(latest.isEnabled)
-        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.recId), [2, 3])
+        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.channelSeq), [2, 3])
         XCTAssertTrue(coordinator.activeBannerPanelsForTesting.allSatisfy(\.hasDismissTimerForTesting))
     }
 
@@ -261,8 +261,8 @@ final class BannerAndBoardUITests: XCTestCase {
             defer { coordinator.stop() }
             let notes = (Int64(1)...3).map { id -> DoorayNotification in
                 let (title, channelID) = id < 3 ? ("Group", "1") : ("Next", "2")
-                return DoorayNotification(recId: id, title: title, subtitle: nil, body: "Text \(id)",
-                                          deliveredDate: Date(), isTest: false, channelId: channelID)
+                return DoorayNotification(title: title, subtitle: nil, body: "Text \(id)",
+                                          deliveredDate: Date(), isTest: false, channelId: channelID, channelSeq: id)
             }
             coordinator.apply([.showBanner(notes[0]), .showBanner(notes[1])])
             let target = try XCTUnwrap(coordinator.beginBannerNavigation())
@@ -290,7 +290,7 @@ final class BannerAndBoardUITests: XCTestCase {
 
     func testVoiceOverHitsBannerButtonInsteadOfItsSymbol() throws {
         let panel = BannerPanel(notification: DoorayNotification(
-            recId: 1, title: "Example", subtitle: nil, body: "Message",
+            title: "Example", subtitle: nil, body: "Message",
             sender: nil, cleanBody: "Message", deliveredDate: Date(), isTest: true
         ))
         defer { panel.close() }
@@ -325,7 +325,6 @@ final class BannerAndBoardUITests: XCTestCase {
         aqua.performAsCurrentDrawingAppearance {
             let bannerPanel = BannerPanel(
                 notification: DoorayNotification(
-                    recId: 20,
                     title: "Dooray! News",
                     subtitle: nil,
                     body: "박리드: 배너 라이트모드 본문 테스트",
@@ -396,7 +395,6 @@ final class BannerAndBoardUITests: XCTestCase {
             title: "GitHub Actions",
             messages: [
                 DoorayNotification(
-                    recId: 21,
                     title: "GitHub Actions",
                     subtitle: nil,
                     body: "GitHub Bot: build passed",
@@ -496,7 +494,6 @@ final class BannerAndBoardUITests: XCTestCase {
             title: "GitHub Actions",
             messages: [
                 DoorayNotification(
-                    recId: 21,
                     title: "GitHub Actions",
                     subtitle: nil,
                     body: "build passed",
@@ -514,7 +511,6 @@ final class BannerAndBoardUITests: XCTestCase {
                 title: "프로덕션 배포방",
                 messages: [
                     DoorayNotification(
-                        recId: 1,
                         title: "프로덕션 배포방",
                         subtitle: nil,
                         body: "@김개발 확인 요청",
@@ -607,7 +603,6 @@ final class BannerAndBoardUITests: XCTestCase {
         defer { coordinator.stop() }
 
         let wokenNotif = DoorayNotification(
-            recId: 12,
             title: "기획팀",
             subtitle: nil,
             body: "검토 완료",
@@ -617,7 +612,6 @@ final class BannerAndBoardUITests: XCTestCase {
             channelId: "3003"
         )
         let secondNotif = DoorayNotification(
-            recId: 13,
             title: "개발팀",
             subtitle: nil,
             body: "배포 완료",
@@ -691,7 +685,6 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(coordinator.bannerReassertCountForTesting, 0)
 
         let notif = DoorayNotification(
-            recId: 51,
             title: "기획팀",
             subtitle: nil,
             body: "항상 위 확인",
@@ -719,7 +712,7 @@ final class BannerAndBoardUITests: XCTestCase {
         let card = ChannelCard(
             channelId: "501", title: "플랫폼팀",
             messages: [DoorayNotification(
-                recId: 30, title: "플랫폼팀", subtitle: nil, body: "배포 확인 요청", sender: "김개발",
+                title: "플랫폼팀", subtitle: nil, body: "배포 확인 요청", sender: "김개발",
                 cleanBody: "배포 확인 요청", priority: .mention, deliveredDate: Date(),
                 isTest: true, channelId: "501"
             )]
@@ -769,7 +762,6 @@ final class BannerAndBoardUITests: XCTestCase {
             title: "플랫폼팀",
             messages: [
                 DoorayNotification(
-                    recId: 30,
                     title: "플랫폼팀",
                     subtitle: nil,
                     body: "배포 확인 요청",
@@ -879,8 +871,8 @@ final class BannerAndBoardUITests: XCTestCase {
 
     func testOpenRoomUndoToastMasksOnEveryPrivacyUpdateAndKeepsOriginalTarget() {
         let title = "개발팀 | 운영 안건"
-        let note = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "메시지", deliveredDate: Date(timeIntervalSince1970: 1_800_000_000), isTest: false)
-        let card = ChannelCard(channelId: nil, title: title, messages: [note])
+        let note = DoorayNotification(title: title, subtitle: nil, body: "메시지", deliveredDate: Date(timeIntervalSince1970: 1_800_000_000), isTest: false, channelId: "874", channelSeq: 1)
+        let card = ChannelCard(channelId: "874", title: title, messages: [note])
         let snapshot = BoardSnapshot(cards: [card])
         let open = SettingsSnapshot()
         let masked = SettingsSnapshot(privacyModeEnabled: true)
@@ -917,9 +909,9 @@ final class BannerAndBoardUITests: XCTestCase {
     }
 
     func testHeldHeaderRecoveryUsesTargetIdentityAcrossTransitionsAndRepaints() throws {
-        let first = DoorayNotification(recId: 1, title: "Same room", subtitle: nil, body: "First",
+        let first = DoorayNotification(title: "Same room", subtitle: nil, body: "First",
                                        deliveredDate: Date(timeIntervalSince1970: 1_800_000_000), isTest: true)
-        let second = DoorayNotification(recId: 2, title: first.title, subtitle: nil, body: "Second",
+        let second = DoorayNotification(title: first.title, subtitle: nil, body: "Second",
                                         deliveredDate: first.deliveredDate.addingTimeInterval(1), isTest: true)
         let firstCard = ChannelCard(id: first.id, channelId: nil, title: first.title, messages: [first])
         let secondCard = ChannelCard(id: second.id, channelId: nil, title: second.title, messages: [second])
@@ -1013,7 +1005,7 @@ final class BannerAndBoardUITests: XCTestCase {
 
     func testHeldUndoToastPressDoesNotActivateCatchUpReplacement() throws {
         let title = "Review room"
-        let note = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "Review requested",
+        let note = DoorayNotification(title: title, subtitle: nil, body: "Review requested",
                                       deliveredDate: Date(timeIntervalSince1970: 1_800_000_000), isTest: true)
         let card = ChannelCard(channelId: nil, title: title, messages: [note])
         let settings = SettingsSnapshot(displayMode: .dedicatedBoard)
@@ -1071,7 +1063,7 @@ final class BannerAndBoardUITests: XCTestCase {
     // §2.2: BannerPanel bottomRight upward anchor on update & DedicatedBoardPanel standby pixel shift + scrollable grid
     func testBannerBottomRightUpdateAndBoardStandbyAndScrollableGrid() {
         let bottomSettings = SettingsSnapshot(bannerPosition: .bottomRight)
-        let shortNotif = DoorayNotification(recId: 40, title: "채널A", subtitle: nil, body: "짧은 본문", deliveredDate: Date(), isTest: true)
+        let shortNotif = DoorayNotification(title: "채널A", subtitle: nil, body: "짧은 본문", deliveredDate: Date(), isTest: true)
         let banner = BannerPanel(notification: shortNotif, settings: bottomSettings)
         defer {
             banner.markClosing()
@@ -1081,7 +1073,7 @@ final class BannerAndBoardUITests: XCTestCase {
         let initialMinY = banner.frame.minY
 
         let tallAtt = NotificationAttachment(title: "긴 첨부 제목", text: "여러 줄 첨부 본문\n두 번째 줄", titleLink: "https://example.dooray.com/1", colorHex: "#ff9f0a")
-        let tallNotif = DoorayNotification(id: shortNotif.id, recId: 40, title: "채널A", subtitle: "부제", body: "첫 줄\n둘째 줄\n셋째 줄", deliveredDate: Date(), isTest: true, attachment: tallAtt)
+        let tallNotif = DoorayNotification(id: shortNotif.id, title: "채널A", subtitle: "부제", body: "첫 줄\n둘째 줄\n셋째 줄", deliveredDate: Date(), isTest: true, attachment: tallAtt)
         banner.update(with: tallNotif, settings: bottomSettings)
         XCTAssertEqual(banner.frame.minY, initialMinY, accuracy: 0.5)
         XCTAssertGreaterThan(banner.frame.height, shortNotif.cleanBody.isEmpty ? 0 : 78)
@@ -1117,7 +1109,7 @@ final class BannerAndBoardUITests: XCTestCase {
             ChannelCard(
                 channelId: "\(idx)",
                 title: "대화방 \(idx)",
-                messages: [DoorayNotification(recId: Int64(idx), title: "대화방 \(idx)", subtitle: nil, body: "메시지 \(idx)", deliveredDate: now, isTest: true, channelId: "\(idx)")]
+                messages: [DoorayNotification(title: "대화방 \(idx)", subtitle: nil, body: "메시지 \(idx)", deliveredDate: now, isTest: true, channelId: "\(idx)")]
             )
         }
         dimBoard.update(snapshot: BoardSnapshot(cards: manyCards), settings: SettingsSnapshot())
@@ -1137,7 +1129,6 @@ final class BannerAndBoardUITests: XCTestCase {
             title: "그룹방",
             messages: [
                 DoorayNotification(
-                    recId: 2,
                     title: "그룹방",
                     subtitle: nil,
                     body: "김개발: 최신 메시지",
@@ -1146,10 +1137,9 @@ final class BannerAndBoardUITests: XCTestCase {
                     priority: .group,
                     deliveredDate: latestDate,
                     isTest: false,
-                    channelId: "100"
+                    channelId: "100", channelSeq: 2
                 ),
                 DoorayNotification(
-                    recId: 1,
                     title: "그룹방",
                     subtitle: nil,
                     body: "박리드: 이전 메시지",
@@ -1158,7 +1148,7 @@ final class BannerAndBoardUITests: XCTestCase {
                     priority: .group,
                     deliveredDate: oldDate,
                     isTest: false,
-                    channelId: "100"
+                    channelId: "100", channelSeq: 1
                 ),
             ]
         )
@@ -1187,7 +1177,6 @@ final class BannerAndBoardUITests: XCTestCase {
             title: "단일방",
             messages: [
                 DoorayNotification(
-                    recId: 3,
                     title: "단일방",
                     subtitle: nil,
                     body: "김개발: 단일 메시지",
@@ -1196,7 +1185,7 @@ final class BannerAndBoardUITests: XCTestCase {
                     priority: .group,
                     deliveredDate: latestDate,
                     isTest: false,
-                    channelId: "101"
+                    channelId: "101", channelSeq: 3
                 ),
             ]
         )
@@ -1230,14 +1219,14 @@ final class BannerAndBoardUITests: XCTestCase {
             channelId: "201",
             title: "최근방",
             messages: [
-                DoorayNotification(recId: 10, title: "최근방", subtitle: nil, body: "박리드: 1분 전", sender: "박리드", cleanBody: "1분 전", priority: .group, deliveredDate: fixedNow.addingTimeInterval(-90), isTest: false, channelId: "201"),
+                DoorayNotification(title: "최근방", subtitle: nil, body: "박리드: 1분 전", sender: "박리드", cleanBody: "1분 전", priority: .group, deliveredDate: fixedNow.addingTimeInterval(-90), isTest: false, channelId: "201", channelSeq: 10),
             ]
         )
         let oneHourCard = ChannelCard(
             channelId: "202",
             title: "이전방",
             messages: [
-                DoorayNotification(recId: 11, title: "이전방", subtitle: nil, body: "박리드: 1시간 전", sender: "박리드", cleanBody: "1시간 전", priority: .group, deliveredDate: fixedNow.addingTimeInterval(-4200), isTest: false, channelId: "202"),
+                DoorayNotification(title: "이전방", subtitle: nil, body: "박리드: 1시간 전", sender: "박리드", cleanBody: "1시간 전", priority: .group, deliveredDate: fixedNow.addingTimeInterval(-4200), isTest: false, channelId: "202", channelSeq: 11),
             ]
         )
         panel.update(snapshot: BoardSnapshot(cards: [oneMinCard, oneHourCard]), settings: SettingsSnapshot())
@@ -1253,7 +1242,6 @@ final class BannerAndBoardUITests: XCTestCase {
             title: "Dooray! News",
             messages: [
                 DoorayNotification(
-                    recId: 90,
                     title: "Dooray! News",
                     subtitle: nil,
                     body: "짧은 봇 알림",
@@ -1289,7 +1277,6 @@ final class BannerAndBoardUITests: XCTestCase {
 
         let shortBanner = BannerPanel(
             notification: DoorayNotification(
-                recId: 91,
                 title: "김",
                 subtitle: nil,
                 body: "확인",
@@ -1338,7 +1325,6 @@ final class BannerAndBoardUITests: XCTestCase {
             title: "플랫폼 개발방",
             messages: [
                 DoorayNotification(
-                    recId: 100,
                     title: "플랫폼 개발방",
                     subtitle: nil,
                     body: "박리드: 배포 확인",
@@ -1449,7 +1435,6 @@ final class BannerAndBoardUITests: XCTestCase {
         defer { coordinator.stop() }
 
         let n1 = DoorayNotification(
-            recId: 201,
             title: "김개발",
             subtitle: nil,
             body: "잠금 전 배너",
@@ -1461,7 +1446,6 @@ final class BannerAndBoardUITests: XCTestCase {
             channelId: "101"
         )
         let n2 = DoorayNotification(
-            recId: 202,
             title: "이디자인",
             subtitle: nil,
             body: "잠금 해제 후 배너",
@@ -1504,7 +1488,6 @@ final class BannerAndBoardUITests: XCTestCase {
         let longSub = String(repeating: "매우긴부제목텍스트", count: 16)
         let longAttTitle = String(repeating: "매우긴첨부파일제목", count: 16)
         let notif = DoorayNotification(
-            recId: 301,
             title: "플랫폼 개발방",
             subtitle: longSub,
             body: "박리드: 확인 부탁합니다",
@@ -1611,7 +1594,6 @@ final class BannerAndBoardUITests: XCTestCase {
         defer { coordinator.stop() }
 
         let notif = DoorayNotification(
-            recId: 401,
             title: "김개발",
             subtitle: nil,
             body: "배너 설정 동기화 테스트",
@@ -1698,7 +1680,6 @@ final class BannerAndBoardUITests: XCTestCase {
         let messages = (Int64(1)...5).reversed().map { idx -> DoorayNotification in
             let date = now.addingTimeInterval(TimeInterval(idx * 60))
             return DoorayNotification(
-                recId: idx,
                 title: "플랫폼 개발방",
                 subtitle: nil,
                 body: "김개발: 메시지 #\(idx)",
@@ -1772,7 +1753,7 @@ final class BannerAndBoardUITests: XCTestCase {
         let frame = NSRect(x: 0, y: 0, width: 460, height: 340)
 
         let message = DoorayNotification(
-            recId: 1, title: "Swipe test", subtitle: nil, body: "Message",
+            title: "Swipe test", subtitle: nil, body: "Message",
             sender: "Sender", cleanBody: "Message", priority: .group,
             deliveredDate: Date(), isTest: true, channelId: "swipe-test"
         )
@@ -1819,7 +1800,7 @@ final class BannerAndBoardUITests: XCTestCase {
         defer { host.close() }
 
         let message = DoorayNotification(
-            recId: 1, title: "Swipe test", subtitle: nil, body: "Message",
+            title: "Swipe test", subtitle: nil, body: "Message",
             sender: "Sender", cleanBody: "Message", priority: .group,
             deliveredDate: Date(), isTest: true, channelId: "swipe-test"
         )
@@ -1922,7 +1903,7 @@ final class BannerAndBoardUITests: XCTestCase {
             channelId: "1",
             title: "일반방",
             messages: [
-                DoorayNotification(recId: 1, title: "일반방", subtitle: nil, body: "김개발: 안녕하세요", sender: "김개발", cleanBody: "안녕하세요", priority: .group, deliveredDate: now, isTest: true, channelId: "1"),
+                DoorayNotification(title: "일반방", subtitle: nil, body: "김개발: 안녕하세요", sender: "김개발", cleanBody: "안녕하세요", priority: .group, deliveredDate: now, isTest: true, channelId: "1"),
             ]
         )
         board.update(snapshot: BoardSnapshot(cards: [groupCard]), settings: SettingsSnapshot())
@@ -1932,7 +1913,7 @@ final class BannerAndBoardUITests: XCTestCase {
             channelId: "2",
             title: "이디자인",
             messages: [
-                DoorayNotification(recId: 2, title: "이디자인", subtitle: nil, body: "DM", priority: .dm, deliveredDate: now, isTest: true, channelId: "2"),
+                DoorayNotification(title: "이디자인", subtitle: nil, body: "DM", priority: .dm, deliveredDate: now, isTest: true, channelId: "2"),
             ]
         )
         board.update(snapshot: BoardSnapshot(cards: [dmCard]), settings: SettingsSnapshot())
@@ -1944,7 +1925,7 @@ final class BannerAndBoardUITests: XCTestCase {
             channelId: "3",
             title: "배포방",
             messages: [
-                DoorayNotification(recId: 3, title: "배포방", subtitle: nil, body: "@김개발 확인", priority: .mention, deliveredDate: now, isTest: true, channelId: "3"),
+                DoorayNotification(title: "배포방", subtitle: nil, body: "@김개발 확인", priority: .mention, deliveredDate: now, isTest: true, channelId: "3"),
             ]
         )
         board.update(snapshot: BoardSnapshot(cards: [dmCard, mentionCard]), settings: SettingsSnapshot())
@@ -1970,7 +1951,6 @@ final class BannerAndBoardUITests: XCTestCase {
 
         // Header undo/recall button stays visible for disappeared recentNotifications even when dismissedHistory is empty
         let disappeared = DoorayNotification(
-            recId: 55,
             title: "사라진 방",
             subtitle: nil,
             body: "김개발: 놓친 알림",
@@ -2007,8 +1987,8 @@ final class BannerAndBoardUITests: XCTestCase {
             channelId: "sum-ui",
             title: "플랫폼 배포방",
             messages: [
-                DoorayNotification(recId: 70, title: "플랫폼 배포방", subtitle: nil, body: "김개발: 빌드 확인", sender: "김개발", cleanBody: "빌드 확인", priority: .group, deliveredDate: now, isTest: false, channelId: "sum-ui"),
-                DoorayNotification(recId: 71, title: "플랫폼 배포방", subtitle: nil, body: "박리드: 승인 요청", sender: "박리드", cleanBody: "승인 요청", priority: .group, deliveredDate: now.addingTimeInterval(1), isTest: false, channelId: "sum-ui"),
+                DoorayNotification(title: "플랫폼 배포방", subtitle: nil, body: "김개발: 빌드 확인", sender: "김개발", cleanBody: "빌드 확인", priority: .group, deliveredDate: now, isTest: false, channelId: "sum-ui", channelSeq: 70),
+                DoorayNotification(title: "플랫폼 배포방", subtitle: nil, body: "박리드: 승인 요청", sender: "박리드", cleanBody: "승인 요청", priority: .group, deliveredDate: now.addingTimeInterval(1), isTest: false, channelId: "sum-ui", channelSeq: 71),
             ],
             summaryText: "배포 전 통합 테스트가 통과되어 최종 승인 및 머지 진행이 필요합니다."
         )
@@ -2045,7 +2025,6 @@ final class BannerAndBoardUITests: XCTestCase {
         let now = Date()
         func makeCard(idx: Int, overflow: Int = 0) -> ChannelCard {
             let msg1 = DoorayNotification(
-                recId: Int64(idx * 10 + 1),
                 title: "방 \(idx)",
                 subtitle: nil,
                 body: "김개발: 메시지 \(idx)-1",
@@ -2054,10 +2033,9 @@ final class BannerAndBoardUITests: XCTestCase {
                 priority: idx == 0 ? .mention : .group,
                 deliveredDate: now.addingTimeInterval(Double(idx)),
                 isTest: false,
-                channelId: "ch-\(idx)"
+                channelId: "ch-\(idx)", channelSeq: Int64(idx * 10 + 1)
             )
             let msg2 = DoorayNotification(
-                recId: Int64(idx * 10 + 2),
                 title: "방 \(idx)",
                 subtitle: nil,
                 body: "박리드: 메시지 \(idx)-2",
@@ -2066,15 +2044,15 @@ final class BannerAndBoardUITests: XCTestCase {
                 priority: .group,
                 deliveredDate: now.addingTimeInterval(Double(idx) + 0.5),
                 isTest: false,
-                channelId: "ch-\(idx)"
+                channelId: "ch-\(idx)", channelSeq: Int64(idx * 10 + 2)
             )
             let older = (0..<overflow).map { offset -> DoorayNotification in
                 let recordID = Int64(idx * 10 + 3 + offset)
                 let deliveredDate = now.addingTimeInterval(Double(-offset - 1))
                 return DoorayNotification(
-                    recId: recordID, title: msg1.title, subtitle: nil,
+                    title: msg1.title, subtitle: nil,
                     body: "Older update \(offset)", deliveredDate: deliveredDate,
-                    isTest: false, channelId: msg1.channelId
+                    isTest: false, channelId: msg1.channelId, channelSeq: recordID
                 )
             }
             var card = ChannelCard(channelId: msg1.channelId, title: msg1.title, messages: [msg2, msg1] + older)
@@ -2163,7 +2141,6 @@ final class BannerAndBoardUITests: XCTestCase {
     func testStep4BannerScaleProgressBarSnoozeSurfaceReuseAndHeaderStandbyClock() throws {
         let now = Date()
         let notif = DoorayNotification(
-            recId: 901,
             title: "김개발",
             subtitle: nil,
             body: "확인 부탁드립니다",
@@ -2242,26 +2219,24 @@ final class BannerAndBoardUITests: XCTestCase {
         //    BoardCardView highlight fast-path avoids rebuild, clockTimer aligns to minute boundaries
         let now = Date(timeIntervalSince1970: 1_800_000_015) // :15 past minute
         let dmMsg = DoorayNotification(
-            recId: 1001,
             title: "김개발",
             subtitle: nil,
             body: "확인 부탁",
             priority: .dm,
             deliveredDate: now,
             isTest: false,
-            channelId: "ch-dm"
+            channelId: "ch-dm", channelSeq: 1001
         )
         let dmCard = ChannelCard(channelId: "ch-dm", title: "김개발", messages: [dmMsg])
         let botCards = (1...6).map { idx in
             let msg = DoorayNotification(
-                recId: Int64(2000 + idx),
                 title: "봇방 \(idx)",
                 subtitle: nil,
                 body: "알림 \(idx)",
                 priority: .bot,
                 deliveredDate: now,
                 isTest: false,
-                channelId: "bot-\(idx)"
+                channelId: "bot-\(idx)", channelSeq: Int64(2000 + idx)
             )
             return ChannelCard(channelId: "bot-\(idx)", title: "봇방 \(idx)", messages: [msg])
         }
@@ -2341,7 +2316,6 @@ final class BannerAndBoardUITests: XCTestCase {
 
         let baseNow = Date(timeIntervalSince1970: 1_800_000_000)
         let dmNotif = DoorayNotification(
-            recId: 501,
             title: "김개발",
             subtitle: nil,
             body: "김개발: PR 리뷰 부탁드려요",
@@ -2354,7 +2328,6 @@ final class BannerAndBoardUITests: XCTestCase {
         )
         let extraMessages = (1...7).map { idx in
             DoorayNotification(
-                recId: Int64(510 + idx),
                 title: "김개발",
                 subtitle: nil,
                 body: "메시지 \(idx)",
@@ -2451,7 +2424,7 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertTrue(afterTexts.contains(where: { $0.contains("약 15분 뒤") }))
 
         // 4. DedicatedBoardPanel undoToastBar dynamically clears BotTickerBarView + Header Pause/Filter pills across widths
-        let botMsg = DoorayNotification(recId: 601, title: "CI 봇", subtitle: nil, body: "성공", priority: .bot, deliveredDate: baseNow, isTest: true, channelId: "bot-601")
+        let botMsg = DoorayNotification(title: "CI 봇", subtitle: nil, body: "성공", priority: .bot, deliveredDate: baseNow, isTest: true, channelId: "bot-601")
         let botCard = ChannelCard(channelId: "bot-601", title: "CI 봇", messages: [botMsg])
         let board = DedicatedBoardPanel(
             frame: NSRect(x: -5000, y: -5000, width: 1280, height: 800),
@@ -2483,14 +2456,13 @@ final class BannerAndBoardUITests: XCTestCase {
         var msgs: [DoorayNotification] = []
         for i in 1...6 {
             msgs.append(NotificationClassifier.makeNotification(
-                recId: Int64(700 + i),
                 title: "스펙방",
                 subtitle: nil,
                 body: "김개발: 메시지 라인 \(i) 상세 내용입니다",
                 deliveredDate: now.addingTimeInterval(Double(i)),
                 isTest: false,
                 channelId: "ch-m9",
-                rule: MentionRule()
+                rule: MentionRule(), channelSeq: Int64(700 + i)
             ))
         }
         var card = ChannelCard(channelId: "ch-m9", title: "스펙방", messages: Array(msgs.reversed()))
@@ -2556,14 +2528,13 @@ final class BannerAndBoardUITests: XCTestCase {
         var manyCards: [ChannelCard] = []
         for i in 1...8 {
             let msg = NotificationClassifier.makeNotification(
-                recId: Int64(800 + i),
                 title: "방\(i)",
                 subtitle: nil,
                 body: i == 1 ? "@김개발 멘션 확인" : "박리드: 일반 알림 \(i)",
                 deliveredDate: now.addingTimeInterval(Double(i)),
                 isTest: false,
                 channelId: "ch-\(i)",
-                rule: MentionRule(keywords: ["@김개발"])
+                rule: MentionRule(keywords: ["@김개발"]), channelSeq: Int64(800 + i)
             )
             manyCards.append(ChannelCard(channelId: "ch-\(i)", title: "방\(i)", messages: [msg]))
         }
@@ -2572,8 +2543,8 @@ final class BannerAndBoardUITests: XCTestCase {
             title: "방1",
             messages: manyCards[0].messages + [
                 NotificationClassifier.makeNotification(
-                    recId: 899, title: "방1", subtitle: nil, body: "김개발: 두번째",
-                    deliveredDate: now.addingTimeInterval(20), isTest: false, channelId: "ch-1", rule: MentionRule()
+                    title: "방1", subtitle: nil, body: "김개발: 두번째",
+                    deliveredDate: now.addingTimeInterval(20), isTest: false, channelId: "ch-1", rule: MentionRule(), channelSeq: 899
                 ),
             ]
         )
@@ -2632,7 +2603,7 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertLessThan(resumeBtn.alphaValue, 0.8)
 
         // BotTickerBarView updates closeButton height across fontScale changes cleanly
-        let botMsg = DoorayNotification(recId: 901, title: "CI", subtitle: nil, body: "완료", priority: .bot, deliveredDate: now, isTest: true, channelId: "b-1")
+        let botMsg = DoorayNotification(title: "CI", subtitle: nil, body: "완료", priority: .bot, deliveredDate: now, isTest: true, channelId: "b-1")
         let ticker = BotTickerBarView(
             frame: NSRect(x: 0, y: 0, width: 500, height: 38),
             botCards: [ChannelCard(channelId: "b-1", title: "CI", messages: [botMsg])],
@@ -2657,7 +2628,6 @@ final class BannerAndBoardUITests: XCTestCase {
         let now = Date()
         let link = try XCTUnwrap(URL(string: "https://example.dooray.com/issues/77"))
         let threadNotif = DoorayNotification(
-            recId: 77,
             title: "플랫폼개발팀 | 배포 스레드",
             subtitle: nil,
             body: "김개발: 배너 컨텍스트 메뉴 확인",
@@ -2746,7 +2716,6 @@ final class BannerAndBoardUITests: XCTestCase {
 
         // VIP status toggles menu label & non-thread notification uses "이 대화방 ..."
         let roomNotif = DoorayNotification(
-            recId: 78,
             title: "일반방",
             subtitle: nil,
             body: "메시지",
@@ -2824,10 +2793,10 @@ final class BannerAndBoardUITests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_796_173_260)
         let link = NotificationAttachment(title: "배포 결과 문서 제목이 아주 길게 이어지는 경우", text: "첫 줄 설명\n둘째 줄 설명\n셋째 줄은 잘려야 함", titleLink: "https://example.dooray.com/1", colorHex: "#ff9f0a")
         let shapes: [DoorayNotification] = [
-            DoorayNotification(recId: 1, title: Self.multiLineThreadTitle, subtitle: nil, body: "이원경: 좋습니당", sender: "이원경", cleanBody: "좋습니당", deliveredDate: now, isTest: false, channelId: Self.multiLineThread.channelId, thread: Self.multiLineThread),
-            DoorayNotification(recId: 2, title: "[IaaS] 패키지 배달 알림", subtitle: nil, body: "", sender: "문 앞에 두고 갑니다", cleanBody: "✅ 빌드 완료 `service-api`\n패키지(1):\n  `service-api_1.2.3_all.deb`\n넷째 줄", deliveredDate: now, isTest: false),
-            DoorayNotification(recId: 3, title: "개발팀", subtitle: "긴 부제\n두 번째 줄", body: "", sender: "김개발", cleanBody: String(repeating: "아주 긴 본문 텍스트 내용입니다. ", count: 8), priority: .mention, deliveredDate: now, isTest: false, attachment: link),
-            DoorayNotification(recId: 4, title: "짧은방", subtitle: nil, body: "안녕", deliveredDate: now, isTest: false),
+            DoorayNotification(title: Self.multiLineThreadTitle, subtitle: nil, body: "이원경: 좋습니당", sender: "이원경", cleanBody: "좋습니당", deliveredDate: now, isTest: false, channelId: Self.multiLineThread.channelId, thread: Self.multiLineThread, channelSeq: 1),
+            DoorayNotification(title: "[IaaS] 패키지 배달 알림", subtitle: nil, body: "", sender: "문 앞에 두고 갑니다", cleanBody: "✅ 빌드 완료 `service-api`\n패키지(1):\n  `service-api_1.2.3_all.deb`\n넷째 줄", deliveredDate: now, isTest: false, channelId: "2797", channelSeq: 2),
+            DoorayNotification(title: "개발팀", subtitle: "긴 부제\n두 번째 줄", body: "", sender: "김개발", cleanBody: String(repeating: "아주 긴 본문 텍스트 내용입니다. ", count: 8), priority: .mention, deliveredDate: now, isTest: false, channelId: "2798", attachment: link, channelSeq: 3),
+            DoorayNotification(title: "짧은방", subtitle: nil, body: "안녕", deliveredDate: now, isTest: false, channelId: "2799", channelSeq: 4),
         ]
         for percent in [FontScale.minPercent, FontScale.defaultPercent, FontScale.maxPercent] {
             for position in [BannerPosition.topRight, .bottomRight] {
@@ -2866,8 +2835,8 @@ final class BannerAndBoardUITests: XCTestCase {
         let overlay = makeBannerCoordinator(settings: settings)
         defer { overlay.stop() }
         let notes = (1...2).map { i in
-            DoorayNotification(recId: Int64(i), title: "Room", subtitle: nil, body: "Text \(i)",
-                               deliveredDate: Date(timeIntervalSince1970: Double(i)), isTest: false, channelId: "42")
+            DoorayNotification(title: "Room", subtitle: nil, body: "Text \(i)",
+                               deliveredDate: Date(timeIntervalSince1970: Double(i)), isTest: false, channelId: "42", channelSeq: Int64(i))
         }
         var opened: [UUID] = []
         overlay.onBannerActivated = { note, _ in opened.append(note.id) }
@@ -2906,8 +2875,8 @@ final class BannerAndBoardUITests: XCTestCase {
         overlay.onBannerActivated = { _, option in opened.append(option) }
         overlay.onBannerDismissed = { _ in dismissed += 1 }
         let notes = (1...3).map { i in
-            DoorayNotification(recId: Int64(i), title: "Room", subtitle: nil, body: "Text \(i)",
-                               deliveredDate: Date(timeIntervalSince1970: Double(i)), isTest: false, channelId: "42")
+            DoorayNotification(title: "Room", subtitle: nil, body: "Text \(i)",
+                               deliveredDate: Date(timeIntervalSince1970: Double(i)), isTest: false, channelId: "42", channelSeq: Int64(i))
         }
         overlay.apply([.showBanner(notes[1]), .showBanner(notes[0])])
         let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
@@ -2946,9 +2915,9 @@ final class BannerAndBoardUITests: XCTestCase {
     func testOutOfOrderAttachmentsUseDisplayedLinkInBothStates() throws {
         let latest = try XCTUnwrap(URL(string: "https://example.com/latest"))
         func message(_ id: Int64, url: String?) -> DoorayNotification {
-            DoorayNotification(recId: id, title: "Room", subtitle: nil, body: "Text \(id)",
+            DoorayNotification(title: "Room", subtitle: nil, body: "Text \(id)",
                                deliveredDate: Date(timeIntervalSince1970: Double(id)), isTest: false, channelId: "42",
-                               attachment: NotificationAttachment(title: "File \(id)", text: nil, titleLink: url, colorHex: nil))
+                               attachment: NotificationAttachment(title: "File \(id)", text: nil, titleLink: url, colorHex: nil), channelSeq: id)
         }
         for earlierURL: String? in [nil, "https://example.com/earlier"] {
             let displayed = message(2, url: latest.absoluteString)
@@ -2968,18 +2937,18 @@ final class BannerAndBoardUITests: XCTestCase {
             XCTAssertTrue(link.accessibilityPerformPress())
             XCTAssertEqual(links, [latest, latest])
             XCTAssertEqual(panel.notification.id, displayed.id)
-            XCTAssertEqual(panel.groupedNotifications.map(\.recId), [2, 1])
-            XCTAssertEqual(panel.displayMessages.map(\.recId), [1, 2])
+            XCTAssertEqual(panel.groupedNotifications.map(\.channelSeq), [2, 1])
+            XCTAssertEqual(panel.displayMessages.map(\.channelSeq), [1, 2])
         }
     }
 
     func testExpandedContentOpensExactlyOnce() throws {
-        let first = DoorayNotification(recId: 1, title: "Room", subtitle: nil, body: "First",
-                                       deliveredDate: Date(timeIntervalSince1970: 1), isTest: false)
-        let photo = DoorayNotification(recId: 2, title: "Room", subtitle: nil, body: "[사진]",
-                                       deliveredDate: Date(timeIntervalSince1970: 2), isTest: false,
+        let first = DoorayNotification(title: "Room", subtitle: nil, body: "First",
+                                       deliveredDate: Date(timeIntervalSince1970: 1), isTest: false, channelId: "294", channelSeq: 1)
+        let photo = DoorayNotification(title: "Room", subtitle: nil, body: "[사진]",
+                                       deliveredDate: Date(timeIntervalSince1970: 2), isTest: false, channelId: "294",
                                        attachment: NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil,
-                                                                          previewData: Data(base64Encoded: BannerMediaTests.photo)))
+                                                                          previewData: Data(base64Encoded: BannerMediaTests.photo)), channelSeq: 2)
         let panel = BannerPanel(notification: first)
         defer { panel.close() }
         panel.coalesce(photo)
@@ -3010,9 +2979,9 @@ final class BannerAndBoardUITests: XCTestCase {
         defer { overlay.stop() }
         let url = try XCTUnwrap(URL(string: "https://example.com/document"))
         let notes = (1...2).map { id in
-            DoorayNotification(recId: Int64(id), title: "Room", subtitle: nil, body: "Text \(id)",
+            DoorayNotification(title: "Room", subtitle: nil, body: "Text \(id)",
                                deliveredDate: Date(timeIntervalSince1970: Double(id)), isTest: false, channelId: "42",
-                               attachment: NotificationAttachment(title: "문서", text: nil, titleLink: url.absoluteString, colorHex: nil))
+                               attachment: NotificationAttachment(title: "문서", text: nil, titleLink: url.absoluteString, colorHex: nil), channelSeq: Int64(id))
         }
         var events: [String] = []
         overlay.onCardSnooze = { [weak overlay] id, schedule in
@@ -3058,8 +3027,8 @@ final class BannerAndBoardUITests: XCTestCase {
         var now = Date(timeIntervalSince1970: 12345)
         var settings = SettingsSnapshot(displayMode: .banner, toastDuration: 10)
         func note(_ id: Int64) -> DoorayNotification {
-            DoorayNotification(recId: id, title: "Room", subtitle: nil, body: "private \(id)",
-                               deliveredDate: now, isTest: false)
+            DoorayNotification(title: "Room", subtitle: nil, body: "private \(id)",
+                               deliveredDate: now, isTest: false, channelId: "303", channelSeq: id)
         }
         let panel = BannerPanel(notification: note(1), settings: settings, nowProvider: { now },
                                 uptimeProvider: { now.timeIntervalSince1970 })
@@ -3102,10 +3071,10 @@ final class BannerAndBoardUITests: XCTestCase {
         let replyTexts = ["조금만 더 찾아볼게요", "지금 껐는데 아직 안되네요", "좋습니당"]
         let replies = replyTexts.indices.map { (idx: Int) -> DoorayNotification in
             let text = replyTexts[idx]
-            return DoorayNotification(recId: Int64(10 + idx), title: Self.multiLineThreadTitle, subtitle: nil, body: "이원경: \(text)", sender: "이원경", cleanBody: text, priority: idx == 0 ? .mention : .group, deliveredDate: now.addingTimeInterval(Double(idx)), isTest: false, channelId: Self.multiLineThread.channelId, thread: Self.multiLineThread)
+            return DoorayNotification(title: Self.multiLineThreadTitle, subtitle: nil, body: "이원경: \(text)", sender: "이원경", cleanBody: text, priority: idx == 0 ? .mention : .group, deliveredDate: now.addingTimeInterval(Double(idx)), isTest: false, channelId: Self.multiLineThread.channelId, thread: Self.multiLineThread, channelSeq: Int64(10 + idx))
         }
-        let parentRoom = DoorayNotification(recId: 20, title: "질문방", subtitle: nil, body: "신우영: 기안", deliveredDate: now, isTest: false, channelId: "ch-room")
-        let otherRoom = DoorayNotification(recId: 21, title: "다른방", subtitle: nil, body: "김: 안녕", deliveredDate: now, isTest: false, channelId: "ch-other")
+        let parentRoom = DoorayNotification(title: "질문방", subtitle: nil, body: "신우영: 기안", deliveredDate: now, isTest: false, channelId: "ch-room", channelSeq: 20)
+        let otherRoom = DoorayNotification(title: "다른방", subtitle: nil, body: "김: 안녕", deliveredDate: now, isTest: false, channelId: "ch-other", channelSeq: 21)
 
         coordinator.apply([.showBanner(replies[0]), .showBanner(replies[1]), .showBanner(parentRoom), .showBanner(otherRoom)])
         coordinator.apply([.showBanner(replies[2])])
@@ -3124,7 +3093,7 @@ final class BannerAndBoardUITests: XCTestCase {
 
         // An identical re-delivery under a new id is tracked but does not inflate the count.
         let latest = replies[2]
-        let duplicate = DoorayNotification(recId: latest.recId, title: latest.title, subtitle: nil, body: latest.body, sender: latest.sender, cleanBody: latest.cleanBody, deliveredDate: latest.deliveredDate, isTest: false, channelId: latest.channelId, thread: latest.thread)
+        let duplicate = DoorayNotification(title: latest.title, subtitle: nil, body: latest.body, sender: latest.sender, cleanBody: latest.cleanBody, deliveredDate: latest.deliveredDate, isTest: false, channelId: latest.channelId, thread: latest.thread, channelSeq: latest.channelSeq)
         coordinator.apply([.showBanner(duplicate)])
         XCTAssertEqual(threadPanel.coalescedMessageCount, 3)
         XCTAssertTrue(threadPanel.containsNotification(id: duplicate.id))
@@ -3139,7 +3108,7 @@ final class BannerAndBoardUITests: XCTestCase {
 
         // Closing a coalesced banner reports the displayed notification once; Core clears its whole group.
         let otherPanel = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first { $0.containsNotification(id: otherRoom.id) })
-        coordinator.apply([.showBanner(DoorayNotification(recId: 22, title: "다른방", subtitle: nil, body: "김: 또", deliveredDate: now, isTest: false, channelId: "ch-other"))])
+        coordinator.apply([.showBanner(DoorayNotification(title: "다른방", subtitle: nil, body: "김: 또", deliveredDate: now, isTest: false, channelId: "ch-other", channelSeq: 22))])
         XCTAssertEqual(otherPanel.countBadgeTextForTesting, "2건")
         otherPanel.onDismissRequested?(otherPanel)
         XCTAssertEqual(dismissedIds, [otherPanel.notification.id])
@@ -3151,8 +3120,8 @@ final class BannerAndBoardUITests: XCTestCase {
         let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 6)
         let coordinator = makeBannerCoordinator(settings: settings, reduceMotion: true)
         defer { coordinator.stop() }
-        let first = DoorayNotification(recId: 1, title: "개발팀", subtitle: nil, body: "김: 하나", deliveredDate: now, isTest: false, channelId: "ch-1")
-        let second = DoorayNotification(recId: 2, title: "개발팀", subtitle: nil, body: "김: 둘", deliveredDate: now, isTest: false, channelId: "ch-1")
+        let first = DoorayNotification(title: "개발팀", subtitle: nil, body: "김: 하나", deliveredDate: now, isTest: false, channelId: "ch-1", channelSeq: 1)
+        let second = DoorayNotification(title: "개발팀", subtitle: nil, body: "김: 둘", deliveredDate: now, isTest: false, channelId: "ch-1", channelSeq: 2)
         coordinator.apply([.showBanner(first), .showBanner(second)])
         let panel = coordinator.activeBannerPanelsForTesting.first
         XCTAssertEqual(coordinator.activeBannerCount, 1)
@@ -3168,7 +3137,7 @@ final class BannerAndBoardUITests: XCTestCase {
         let thread = ThreadIdentity(channelId: "300300", parentRoom: parent, topic: rootText)
         func makeCard(_ title: String, topic: String? = nil, priority: PriorityTier = .mention) -> ChannelCard {
             let identity = topic.map { ThreadIdentity(channelId: thread.channelId, parentRoom: parent, topic: $0) } ?? thread
-            let msg = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", priority: priority, deliveredDate: now, isTest: false, channelId: thread.channelId, thread: identity)
+            let msg = DoorayNotification(title: title, subtitle: nil, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", priority: priority, deliveredDate: now, isTest: false, channelId: thread.channelId, thread: identity, channelSeq: 1)
             return ChannelCard(channelId: "300300", title: title, messages: [msg])
         }
         func makeCardView(_ card: ChannelCard) -> BoardCardView {
@@ -3313,7 +3282,6 @@ final class BannerAndBoardUITests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
 
         let first = DoorayNotification(
-            recId: 501,
             title: "플랫폼개발팀",
             subtitle: nil,
             body: "김개발: 배포 준비 완료",
@@ -3322,10 +3290,9 @@ final class BannerAndBoardUITests: XCTestCase {
             priority: .group,
             deliveredDate: now,
             isTest: false,
-            channelId: "8801"
+            channelId: "8801", channelSeq: 501
         )
         let duplicate = DoorayNotification(
-            recId: first.recId,
             title: "플랫폼개발팀",
             subtitle: nil,
             body: "김개발: 배포 준비 완료",
@@ -3334,10 +3301,9 @@ final class BannerAndBoardUITests: XCTestCase {
             priority: .group,
             deliveredDate: now.addingTimeInterval(3),
             isTest: false,
-            channelId: "8801"
+            channelId: "8801", channelSeq: first.channelSeq
         )
         let second = DoorayNotification(
-            recId: 503,
             title: "플랫폼개발팀",
             subtitle: nil,
             body: "박리드: @김개발 지금 배포하세요",
@@ -3346,7 +3312,7 @@ final class BannerAndBoardUITests: XCTestCase {
             priority: .mention,
             deliveredDate: now.addingTimeInterval(65),
             isTest: false,
-            channelId: "8801"
+            channelId: "8801", channelSeq: 503
         )
 
         let banner = BannerPanel(
@@ -3371,9 +3337,9 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(copied, "[플랫폼개발팀]\n(\(t1)) 김개발: 배포 준비 완료\n(\(t2)) 박리드: @김개발 지금 배포하세요")
 
         XCTAssertTrue(banner.removeNotification(id: second.id))
-        let repeated = DoorayNotification(recId: 502, title: first.title, subtitle: nil, body: first.body,
+        let repeated = DoorayNotification(title: first.title, subtitle: nil, body: first.body,
                                           sender: first.sender, cleanBody: first.cleanBody, deliveredDate: now,
-                                          isTest: false, channelId: first.channelId)
+                                          isTest: false, channelId: first.channelId, channelSeq: 502)
         banner.coalesce(repeated)
         XCTAssertEqual(banner.displayMessages.map(\.id), [first.id, repeated.id])
         let menu = banner.contextMenuForTesting()

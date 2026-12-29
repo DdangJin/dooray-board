@@ -8,75 +8,27 @@ final class MediaPreview: @unchecked Sendable {
         let stickerId: String
     }
 
+    /// The picture in the message's own row of the room's log.
     static func path(in logs: [[String: Any]], for item: DoorayNotification, channelId: String) -> String? {
-        guard let kind = item.mediaKind, DeepLinkValidator.isStrictAsciiDigits(channelId) else { return nil }
-        var closestSticker: (delta: Double, path: String)?
-        var ambiguousSticker = false
-        var photoID: String?
-        let logID = item.channelLogId.flatMap { $0.isEmpty ? nil : $0 }
-        let sequence = item.channelSeq.flatMap { $0 > 0 ? $0 : nil }
-        let hasRowIdentity = logID != nil || sequence != nil
-        let acceptsPhotoAlias = kind == .photo && hasRowIdentity
-        let photoName = item.hasMediaPlaceholder && item.cleanBody.hasPrefix("[사진] ")
-            ? item.cleanBody.dropFirst("[사진] ".count) : nil
-        let delivered = item.deliveredDate.timeIntervalSince1970 * 1000
-        for log in logs {
-            guard DoorayChannelLogEntry.matchesChannel(in: log, expected: channelId),
-                  let sent = DoorayChannelLogEntry.wireTimestampMilliseconds(log["sentAt"]) else { continue }
-            if let logID, log["id"] as? String != logID { continue }
-            if let sequence, DoorayChannelLogEntry.positiveSequence(in: log) != sequence { continue }
-            let delta = abs(sent - delivered)
-            guard delta <= 5000 else { continue }
-            if let sender = item.sender, !matchesSender(sender, in: log, acceptsPhotoAlias: acceptsPhotoAlias) { continue }
-            // Never follow a prefixUrl or file URL supplied by a message with the session cookie.
-            switch kind {
-            case .sticker:
-                guard delta <= (closestSticker?.delta ?? .infinity),
-                      case .message(let content) = ServerLogContent.resolve(log),
-                      ServerLogContent.integer(content["type"]) == ServerLogContent.sticker,
-                      let text = content["text"] as? String,
-                      let sticker = try? JSONDecoder().decode(Sticker.self, from: Data(text.utf8)),
-                      sticker.stickerPackId >= 0, DeepLinkValidator.isStrictAsciiDigits(sticker.stickerId) else { continue }
-                let path = "/messenger/v1/api/stickers/\(sticker.stickerPackId)/\(sticker.stickerId)?size=large"
-                if let closestSticker, closestSticker.delta == delta {
-                    ambiguousSticker = ambiguousSticker || closestSticker.path != path
-                } else {
-                    closestSticker = (delta, path)
-                    ambiguousSticker = false
-                }
-            case .photo:
-                guard let file = log["file"] as? [String: Any],
-                      let mime = file["mimeType"] as? String, mime.lowercased().hasPrefix("image/"),
-                      let id = file["id"] as? String, DeepLinkValidator.isStrictAsciiDigits(id) else { continue }
-                if !hasRowIdentity, let photoName {
-                    guard let name = DoorayChannelLogEntry.fileName(in: file), name == photoName else { continue }
-                }
-                // An OS placeholder can stand for either of two nearby photos.
-                if let photoID, photoID != id { return nil }
-                photoID = id
-            }
+        guard let kind = item.mediaKind, let seq = item.channelSeq, seq > 0, DeepLinkValidator.isStrictAsciiDigits(channelId),
+              let log = logs.first(where: {
+                  DoorayChannelLogEntry.matchesChannel(in: $0, expected: channelId) && DoorayChannelLogEntry.positiveSequence(in: $0) == seq
+              }) else { return nil }
+        // Never follow a prefixUrl or file URL supplied by a message with the session cookie.
+        switch kind {
+        case .sticker:
+            guard case .message(let content) = ServerLogContent.resolve(log),
+                  ServerLogContent.integer(content["type"]) == ServerLogContent.sticker,
+                  let text = content["text"] as? String,
+                  let sticker = try? JSONDecoder().decode(Sticker.self, from: Data(text.utf8)),
+                  sticker.stickerPackId >= 0, DeepLinkValidator.isStrictAsciiDigits(sticker.stickerId) else { return nil }
+            return "/messenger/v1/api/stickers/\(sticker.stickerPackId)/\(sticker.stickerId)?size=large"
+        case .photo:
+            guard let file = log["file"] as? [String: Any],
+                  let mime = file["mimeType"] as? String, mime.lowercased().hasPrefix("image/"),
+                  let id = file["id"] as? String, DeepLinkValidator.isStrictAsciiDigits(id) else { return nil }
+            return "/messenger/v2/api/channel/\(channelId)/file/\(id)"
         }
-        if let photoID { return "/messenger/v2/api/channel/\(channelId)/file/\(photoID)" }
-        return ambiguousSticker ? nil : closestSticker?.path
-    }
-
-    private static func matchesSender(_ name: String, in log: [String: Any], acceptsPhotoAlias: Bool) -> Bool {
-        func nonblank(_ value: Any?) -> String? {
-            guard let name = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !name.isEmpty else { return nil }
-            return name
-        }
-        if let explicitName = nonblank(log["senderName"]) { return explicitName == name }
-        let sender = log["sender"] as? [String: Any]
-        if let memberName = nonblank((sender?["member"] as? [String: Any])?["name"]) {
-            // A server photo notification can carry customName for this exact row.
-            // Do not use that alias to break a sender conflict in a heuristic match.
-            return memberName == name || (acceptsPhotoAlias && nonblank(log["customName"]) == name)
-        }
-        let alternateName = nonblank(log["customName"])
-            ?? nonblank((log["bot"] as? [String: Any])?["name"])
-            ?? nonblank((sender?["bot"] as? [String: Any])?["name"])
-        return alternateName == nil || alternateName == name
     }
 
     private static let imageLimit = 16 * 1024 * 1024

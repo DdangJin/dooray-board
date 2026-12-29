@@ -104,7 +104,6 @@ public enum BoardEffect: Equatable, Sendable {
     case playHighPrioritySound
     case scheduleNextSnoozeWake(at: Date?)
     case notifyActiveCountChanged(Int)
-    case notifyPromotedToMention
     case requestCardSummary(card: ChannelCard, fingerprint: String)
     case cancelCardSummary(cardId: UUID)
 }
@@ -141,15 +140,12 @@ public protocol BoardEngineProtocol: AnyObject {
     @discardableResult
     func wakeDueSnoozedCards() -> [BoardEffect]
     @discardableResult
-    func backfillChannelId(title: String, channelId: String, tenantHost: String?, accountGeneration: UInt64?)
-        -> (backfilled: [DoorayNotification], effects: [BoardEffect])
-    @discardableResult
     func applyAttachment(notificationId: UUID, channelId: String?, attachment: NotificationAttachment) -> (applied: Bool, effects: [BoardEffect])
     @discardableResult
     func applyMessageChange(_ change: MessageChange, tenantHost: String?, accountGeneration: UInt64?) -> [BoardEffect]
     @discardableResult
     func markChannelRead(
-        channelId: String, knownTitles: Set<String>, before cutoffDate: Date?, tenantHost: String?, accountGeneration: UInt64?
+        channelId: String, before cutoffDate: Date?, tenantHost: String?, accountGeneration: UInt64?
     ) -> [BoardEffect]
     @discardableResult
     func markAllRead(includeTest: Bool) -> [BoardEffect]

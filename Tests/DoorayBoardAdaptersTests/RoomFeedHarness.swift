@@ -78,8 +78,8 @@ struct RoomFeedHarness {
         sync = RoomReadSynchronizer(
             fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, callbackQueue: nil,
             notificationContext: context, connectionMonitor: monitor,
-            accountGenerationProvider: { [accountGeneration] _ in accountGeneration.value }, readClockGeneration: { 0 }
-        ) { _, _, _, _, _, _, published in published(.accepted) }
+            accountGenerationProvider: { [accountGeneration] _ in accountGeneration.value }
+        ) { _, _, _, _, _, published in published(true) }
         sync.onNotifications = { [shown] in shown.append(contentsOf: $0) }
         sync.onThreadCandidates = { [threadCandidates] ids, _ in threadCandidates.append(contentsOf: ids) }
     }
@@ -111,7 +111,7 @@ struct RoomFeedHarness {
         DoorayChannelLogEntry(
             id: "90\(seq)", channelId: room, seq: seq, type: type, senderId: sender, senderName: nil,
             sentAt: date ?? clock.now(), text: text, isBotMessage: false, attachment: nil,
-            channelLogId: "90\(seq)", mentionedMemberIds: mentions
+            mentionedMemberIds: mentions
         )
     }
 

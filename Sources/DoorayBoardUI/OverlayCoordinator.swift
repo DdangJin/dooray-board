@@ -303,7 +303,6 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             case .requestAttachmentEnrichment,
                  .scheduleNextSnoozeWake,
                  .notifyActiveCountChanged,
-                 .notifyPromotedToMention,
                  .requestCardSummary,
                  .cancelCardSummary:
                 break
@@ -892,9 +891,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private func reconcileBanners(arrivingID: UUID? = nil) {
         let groups = BoardEngine.groupBanners(bannerDeliveries)
         let settings = settingsProvider()
-        let old = activeBanners
         var matches = Array<BannerPanel?>(repeating: nil, count: groups.count)
-        var available = old
+        var available = activeBanners
 
         func containsDelivery(_ panel: BannerPanel, from group: [DoorayNotification]) -> Bool {
             group.contains { item in
@@ -902,34 +900,19 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             }
         }
 
-        // Reuse panels by their last arrival, independent of which message they display.
-        // This keeps controls, scroll position and timers with their group on splits or merges.
+        // Reuse a conversation's panel to keep its controls, scroll position and timer.
         for index in groups.indices {
-            guard let last = groups[index].last,
-                  let match = available.firstIndex(where: { $0.groupedNotifications.last?.id == last.id }) else { continue }
-            matches[index] = available.remove(at: match)
-        }
-        for index in groups.indices where matches[index] == nil {
-            let group = groups[index]
-            if let match = available.firstIndex(where: { panel in
-                group.contains { $0.id == panel.groupedNotifications.last?.id }
-            }) {
-                matches[index] = available.remove(at: match)
-            } else if let match = available.firstIndex(where: { containsDelivery($0, from: group) }) {
+            if let match = available.firstIndex(where: { containsDelivery($0, from: groups[index]) }) {
                 matches[index] = available.remove(at: match)
             }
         }
 
-        // Create split-off panels before updating the source panel's membership.
         var newPanels: [BannerPanel] = []
         for index in groups.indices where matches[index] == nil {
             let group = groups[index]
             let panel = makeBannerPanel(group[0], settings: settings)
             panel.awaitingPresentation = true
             panel.setDisplaySleeping(isDisplaySleeping)
-            if let source = old.first(where: { containsDelivery($0, from: group) }) {
-                panel.inheritDismissLifetime(from: source)
-            }
             matches[index] = panel
             newPanels.append(panel)
         }

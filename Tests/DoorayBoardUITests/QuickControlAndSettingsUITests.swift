@@ -8,8 +8,8 @@ extension QuickControlState {
         var state = self
         for (index, title) in recentTitles.enumerated() {
             state.recentTitleRuleSources[title] = BoardEngine.RoomMuteSource(DoorayNotification(
-                recId: Int64(index + 1), title: title, subtitle: nil, body: "Test message",
-                deliveredDate: now, isTest: false, channelId: "\(index + 1)"
+                title: title, subtitle: nil, body: "Test message",
+                deliveredDate: now, isTest: false, channelId: "\(index + 1)", channelSeq: Int64(index + 1)
             ))
         }
         return state
@@ -647,7 +647,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         let dummyCard = ChannelCard(
             channelId: "d1",
             title: "닫은방",
-            messages: [DoorayNotification(recId: 1, title: "닫은방", subtitle: nil, body: "본문", priority: .group, deliveredDate: now, isTest: true, channelId: "d1")]
+            messages: [DoorayNotification(title: "닫은방", subtitle: nil, body: "본문", priority: .group, deliveredDate: now, isTest: true, channelId: "d1")]
         )
         let state = QuickControlState(
             settings: SettingsSnapshot(displayMode: .banner),

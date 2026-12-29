@@ -51,10 +51,10 @@ final class BannerPanelRegionTests: XCTestCase {
         }
         let link = try XCTUnwrap(URL(string: "https://example.com/attachment"))
         overlay.apply([.showBanner(DoorayNotification(
-            recId: 1, title: "Example room", subtitle: nil, body: "A message with a link.",
+            title: "Example room", subtitle: nil, body: "A message with a link.",
             deliveredDate: Date(timeIntervalSince1970: 1), isTest: false, channelId: "region-test",
             attachment: NotificationAttachment(title: "Example attachment", text: nil,
-                                               titleLink: link.absoluteString, colorHex: nil)
+                                               titleLink: link.absoluteString, colorHex: nil), channelSeq: 1
         ))])
         let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
         XCTAssertTrue(panel.isVisible)
@@ -98,10 +98,10 @@ final class BannerPanelRegionTests: XCTestCase {
 
         let newLink = try XCTUnwrap(URL(string: "https://example.com/replacement"))
         panel.coalesce(DoorayNotification(
-            recId: 8, title: "Example room", subtitle: nil, body: "A message with a link.",
+            title: "Example room", subtitle: nil, body: "A message with a link.",
             deliveredDate: Date(timeIntervalSince1970: 8), isTest: false, channelId: "region-test",
             attachment: NotificationAttachment(title: "Example attachment", text: nil,
-                                               titleLink: newLink.absoluteString, colorHex: nil)
+                                               titleLink: newLink.absoluteString, colorHex: nil), channelSeq: 8
         ))
         root.layoutSubtreeIfNeeded()
         let replacement = try XCTUnwrap(card.attachmentBoxes.first)
@@ -407,9 +407,9 @@ final class BannerPanelRegionTests: XCTestCase {
 
     private func makePanel(scale: Int, withSummary: Bool, media: Media) throws -> (BannerPanel, NSView, BannerCardView, URL) {
         func message(_ index: Int, body: String) -> DoorayNotification {
-            DoorayNotification(recId: Int64(index), title: "Example room", subtitle: nil, body: body,
+            DoorayNotification(title: "Example room", subtitle: nil, body: body,
                                sender: nil, deliveredDate: Date(timeIntervalSince1970: Double(index)),
-                               isTest: false, channelId: "region-test")
+                               isTest: false, channelId: "region-test", channelSeq: Int64(index))
         }
         let text = String(repeating: "Review the sample message in this room. ", count: 8)
         let panel = BannerPanel(notification: message(1, body: text),

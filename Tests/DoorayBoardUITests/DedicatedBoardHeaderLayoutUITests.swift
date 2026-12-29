@@ -25,7 +25,7 @@ final class DedicatedBoardHeaderLayoutUITests: XCTestCase {
         )
         defer { board.close() }
         let message = DoorayNotification(
-            recId: 1, title: "테스트 대화방", subtitle: nil, body: "확인 요청",
+            title: "테스트 대화방", subtitle: nil, body: "확인 요청",
             priority: .mention, deliveredDate: now, isTest: true, channelId: "1"
         )
         let active = ChannelCard(channelId: "1", title: message.title, messages: [message])

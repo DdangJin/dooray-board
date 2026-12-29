@@ -126,7 +126,6 @@ struct ParsingAndClassificationTests {
             colorHex: "#6a7dd0"
         )
         let notif = NotificationClassifier.makeNotification(
-            recId: 7,
             title: "Dooray! News",
             subtitle: nil,
             body: "Dooray! 업무: [@김개발](dooray://1/members/2) 확인",
@@ -134,14 +133,14 @@ struct ParsingAndClassificationTests {
             isTest: false,
             channelId: "1234",
             attachment: att,
-            rule: MentionRule(keywords: ["@김개발"])
+            rule: MentionRule(keywords: ["@김개발"]),
+            channelSeq: 1
         )
         #expect(notif.sender == "Dooray! 업무")
         #expect(notif.cleanBody == "@김개발 확인")
         #expect(notif.priority == .mention)
 
         let botWithMentionOnlyInAttachment = NotificationClassifier.makeNotification(
-            recId: 8,
             title: "Dooray! News",
             subtitle: nil,
             body: "Comment",
@@ -149,7 +148,8 @@ struct ParsingAndClassificationTests {
             isTest: false,
             channelId: "1234",
             attachment: att,
-            rule: MentionRule(keywords: ["@김개발"])
+            rule: MentionRule(keywords: ["@김개발"]),
+            channelSeq: 2
         )
         #expect(botWithMentionOnlyInAttachment.priority == .mention)
     }
@@ -248,13 +248,6 @@ struct ParsingAndClassificationTests {
 
         #expect(ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: fullThread) == parentRoom)
         #expect(ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: parentRoom) == nil)
-
-        let map: [String: String] = [
-            parentRoom: "100100",
-            fullThread: "200200",
-        ]
-        #expect(ChannelTitleMatcher.lookupChannelId(forTitle: truncated128, in: map) == "200200")
-        #expect(ChannelTitleMatcher.lookupChannelId(forTitle: parentRoom, in: map) == "100100")
     }
 
     @Test("MessageParser allows internal slash in sender names while rejecting paths, URLs, and dates; classifier avoids false DM")
@@ -426,20 +419,19 @@ struct ParsingAndClassificationTests {
     @Test("Standalone bot-sender bodies, group room/thread titles, and expanded group system events avoid false DM")
     func standaloneBotBodyGroupRoomTitleAndSystemEvents() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        // 1. Attachment-only bot body with no ": " -> .bot and shouldEnrich == true
+        // 1. Attachment-only bot body with no ": " -> .bot
         for botBody in ["Alert Monitor", "Deploy Bot", "GitHub Actions", "Grafana", "장애 알림봇", "일정 알리미"] {
             let notif = NotificationClassifier.makeNotification(
-                recId: 10,
                 title: "운영 현황 (플랫폼실)",
                 subtitle: nil,
                 body: botBody,
                 deliveredDate: now,
                 isTest: false,
                 channelId: "9001",
-                rule: MentionRule()
+                rule: MentionRule(),
+                channelSeq: 1
             )
             #expect(notif.priority == .bot, "Expected .bot for body '\(botBody)'")
-            #expect(NotificationClassifier.shouldEnrich(notif), "Expected shouldEnrich == true for body '\(botBody)'")
         }
 
         // 2. False-positive guards: real 1:1 DMs stay .dm
@@ -457,14 +449,14 @@ struct ParsingAndClassificationTests {
         ]
         for (title, body) in realDMs {
             let notif = NotificationClassifier.makeNotification(
-                recId: 11,
                 title: title,
                 subtitle: nil,
                 body: body,
                 deliveredDate: now,
                 isTest: false,
                 channelId: "9002",
-                rule: MentionRule()
+                rule: MentionRule(),
+                channelSeq: 1
             )
             #expect(notif.priority == .dm, "Expected .dm for title='\(title)' body='\(body)'")
         }
@@ -478,14 +470,14 @@ struct ParsingAndClassificationTests {
         ]
         for (title, body) in groupTitles {
             let notif = NotificationClassifier.makeNotification(
-                recId: 12,
                 title: title,
                 subtitle: nil,
                 body: body,
                 deliveredDate: now,
                 isTest: false,
                 channelId: "9003",
-                rule: MentionRule()
+                rule: MentionRule(),
+                channelSeq: 1
             )
             #expect(notif.priority == .group, "Expected .group for title='\(title)' body='\(body)'")
         }
@@ -493,14 +485,14 @@ struct ParsingAndClassificationTests {
         // 4. Expanded Korean group system events without sender prefix -> .group
         for sysBody in ["김개발님이 나갔습니다", "공지를 등록했습니다", "투표가 종료되었습니다"] {
             let notif = NotificationClassifier.makeNotification(
-                recId: 13,
                 title: "프로젝트 알파",
                 subtitle: nil,
                 body: sysBody,
                 deliveredDate: now,
                 isTest: false,
                 channelId: "9004",
-                rule: MentionRule()
+                rule: MentionRule(),
+                channelSeq: 1
             )
             #expect(notif.priority == .group, "Expected .group for system body='\(sysBody)'")
         }
@@ -533,62 +525,80 @@ struct ParsingAndClassificationTests {
         // 7. Step 1: Structured cadence/webhook bodies & multi-word topic/tech group titles avoid false DM
         for webhookBody in ["Daily-리포트", "Weekly_Summary", "Deploy-Prod", "Release-Alert"] {
             let webhookNotif = NotificationClassifier.makeNotification(
-                recId: 14,
                 title: "AI 업무 공유",
                 subtitle: nil,
                 body: webhookBody,
                 deliveredDate: now,
                 isTest: false,
                 channelId: "9005",
-                rule: MentionRule()
+                rule: MentionRule(),
+                channelSeq: 1
             )
             #expect(webhookNotif.priority == .bot, "Expected .bot for webhook body '\(webhookBody)'")
-            #expect(NotificationClassifier.shouldEnrich(webhookNotif), "Expected shouldEnrich == true for webhook body '\(webhookBody)'")
         }
 
-        // Speculative attachment enrichment on unknown hyphenated/CamelCase webhook candidates
+        // An unknown hyphenated body in a group room stays a group message
         let customWebhook = NotificationClassifier.makeNotification(
-            recId: 15,
             title: "플랫폼운영센터 AI 운영환...",
             subtitle: nil,
             body: "커스텀-웹훅",
             deliveredDate: now,
             isTest: false,
             channelId: "9006",
-            rule: MentionRule()
+            rule: MentionRule(),
+            channelSeq: 1
         )
         #expect(customWebhook.priority == .group)
-        #expect(NotificationClassifier.shouldEnrich(customWebhook))
 
         for groupRoom in ["플랫폼운영센터 AI 운영환...", "클라우드 인프라 운영 현황", "AI 업무 공유"] {
             let groupNotif = NotificationClassifier.makeNotification(
-                recId: 16,
                 title: groupRoom,
                 subtitle: nil,
                 body: "짧은 안내",
                 deliveredDate: now,
                 isTest: false,
                 channelId: "9007",
-                rule: MentionRule()
+                rule: MentionRule(),
+                channelSeq: 1
             )
             #expect(groupNotif.priority == .group, "Expected .group for title '\(groupRoom)'")
         }
 
-        // Real 2-word English/Korean 1:1 DMs stay .dm and non-webhook short acks do not speculatively enrich
+        // Real 2-word English/Korean 1:1 DMs stay .dm
         for (dmTitle, dmBody) in [("Alice Park", "확인"), ("김개발 (플랫폼팀)", "넵"), ("[플랫폼팀] 홍길동", "잠시 통화 가능할까요?")] {
             let dmNotif = NotificationClassifier.makeNotification(
-                recId: 17,
                 title: dmTitle,
                 subtitle: nil,
                 body: dmBody,
                 deliveredDate: now,
                 isTest: false,
                 channelId: "9008",
-                rule: MentionRule()
+                rule: MentionRule(),
+                channelSeq: 1
             )
             #expect(dmNotif.priority == .dm, "Expected .dm for '\(dmTitle)' / '\(dmBody)'")
-            #expect(!NotificationClassifier.shouldEnrich(dmNotif))
         }
+    }
+
+    @Test("Only a picture or sticker that is still missing is fetched for a message", arguments: [
+        ("사진을 보냈습니다.", true), ("[사진] a.png", true), ("[스티커]", true),
+        ("[파일] report.pdf", false), ("Grafana", false), ("확인했습니다", false),
+    ])
+    func onlyMissingPicturesAreFetched(body: String, fetched: Bool) {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func message(seq: Int64? = 7, isTest: Bool = false, attachment: NotificationAttachment? = nil) -> DoorayNotification {
+            NotificationClassifier.makeNotification(
+                title: "운영 현황", subtitle: nil, body: body, deliveredDate: now, isTest: isTest,
+                channelId: "9001", attachment: attachment, rule: MentionRule(), explicitSender: "김개발",
+                inferSenderFromBody: false, channelSeq: seq
+            )
+        }
+        #expect(NotificationClassifier.shouldEnrich(message()) == fetched)
+        // The picture is looked up by its sequence.
+        #expect(!NotificationClassifier.shouldEnrich(message(seq: nil)))
+        #expect(!NotificationClassifier.shouldEnrich(message(isTest: true)))
+        let preview = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: Data([1]))
+        #expect(!NotificationClassifier.shouldEnrich(message(attachment: preview)))
     }
 
     @Test("Thread replies inside monitoring/alert rooms classify as .group/.mention unless bot-authored")
@@ -596,14 +606,14 @@ struct ParsingAndClassificationTests {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
 
         let parentRoomAlert = NotificationClassifier.makeNotification(
-            recId: 20,
             title: "Monitor Alerts",
             subtitle: nil,
             body: "CPU threshold exceeded",
             deliveredDate: now,
             isTest: false,
             channelId: "9100",
-            rule: MentionRule()
+            rule: MentionRule(),
+            channelSeq: 1
         )
         #expect(parentRoomAlert.priority == .bot)
         let identity = ThreadIdentity(channelId: "9101", parentChannelId: "9100", parentRoom: "Monitor Alerts", topic: "CPU check error")
@@ -612,7 +622,6 @@ struct ParsingAndClassificationTests {
         ) == .bot)
 
         let threadHumanReply = NotificationClassifier.makeNotification(
-            recId: 21,
             title: "Monitor Alerts | CPU check error",
             subtitle: nil,
             body: "RE: 정정된 메모리 읽기 에러 1건",
@@ -620,12 +629,12 @@ struct ParsingAndClassificationTests {
             isTest: false,
             channelId: "9101",
             rule: MentionRule(),
-            thread: identity
+            thread: identity,
+            channelSeq: 1
         )
         #expect(threadHumanReply.priority == .group)
 
         let threadMentionReply = NotificationClassifier.makeNotification(
-            recId: 22,
             title: "Monitor Alerts | CPU check error",
             subtitle: nil,
             body: "@김개발 확인 부탁드립니다",
@@ -633,12 +642,12 @@ struct ParsingAndClassificationTests {
             isTest: false,
             channelId: "9101",
             rule: MentionRule(keywords: ["@김개발"]),
-            thread: identity
+            thread: identity,
+            channelSeq: 2
         )
         #expect(threadMentionReply.priority == .mention)
 
         let threadBotReply = NotificationClassifier.makeNotification(
-            recId: 23,
             title: "Monitor Alerts | CPU check error",
             subtitle: nil,
             body: "GitHub Bot: failed",
@@ -646,7 +655,8 @@ struct ParsingAndClassificationTests {
             isTest: false,
             channelId: "9101",
             rule: MentionRule(),
-            thread: identity
+            thread: identity,
+            channelSeq: 3
         )
         #expect(threadBotReply.priority == .bot)
     }
@@ -677,28 +687,34 @@ struct ParsingAndClassificationTests {
         #expect(ChannelTitleMatcher.splitThreadTitle("일반 대화방") == nil)
 
         let threadA = DoorayNotification(
-            recId: 1, title: "질문방 | 같은 주제", subtitle: nil, body: "a", deliveredDate: now,
-            isTest: false, channelId: "ch-a",
-            thread: ThreadIdentity(channelId: "ch-a", parentChannelId: "ch-parent", parentRoom: "질문방", topic: "같은 주제")
+            title: "질문방 | 같은 주제", subtitle: nil, body: "a", deliveredDate: now,
+            isTest: false, channelId: "9201",
+            thread: ThreadIdentity(channelId: "9201", parentChannelId: "9200", parentRoom: "질문방", topic: "같은 주제"),
+            channelSeq: 1
         )
         let threadB = DoorayNotification(
-            recId: 2, title: "질문방 | 같은 주제", subtitle: nil, body: "b", deliveredDate: now,
-            isTest: false, channelId: "ch-b",
-            thread: ThreadIdentity(channelId: "ch-b", parentChannelId: "ch-parent", parentRoom: "질문방", topic: "같은 주제")
+            title: "질문방 | 같은 주제", subtitle: nil, body: "b", deliveredDate: now,
+            isTest: false, channelId: "9202",
+            thread: ThreadIdentity(channelId: "9202", parentChannelId: "9200", parentRoom: "질문방", topic: "같은 주제"),
+            channelSeq: 1
         )
-        let parent = DoorayNotification(recId: 3, title: "질문방", subtitle: nil, body: "c", deliveredDate: now, isTest: false)
-        let renamedParent = DoorayNotification(recId: 4, title: "질문방 새이름", subtitle: nil, body: "d", deliveredDate: now, isTest: false, channelId: "ch-parent")
-        let parentWithId = DoorayNotification(recId: 5, title: "질문방", subtitle: nil, body: "e", deliveredDate: now, isTest: false, channelId: "ch-parent")
-        #expect(threadA.isSameBannerConversation(as: threadA))
-        #expect(!threadA.isSameBannerConversation(as: threadB))
-        #expect(!threadA.isSameBannerConversation(as: parent))
-        #expect(parent.isSameBannerConversation(as: parentWithId))
-        #expect(parentWithId.isSameBannerConversation(as: renamedParent))
-        #expect(!parent.isSameBannerConversation(as: renamedParent))
+        let parent = DoorayNotification(title: "질문방", subtitle: nil, body: "c", deliveredDate: now, isTest: false, channelId: "9200", channelSeq: 1)
+        let renamedParent = DoorayNotification(title: "질문방 새이름", subtitle: nil, body: "d", deliveredDate: now, isTest: false, channelId: "9200", channelSeq: 2)
+        let sameTitleRoom = DoorayNotification(title: "질문방", subtitle: nil, body: "e", deliveredDate: now, isTest: false, channelId: "9300", channelSeq: 1)
+        #expect(threadA.isSameConversation(as: threadA))
+        #expect(!threadA.isSameConversation(as: threadB))
+        #expect(!threadA.isSameConversation(as: parent))
+        // The room ID decides, whatever the title says.
+        #expect(parent.isSameConversation(as: renamedParent))
+        #expect(!parent.isSameConversation(as: sameTitleRoom))
+        // Test notifications have no room, so their titles are compared.
+        let test = DoorayNotification(title: "질문방", subtitle: nil, body: "f", deliveredDate: now, isTest: true)
+        #expect(test.isSameConversation(as: DoorayNotification(title: "질문방", subtitle: nil, body: "g", deliveredDate: now, isTest: true)))
+        #expect(!test.isSameConversation(as: DoorayNotification(title: "질문방 새이름", subtitle: nil, body: "g", deliveredDate: now, isTest: true)))
+        #expect(!test.isSameConversation(as: parent))
 
         // Explicit sender with [외부] tag and body starting with "참고: " or "14:00: "
         let explicit = NotificationClassifier.makeNotification(
-            recId: 30,
             title: "[팀] 플랫폼개발 | 작업 완료 안내",
             subtitle: nil,
             body: "참고: 14:00: 완료했습니다\n```\ncode\n```",
@@ -707,7 +723,8 @@ struct ParsingAndClassificationTests {
             channelId: "9102",
             rule: MentionRule(),
             explicitSender: "[외부] 9팀 김개발",
-            thread: ThreadIdentity(channelId: "9102", parentRoom: "[팀] 플랫폼개발", topic: "작업 완료 안내")
+            thread: ThreadIdentity(channelId: "9102", parentRoom: "[팀] 플랫폼개발", topic: "작업 완료 안내"),
+            channelSeq: 1
         )
         #expect(explicit.sender == "[외부] 9팀 김개발")
         #expect(explicit.cleanBody == "참고: 14:00: 완료했습니다\ncode")
@@ -734,16 +751,6 @@ struct ParsingAndClassificationTests {
             targetTitle: room128,
             thread: ThreadIdentity(channelId: "301", parentRoom: roomFull, topic: "스레드 주제")
         ))
-
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let osNote = DoorayNotification(
-            recId: 10, title: room128, subtitle: nil, body: "동일한 메시지 본문", deliveredDate: now, isTest: false
-        )
-        let logNote = DoorayNotification(
-            recId: 0, title: roomFull, subtitle: nil, body: "동일한 메시지 본문", deliveredDate: now, isTest: false, channelId: "501"
-        )
-        #expect(osNote.matchesDelivery(of: logNote, within: 5))
-        #expect(logNote.matchesDelivery(of: osNote, within: 5))
 
         // Regression guard: sibling threads with short (< 10 char) topic must stay distinct.
         let siblingThread = ThreadIdentity(channelId: "302", parentRoom: roomFull, topic: "짧은주제")

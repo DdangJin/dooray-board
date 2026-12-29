@@ -24,10 +24,10 @@ enum ServerMessageFactory {
         let hidesNames = visibility == .nothing
         let body = isHidden ? (thread == nil ? hiddenMessage : hiddenReply) : entry.displayText
         var notification = NotificationClassifier.makeNotification(
-            recId: 0, title: hidesNames ? hiddenTitle : title, subtitle: nil, body: body, deliveredDate: entry.sentAt, isTest: false,
+            title: hidesNames ? hiddenTitle : title, subtitle: nil, body: body, deliveredDate: entry.sentAt, isTest: false,
             channelId: entry.channelId, attachment: isHidden ? nil : entry.attachment, rule: mentionRule,
             explicitSender: hidesNames ? nil : sender, inferSenderFromBody: false,
-            thread: hidesNames ? thread.map(withoutNames) : thread, channelLogId: entry.channelLogId, channelSeq: entry.seq,
+            thread: hidesNames ? thread.map(withoutNames) : thread, channelSeq: entry.seq,
             originalBody: isHidden ? nil : entry.rawText
         )
         if isDirect {

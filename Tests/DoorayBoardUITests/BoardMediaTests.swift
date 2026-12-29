@@ -253,8 +253,8 @@ final class BoardMediaTests: XCTestCase {
     private func makeCard(body: String, previewData: Data? = nil) -> ChannelCard {
         ChannelCard(channelId: "sample", title: "Sample conversation", messages: [
             DoorayNotification(
-                recId: 1, title: "Sample conversation", subtitle: nil, body: body, sender: "Sample sender",
-                deliveredDate: now, isTest: false, channelId: "sample", attachment: previewData.map(attachment)
+                title: "Sample conversation", subtitle: nil, body: body, sender: "Sample sender",
+                deliveredDate: now, isTest: false, channelId: "sample", attachment: previewData.map(attachment), channelSeq: 1
             ),
         ])
     }
@@ -277,9 +277,9 @@ final class BoardMediaTests: XCTestCase {
     func testBadgesHugTheirTextAtEveryScale() {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         var message = DoorayNotification(
-            recId: 1, title: "개발팀", subtitle: nil, body: "짧은 글", sender: "김개발", priority: .group,
+            title: "개발팀", subtitle: nil, body: "짧은 글", sender: "김개발", priority: .group,
             deliveredDate: now, isTest: false, channelId: "101",
-            attachment: NotificationAttachment(title: "제목", text: "내용", titleLink: "https://example.com", colorHex: nil, extraCount: 1)
+            attachment: NotificationAttachment(title: "제목", text: "내용", titleLink: "https://example.com", colorHex: nil, extraCount: 1), channelSeq: 1
         )
         message.repeatCount = 2
         let card = ChannelCard(channelId: "101", title: "개발팀", messages: [message], summaryText: "짧은 요약",

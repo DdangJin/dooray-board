@@ -24,7 +24,6 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         // Old DM (> 30m ago -> overdue)
         let dm = DoorayNotification(
-            recId: 10,
             title: "홍길동",
             subtitle: nil,
             body: "확인 부탁드립니다",
@@ -32,10 +31,9 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             priority: .dm,
             deliveredDate: now.addingTimeInterval(-3600),
             isTest: false,
-            channelId: "dm-1"
+            channelId: "dm-1", channelSeq: 10
         )
         let dm2 = DoorayNotification(
-            recId: 11,
             title: "홍길동",
             subtitle: nil,
             body: "두 번째 메시지",
@@ -43,7 +41,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             priority: .dm,
             deliveredDate: now.addingTimeInterval(-1900),
             isTest: false,
-            channelId: "dm-1"
+            channelId: "dm-1", channelSeq: 11
         )
         let card = ChannelCard(channelId: "dm-1", title: "홍길동", messages: [dm, dm2], isVIP: false)
 
@@ -157,8 +155,8 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
 
     func testBoardHeaderMotionProviderStripsEmojisAndShowsMentionDMCount() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let m1 = DoorayNotification(recId: 1, title: "멘션방", subtitle: nil, body: "@개발자", cleanBody: "@개발자", priority: .mention, deliveredDate: now, isTest: false)
-        let m2 = DoorayNotification(recId: 2, title: "김디엠", subtitle: nil, body: "안녕", cleanBody: "안녕", priority: .dm, deliveredDate: now, isTest: false)
+        let m1 = DoorayNotification(title: "멘션방", subtitle: nil, body: "@개발자", cleanBody: "@개발자", priority: .mention, deliveredDate: now, isTest: false, channelId: "m-1", channelSeq: 1)
+        let m2 = DoorayNotification(title: "김디엠", subtitle: nil, body: "안녕", cleanBody: "안녕", priority: .dm, deliveredDate: now, isTest: false, channelId: "d-1", channelSeq: 2)
         let c1 = ChannelCard(channelId: "m-1", title: "멘션방", messages: [m1])
         let c2 = ChannelCard(channelId: "d-1", title: "김디엠", messages: [m2])
 
@@ -196,7 +194,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
 
     func testBannerStandbyAndQuickControlAccessibilityEnhancements() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let msg = DoorayNotification(recId: 1, title: "공지방", subtitle: nil, body: "테스트", cleanBody: "테스트", priority: .group, deliveredDate: now, isTest: false)
+        let msg = DoorayNotification(title: "공지방", subtitle: nil, body: "테스트", cleanBody: "테스트", priority: .group, deliveredDate: now, isTest: false, channelId: "197", channelSeq: 1)
 
         // BannerPanel high contrast border
         let banner = BannerPanel(
@@ -390,7 +388,6 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let thread = ThreadIdentity(channelId: "7001001", parentRoom: "[팀] 서비스 배포 | 검증", topic: "repo 서버 반영 확인")
         let threadMsg = NotificationClassifier.makeNotification(
-            recId: 0,
             title: "\(thread.parentRoom) | \(thread.topic)",
             subtitle: nil,
             body: "굿",
@@ -399,18 +396,17 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             channelId: "7001001",
             rule: MentionRule(),
             explicitSender: "박리드",
-            thread: thread
+            thread: thread, channelSeq: 1
         )
         let threadCard = ChannelCard(channelId: "7001001", title: threadMsg.title, messages: [threadMsg])
         let normalMsg = NotificationClassifier.makeNotification(
-            recId: 1,
             title: "개발팀 | 운영",
             subtitle: nil,
             body: "김개발: 안녕하세요",
             deliveredDate: now,
             isTest: false,
             channelId: "5001001",
-            rule: MentionRule()
+            rule: MentionRule(), channelSeq: 1
         )
         let normalCard = ChannelCard(channelId: "5001001", title: normalMsg.title, messages: [normalMsg])
 

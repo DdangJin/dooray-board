@@ -5,13 +5,10 @@ public struct RoomReadReceipt: Equatable, Sendable {
     public let channelId: String
     /// `nil` means the server gave no sequence evidence; zero is a known cursor.
     public let through: Int64?
-    /// OS deliveries carry no sequence. Only those delivered by this time are known to be read; `nil` proves nothing.
-    public let unsequencedThrough: Date?
 
-    public init(channelId: String, through: Int64?, unsequencedThrough: Date?) {
+    public init(channelId: String, through: Int64?) {
         self.channelId = channelId
         self.through = through
-        self.unsequencedThrough = unsequencedThrough
     }
 }
 
@@ -54,12 +51,6 @@ package struct RoomReadEvidence<Value> {
             listed.updateValue(self[room.channelId], forKey: room.channelId)
         }
         directory = listed
-        details.removeAll()
-        detailOrder.removeAll()
-    }
-
-    package mutating func invalidateValues() {
-        directory = directory.mapValues { _ in nil }
         details.removeAll()
         detailOrder.removeAll()
     }

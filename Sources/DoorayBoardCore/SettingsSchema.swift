@@ -341,8 +341,6 @@ public enum SettingsKey: String, CaseIterable, Sendable {
     case mutedUntilByTitle
     case mutedChannelIds
     case mutedUntilByChannelId
-    case cachedTitleToChannelId
-    case cachedAmbiguousTitles
     case doorayMemberId
     case targetDisplayName
     case targetDisplayId
@@ -389,18 +387,6 @@ public enum AlertPauseState: Equatable, Sendable {
     case quietHoursPaused
 }
 
-package struct TitleMappingScope: Equatable, Sendable {
-    package let discriminator: String
-    package let historyCutoff: Date?
-    package let accountDiscriminator: String?
-
-    package init(discriminator: String, historyCutoff: Date?, accountDiscriminator: String? = nil) {
-        self.discriminator = discriminator
-        self.historyCutoff = historyCutoff
-        self.accountDiscriminator = accountDiscriminator
-    }
-}
-
 /// Threads seen recently, by last activity, so that a restart can follow them again. Belongs to one account.
 package struct KnownThreads: Equatable, Sendable {
     package let accountDiscriminator: String
@@ -422,10 +408,6 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var mutedUntilByTitle: [String: Date]
     public var hiddenChannelIds: Set<String>
     public var mutedUntilByChannelId: [String: Date]
-    public var cachedTitleToChannelId: [String: String]
-    public var cachedAmbiguousTitles: Set<String>
-    package var cachedServerOnlyTitles: Set<String> = []
-    package var cachedTitleMappingScope: TitleMappingScope?
     package var knownThreads: KnownThreads?
     public var doorayMemberId: String?
     public var targetDisplayName: String?
@@ -481,8 +463,6 @@ public struct SettingsSnapshot: Equatable, Sendable {
         mutedUntilByTitle: [String: Date] = [:],
         hiddenChannelIds: Set<String> = [],
         mutedUntilByChannelId: [String: Date] = [:],
-        cachedTitleToChannelId: [String: String] = [:],
-        cachedAmbiguousTitles: Set<String> = [],
         doorayMemberId: String? = nil,
         targetDisplayName: String? = nil,
         targetDisplayId: UInt32? = nil,
@@ -527,8 +507,6 @@ public struct SettingsSnapshot: Equatable, Sendable {
         self.mutedUntilByTitle = mutedUntilByTitle
         self.hiddenChannelIds = hiddenChannelIds
         self.mutedUntilByChannelId = mutedUntilByChannelId
-        self.cachedTitleToChannelId = cachedTitleToChannelId
-        self.cachedAmbiguousTitles = cachedAmbiguousTitles
         self.doorayMemberId = doorayMemberId
         self.targetDisplayName = targetDisplayName
         self.targetDisplayId = targetDisplayId

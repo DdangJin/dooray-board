@@ -39,7 +39,6 @@ final class BoardWindowModeUITests: XCTestCase {
                 title: "테스트방 \(idx)",
                 messages: [
                     DoorayNotification(
-                        recId: Int64(700 + idx),
                         title: "테스트방 \(idx)",
                         subtitle: nil,
                         body: "창 모드 본문 \(idx)",

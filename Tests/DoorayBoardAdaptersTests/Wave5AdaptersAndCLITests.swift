@@ -68,7 +68,6 @@ struct Wave5AdaptersAndCLITests {
     func summarizerTimeoutRaceStressTest() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let msg = DoorayNotification(
-            recId: 1,
             title: "배포방",
             subtitle: nil,
             body: String(repeating: "나", count: 130),
@@ -76,7 +75,8 @@ struct Wave5AdaptersAndCLITests {
             priority: .group,
             deliveredDate: now,
             isTest: false,
-            channelId: "ch-race"
+            channelId: "ch-race",
+            channelSeq: 1
         )
         let timeout = ManualTimeout()
         let summarizer = AppleIntelligenceSummarizer(
@@ -108,20 +108,10 @@ struct Wave5AdaptersAndCLITests {
         }
     }
 
-    @Test("DoorayLogWatcher skips non-channel pendingBlock arrows, ignores TenantData transitions in rotated logs, and applies title hysteresis")
-    func doorayLogWatcherPendingBlockRotatedAndHysteresis() throws {
+    @Test("DoorayLogWatcher skips non-channel pendingBlock arrows")
+    func doorayLogWatcherSkipsNonChannelPendingBlockArrows() throws {
         try withTempDirectory { dir in
             let logFile = dir.appendingPathComponent("log.log")
-            let rotatedFile = dir.appendingPathComponent("2026-12-13.log")
-
-            // Rotated log has a TenantData transition (which must NOT be seeded as recentSeedTransitions)
-            // plus a notification mapping (which SHOULD be seeded).
-            let rotatedContent = """
-            [2026-12-13 10:00:00] TenantDataStore.data :: Set
-            "111" -> "222"
-            [2026-12-13 10:00:01] 노티 :: {"channelId":"222","title":"회전로그방"}
-            """
-            try rotatedContent.write(to: rotatedFile, atomically: true, encoding: .utf8)
             try Data().write(to: logFile)
 
             let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
@@ -131,20 +121,12 @@ struct Wave5AdaptersAndCLITests {
                 logFilePath: logFile.path,
                 clock: clock,
                 scheduler: scheduler,
-                settingsStore: nil,
                 callbackQueue: nil
             )
 
             let events = LockedArray<ReadSyncEvent>()
-            let seeded = LockedBox<([ChannelTransitionRecord], String?)?>(nil)
             watcher.onEvent = { events.append($0) }
-            watcher.onSeededTransitions = { records, active in
-                seeded.withLock { $0 = (records, active) }
-            }
-
             watcher.seedForTesting()
-            #expect(watcher.lookupChannelId(forTitle: "회전로그방") == "222")
-            #expect(seeded.value == nil || seeded.value?.0.isEmpty == true)
 
             // Incremental pendingBlock with a non-channel '->' metadata line followed by real channel transition
             let incremental = """
@@ -157,23 +139,11 @@ struct Wave5AdaptersAndCLITests {
             watcher.readIncrementalForTesting(emitEvents: true)
 
             let didEmit333 = events.elements.contains {
-                if case .channelRead(let channelId, _, _, _, _, _) = $0 { return channelId == "333" }
+                if case .channelRead(let channelId, _, _, _, _) = $0 { return channelId == "333" }
                 return false
             }
             #expect(didEmit333)
             #expect(watcher.activeChannelId == "333")
-
-            // Incremental batch title growth > 500 prunes once at chunk end while retaining latest entries
-            var lines: [String] = []
-            for idx in 1...560 {
-                clock.advance(by: 0.01)
-                lines.append("노티 :: {\"channelId\":\"\(5000 + idx)\",\"title\":\"채널-\(idx)\"}")
-            }
-            try (incremental + lines.joined(separator: "\n") + "\n")
-                .write(to: logFile, atomically: true, encoding: .utf8)
-            watcher.readIncrementalForTesting(emitEvents: true)
-            #expect(watcher.lookupChannelId(forTitle: "채널-1") == nil)
-            #expect(watcher.lookupChannelId(forTitle: "채널-560") == "5560")
         }
     }
 
@@ -235,9 +205,7 @@ struct Wave5AdaptersAndCLITests {
         watcher.recordChannelTransition(
             ChannelTransitionRecord(
                 fromChannelId: AppConstants.doorayThreadsOverviewChannelId,
-                toChannelId: "9001",
-                fromTitle: nil,
-                toKnownTitles: ["운영방 | 글타래"]
+                toChannelId: "9001"
             ),
             activeChannelId: "9001"
         )

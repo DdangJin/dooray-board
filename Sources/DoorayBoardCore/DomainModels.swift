@@ -240,9 +240,6 @@ struct ReplayReadStamp: Equatable, Sendable {
 
 public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public private(set) var id: UUID
-    public private(set) var recId: Int64
-    // SQLite row IDs only identify a delivery within a single database registration.
-    package var osDatabaseEpoch: UUID?
     public private(set) var title: String
     public private(set) var subtitle: String?
 
@@ -269,14 +266,8 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public private(set) var deliveredDate: Date
     public let isTest: Bool
     public var channelId: String?
-    package var channelIdInferredFromTitle = false
-    var hasAmbiguousConversationTitle = false
-    var requiresRoomVerification = false
-    var blocksTitleGrouping: Bool { requiresRoomVerification || hasAmbiguousConversationTitle }
     public var attachment: NotificationAttachment?
-    // A completed text fetch supersedes attachment text in older delivery copies.
-    var hasRevisedAttachment = false
-    // Only the authenticated match is carried across sources; never the member ID.
+    // Only the authenticated match is kept; never the member ID.
     package var hasDirectMemberMention = false
     // Evidence for channelId, independent of the current mention-based priority.
     package var hasVerifiedDirectOpponent = false
@@ -286,7 +277,6 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     // Its public ID remains a stable row identifier even after a partial read.
     private(set) var foldedReceipts: [NotificationReceipt] = []
     public var thread: ThreadIdentity?
-    public var channelLogId: String?
     public var channelSeq: Int64?
     // The host at ingestion, never looked up again when a read or replay is applied.
     package var tenantHost: String?
@@ -294,8 +284,6 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     package var roomReadAccountGeneration: UInt64?
     // Presentation only: historical reads must not discard an explicitly replayed receipt.
     @ReplayReadStamp var replayReadStamp: ReplayReadStamp.Value?
-    // An OS row without a verified origin cannot borrow room identity from the current Messenger tenant.
-    package var hasUnverifiedTenantOrigin = false
     // Stable adapter-provided scope for durable preferences; never displayed.
     package var tenantDiscriminator: String?
 
@@ -308,13 +296,10 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     }
 
     public var isThread: Bool { thread != nil }
-    var isVerifiedThreadDelivery: Bool {
-        isThread && !isTest && !hasUnverifiedTenantOrigin && !channelIdInferredFromTitle
-    }
+    var isVerifiedThreadDelivery: Bool { isThread && !isTest }
 
     public init(
         id: UUID = UUID(),
-        recId: Int64,
         title: String,
         subtitle: String?,
         body: String,
@@ -327,11 +312,9 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
         attachment: NotificationAttachment? = nil,
         repeatCount: Int = 1,
         thread: ThreadIdentity? = nil,
-        channelLogId: String? = nil,
         channelSeq: Int64? = nil
     ) {
         self.id = id
-        self.recId = recId
         self.title = title
         self.subtitle = subtitle
         self.body = body
@@ -344,19 +327,11 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
         self.attachment = attachment
         self.repeatCount = max(1, repeatCount)
         self.thread = thread
-        self.channelLogId = channelLogId
         self.channelSeq = channelSeq
     }
 }
 
 extension DoorayNotification {
-    /// The same message under another room name, to compare everything but the title.
-    package func retitled(_ title: String) -> Self {
-        var copy = self
-        copy.title = title
-        return copy
-    }
-
     func acceptingQueuedMentionClassification(rule: MentionRule) -> Self? {
         guard let queued = queuedMentionClassification else { return self }
         var item = self
@@ -369,14 +344,6 @@ extension DoorayNotification {
     func hasSameConversationScope(as other: Self) -> Bool {
         isTest == other.isTest && tenantHost == other.tenantHost
             && roomReadAccountGeneration == other.roomReadAccountGeneration
-    }
-
-    mutating func revokeTitleInferredChannel() {
-        channelId = nil
-        channelIdInferredFromTitle = false
-        thread = nil
-        attachment = nil
-        hasRevisedAttachment = false
     }
 
     @discardableResult
@@ -393,10 +360,7 @@ extension DoorayNotification {
         mergeFoldedReceipts(from: incoming, limit: receiptLimit)
         subtitle = incoming.subtitle ?? subtitle
         sender = sender ?? incoming.sender
-        if channelId == nil {
-            channelId = incoming.channelId
-            channelIdInferredFromTitle = incoming.channelIdInferredFromTitle
-        }
+        channelId = channelId ?? incoming.channelId
         attachment = attachment ?? incoming.attachment
         thread = incoming.thread ?? thread
     }
@@ -419,21 +383,10 @@ extension DoorayNotification {
 
     private mutating func useReceiptIdentity(_ receipt: NotificationReceipt) {
         id = receipt.id
-        recId = receipt.recId
-        osDatabaseEpoch = receipt.epoch
+        channelSeq = receipt.channelSeq
         deliveredDate = receipt.date
         roomReadAccountGeneration = receipt.roomReadAccountGeneration
         replayReadStamp = receipt.replayReadStamp
-    }
-
-    func containsOwnedReceipt(id: UUID, matching message: Self) -> Bool {
-        let generation = message.roomReadAccountGeneration
-        if foldedReceipts.isEmpty {
-            return self.id == id && tenantHost == message.tenantHost && roomReadAccountGeneration == generation
-        }
-        return foldedReceipts.contains {
-            $0.id == id && $0.tenantHost == message.tenantHost && $0.roomReadAccountGeneration == generation
-        }
     }
 
     func forEachReceipt(_ visit: (NotificationReceipt) -> Void) {
@@ -486,7 +439,10 @@ extension DoorayNotification {
 
     private mutating func refreshFoldedDisplay() {
         repeatCount = foldedReceipts.reduce(0) { $0 + $1.count }
-        if let newest = foldedReceipts.max(by: { $0.date < $1.date }) { deliveredDate = newest.date }
+        if let newest = foldedReceipts.max(by: { $0.date < $1.date }) {
+            deliveredDate = newest.date
+            channelSeq = newest.channelSeq
+        }
     }
 
     mutating func discardPreview() {
@@ -520,86 +476,28 @@ extension DoorayNotification {
         return (channelSeq ?? 0) > (other.channelSeq ?? 0)
     }
 
-    func mergingDelivery(_ other: Self, rule: MentionRule) -> Self {
+    /// Another copy of the same message. This copy stays, and takes only what it lacks.
+    func mergingCopy(_ other: Self, rule: MentionRule) -> Self {
         var result = self
         if let stamp = other.replayReadStamp, replayReadStamp?.isOlder(than: stamp) ?? true {
             result.replayReadStamp = stamp
         }
-        if recId == 0 && other.recId > 0 {
-            result.recId = other.recId
-            result.osDatabaseEpoch = other.osDatabaseEpoch
-            result.roomReadAccountGeneration = other.roomReadAccountGeneration
-            result.body = other.body
-        }
-        // Server text includes filenames and canonical sticker labels. A repeated OS delivery
-        // must not replace those with its generic placeholder, even after reclassification.
-        // A verified DM has no sender prefix, so one parsed from its OS text belongs to the message.
-        let serverReply = other.recId == 0 && (other.isThread || other.isVerifiedDirectMessage)
-        if let sender = other.sender, result.sender == nil || serverReply { result.sender = sender }
-        if isSenderName(of: other) {
-            result.cleanBody = ""
-        // Server text read after an edit must not replace the delivered text it is shown beside.
-        } else if !other.cleanBody.isEmpty, !other.isSenderName(of: self), other.cleanBody != revision?.editedText
-            && (cleanBody.isEmpty || isCut(from: other) || (serverReply && (!hasUploadName || other.hasUploadName || other.isCaptionedPhoto))) {
-            result.cleanBody = other.cleanBody
-            result.isCaptionedPhoto = other.isCaptionedPhoto
-        }
+        result.sender = sender ?? other.sender
         if result.cleanBody == other.learnedStandaloneBroadcastBody {
             result.learnedStandaloneBroadcastBody = other.learnedStandaloneBroadcastBody
         }
         result.subtitle = subtitle ?? other.subtitle
         result.priority = min(priority, other.priority)
         result.hasDirectMemberMention = hasDirectMemberMention || other.hasDirectMemberMention
-        let preferIncomingChannel = channelId == nil
-            || (channelIdInferredFromTitle && !other.channelIdInferredFromTitle && other.conversationChannelId != nil)
-        if preferIncomingChannel {
-            result.channelId = other.channelId ?? other.thread?.channelId
-            result.channelIdInferredFromTitle = other.channelIdInferredFromTitle
-        }
-        result.hasVerifiedDirectOpponent = (hasVerifiedDirectOpponent && result.channelId == channelId)
-            || (other.hasVerifiedDirectOpponent && result.channelId == other.channelId)
-        if result.conversationChannelId == nil {
-            result.hasAmbiguousConversationTitle = hasAmbiguousConversationTitle || other.hasAmbiguousConversationTitle
-            result.requiresRoomVerification = requiresRoomVerification || other.requiresRoomVerification
-        } else {
-            result.hasAmbiguousConversationTitle = false
-            result.requiresRoomVerification = false
-        }
-        if let incoming = other.attachment {
-            if let current = attachment {
-                let useIncoming = other.hasRevisedAttachment || (serverReply && !hasRevisedAttachment)
-                let primary = useIncoming ? incoming : current
-                let fallback = useIncoming ? current : incoming
-                let revised = useIncoming ? other.hasRevisedAttachment : hasRevisedAttachment
-                result.hasRevisedAttachment = revised
-                result.attachment = NotificationAttachment(
-                    title: primary.title ?? (revised ? nil : fallback.title),
-                    text: primary.text ?? (revised ? nil : fallback.text),
-                    titleLink: primary.titleLink ?? fallback.titleLink, colorHex: primary.colorHex ?? fallback.colorHex,
-                    extraCount: revised ? primary.extraCount : max(primary.extraCount, fallback.extraCount),
-                    extraSearchableText: primary.extraSearchableText ?? (revised ? nil : fallback.extraSearchableText),
-                    previewData: primary.previewData ?? fallback.previewData
-                )
-            } else {
-                result.attachment = incoming
-                result.hasRevisedAttachment = other.hasRevisedAttachment
-            }
-        }
+        result.hasVerifiedDirectOpponent = hasVerifiedDirectOpponent || other.hasVerifiedDirectOpponent
+        result.attachment = attachment ?? other.attachment
         result.repeatCount = max(repeatCount, other.repeatCount)
-        if (preferIncomingChannel && channelIdInferredFromTitle) || thread == nil
-            || (thread?.parentChannelId == nil && other.thread?.parentChannelId != nil) {
+        if thread == nil || (thread?.parentChannelId == nil && other.thread?.parentChannelId != nil) {
             result.thread = other.thread
         }
-        result.channelLogId = channelLogId ?? other.channelLogId
-        result.channelSeq = channelSeq ?? other.channelSeq
-        if result.hasDirectMemberMention || result.isVerifiedDirectMessage {
+        if result.hasDirectMemberMention || result.isVerifiedDirectMessage || result.priority == .mention
+            || NotificationClassifier.attachmentMentionsUser(result.attachment, rule: rule) {
             result.priority = NotificationClassifier.priority(for: result, rule: rule)
-        } else if result.priority == .mention,
-                  NotificationClassifier.attachmentMentionsUser(attachment, rule: rule)
-                    || NotificationClassifier.attachmentMentionsUser(other.attachment, rule: rule) {
-            result.priority = NotificationClassifier.priority(for: result, rule: rule)
-        } else if NotificationClassifier.attachmentMentionsUser(result.attachment, rule: rule) {
-            result.priority = .mention
         }
         return result
     }
@@ -609,7 +507,7 @@ extension DoorayNotification {
     }
 
     var verifiedMuteChannelId: String? {
-        guard !isTest, !channelIdInferredFromTitle, DeepLinkValidator.isStrictAsciiDigits(conversationChannelId) else { return nil }
+        guard !isTest, DeepLinkValidator.isStrictAsciiDigits(conversationChannelId) else { return nil }
         return conversationChannelId
     }
 
@@ -617,211 +515,31 @@ extension DoorayNotification {
         verifiedMuteChannelId == nil ? nil : thread?.parentChannelId
     }
 
-    /// The same conversation may arrive under different titles. A known channel ID takes precedence.
-    public func isSameBannerConversation(as other: DoorayNotification) -> Bool {
-        isSameConversation(as: other)
-    }
-
-    fileprivate func isSameConversation(
-        as other: DoorayNotification, otherChannelId: String? = nil, otherTitle: String? = nil
-    ) -> Bool {
+    /// Whether both belong to one conversation. The room ID decides; only test notifications, which have none, compare titles.
+    public func isSameConversation(as other: DoorayNotification) -> Bool {
         guard hasSameConversationScope(as: other) else { return false }
-        if hasUnverifiedTenantOrigin || other.hasUnverifiedTenantOrigin {
-            return hasSameLocalDelivery(as: other)
-        }
-        if let channelId = conversationChannelId, let otherId = other.conversationChannelId ?? otherChannelId {
-            return channelId == otherId
-        }
         if hasSameLocalDelivery(as: other) { return true }
-        guard thread == nil, other.thread == nil,
-              !blocksTitleGrouping, !other.blocksTitleGrouping else { return false }
-        return ChannelTitleMatcher.titlesMatch(title, otherTitle ?? other.title)
-    }
-
-    package func hasSameOSRecord(as other: DoorayNotification) -> Bool {
-        isTest == other.isTest && roomReadAccountGeneration == other.roomReadAccountGeneration
-            && recId > 0 && recId == other.recId && osDatabaseEpoch == other.osDatabaseEpoch
+        guard conversationChannelId == nil, other.conversationChannelId == nil else {
+            return conversationChannelId == other.conversationChannelId
+        }
+        return title == other.title
     }
 
     package func hasSameLocalDelivery(as other: DoorayNotification) -> Bool {
-        isTest == other.isTest && (id == other.id || hasSameOSRecord(as: other))
+        isTest == other.isTest && id == other.id
     }
 
-    public func hasSameDeliveryIdentity(as other: DoorayNotification) -> Bool {
-        deliveryIdentity(as: other) == true
-    }
-
-    /// Only missing or title-inferred identity permits OS-to-server body matching;
-    /// contradictory explicit channel IDs, log IDs, or sequences never do.
-    private func deliveryIdentity(as other: DoorayNotification) -> Bool? {
-        guard isTest == other.isTest, roomReadAccountGeneration == other.roomReadAccountGeneration else { return false }
+    /// Whether both are the same message: the same room and sequence for the same account.
+    public func isSameMessage(as other: DoorayNotification) -> Bool {
         if hasSameLocalDelivery(as: other) { return true }
-        guard !hasUnverifiedTenantOrigin, !other.hasUnverifiedTenantOrigin,
-              tenantHost == other.tenantHost else { return false }
-        let isOS = recId > 0
-        let otherIsOS = other.recId > 0
-        guard !isTest, !isOS || !otherIsOS else { return false }
-
-        let sameKnownChannel: Bool
-        if let lhsChannel = conversationChannelId, let rhsChannel = other.conversationChannelId {
-            guard lhsChannel == rhsChannel || channelIdInferredFromTitle || other.channelIdInferredFromTitle else {
-                return false
-            }
-            sameKnownChannel = lhsChannel == rhsChannel
-        } else {
-            sameKnownChannel = false
-        }
-
-        let log = channelLogId.flatMap { $0.isEmpty ? nil : $0 }
-        let otherLog = other.channelLogId.flatMap { $0.isEmpty ? nil : $0 }
-        let seq = channelSeq.flatMap { $0 > 0 ? $0 : nil }
-        let otherSeq = other.channelSeq.flatMap { $0 > 0 ? $0 : nil }
-        if let seq, let otherSeq, seq != otherSeq { return false }
-        if let log, let otherLog, log != otherLog { return false }
-        if sameKnownChannel {
-            if log != nil && log == otherLog { return true }
-            if seq != nil && seq == otherSeq { return true }
-        }
-
-        guard isOS != otherIsOS,
-              (isOS ? log == nil && seq == nil : otherLog == nil && otherSeq == nil) else { return false }
-        return nil
+        guard !isTest, hasSameConversationScope(as: other), let seq = channelSeq, seq > 0, seq == other.channelSeq,
+              let channelId = conversationChannelId else { return false }
+        return channelId == other.conversationChannelId
     }
-
-    public func matchesDelivery(of other: DoorayNotification, within seconds: TimeInterval = 5) -> Bool {
-        if let identity = deliveryIdentity(as: other) { return identity }
-        guard abs(deliveredDate.timeIntervalSince(other.deliveredDate)) <= seconds else { return false }
-        if conversationChannelId == nil || other.conversationChannelId == nil
-            || (conversationChannelId != other.conversationChannelId
-                && (channelIdInferredFromTitle || other.channelIdInferredFromTitle)) {
-            guard ChannelTitleMatcher.completeTitlesMatch(title, other.title)
-                || (thread == nil && other.thread == nil && ChannelTitleMatcher.titlesMatch(title, other.title))
-                || (thread.map {
-                    ChannelTitleMatcher.matchesThreadTitleVariant(candidateTitle: title, targetTitle: other.title, thread: $0)
-                } ?? false)
-                || (other.thread.map {
-                    ChannelTitleMatcher.matchesThreadTitleVariant(candidateTitle: other.title, targetTitle: title, thread: $0)
-                } ?? false) else { return false }
-        }
-
-        if isSenderName(of: other) || other.isSenderName(of: self) { return true }
-        let lhs = hasUploadName ? cleanBody : cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rhs = other.hasUploadName ? other.cleanBody : other.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !lhs.isEmpty, !rhs.isEmpty,
-              lhs == rhs || isCut(from: other) || other.isCut(from: self)
-                || (!isCaptionedPhoto && !other.isCaptionedPhoto && Self.hasEquivalentMedia(lhs, rhs)) else { return false }
-        if let sender, let otherSender = other.sender, sender != otherSender {
-            let a = ChannelTitleMatcher.normalize(sender)
-            let b = ChannelTitleMatcher.normalize(otherSender)
-            if !a.isEmpty, !b.isEmpty, a != b { return false }
-        }
-        return true
-    }
-
-    public func matchingDeliveryIndex(
-        in candidates: [DoorayNotification], batch: [DoorayNotification] = [], within seconds: TimeInterval = 5
-    ) -> Int? {
-        guard let best = deliveryCandidate(in: candidates, within: seconds) else { return nil }
-        let match = candidates[best]
-        // A generic upload must uniquely identify the same message in both directions.
-        if batch.count > 1, (recId > 0) != (match.recId > 0), isUpload(against: match) {
-            guard let reverse = match.deliveryCandidate(in: batch, within: seconds, oppositeSourceOnly: true),
-                  batch[reverse].id == id else { return nil }
-        }
-        return best
-    }
-
-    private func deliveryCandidate(
-        in candidates: [Self], within seconds: TimeInterval, oppositeSourceOnly: Bool = false
-    ) -> Int? {
-        var best: Int?
-        var distance = TimeInterval.infinity
-        var namedMatch = false
-        var ambiguous = false
-        for (index, other) in candidates.enumerated() {
-            if oppositeSourceOnly, (recId > 0) == (other.recId > 0) { continue }
-            guard matchesDelivery(of: other, within: seconds) else { continue }
-            if hasSameLocalDelivery(as: other) { return index }
-            if let channel = conversationChannelId, channel == other.conversationChannelId {
-                if let seq = channelSeq, seq > 0, seq == other.channelSeq { return index }
-                if let log = channelLogId, !log.isEmpty, log == other.channelLogId { return index }
-            }
-            if isUpload(against: other) {
-                let named = !isCaptionedPhoto && !other.isCaptionedPhoto && hasUploadName && other.hasUploadName
-                if best != nil && named == namedMatch {
-                    ambiguous = true
-                } else if best == nil || named {
-                    best = index
-                    namedMatch = named
-                    ambiguous = false
-                }
-            } else {
-                let delta = abs(deliveredDate.timeIntervalSince(other.deliveredDate))
-                if delta < distance {
-                    distance = delta
-                    best = index
-                }
-            }
-        }
-        return ambiguous ? nil : best
-    }
-
-    private static let osBodyUTF16Limit = 1024
-
-    /// A long notification is stored without its end, while the server keeps the whole message.
-    private func isCut(from message: Self) -> Bool {
-        guard recId > 0, message.recId == 0 else { return false }
-        // The cut can fall inside a character or a closing code fence.
-        var start = cleanBody[...].unicodeScalars
-        while let last = start.last, last == "\u{FFFD}" || last == "`" || last.properties.isWhitespace { start.removeLast() }
-        let whole = message.cleanBody.unicodeScalars
-        guard !start.isEmpty, whole.starts(with: start) else { return false }
-        // Blanks at the cut are dropped, so a shorter text is cut only where the message has that many blanks.
-        let dropped = Self.osBodyUTF16Limit - body.utf16.count
-        guard dropped > 0 else { return true }
-        let next = whole.dropFirst(start.count).prefix(dropped)
-        return next.count == dropped && next.allSatisfy(\.properties.isWhitespace)
-    }
-
-    /// Messenger announces a message that is only an attachment by the name of its sender.
-    private func isSenderName(of message: Self) -> Bool {
-        guard recId > 0, message.recId == 0, sender == nil, message.cleanBody.isEmpty, let name = message.sender else { return false }
-        let normalized = ChannelTitleMatcher.normalize(name)
-        return !normalized.isEmpty && ChannelTitleMatcher.normalize(cleanBody) == normalized
-    }
-
-    private var hasUploadName: Bool { Self.hasUploadName(cleanBody) }
 
     static func hasUploadName(_ body: some StringProtocol) -> Bool {
         body.hasPrefix("[사진] ") || body.hasPrefix("[파일] ")
     }
-
-    private func isUpload(against other: Self) -> Bool {
-        isCaptionedPhoto || other.isCaptionedPhoto
-            || MediaKind(body: cleanBody) == .photo || Self.isFile(cleanBody)
-    }
-
-    private static func isFile(_ body: String) -> Bool {
-        switch body {
-        case "[파일]", "파일을 보냈습니다.", "파일을 전송했습니다.", "파일을 보냈습니다", "파일을 전송했습니다":
-            return true
-        default:
-            return body.hasPrefix("[파일] ")
-        }
-    }
-
-    private static func hasEquivalentMedia(_ lhs: String, _ rhs: String) -> Bool {
-        func filenamesMatch(prefix: String) -> Bool {
-            guard lhs.hasPrefix(prefix), rhs.hasPrefix(prefix) else { return true }
-            return lhs.dropFirst(prefix.count) == rhs.dropFirst(prefix.count)
-        }
-
-        if let kind = MediaKind(body: lhs), kind == MediaKind(body: rhs) {
-            return kind != .photo || filenamesMatch(prefix: "[사진] ")
-        }
-        return isFile(lhs) && isFile(rhs) && filenamesMatch(prefix: "[파일] ")
-    }
-
 }
 
 struct NotificationReceipt: Equatable, Sendable {
@@ -831,8 +549,7 @@ struct NotificationReceipt: Equatable, Sendable {
     let tenantHost: String?
     let roomReadAccountGeneration: UInt64?
     @ReplayReadStamp private(set) var replayReadStamp: ReplayReadStamp.Value?
-    fileprivate let recId: Int64
-    fileprivate let epoch: UUID?
+    let channelSeq: Int64?
 
     init(_ message: DoorayNotification) {
         id = message.id
@@ -841,8 +558,7 @@ struct NotificationReceipt: Equatable, Sendable {
         tenantHost = message.tenantHost
         roomReadAccountGeneration = message.roomReadAccountGeneration
         replayReadStamp = message.replayReadStamp
-        recId = message.recId
-        epoch = message.osDatabaseEpoch
+        channelSeq = message.channelSeq
     }
 
     func wasReplayed(after observation: Date, clockGeneration: UInt64?) -> Bool {
@@ -850,14 +566,14 @@ struct NotificationReceipt: Equatable, Sendable {
         return replayReadStamp.date > observation
     }
 
+    // Receipts are folded only within one room, so the sequence identifies the message.
     func represents(_ message: DoorayNotification) -> Bool {
-        roomReadAccountGeneration == message.roomReadAccountGeneration
-            && (id == message.id || (recId > 0 && recId == message.recId && epoch == message.osDatabaseEpoch))
+        sameDelivery(as: Self(message))
     }
 
     func sameDelivery(as other: Self) -> Bool {
-        roomReadAccountGeneration == other.roomReadAccountGeneration
-            && (id == other.id || (recId > 0 && recId == other.recId && epoch == other.epoch))
+        id == other.id || (tenantHost == other.tenantHost && roomReadAccountGeneration == other.roomReadAccountGeneration
+            && channelSeq != nil && channelSeq == other.channelSeq)
     }
 }
 
@@ -865,17 +581,13 @@ struct NotificationReadMetadata: Equatable, Sendable {
     let receipt: NotificationReceipt
     let channelId: String?
     let channelSeq: Int64?
-    let channelIdInferredFromTitle: Bool
-    let title: String
     let isTest: Bool
     let isVerifiedThreadDelivery: Bool
 
     init(_ message: DoorayNotification, receipt: NotificationReceipt? = nil) {
         self.receipt = receipt ?? NotificationReceipt(message)
         channelId = message.thread?.channelId ?? message.channelId
-        channelSeq = self.receipt.id == message.id ? message.channelSeq : nil
-        channelIdInferredFromTitle = message.channelIdInferredFromTitle
-        title = message.title
+        channelSeq = self.receipt.channelSeq
         isTest = message.isTest
         isVerifiedThreadDelivery = message.isVerifiedThreadDelivery
     }
@@ -931,14 +643,11 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
     public var isThread: Bool { thread != nil }
 
     var conversationAnchor: DoorayNotification? {
-        guard let latest = retainedMessages.first else { return nil }
-        guard latest.conversationChannelId == nil, let channelId else { return latest }
-        return retainedMessages.first { $0.conversationChannelId == channelId } ?? latest
+        retainedMessages.first
     }
 
     public func isSameConversation(as notification: DoorayNotification) -> Bool {
-        guard let anchor = conversationAnchor else { return false }
-        return notification.isSameConversation(as: anchor, otherChannelId: channelId, otherTitle: title)
+        conversationAnchor?.isSameConversation(as: notification) == true
     }
 
     public var totalMessageCount: Int { retainedMessages.count }

@@ -18,8 +18,8 @@ final class FontScaleLayoutUITests: XCTestCase {
             channelId: "301",
             title: threadTitle,
             messages: [
-                DoorayNotification(recId: 3, title: threadTitle, subtitle: nil, body: "김개발: 최신 답글", sender: "김개발", cleanBody: "최신 답글이 여러 줄로 길게 이어집니다. 확인 부탁드립니다. 오늘 오후까지 반영 예정입니다.", priority: .mention, deliveredDate: now, isTest: false, channelId: "301", thread: identity),
-                DoorayNotification(recId: 2, title: threadTitle, subtitle: nil, body: "박리드: 이전 답글", sender: "박리드", cleanBody: "이전 답글", priority: .group, deliveredDate: now.addingTimeInterval(-60), isTest: false, channelId: "301", thread: identity),
+                DoorayNotification(title: threadTitle, subtitle: nil, body: "김개발: 최신 답글", sender: "김개발", cleanBody: "최신 답글이 여러 줄로 길게 이어집니다. 확인 부탁드립니다. 오늘 오후까지 반영 예정입니다.", priority: .mention, deliveredDate: now, isTest: false, channelId: "301", thread: identity, channelSeq: 3),
+                DoorayNotification(title: threadTitle, subtitle: nil, body: "박리드: 이전 답글", sender: "박리드", cleanBody: "이전 답글", priority: .group, deliveredDate: now.addingTimeInterval(-60), isTest: false, channelId: "301", thread: identity, channelSeq: 2),
             ],
             isPinned: true,
             summaryText: "배포 일정 확인 요청"
@@ -29,14 +29,14 @@ final class FontScaleLayoutUITests: XCTestCase {
             channelId: "302",
             title: "이디자인",
             messages: [
-                DoorayNotification(recId: 4, title: "이디자인", subtitle: nil, body: "이디자인: 시안 공유", sender: "이디자인", cleanBody: "시안 공유드립니다", priority: .dm, deliveredDate: now, isTest: false, channelId: "302", attachment: attachment),
+                DoorayNotification(title: "이디자인", subtitle: nil, body: "이디자인: 시안 공유", sender: "이디자인", cleanBody: "시안 공유드립니다", priority: .dm, deliveredDate: now, isTest: false, channelId: "302", attachment: attachment, channelSeq: 4),
             ]
         )
         let bot = ChannelCard(
             channelId: "303",
             title: "[CI] 빌드 알림",
             messages: [
-                DoorayNotification(recId: 5, title: "[CI] 빌드 알림", subtitle: nil, body: "빌드 성공", cleanBody: "빌드 성공", priority: .bot, deliveredDate: now, isTest: false, channelId: "303"),
+                DoorayNotification(title: "[CI] 빌드 알림", subtitle: nil, body: "빌드 성공", cleanBody: "빌드 성공", priority: .bot, deliveredDate: now, isTest: false, channelId: "303", channelSeq: 5),
             ]
         )
         return [thread, dm, bot]
@@ -48,7 +48,7 @@ final class FontScaleLayoutUITests: XCTestCase {
             channelId: "304",
             title: "운영 알림 공유방",
             messages: [
-                DoorayNotification(recId: 6, title: "운영 알림 공유방", subtitle: nil, body: "김개발: 확인 부탁드립니다", sender: "김개발", cleanBody: "확인 부탁드립니다", priority: .group, deliveredDate: now, isTest: false, channelId: "304"),
+                DoorayNotification(title: "운영 알림 공유방", subtitle: nil, body: "김개발: 확인 부탁드립니다", sender: "김개발", cleanBody: "확인 부탁드립니다", priority: .group, deliveredDate: now, isTest: false, channelId: "304", channelSeq: 6),
             ]
         )
         func makeView(width: CGFloat) -> BoardCardView {
@@ -161,8 +161,8 @@ final class FontScaleLayoutUITests: XCTestCase {
         func card(_ body: String, summary: String) -> ChannelCard {
             let attachment = NotificationAttachment(title: "빌드 결과 문서", text: "첫 줄 설명\n둘째 줄 설명", titleLink: "https://example.dooray.com/1", colorHex: nil)
             let message = DoorayNotification(
-                id: id, recId: 1, title: "디자인팀", subtitle: nil, body: body, sender: "이디자인", cleanBody: body,
-                priority: .dm, deliveredDate: now, isTest: false, channelId: "302", attachment: attachment
+                id: id, title: "디자인팀", subtitle: nil, body: body, sender: "이디자인", cleanBody: body,
+                priority: .dm, deliveredDate: now, isTest: false, channelId: "302", attachment: attachment, channelSeq: 1
             )
             return ChannelCard(channelId: "302", title: "디자인팀", messages: [message], summaryText: summary)
         }
@@ -258,8 +258,8 @@ final class FontScaleLayoutUITests: XCTestCase {
     func testAttachmentTitleStaysInsideItsBox() throws {
         let attachment = NotificationAttachment(title: "빌드 결과 문서", text: "설명", titleLink: "https://example.dooray.com/1", colorHex: nil)
         let message = DoorayNotification(
-            recId: 1, title: "디자인팀", subtitle: nil, body: "확인", sender: "이디자인", cleanBody: "확인", priority: .dm,
-            deliveredDate: Date(timeIntervalSince1970: 1_796_173_260), isTest: false, channelId: "302", attachment: attachment
+            title: "디자인팀", subtitle: nil, body: "확인", sender: "이디자인", cleanBody: "확인", priority: .dm,
+            deliveredDate: Date(timeIntervalSince1970: 1_796_173_260), isTest: false, channelId: "302", attachment: attachment, channelSeq: 1
         )
         let view = BoardCardView(
             frame: NSRect(x: 0, y: 0, width: 460, height: 400),
@@ -437,14 +437,14 @@ final class FontScaleLayoutUITests: XCTestCase {
         let identity = ThreadIdentity(channelId: "301", parentRoom: "플랫폼개발팀 공지방", topic: "배포 일정 확인")
         let title = "\(identity.parentRoom) | \(identity.topic)"
         let first = DoorayNotification(
-            recId: 1, title: title, subtitle: nil, body: "김개발: @김개발 확인 부탁드립니다",
+            title: title, subtitle: nil, body: "김개발: @김개발 확인 부탁드립니다",
             sender: "김개발", cleanBody: "@김개발 확인 부탁드립니다", priority: .mention,
-            deliveredDate: now, isTest: false, channelId: "301", thread: identity
+            deliveredDate: now, isTest: false, channelId: "301", thread: identity, channelSeq: 1
         )
         let second = DoorayNotification(
-            recId: 2, title: title, subtitle: nil, body: "박리드: 확인했습니다",
+            title: title, subtitle: nil, body: "박리드: 확인했습니다",
             sender: "박리드", cleanBody: "확인했습니다", priority: .group,
-            deliveredDate: now.addingTimeInterval(5), isTest: false, channelId: "301", thread: identity
+            deliveredDate: now.addingTimeInterval(5), isTest: false, channelId: "301", thread: identity, channelSeq: 2
         )
         let settings = SettingsSnapshot(displayMode: .banner, fontScalePercent: FontScale.maxPercent)
         let panel = BannerPanel(notification: first, settings: settings, nowProvider: { now })
@@ -461,11 +461,11 @@ final class FontScaleLayoutUITests: XCTestCase {
         let mainCards: [ChannelCard] = (1...5).map { idx in
             let chId = "\(400 + idx)"
             let note = DoorayNotification(
-                recId: Int64(idx), title: "대화방 \(idx)", subtitle: nil,
+                title: "대화방 \(idx)", subtitle: nil,
                 body: "김개발: 메시지 본문 확인 부탁드립니다 \(idx)", sender: "김개발",
                 cleanBody: "메시지 본문 확인 부탁드립니다 \(idx)", priority: idx == 1 ? .mention : .group,
                 deliveredDate: now.addingTimeInterval(TimeInterval(idx)), isTest: false,
-                channelId: chId
+                channelId: chId, channelSeq: Int64(idx)
             )
             return ChannelCard(
                 channelId: chId,
@@ -480,9 +480,9 @@ final class FontScaleLayoutUITests: XCTestCase {
             title: "[CI] 빌드 알림",
             messages: [
                 DoorayNotification(
-                    recId: 99, title: "[CI] 빌드 알림", subtitle: nil,
+                    title: "[CI] 빌드 알림", subtitle: nil,
                     body: "빌드 성공", sender: nil, cleanBody: "빌드 성공",
-                    priority: .bot, deliveredDate: now, isTest: false, channelId: "499"
+                    priority: .bot, deliveredDate: now, isTest: false, channelId: "499", channelSeq: 99
                 ),
             ]
         )

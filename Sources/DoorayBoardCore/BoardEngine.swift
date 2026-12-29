@@ -63,8 +63,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     let maxPausedArrivals = 50
     let maxHandledOrder = 2000
     let maxRecentTitles = 15
-    let maxPendingFiltered = 100
-    let maxAttachmentCache = 500
     let maxSummaryCache = 200
 
     let lock = NSRecursiveLock()
@@ -86,12 +84,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var dailyCountDayKey: String = ""
     var countedHandledMessageIds: Set<UUID> = []
     var countedHandledMessageOrder: [UUID] = []
-    struct CachedAttachment {
-        let metadata: NotificationAttachment
-        let isFromPreviewAttachment: Bool
-    }
-    var attachmentCache: [UUID: CachedAttachment] = [:]
-    var attachmentCacheOrder: [UUID] = []
     var summaryCache: [String: CardSummaryResult] = [:]
     var summaryCacheOrder: [String] = []
     var inFlightSummaryFingerprints: Set<String> = []
@@ -109,13 +101,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var bannerNotifications: [DoorayNotification] = []
     var bannerAdmissionOrder: [UUID: UInt64] = [:]
     var nextBannerAdmission: UInt64 = 0
-    struct PendingFilteredDelivery {
-        var item: DoorayNotification
-        var awaitingAttachment: Bool
-        let isKeywordFiltered: Bool
-    }
-    var pendingFilteredForEnrichment: [UUID: PendingFilteredDelivery] = [:]
-    var pendingFilteredOrder: [UUID] = []
     var autoExpireGraceByCardId: [UUID: Date] = [:]
     var pausedArrivals: [DoorayNotification] = []
     struct MutedCardRecovery {
@@ -147,9 +132,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
     struct StandaloneBodyObservation {
         let body: String
-        var channelKey: LearnedRoomKey
+        let channelKey: LearnedRoomKey
         let title: String
-        let allowsTitleMapping: Bool
         let observedAt: Duration
         let notificationId: UUID
     }
@@ -280,15 +264,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         let room: Room
 
         init?(anchor: DoorayNotification, channelId: String?, title: String) {
-            guard !anchor.hasUnverifiedTenantOrigin else { return nil }
             tenantHost = anchor.tenantHost
             accountGeneration = anchor.roomReadAccountGeneration
             isTest = anchor.isTest
             if let channelId {
                 room = .channel(channelId)
             } else {
-                // An ambiguous title cannot identify a room across separate banner groups or cards.
-                guard !anchor.blocksTitleGrouping else { return nil }
                 room = .title(ChannelTitleMatcher.normalize(title))
             }
         }
@@ -446,38 +427,28 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         return showBatchLocked(notifications, bypassFilter: bypassFilter, origin: .delivery)
     }
 
-    enum BatchOrigin { case delivery, enrichment, correlation, replay }
+    enum BatchOrigin { case delivery, replay }
 
     func showBatchLocked(
         _ notifications: [DoorayNotification],
         bypassFilter: Bool,
-        origin: BatchOrigin,
-        boardAdmissionBeforeBatch: BoardRecoveryAdmission? = nil
+        origin: BatchOrigin
     ) -> [BoardEffect] {
         let recordInRecentHistory = origin != .replay
-        guard !notifications.isEmpty else {
-            guard let admission = boardAdmissionBeforeBatch,
-                  boardRecoveryOpportunityLocked(since: admission) else { return [] }
-            var effects: [BoardEffect] = []
-            retryBoardRecoveriesLocked(to: &effects)
-            return effects
-        }
+        guard !notifications.isEmpty else { return [] }
 
         var notifications = notifications
         for index in notifications.indices { applyKnownRevisionLocked(to: &notifications[index]) }
         let settings = settingsStore.load()
         let mentionRule = settings.mentionRule
         let now = clock.now()
-        var recoveryNeeded = false
         let hadDailySummary = _snapshot.dailyHandledCount > 0
         let rolledOver = rolloverDailyCountIfNeededLocked(now: now)
         _snapshot.displayMode = settings.displayMode
         _snapshot.isBoardHidden = settings.isBoardHidden
-        let admission = boardAdmissionBeforeBatch ?? (origin == .correlation ? nil : boardRecoveryAdmissionLocked())
+        let admission = boardRecoveryAdmissionLocked()
         func finishBoardBatch(to effects: inout [BoardEffect]) {
-            // Correlated receipts can be admitted by an inner batch. Let the outer transaction
-            // finish processing all new deliveries before retrying background recovery.
-            if let admission, recoveryNeeded || boardRecoveryOpportunityLocked(since: admission) {
+            if boardRecoveryOpportunityLocked(since: admission) {
                 retryBoardRecoveriesLocked(to: &effects)
             }
             // A batch that displays nothing can still clear yesterday's standby summary.
@@ -499,56 +470,46 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             var pausedEffects: [BoardEffect] = []
             for raw in notifications {
                 guard let accepted = raw.acceptingQueuedMentionClassification(rule: mentionRule) else { continue }
-                var item = resolveChannelIdIfMissingLocked(accepted, settings: settings)
+                var item = applyingConfirmedThreadLocked(accepted, settings: settings)
                 recordRecentTitleLocked(item)
-                if origin == .delivery || origin == .enrichment {
-                    if mergeDeliveredLocked(item, batch: notifications, recoveryNeeded: &recoveryNeeded, effects: &pausedEffects) { continue }
-                }
+                if origin != .replay, isRepeatedDeliveryLocked(item, settings: settings) { continue }
                 recordChannelTypeObservationLocked(item)
                 item = applyLearnedNonDMClassificationLocked(item)
                 detectAndLearnBroadcastBotLocked(
                     &item,
                     origin: origin,
-                    enrichmentRequests: &pausedEnrichmentRequests,
                     updatedBannerNotifications: &dummyBanners,
                     boardDirty: &dummyDirty,
                     effects: &pausedEffects
                 )
-                if item.attachment == nil, let cachedAtt = attachmentCache[item.id]?.metadata {
-                    item.attachment = cachedAtt
-                } else if let att = item.attachment {
-                    cacheAttachmentLocked(att, for: item.id)
-                }
                 if settings.isChannelMuted(item, at: now) {
                     logDecisionLocked("app", "filtered", item: item, reason: "mutedChannel")
                     continue
                 }
                 let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
                 if settings.isNotificationMutedByKeyword(item, isVIP: isVIP) {
-                    deferKeywordFilteredDeliveryLocked(item, origin: origin, category: "app")
+                    logDecisionLocked("app", "filtered", item: item, reason: "mutedKeyword")
                     continue
                 }
                 if shouldSuppressReadDeliveryLocked(item) {
                     if recordInRecentHistory {
-                        recordRecentNotificationLocked(item, batch: notifications)
+                        recordRecentNotificationLocked(item)
                     }
                     logDecisionLocked("app", "filtered", item: item, reason: "alreadyRead")
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
-                    deferFilteredDeliveryLocked(item, settings: settings, category: "app", requests: &pausedEnrichmentRequests)
+                    logDecisionLocked("app", "filtered", item: item, reason: "priority")
                     continue
                 }
                 if recordInRecentHistory {
-                    recordRecentNotificationLocked(item, batch: notifications)
+                    recordRecentNotificationLocked(item)
                     if !pausedArrivals.contains(where: { $0.id == item.id }) {
                         pausedArrivals.append(item)
                         if pausedArrivals.count > maxPausedArrivals {
                             pausedArrivals.removeFirst()
                         }
-                        let isServerParsed = item.recId == 0 && item.channelSeq != nil && item.mediaKind == nil
-                        if !isServerParsed, canQueueForMentionPromotionLocked(item, settings: settings),
-                           let channelId = item.channelId {
+                        if NotificationClassifier.shouldEnrich(item), let channelId = item.channelId {
                             pausedEnrichmentRequests.append((item, channelId))
                         }
                         recordedCount += 1
@@ -602,27 +563,19 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         for raw in notifications {
             guard let accepted = raw.acceptingQueuedMentionClassification(rule: mentionRule) else { continue }
-            var item = resolveChannelIdIfMissingLocked(accepted, settings: settings)
+            var item = applyingConfirmedThreadLocked(accepted, settings: settings)
             recordRecentTitleLocked(item)
-            if origin == .delivery || origin == .enrichment {
-                if mergeDeliveredLocked(item, batch: notifications, recoveryNeeded: &recoveryNeeded, effects: &effects) { continue }
-            }
+            if origin != .replay, isRepeatedDeliveryLocked(item, settings: settings) { continue }
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
             detectAndLearnBroadcastBotLocked(
                 &item,
                 origin: origin,
-                enrichmentRequests: &enrichmentRequests,
                 updatedBannerNotifications: &updatedBannerNotifications,
                 boardDirty: &boardDirty,
                 effects: &effects
             )
 
-            if item.attachment == nil, let cachedAtt = attachmentCache[item.id]?.metadata {
-                item.attachment = cachedAtt
-            } else if let att = item.attachment {
-                cacheAttachmentLocked(att, for: item.id)
-            }
 
             let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
             if !bypassFilter {
@@ -631,29 +584,28 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 if settings.isNotificationMutedByKeyword(item, isVIP: isVIP) {
-                    deferKeywordFilteredDeliveryLocked(item, origin: origin, category: "board")
+                    logDecisionLocked("board", "filtered", item: item, reason: "mutedKeyword")
                     continue
                 }
                 if shouldSuppressReadDeliveryLocked(item) {
                     if recordInRecentHistory {
-                        recordRecentNotificationLocked(item, batch: notifications)
+                        recordRecentNotificationLocked(item)
                     }
                     logDecisionLocked("board", "filtered", item: item, reason: "alreadyRead")
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
-                    deferFilteredDeliveryLocked(item, settings: settings, category: "board", requests: &enrichmentRequests)
+                    logDecisionLocked("board", "filtered", item: item, reason: "priority")
                     continue
                 }
             }
 
             if recordInRecentHistory {
-                recordRecentNotificationLocked(item, batch: notifications)
+                recordRecentNotificationLocked(item)
             }
 
-            let isServerParsed = item.recId == 0 && item.channelSeq != nil && item.mediaKind == nil
             if origin != .replay, retainLockedSnoozedDeliveryLocked(item) {
-                if !isServerParsed, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
+                if NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                     enrichmentRequests.append((item, chId))
                 }
                 continue
@@ -661,7 +613,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
             if origin != .replay {
                 for entry in _snapshot.snoozedCards where snoozeWakeTargets[entry.id] == nil
-                    && matchesCardConversationLocked(entry.card, item: item) {
+                    && entry.card.isSameConversation(as: item) {
                     // Leave a snoozed pin pending rather than displace an existing pin.
                     if entry.card.isPinned, findCardIndexLocked(item) == nil,
                        _snapshot.cards.lazy.filter(\.isPinned).count >= maxBoardCards { continue }
@@ -670,14 +622,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
 
             let (cardId, wasCoalesced, replayRowID) = upsertBoardNotificationLocked(
-                item, batch: notifications, rule: settings.mentionRule, isVIP: isVIP,
+                item, rule: settings.mentionRule, isVIP: isVIP,
                 replaying: origin == .replay, replayRowsByCard: replayRowsByCard, effects: &effects
             )
             if let replayRowID { replayRowsByCard[cardId, default: []].insert(replayRowID) }
-            logger?.log("board", "accepted", fields: item.acceptedLogFields(
-                isDelivery: origin == .delivery,
-                hasTitleCandidate: item.requiresRoomVerification && readSyncWatcher?.lookupChannelId(forTitle: item.title) != nil
-            ).merging(["coalesced": .bool(wasCoalesced)], uniquingKeysWith: { _, value in value }))
+            logger?.log("board", "accepted", fields: item.logFields.merging(["coalesced": .bool(wasCoalesced)], uniquingKeysWith: { _, value in value }))
             acceptedCount += 1
             if origin == .replay { replayCandidates.append(item) }
             lastTargetCardId = cardId
@@ -687,8 +636,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     hasNonTestHighPriority = true
                 }
             }
-            if (!wasCoalesced || origin == .delivery), !isServerParsed,
-               NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
+            if !wasCoalesced || origin == .delivery, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                 enrichmentRequests.append((item, chId))
             }
         }
@@ -751,7 +699,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
 
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
-        if hasNonTestHighPriority && origin != .correlation {
+        if hasNonTestHighPriority {
             appendHighPrioritySoundIfNeededLocked(isTest: false, settings: settings, to: &effects)
         }
         if !_snapshot.isScreenLocked && !_snapshot.isBoardHidden {
@@ -783,7 +731,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         let keepReplayBatch = origin == .replay && notifications.count > 1
         let mentionRule = settings.mentionRule
         let canPresent = canPresentBackgroundAlertsLocked
-        var recoveryNeeded = false
         var effects: [BoardEffect] = []
         var wokeSnoozed = false
         var hasNonTestHighPriority = false
@@ -796,30 +743,19 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         for raw in notifications {
             guard let accepted = raw.acceptingQueuedMentionClassification(rule: mentionRule) else { continue }
-            var item = keepReplayBatch ? accepted : resolveChannelIdIfMissingLocked(accepted, settings: settings)
+            var item = keepReplayBatch ? accepted : applyingConfirmedThreadLocked(accepted, settings: settings)
             recordRecentTitleLocked(item)
-            if origin == .delivery || origin == .enrichment {
-                if mergeDeliveredLocked(
-                    item, batch: notifications, suppressHiddenHistoryDuplicate: origin != .enrichment,
-                    recoveryNeeded: &recoveryNeeded, effects: &effects
-                ) { continue }
-            }
+            if origin != .replay, isRepeatedDeliveryLocked(item, settings: settings) { continue }
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
             detectAndLearnBroadcastBotLocked(
                 &item,
                 origin: origin,
-                enrichmentRequests: &enrichmentRequests,
                 updatedBannerNotifications: &updatedBannerNotifications,
                 boardDirty: &boardDirty,
                 effects: &effects
             )
 
-            if item.attachment == nil, let cachedAtt = attachmentCache[item.id]?.metadata {
-                item.attachment = cachedAtt
-            } else if let att = item.attachment {
-                cacheAttachmentLocked(att, for: item.id)
-            }
 
             let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
             if !bypassFilter {
@@ -828,38 +764,30 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 if settings.isNotificationMutedByKeyword(item, isVIP: isVIP) {
-                    deferKeywordFilteredDeliveryLocked(item, origin: origin, category: "toast")
+                    logDecisionLocked("toast", "filtered", item: item, reason: "mutedKeyword")
                     continue
                 }
                 if shouldSuppressReadDeliveryLocked(item) {
                     if recordInRecentHistory {
-                        recordRecentNotificationLocked(item, batch: notifications)
+                        recordRecentNotificationLocked(item)
                     }
                     logDecisionLocked("toast", "filtered", item: item, reason: "alreadyRead")
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
-                    // Retain a locked OS receipt for server correlation without starting a media request.
-                    deferFilteredDeliveryLocked(item, settings: settings, category: "toast",
-                                                allowAttachmentRequest: canPresent, requests: &enrichmentRequests)
+                    logDecisionLocked("toast", "filtered", item: item, reason: "priority")
                     continue
                 }
             }
 
             if recordInRecentHistory {
-                recordRecentNotificationLocked(item, batch: notifications)
+                recordRecentNotificationLocked(item)
             }
 
             if !canPresent {
                 if origin != .replay, retainLockedSnoozedDeliveryLocked(item) {
-                    let isServerParsed = item.recId == 0 && item.channelSeq != nil && item.mediaKind == nil
-                    if !isServerParsed, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
+                    if NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                         enrichmentRequests.append((item, chId))
-                    }
-                } else if origin == .enrichment || origin == .correlation {
-                    // The pending receipt was consumed by confirmation. Retain it for unlock.
-                    if upsertBannerLocked(item, to: &presentationEffects) != nil {
-                        effects.append(.notifyActiveCountChanged(visibleCountLocked))
                     }
                 } else {
                     logDecisionLocked("toast", "filtered", item: item, reason: "screenLocked")
@@ -874,11 +802,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             let banner = upsertBannerLocked(
                 item, userRequested: origin == .replay, deferCapacity: keepReplayBatch, to: &presentationEffects
             )
-            let isServerParsed = item.recId == 0 && item.channelSeq != nil && item.mediaKind == nil
-            if !isServerParsed, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
-                if banner == nil && origin == .delivery {
-                    enqueuePendingEnrichmentLocked(item, awaitingAttachment: true)
-                }
+            if NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                 enrichmentRequests.append((item, chId))
             }
             if item.priority.isHighPriority && !item.isTest {
@@ -889,10 +813,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 replayCandidates.append(item)
                 if keepReplayBatch { replayBannerIDs.insert(banner.id) }
             }
-            logger?.log("toast", "accepted", fields: item.acceptedLogFields(
-                isDelivery: origin == .delivery,
-                hasTitleCandidate: item.requiresRoomVerification && readSyncWatcher?.lookupChannelId(forTitle: item.title) != nil
-            ))
+            logger?.log("toast", "accepted", fields: item.logFields)
             presentationEffects.append(.showBanner(banner))
         }
 
@@ -960,10 +881,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
-        if hasNonTestHighPriority && origin != .correlation {
+        if hasNonTestHighPriority {
             appendHighPrioritySoundIfNeededLocked(isTest: false, settings: settings, to: &effects)
         }
-        if recoveryNeeded { retryDueBannerSnoozesLocked(to: &effects) }
         return effects
     }
 
@@ -1161,8 +1081,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
         effects.append(.dismissAllBanners)
         if includeDeferred {
-            pendingFilteredForEnrichment.removeAll()
-            pendingFilteredOrder.removeAll()
             pausedArrivals.removeAll()
             updatePausedCatchUpSnapshotLocked()
             effects.append(.scheduleNextSnoozeWake(at: nil))
@@ -1221,43 +1139,17 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
         let settings = settingsStore.load()
         let now = clock.now()
-        let original = _snapshot.dismissedHistory[idx]
-        var restored = original
-        let separated = repartitionCardLocked(&restored, settings: settings)
-        var effects: [BoardEffect] = []
-        var recovered: Set<UUID> = []
-        var blocked: [DoorayNotification] = []
-        var targetId: UUID?
-        for var partition in ([restored] + separated).reversed() {
-            partition.retainedMessages.removeAll { message in
-                !message.isTest && settings.isChannelMuted(message, at: now)
-            }
-            filterCardForUndoLocked(&partition, settings: settings)
-            guard !partition.retainedMessages.isEmpty else { continue }
-            guard let admitted = admitBoardRecoveryLocked(partition, preserving: recovered, to: &effects) else {
-                blocked.append(contentsOf: partition.retainedMessages)
-                continue
-            }
-            logMessagesLocked(partition.retainedMessages, category: "board", event: "dismissRestored", reason: "user")
-            recovered.insert(admitted)
-            targetId = admitted
-        }
-        if blocked.isEmpty {
+        var restored = _snapshot.dismissedHistory[idx]
+        restored.retainedMessages.removeAll { !$0.isTest && settings.isChannelMuted($0, at: now) }
+        filterCardForUndoLocked(&restored, settings: settings)
+        guard !restored.retainedMessages.isEmpty else {
             _snapshot.dismissedHistory.remove(at: idx)
-        } else {
-            guard targetId != nil else { return (nil, []) }
-            // Keep only the unadmitted part of a history entry split by updated routing.
-            var remaining = original
-            remaining.retainedMessages = blocked
-            sortAndCapMessagesLocked(in: &remaining)
-            if let anchor = remaining.conversationAnchor {
-                remaining.title = anchor.title
-                remaining.channelId = anchor.conversationChannelId
-            }
-            clearCardSummary(&remaining)
-            _snapshot.dismissedHistory[idx] = remaining
+            return (nil, [.renderBoard(_snapshot)])
         }
-        guard let targetId else { return (nil, [.renderBoard(_snapshot)]) }
+        var effects: [BoardEffect] = []
+        guard let targetId = admitBoardRecoveryLocked(restored, to: &effects) else { return (nil, []) }
+        logMessagesLocked(restored.retainedMessages, category: "board", event: "dismissRestored", reason: "user")
+        _snapshot.dismissedHistory.remove(at: idx)
         sortAndCapCardsLocked(effects: &effects)
         _snapshot.highlightedCardId = targetId
         _snapshot.pulseHighPriority = false
@@ -1266,6 +1158,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
         }
         effects.append(.renderBoard(_snapshot))
-        return (original.title, effects)
+        return (restored.title, effects)
     }
 }

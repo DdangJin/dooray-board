@@ -3,8 +3,15 @@ import Foundation
 // MARK: - Read Sync, Filtering, Reclassification & Auto-Expire
 
 extension BoardEngine {
+    /// Whether the account had already read this message when it arrived.
     func shouldSuppressReadDeliveryLocked(_ item: DoorayNotification) -> Bool {
-        readDeliveryRevisionLocked(item) != nil
+        guard !item.isTest, let seq = item.channelSeq, seq > 0, let channelId = item.conversationChannelId else { return false }
+        let cursor = item.isThread
+            ? threadReadThrough[ThreadAccountChannelKey(
+                tenantHost: item.tenantHost, channelId: channelId, accountGeneration: item.roomReadAccountGeneration
+            )]
+            : roomReadCursorLocked(channelId: channelId, tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration)
+        return cursor.map { seq <= $0.through } ?? false
     }
 
     private func roomReadCursorLocked(
@@ -15,69 +22,31 @@ extension BoardEngine {
         return roomReadThrough[channelId]
     }
 
-    func readDeliveryRevisionLocked(_ item: DoorayNotification, afterRoomCorrelation: Bool = false) -> UInt64? {
-        // A missing host on an unverified OS row is not permission to use the active tenant's read state.
-        guard !item.hasUnverifiedTenantOrigin else { return nil }
-        if let seq = item.channelSeq {
-            // Sequenced thread reads are handled by the thread watcher and correlation.
-            guard !item.isThread, !item.isTest, !item.channelIdInferredFromTitle,
-                  let channelId = item.channelId, seq > 0 else { return nil }
-            if let cursor = roomReadCursorLocked(channelId: channelId, tenantHost: item.tenantHost,
-                                                 accountGeneration: item.roomReadAccountGeneration) {
-                return seq <= cursor.through ? cursor.revision : nil
-            }
-            // Late identity lets us apply a local read that could not match the unresolved receipt.
-            // A server time cutoff is only evidence for deliveries without a sequence.
-            guard afterRoomCorrelation else { return nil }
-            return readSyncWatcher?.isAlreadyReadLocally(
-                channelId: channelId, deliveredDate: item.deliveredDate,
-                tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration
-            ) == true ? 0 : nil
-        }
-        if item.isVerifiedThreadDelivery {
-            return isVerifiedThreadReceiptReadLocked(item) ? 0 : nil
-        }
-        return readSyncWatcher?.isAlreadyRead(
-            channelId: requiresVerifiedRoomIdentity && item.channelIdInferredFromTitle ? nil : item.channelId,
-            title: item.title, deliveredDate: item.deliveredDate,
-            tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration
-        ) == true ? 0 : nil
-    }
-
-    func isVerifiedThreadReceiptReadLocked(_ item: DoorayNotification) -> Bool {
-        guard item.isVerifiedThreadDelivery, let id = item.thread?.channelId else { return false }
-        return readSyncWatcher?.isAlreadyReadInVerifiedThread(
-            channelId: id, deliveredDate: item.deliveredDate,
-            tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration
-        ) == true
-    }
-
     @discardableResult
     public func markChannelRead(
-        channelId: String, knownTitles: Set<String>, before cutoffDate: Date? = nil, tenantHost: String? = nil,
+        channelId: String, before cutoffDate: Date? = nil, tenantHost: String? = nil,
         accountGeneration: UInt64? = nil
     ) -> [BoardEffect] {
-        markChannelRead(channelId: channelId, knownTitles: knownTitles, before: cutoffDate, observedAt: nil,
+        markChannelRead(channelId: channelId, before: cutoffDate, observedAt: nil,
                         tenantHost: tenantHost, accountGeneration: accountGeneration)
     }
 
     @discardableResult
     package func markObservedChannelRead(
-        channelId: String, knownTitles: Set<String>, observedAt: Date, tenantHost: String?, accountGeneration: UInt64?
+        channelId: String, observedAt: Date, tenantHost: String?, accountGeneration: UInt64?
     ) -> [BoardEffect] {
-        markChannelRead(channelId: channelId, knownTitles: knownTitles,
+        markChannelRead(channelId: channelId,
                         before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
                         observedAt: observedAt, tenantHost: tenantHost, accountGeneration: accountGeneration)
     }
 
     private func markChannelRead(
-        channelId: String, knownTitles: Set<String>, before cutoffDate: Date?, observedAt: Date?,
+        channelId: String, before cutoffDate: Date?, observedAt: Date?,
         tenantHost: String?, accountGeneration: UInt64?
     ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
-        let settings = settingsStore.load()
         let clockGeneration = observedAt == nil ? nil : readSyncWatcher?.captureReadClockGeneration()
         let readThrough = cutoffDate == nil ? nil
             : roomReadCursorLocked(channelId: channelId, tenantHost: tenantHost, accountGeneration: accountGeneration)?.through
@@ -94,17 +63,10 @@ extension BoardEngine {
             }
             // An automatic log cutoff does not advance the server's confirmed position.
             if let readThrough, let seq = item.channelSeq, seq > readThrough,
-               item.receipt.tenantHost == tenantHost, item.channelId == channelId,
-               !item.isTest, !item.channelIdInferredFromTitle {
+               item.receipt.tenantHost == tenantHost, item.channelId == channelId, !item.isTest {
                 return false
             }
-            if requiresVerifiedRoomIdentity { return !item.channelIdInferredFromTitle && item.channelId == channelId }
-            if let itemChannel = item.channelId {
-                return itemChannel == channelId && (!item.channelIdInferredFromTitle
-                    || allowsChannelMappingLocked(item.title, channelId: channelId, settings: settings))
-            }
-            return !item.isTest
-                && matchesChannelMappingLocked(item.title, channelId: channelId, knownTitles: knownTitles, settings: settings)
+            return item.channelId == channelId
         }
     }
 
@@ -114,7 +76,7 @@ extension BoardEngine {
 
         let cutoff = observation?.observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds)
         return markReadLocked(reason: "channelRead") { item in
-            guard item.channelId == channelId, !item.channelIdInferredFromTitle else { return false }
+            guard item.channelId == channelId else { return false }
             if item.isTest { return true }
             guard let observation, let cutoff else { return false }
             return item.receipt.tenantHost == observation.tenantHost
@@ -139,7 +101,6 @@ extension BoardEngine {
             || bannerNotifications.contains(where: matches)
             || mutedCardRestoreBuffer.contains { $0.card.retainedMessages.contains(where: matches) }
             || pausedArrivals.contains(where: matches)
-            || pendingFilteredForEnrichment.values.contains { matches($0.item) }
             || _snapshot.recentNotifications.contains(where: matches)
     }
 
@@ -150,20 +111,16 @@ extension BoardEngine {
         lock.withLock {
             let key = ThreadAccountChannelKey(tenantHost: tenantHost, channelId: channelId, accountGeneration: accountGeneration)
             guard seq > (threadReadThrough[key]?.through ?? 0) else { return false }
-            func covered(_ message: DoorayNotification) -> Bool {
-                guard !message.isTest, let messageSeq = message.channelSeq, messageSeq <= seq,
-                      (message.thread?.channelId ?? message.channelId) == channelId,
-                      message.tenantHost == tenantHost, message.roomReadAccountGeneration == accountGeneration else { return false }
-                return !requiresVerifiedRoomIdentity || !message.channelIdInferredFromTitle
+            return containsRetainedDeliveryLocked { message in
+                !message.isTest && message.channelSeq.map { $0 <= seq } == true && message.conversationChannelId == channelId
+                    && message.tenantHost == tenantHost && message.roomReadAccountGeneration == accountGeneration
             }
-            return containsRetainedDeliveryLocked(where: covered)
         }
     }
 
     @discardableResult
     public func markThreadRead(
-        channelId: String, through seq: Int64, knownTitles: Set<String> = [], unsequencedThrough cutoff: Date? = nil,
-        tenantHost: String? = nil, accountGeneration: UInt64? = nil
+        channelId: String, through seq: Int64, tenantHost: String? = nil, accountGeneration: UInt64? = nil
     ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
@@ -180,24 +137,13 @@ extension BoardEngine {
             }
         }
         let cursor = threadReadThrough[key]
-        let settings = settingsStore.load()
         return markReadLocked(reason: "threadRead") { item in
             guard !item.isTest, item.receipt.tenantHost == tenantHost,
                   item.receipt.roomReadAccountGeneration == accountGeneration else { return false }
             if let revision = item.receipt.replayReadStamp?.sequenceRevision {
                 guard let cursor, cursor.through == seq, cursor.revision > revision else { return false }
             }
-            let itemChannel = item.channelId
-            if requiresVerifiedRoomIdentity && (itemChannel == nil || item.channelIdInferredFromTitle) { return false }
-            if let itemSeq = item.channelSeq {
-                return advancesRead && itemChannel == channelId && itemSeq <= seq
-            }
-            guard let cutoff, item.receipt.date <= cutoff else { return false }
-            if let itemChannel {
-                return itemChannel == channelId && (!item.channelIdInferredFromTitle
-                    || allowsChannelMappingLocked(item.title, channelId: channelId, settings: settings))
-            }
-            return matchesChannelMappingLocked(item.title, channelId: channelId, knownTitles: knownTitles, settings: settings)
+            return advancesRead && item.channelId == channelId && item.channelSeq.map { $0 <= seq } == true
         }
     }
 
@@ -227,36 +173,15 @@ extension BoardEngine {
             sequenceReadRevision += 1
             roomReadThrough.record(SequenceReadCursor(through: through, revision: sequenceReadRevision), for: receipt.channelId)
         }
-        let settings = settingsStore.load()
-        var roomsByTitle: [String: String?] = [:]
-        // An inferred ID can be stale. Only the current, unambiguous title mapping identifies those rooms.
-        // Such a delivery has no sequence, so only a cutoff for the whole room can retire it.
-        func room(of item: NotificationReadMetadata) -> String? {
-            if let id = item.channelId, !item.channelIdInferredFromTitle { return id }
-            if let known = roomsByTitle[item.title] { return known }
-            let id = lookupChannelIdForTitleLocked(item.title, settings: settings)
-            roomsByTitle[item.title] = .some(id)
-            return id
-        }
         return markReadLocked(reason: "roomRead") { item in
             guard !item.isTest, item.receipt.tenantHost == tenantHost,
                   item.receipt.roomReadAccountGeneration == accountGeneration,
-                  let id = room(of: item), let receipt = receiptsByRoom[id] else { return false }
+                  let id = item.channelId, let seq = item.channelSeq, let through = receiptsByRoom[id]?.through else { return false }
             if let revision = item.receipt.replayReadStamp?.sequenceRevision {
-                guard let cursor = roomReadThrough[id], cursor.through == receipt.through,
+                guard let cursor = roomReadThrough[id], cursor.through == through,
                       cursor.revision > revision else { return false }
             }
-            if let seq = item.channelSeq { return receipt.through.map { seq <= $0 } ?? false }
-            return receipt.unsequencedThrough.map { item.receipt.date <= $0 } ?? false
-        }
-    }
-
-    // A receipt can precede the server metadata on an OS delivery. Only a later
-    // read can retire an explicitly replayed copy of the same delivery.
-    func retireResolvedReadsLocked(_ reads: [UUID: UInt64], reason: LogValue) -> [BoardEffect] {
-        markReadLocked(reason: reason, retryRecoveries: false) { item in
-            guard let revision = reads[item.receipt.id] else { return false }
-            return item.receipt.replayReadStamp.map { $0.sequenceRevision < revision } ?? true
+            return seq <= through
         }
     }
 
@@ -297,7 +222,6 @@ extension BoardEngine {
 
     private func markReadLocked(
         reason: LogValue,
-        retryRecoveries: Bool = true,
         where matchesRead: (NotificationReadMetadata) -> Bool
     ) -> [BoardEffect] {
         func shouldRemove(_ item: DoorayNotification) -> Bool {
@@ -306,7 +230,7 @@ extension BoardEngine {
 
         var effects: [BoardEffect] = []
         var boardChanged = false
-        let admission = retryRecoveries ? boardRecoveryAdmissionLocked() : nil
+        let admission = boardRecoveryAdmissionLocked()
         // Read sync must not mutate replay history. Bound suppression to IDs in the recent list.
         if !readRecentIDs.isEmpty {
             readRecentIDs.formIntersection(_snapshot.recentNotifications.lazy.map(\.id))
@@ -402,12 +326,6 @@ extension BoardEngine {
                 for (id, priority) in handledBannerReceipts { record(id, priority) }
             }
         }
-        pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { _, pending in
-            guard shouldRemove(pending.item) else { return true }
-            logDecisionLocked("app", "pendingReadRemoved", item: pending.item, reason: reason)
-            return false
-        }
-        pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
         let prevPausedCount = _snapshot.pausedArrivalCount
         prunePausedArrivalsLocked { item in
             guard shouldRemove(item) else { return false }
@@ -425,13 +343,11 @@ extension BoardEngine {
             if boardChanged {
                 sortAndCapCardsLocked(effects: &effects)
             }
-            if let admission {
-                // A pinned wake in banner mode needs space on both surfaces.
-                if removedBannerRows || _snapshot.cards.count < admission.count {
-                    retryDueBannerSnoozesLocked(to: &effects)
-                }
-                if boardRecoveryOpportunityLocked(since: admission) { retryBoardRecoveriesLocked(to: &effects) }
+            // A pinned wake in banner mode needs space on both surfaces.
+            if removedBannerRows || _snapshot.cards.count < admission.count {
+                retryDueBannerSnoozesLocked(to: &effects)
             }
+            if boardRecoveryOpportunityLocked(since: admission) { retryBoardRecoveriesLocked(to: &effects) }
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         if settings.displayMode == .dedicatedBoard {
@@ -479,22 +395,17 @@ extension BoardEngine {
 
     private func recentTitleRuleSourceLocked(_ entry: RecentRoomTitle, settings: SettingsSnapshot) -> RoomMuteSource? {
         let original = entry.source
-        guard !original.hasUnverifiedTenantOrigin else { return nil }
-        // A retained delivery can acquire verified room or parent information after it was received.
+        // A thread can be confirmed after its reply was received.
         let source = _snapshot.recentNotifications.first {
             $0.id == entry.deliveryID && $0.title == original.title
         }.map(RoomMuteSource.init) ?? original
         // Settings shows one row per title. A room-only rule needs the actual card or banner.
-        // With an account-owned directory, an unverified room cannot outlive reuse of its title.
-        guard (!requiresVerifiedRoomIdentity || source.verifiedChannelId != nil),
+        guard source.verifiedChannelId != nil,
               roomMuteTargetLocked(for: source, settings: settings) == .title(source.title) else { return nil }
         return source
     }
 
     private func roomMuteTargetLocked(for item: RoomMuteSource, settings: SettingsSnapshot) -> RoomMuteTarget? {
-        // An unknown OS origin is not a local delivery and cannot authorize a title rule.
-        guard !item.hasUnverifiedTenantOrigin else { return nil }
-
         let title = item.title
         let id = item.verifiedChannelId
         var firstKey = id.map { TenantChannelKey(tenantHost: item.tenantHost, channelId: $0) }
@@ -515,26 +426,13 @@ extension BoardEngine {
             return isDistinct(parentId, tenantHost: tenantHost)
         }
         func competingDelivery(_ other: DoorayNotification) -> Bool {
-            // A saved action may predate verification of the same delivery.
             guard let otherId = other.verifiedMuteChannelId else { return false }
             return competingRoom(other.title, otherId, other.tenantHost, other.thread)
         }
-        let ownsTitleMapping = readSyncWatcher?.ownsTitleMappingCache == true
         let currentAccount = isCurrentRoutingAccount(tenantHost: item.tenantHost, accountGeneration: item.accountGeneration)
-        // A complete refresh can reassign a unique title before the new room delivers anything.
-        func directoryTitleConflicts() -> Bool {
-            guard ownsTitleMapping, item.tenantHost != nil, let id,
-                  let mappedId = readSyncWatcher?.lookupChannelId(forTitle: title) else { return false }
-            return id != mappedId
-        }
-        // The current directory cannot prove that a name from a previous account is unique.
-        let requiresScopedMute = !currentAccount || item.hasAmbiguousConversationTitle
-            || readSyncWatcher?.isTitleMappingAmbiguous(title) == true
-            || directoryTitleConflicts()
-            || (!ownsTitleMapping
-                && settings.cachedAmbiguousTitles.contains {
-                    ChannelTitleMatcher.matchesTitleSettingKey($0, title: title, thread: item.thread)
-                })
+        // The current room list cannot prove that a name from a previous account is unique.
+        let requiresScopedMute = !currentAccount
+            || (item.tenantHost != nil && readSyncWatcher?.isRoomTitleShared(title, besides: id) == true)
             || _snapshot.recentNotifications.contains(where: competingDelivery)
             || bannerNotifications.contains(where: competingDelivery)
             || pausedArrivals.contains(where: competingDelivery)
@@ -548,7 +446,7 @@ extension BoardEngine {
         if !requiresScopedMute { return .title(title) }
         // An individual rule requires verified room identity, including its opaque tenant scope if present.
         guard let id, item.tenantDiscriminator != nil
-                || (currentAccount && item.tenantHost == nil && !ownsTitleMapping) else { return nil }
+                || (currentAccount && item.tenantHost == nil) else { return nil }
         return .conversation(RoomMuteTarget.conversationKey(id, tenantDiscriminator: item.tenantDiscriminator))
     }
 
@@ -559,8 +457,6 @@ extension BoardEngine {
         let tenantHost: String?
         let accountGeneration: UInt64?
         let tenantDiscriminator: String?
-        let hasUnverifiedTenantOrigin: Bool
-        let hasAmbiguousConversationTitle: Bool
 
         package init(_ item: DoorayNotification) {
             title = item.title
@@ -569,8 +465,6 @@ extension BoardEngine {
             tenantHost = item.tenantHost
             accountGeneration = item.roomReadAccountGeneration
             tenantDiscriminator = item.tenantDiscriminator
-            hasUnverifiedTenantOrigin = item.hasUnverifiedTenantOrigin
-            hasAmbiguousConversationTitle = item.hasAmbiguousConversationTitle
         }
     }
 
@@ -812,56 +706,39 @@ extension BoardEngine {
         func matchesMuted(_ item: DoorayNotification) -> Bool {
             groupedIDs.contains(item.id) || target.matches(item)
         }
-        for index in mutedCardRestoreBuffer.indices.reversed() where mutedCardRestoreBuffer[index].undoRequested {
-            let (removed, remaining) = splitCardForMuteLocked(mutedCardRestoreBuffer[index].card, target: target)
-            guard let removed else { continue }
-            if let remaining {
-                mutedCardRestoreBuffer[index].card = remaining
-                mutedCardRestoreBuffer.insert(MutedCardRecovery(card: removed), at: index + 1)
-            } else {
-                mutedCardRestoreBuffer[index].undoRequested = false
+        func isMuted(_ card: ChannelCard) -> Bool {
+            switch target {
+            case .title(let title):
+                return ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: card.title, targetTitle: title, thread: card.thread)
+            case .conversation:
+                return card.retainedMessages.contains(where: target.matches)
             }
         }
-        var didSplitCard = false
-        for index in _snapshot.cards.indices.reversed() {
-            let card = _snapshot.cards[index]
-            let (removed, remaining) = splitCardForMuteLocked(card, target: target)
-            guard let removed else { continue }
-            logMessagesLocked(removed.retainedMessages, category: "board", event: "filterRemoved", reason: "mutedChannel")
-            rememberMutedTitleAliasLocked(removed.title, item: removed.retainedMessages.first)
-            recordMutedCardForUndoLocked(removed)
+        for index in mutedCardRestoreBuffer.indices where mutedCardRestoreBuffer[index].undoRequested {
+            if isMuted(mutedCardRestoreBuffer[index].card) { mutedCardRestoreBuffer[index].undoRequested = false }
+        }
+        for index in _snapshot.cards.indices.reversed() where isMuted(_snapshot.cards[index]) {
+            let card = _snapshot.cards.remove(at: index)
+            logMessagesLocked(card.retainedMessages, category: "board", event: "filterRemoved", reason: "mutedChannel")
+            rememberMutedTitleAliasLocked(card.title, item: card.retainedMessages.first)
+            recordMutedCardForUndoLocked(card)
             cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
-            if let remaining {
-                _snapshot.cards[index] = remaining
-                didSplitCard = true
-            } else {
-                _snapshot.cards.remove(at: index)
-                autoExpireGraceByCardId.removeValue(forKey: card.id)
-            }
-        }
-        if didSplitCard {
-            sortAndCapCardsLocked()
+            autoExpireGraceByCardId.removeValue(forKey: card.id)
         }
 
         let beforeSnoozed = _snapshot.snoozedCards.count
-        for index in _snapshot.snoozedCards.indices.reversed() {
-            let (removed, remaining) = splitCardForMuteLocked(_snapshot.snoozedCards[index].card, target: target)
-            guard let removed else { continue }
-            logMessagesLocked(removed.retainedMessages, category: "board", event: "filterRemoved", reason: "mutedChannel")
-            rememberMutedTitleAliasLocked(removed.title, item: removed.retainedMessages.first)
-            if let remaining { _snapshot.snoozedCards[index].card = remaining }
-            else { _snapshot.snoozedCards.remove(at: index) }
+        for index in _snapshot.snoozedCards.indices.reversed() where isMuted(_snapshot.snoozedCards[index].card) {
+            let card = _snapshot.snoozedCards.remove(at: index).card
+            logMessagesLocked(card.retainedMessages, category: "board", event: "filterRemoved", reason: "mutedChannel")
+            rememberMutedTitleAliasLocked(card.title, item: card.retainedMessages.first)
         }
         let snoozedChanged = _snapshot.snoozedCards.count != beforeSnoozed
 
         let removedBanners = bannerNotifications.filter(matchesMuted)
         bannerNotifications.removeAll(where: matchesMuted)
-        for index in _snapshot.dismissedHistory.indices.reversed() {
-            let (removed, remaining) = splitCardForMuteLocked(_snapshot.dismissedHistory[index], target: target)
-            guard let removed else { continue }
-            rememberMutedTitleAliasLocked(removed.title, item: removed.retainedMessages.first)
-            if let remaining { _snapshot.dismissedHistory[index] = remaining }
-            else { _snapshot.dismissedHistory.remove(at: index) }
+        for index in _snapshot.dismissedHistory.indices.reversed() where isMuted(_snapshot.dismissedHistory[index]) {
+            let card = _snapshot.dismissedHistory.remove(at: index)
+            rememberMutedTitleAliasLocked(card.title, item: card.retainedMessages.first)
         }
         func rememberIfMuted(_ item: DoorayNotification) -> Bool {
             guard matchesMuted(item) else { return false }
@@ -877,11 +754,6 @@ extension BoardEngine {
         if bannerReplayCursor >= max(1, _snapshot.recentNotifications.count) {
             bannerReplayCursor = 0
         }
-        pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter {
-            !rememberIfMuted($0.value.item)
-        }
-        pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
-
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
 
@@ -896,39 +768,9 @@ extension BoardEngine {
             retryDueBannerSnoozesLocked(to: &effects)
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
-        if didSplitCard {
-            let settings = settingsStore.load()
-            if settings.displayMode == .dedicatedBoard, !_snapshot.isScreenLocked, !settings.isBoardHidden {
-                syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
-            }
-        }
         effects.append(.renderBoard(_snapshot))
         if boardRecoveryOpportunityLocked(since: admission) { retryBoardRecoveriesLocked(to: &effects) }
         return effects
-    }
-
-    private func splitCardForMuteLocked(_ card: ChannelCard, target: RoomMuteTarget) -> (removed: ChannelCard?, remaining: ChannelCard?) {
-        switch target {
-        case .title(let title):
-            return ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: card.title, targetTitle: title, thread: card.thread)
-                ? (card, nil) : (nil, card)
-        case .conversation:
-            guard card.retainedMessages.contains(where: target.matches) else { return (nil, card) }
-            // Grouping can include title-inferred messages. Never remove those as part of an ID rule.
-            let retained = card.retainedMessages.filter { !target.matches($0) }
-            guard let latest = retained.first else { return (card, nil) }
-            let removedMessages = card.retainedMessages.filter(target.matches)
-            let removedLatest = removedMessages[0]
-            var removed = ChannelCard(channelId: removedLatest.conversationChannelId, title: removedLatest.title,
-                                      messages: removedMessages, isPinned: card.isPinned, isVIP: card.isVIP)
-            var remaining = card
-            remaining.retainedMessages = retained
-            remaining.channelId = latest.verifiedMuteChannelId
-            remaining.title = latest.title
-            clearCardSummary(&remaining)
-            removed.messageDisplayLimit = card.messageDisplayLimit
-            return (removed, remaining)
-        }
     }
 
     @discardableResult

@@ -55,24 +55,22 @@ struct PresenterTests {
         let presenter = DefaultBoardPresenter()
         let settings = SettingsSnapshot()
         let botMsg = DoorayNotification(
-            recId: 1,
             title: "GitHub Actions",
             subtitle: nil,
             body: "passed",
             priority: .bot,
             deliveredDate: now,
             isTest: false,
-            channelId: "1"
+            channelId: "1", channelSeq: 1
         )
         let dmMsg = DoorayNotification(
-            recId: 2,
             title: "이디자인",
             subtitle: nil,
             body: "DM",
             priority: .dm,
             deliveredDate: now,
             isTest: false,
-            channelId: "2"
+            channelId: "2", channelSeq: 2
         )
 
         let botOnly = BoardSnapshot(cards: [ChannelCard(channelId: "1", title: "GitHub Actions", messages: [botMsg])])
@@ -89,7 +87,7 @@ struct PresenterTests {
 
         let pinnedBotAndOtherBot = BoardSnapshot(cards: [
             ChannelCard(channelId: "1", title: "GitHub Actions", messages: [botMsg], isPinned: true),
-            ChannelCard(channelId: "3", title: "Jenkins", messages: [DoorayNotification(recId: 3, title: "Jenkins", subtitle: nil, body: "ok", priority: .bot, deliveredDate: now, isTest: false, channelId: "3")]),
+            ChannelCard(channelId: "3", title: "Jenkins", messages: [DoorayNotification(title: "Jenkins", subtitle: nil, body: "ok", priority: .bot, deliveredDate: now, isTest: false, channelId: "3", channelSeq: 3)]),
         ])
         let pinnedBotState = presenter.buildViewState(
             snapshot: pinnedBotAndOtherBot,
@@ -120,14 +118,13 @@ struct PresenterTests {
 
         // Multi-message bot card sums unreadCount in BotTickerViewState.badgeText
         let secondBotMsg = DoorayNotification(
-            recId: 4,
             title: "GitHub Actions",
             subtitle: nil,
             body: "deploy ok",
             priority: .bot,
             deliveredDate: now.addingTimeInterval(1),
             isTest: false,
-            channelId: "1"
+            channelId: "1", channelSeq: 4
         )
         let multiBotSnapshot = BoardSnapshot(cards: [
             ChannelCard(channelId: "2", title: "이디자인", messages: [dmMsg]),
@@ -152,11 +149,11 @@ struct PresenterTests {
         let presenter = DefaultBoardPresenter()
         let settings = SettingsSnapshot()
 
-        let fresh = DoorayNotification(recId: 1, title: "일반방1", subtitle: nil, body: "recent", priority: .group, deliveredDate: now.addingTimeInterval(-120), isTest: false, channelId: "10")
-        let aging = DoorayNotification(recId: 2, title: "일반방2", subtitle: nil, body: "30m", priority: .group, deliveredDate: now.addingTimeInterval(-1800), isTest: false, channelId: "11")
-        let stale = DoorayNotification(recId: 3, title: "일반방3", subtitle: nil, body: "2h", priority: .group, deliveredDate: now.addingTimeInterval(-7200), isTest: false, channelId: "12")
-        let staleMention = DoorayNotification(recId: 4, title: "배포방", subtitle: nil, body: "@김개발", priority: .mention, deliveredDate: now.addingTimeInterval(-7200), isTest: false, channelId: "13")
-        let stalePinned = DoorayNotification(recId: 5, title: "고정방", subtitle: nil, body: "pinned", priority: .group, deliveredDate: now.addingTimeInterval(-7200), isTest: false, channelId: "14")
+        let fresh = DoorayNotification(title: "일반방1", subtitle: nil, body: "recent", priority: .group, deliveredDate: now.addingTimeInterval(-120), isTest: false, channelId: "10", channelSeq: 1)
+        let aging = DoorayNotification(title: "일반방2", subtitle: nil, body: "30m", priority: .group, deliveredDate: now.addingTimeInterval(-1800), isTest: false, channelId: "11", channelSeq: 2)
+        let stale = DoorayNotification(title: "일반방3", subtitle: nil, body: "2h", priority: .group, deliveredDate: now.addingTimeInterval(-7200), isTest: false, channelId: "12", channelSeq: 3)
+        let staleMention = DoorayNotification(title: "배포방", subtitle: nil, body: "@김개발", priority: .mention, deliveredDate: now.addingTimeInterval(-7200), isTest: false, channelId: "13", channelSeq: 4)
+        let stalePinned = DoorayNotification(title: "고정방", subtitle: nil, body: "pinned", priority: .group, deliveredDate: now.addingTimeInterval(-7200), isTest: false, channelId: "14", channelSeq: 5)
 
         let snapshot = BoardSnapshot(
             cards: [
@@ -259,7 +256,6 @@ struct PresenterTests {
     func bannerPresenterMapping() {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         let notif = DoorayNotification(
-            recId: 10,
             title: "프로덕션 배포방",
             subtitle: nil,
             body: "@김개발 확인 부탁",
@@ -350,7 +346,6 @@ struct PresenterTests {
     func cardAccessibilitySummaryIncludesPinAndSummary() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let msg = DoorayNotification(
-            recId: 77,
             title: "플랫폼팀",
             subtitle: nil,
             body: "이디자인: 배포 진행할까요?",
@@ -359,7 +354,7 @@ struct PresenterTests {
             priority: .mention,
             deliveredDate: now,
             isTest: false,
-            channelId: "ch-77"
+            channelId: "ch-77", channelSeq: 77
         )
         let card = ChannelCard(
             channelId: "ch-77",

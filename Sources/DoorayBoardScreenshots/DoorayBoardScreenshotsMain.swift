@@ -97,7 +97,6 @@ struct DoorayBoardScreenshotsMain {
             title: "프로덕션 배포 · 릴리즈",
             messages: [
                 NotificationClassifier.makeNotification(
-                    recId: 101,
                     title: "프로덕션 배포 · 릴리즈",
                     subtitle: nil,
                     body: "박리드: @김개발 오늘 15:00 배포 게이트 확인 부탁드립니다.",
@@ -118,7 +117,6 @@ struct DoorayBoardScreenshotsMain {
             title: "이디자인",
             messages: [
                 NotificationClassifier.makeNotification(
-                    recId: 102,
                     title: "이디자인",
                     subtitle: nil,
                     body: "신규 대시보드 다크 모드 시안 피그마에 올려뒀어요! 시간 되실 때 확인 부탁드려요.",
@@ -132,7 +130,6 @@ struct DoorayBoardScreenshotsMain {
         let boardThread = ThreadIdentity(channelId: "103", parentRoom: "백엔드 개발팀", topic: "아키텍처 논의")
         let boardThreadTitle = "\(boardThread.parentRoom) | \(boardThread.topic)"
         var editedReply = NotificationClassifier.makeNotification(
-            recId: 104,
             title: boardThreadTitle,
             subtitle: nil,
             body: "최인프라: 캐시 워밍업 배치 14:10에 자동 실행 예약했습니다.",
@@ -148,7 +145,6 @@ struct DoorayBoardScreenshotsMain {
             title: boardThreadTitle,
             messages: [
                 NotificationClassifier.makeNotification(
-                    recId: 105,
                     title: boardThreadTitle,
                     subtitle: nil,
                     body: "정서버: p99 레이턴시 18ms -> 7ms 로 안정화 확인됐습니다.",
@@ -160,7 +156,6 @@ struct DoorayBoardScreenshotsMain {
                 ),
                 editedReply,
                 NotificationClassifier.makeNotification(
-                    recId: 1030,
                     title: boardThreadTitle,
                     subtitle: nil,
                     body: "김개발: Redis 커넥션 풀 상한 64로 조정 반영했습니다.",
@@ -175,7 +170,6 @@ struct DoorayBoardScreenshotsMain {
             summaryActionTag: "공유 완료"
         )
         var coalescedMonitorMsg = NotificationClassifier.makeNotification(
-            recId: 103,
             title: "개발팀 | 운영",
             subtitle: nil,
             body: "한QA: 내일 오전 스터디 발표 자료 링크 공유드립니다.",
@@ -195,7 +189,6 @@ struct DoorayBoardScreenshotsMain {
             title: "Dooray! News",
             messages: [
                 NotificationClassifier.makeNotification(
-                    recId: 106,
                     title: "Dooray! News",
                     subtitle: nil,
                     body: "Dooray! 업무: 2026년 하반기 보안 점검 일정 안내",
@@ -211,7 +204,6 @@ struct DoorayBoardScreenshotsMain {
             title: "GitHub Actions",
             messages: [
                 NotificationClassifier.makeNotification(
-                    recId: 107,
                     title: "GitHub Actions",
                     subtitle: nil,
                     body: "GitHub Bot: main #482 build & Swift regression tests passed",
@@ -261,7 +253,6 @@ struct DoorayBoardScreenshotsMain {
             title: "Dooray! News",
             messages: [
                 NotificationClassifier.makeNotification(
-                    recId: 201,
                     title: "Dooray! News",
                     subtitle: "Dooray Messenger",
                     body: "Comment @김개발",
@@ -285,7 +276,6 @@ struct DoorayBoardScreenshotsMain {
             title: "Monitoring Alerts",
             messages: [
                 NotificationClassifier.makeNotification(
-                    recId: 202,
                     title: "Monitoring Alerts",
                     subtitle: nil,
                     body: "Grafana Bot: Alert firing",
@@ -303,7 +293,6 @@ struct DoorayBoardScreenshotsMain {
             title: "GitHub Actions",
             messages: [
                 NotificationClassifier.makeNotification(
-                    recId: 203,
                     title: "GitHub Actions",
                     subtitle: nil,
                     body: "GitHub Bot: release-v\(AppConstants.appVersion) checks passed",
@@ -334,7 +323,6 @@ struct DoorayBoardScreenshotsMain {
             title: "프로덕션 배포 · 릴리즈",
             messages: [
                 NotificationClassifier.makeNotification(
-                    recId: 302,
                     title: "프로덕션 배포 · 릴리즈",
                     subtitle: nil,
                     body: "박리드: @김개발 카나리 트래픽 20% 에러율 0.00% 확인했습니다. 전체 전환 진행할까요?",
@@ -345,7 +333,6 @@ struct DoorayBoardScreenshotsMain {
                     rule: rule
                 ),
                 NotificationClassifier.makeNotification(
-                    recId: 301,
                     title: "프로덕션 배포 · 릴리즈",
                     subtitle: nil,
                     body: "이모바일: iOS / macOS 클라이언트 릴리즈 노트 초안 공유 완료했습니다.",
@@ -400,7 +387,6 @@ struct DoorayBoardScreenshotsMain {
         )
         let bannerThread = ThreadIdentity(channelId: "402", parentRoom: "인프라운영방", topic: "장애 대응 체크리스트")
         let threadNotification = NotificationClassifier.makeNotification(
-            recId: 402,
             title: "\(bannerThread.parentRoom) | \(bannerThread.topic)",
             subtitle: nil,
             body: "이데브옵스: 전환 후 오류가 없는 것을 확인했습니다.",
@@ -427,7 +413,7 @@ struct DoorayBoardScreenshotsMain {
         ]
         func meeting(_ index: Int) -> DoorayNotification {
             NotificationClassifier.makeNotification(
-                recId: Int64(410 + index), title: "제품 회의", subtitle: nil, body: messages[index],
+                title: "제품 회의", subtitle: nil, body: messages[index],
                 deliveredDate: now.addingTimeInterval(Double(index - messages.count) * 20),
                 isTest: false, channelId: "410", rule: rule
             )
@@ -437,7 +423,7 @@ struct DoorayBoardScreenshotsMain {
         group.displaySummary(CardSummaryResult(text: "오늘 회의가 오후 3시로 바뀌었습니다. 2층 회의실에서 만납니다.", actionTag: "일정 변경"))
 
         let mention = NotificationClassifier.makeNotification(
-            recId: 401, title: "서비스 배포", subtitle: nil,
+            title: "서비스 배포", subtitle: nil,
             body: "박리드: @김개발 15시 배포 전 점검 부탁해요.",
             deliveredDate: now.addingTimeInterval(-12), isTest: false, channelId: "101",
             attachment: mentionAtt, rule: rule

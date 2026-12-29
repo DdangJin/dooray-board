@@ -175,7 +175,7 @@ struct DeepLinkAndFocusTests {
             ))
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
-                settingsStore: settings, callbackQueue: nil, apiHostProvider: { resolver.apiHost },
+                callbackQueue: nil, apiHostProvider: { resolver.apiHost },
                 accountScopeProvider: { _ in .init(generation: generation) }
             )
             watcher.seedForTesting()
@@ -185,8 +185,8 @@ struct DeepLinkAndFocusTests {
                 activationAccountGeneration: { $0 == host ? generation : nil }
             )
             var item = DoorayNotification(
-                recId: 1, title: "Room", subtitle: nil, body: "Message",
-                deliveredDate: clock.now(), isTest: false, channelId: "55501"
+                title: "Room", subtitle: nil, body: "Message",
+                deliveredDate: clock.now(), isTest: false, channelId: "55501", channelSeq: 1
             )
             item.tenantHost = host
             item.roomReadAccountGeneration = generation
@@ -1221,7 +1221,6 @@ struct DeepLinkAndFocusTests {
         let base = Date(timeIntervalSince1970: 1_800_000_000)
         let att = NotificationAttachment(title: "릴리즈 체크리스트", text: "스테이징 검증 완료", titleLink: nil, colorHex: nil)
         let oldest = DoorayNotification(
-            recId: 1,
             title: "릴리즈 준비방",
             subtitle: nil,
             body: "김개발: PR 올렸습니다",
@@ -1230,10 +1229,10 @@ struct DeepLinkAndFocusTests {
             priority: .group,
             deliveredDate: base,
             isTest: false,
-            channelId: "ch1"
+            channelId: "ch1",
+            channelSeq: 1
         )
         let newest = DoorayNotification(
-            recId: 2,
             title: "릴리즈 준비방",
             subtitle: nil,
             body: "이리드: 첨부 확인 부탁",
@@ -1243,7 +1242,8 @@ struct DeepLinkAndFocusTests {
             deliveredDate: base.addingTimeInterval(30),
             isTest: false,
             channelId: "ch1",
-            attachment: att
+            attachment: att,
+            channelSeq: 2
         )
         let card = ChannelCard(channelId: "ch1", title: "릴리즈 준비방", messages: [newest, oldest])
         let prompt = AppleIntelligenceSummarizer.buildPrompt(for: card)

@@ -17,7 +17,7 @@ struct RoomMessageFeedTests {
         h.advance(by: 0.1)
         let message = try #require(h.shown.elements.first)
         #expect(h.shown.elements.count == 1)
-        #expect(message.recId == 0 && message.channelId == "101" && message.channelSeq == 5 && message.channelLogId == "905")
+        #expect(message.channelId == "101" && message.channelSeq == 5)
         #expect(message.title == "배포 알림" && message.sender == "홍길동" && message.cleanBody == "확인 부탁드립니다")
         #expect(message.tenantHost == Harness.host && message.roomReadAccountGeneration == 1)
         #expect(message.priority == .group && !message.hasVerifiedDirectOpponent)
@@ -225,7 +225,7 @@ struct RoomMessageFeedTests {
         h.send(.connected)
         h.advance(by: 1)
         #expect(h.shownSequences == [5, 7, 9])
-        #expect(Set(h.fetcher.logRequests.elements.dropFirst(requests)) == ["101"], "\(h.fetcher.logRequests.elements)")
+        #expect(Array(h.fetcher.logRequests.elements.dropFirst(requests)) == ["101"])
 
         // Nothing is left for the next connection to repeat.
         h.send(.disconnected)
