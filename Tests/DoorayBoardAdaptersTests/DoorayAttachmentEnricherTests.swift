@@ -3223,6 +3223,44 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    @Test("An ID that is not a member is looked up as an app, whose name is cached like a member's", arguments: [true, false])
+    func appNamesResolve(exists: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "app-names-\(UUID().uuidString.lowercased()).example.invalid"
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('\(host)', 'SESSION', 'fixture', 100, 100);")
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: configuration)
+            let requests = LockedArray<String>()
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                requests.append(url.path)
+                let payload = switch url.path {
+                case "/messenger/v1/api/apps/77" where exists: #"{"result":{"content":{"id":"77","name":"투표 앱"}}}"#
+                case "/v2/wapi/members": #"{"result":{"contents":[{"id":"901","name":"홍길동"}]}}"#
+                default: #"{"header":{"isSuccessful":false},"result":null}"#
+                }
+                return (try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)), Data(payload.utf8))
+            }
+            defer { StubURLProtocol.unregister(host: host); session.invalidateAndCancel() }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session, callbackQueue: nil
+            )
+            func names() async -> [String: String] {
+                await withCheckedContinuation { continuation in
+                    enricher.resolveMemberNames(memberIds: ["901", "77"]) { continuation.resume(returning: $0) }
+                }
+            }
+            #expect(await names() == (exists ? ["901": "홍길동", "77": "투표 앱"] : ["901": "홍길동"]))
+            #expect(await names()["77"] == (exists ? "투표 앱" : nil))
+            #expect(requests.elements == ["/v2/wapi/members", "/messenger/v1/api/apps/77"])
+        }
+    }
+
     @Test("Cached member hits and misses expire by elapsed time despite wall-clock rollback",
           arguments: [false, true])
     func memberNameCacheFreshness(initialHit: Bool) async throws {
@@ -3241,6 +3279,9 @@ struct DoorayAttachmentEnricherTests {
             let requests = LockedArray<String>()
             StubURLProtocol.register(host: host) { request in
                 let url = try #require(request.url)
+                if url.path.hasPrefix("/messenger/v1/api/apps/") {
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"result":null}"#.utf8))
+                }
                 requests.append(url.path)
                 let hasFetchedOnce = requests.elements.count > 1
                 let payload = if hasFetchedOnce {

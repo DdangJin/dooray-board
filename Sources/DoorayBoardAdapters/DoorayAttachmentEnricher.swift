@@ -2159,33 +2159,57 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     guard let self else { return }
                     self.enrichQueue.async { [weak self] in
                         guard let self else { return }
-                        let decodedNames: [String: String]?
-                        if self.currentTenant() == tenant, owner == tenant, self.purgeGeneration == generationAtStart,
-                           self.hasConfirmedAccount(requiredAccount, for: tenant) {
-                            decodedNames = self.decodeMemberNamesPayload(from: data)
-                        } else {
-                            decodedNames = nil
+                        let isCurrent = self.isCurrentNameLookup(
+                            owner: owner, tenant: tenant, requiredAccount: requiredAccount, generation: generationAtStart
+                        )
+                        guard isCurrent, let names = self.decodeMemberNamesPayload(from: data) else {
+                            return self.finishNameLookup(chunk, names: nil, requiredAccount: requiredAccount, generation: generationAtStart)
                         }
-                        if let decodedNames {
-                            let storeNow = self.uptime()
-                            for id in chunk {
-                                let member = MemberNameKey(id: id, requiredAccount: requiredAccount)
-                                self.memberNameCache[member] = (name: decodedNames[id], fetchedAtUptime: storeNow)
-                            }
-                            self.trimMemberNameCacheIfNeededLocked()
-                        }
-                        for id in chunk {
-                            let request = MemberNameRequest(
-                                member: MemberNameKey(id: id, requiredAccount: requiredAccount), generation: generationAtStart
-                            )
-                            guard let waiters = self.inFlightMemberWaiters.removeValue(forKey: request) else { continue }
-                            for waiter in waiters {
-                                waiter(id, decodedNames?[id])
-                            }
+                        self.finishNameLookup(chunk.filter { names[$0] != nil }, names: names,
+                                              requiredAccount: requiredAccount, generation: generationAtStart)
+                        for id in chunk where names[id] == nil {
+                            self.fetchAppName(id, tenant: tenant, requiredAccount: requiredAccount, generation: generationAtStart)
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// A message sent by an app command carries the app's ID as its sender, and the member list does not know apps.
+    private func fetchAppName(_ id: String, tenant: Tenant, requiredAccount: String?, generation: UInt64) {
+        fetchAuthenticatedWAPIAsync(
+            path: "/messenger/v1/api/apps/\(id)", operation: .members, expectedHost: tenant.host,
+            tenant: tenant, requiredAccount: requiredAccount
+        ) { [weak self] data, owner in
+            self?.enrichQueue.async { [weak self] in
+                guard let self else { return }
+                let isCurrent = self.isCurrentNameLookup(
+                    owner: owner, tenant: tenant, requiredAccount: requiredAccount, generation: generation
+                )
+                // An answer without an app is a miss, while no answer leaves the ID to the next lookup.
+                let names = isCurrent && data != nil ? self.decodeMemberNamesPayload(from: data) ?? [:] : nil
+                self.finishNameLookup([id], names: names, requiredAccount: requiredAccount, generation: generation)
+            }
+        }
+    }
+
+    private func isCurrentNameLookup(owner: Tenant?, tenant: Tenant, requiredAccount: String?, generation: UInt64) -> Bool {
+        currentTenant() == tenant && owner == tenant && purgeGeneration == generation
+            && hasConfirmedAccount(requiredAccount, for: tenant)
+    }
+
+    private func finishNameLookup(_ ids: [String], names: [String: String]?, requiredAccount: String?, generation: UInt64) {
+        if let names {
+            let now = uptime()
+            for id in ids {
+                memberNameCache[MemberNameKey(id: id, requiredAccount: requiredAccount)] = (name: names[id], fetchedAtUptime: now)
+            }
+            trimMemberNameCacheIfNeededLocked()
+        }
+        for id in ids {
+            let request = MemberNameRequest(member: MemberNameKey(id: id, requiredAccount: requiredAccount), generation: generation)
+            inFlightMemberWaiters.removeValue(forKey: request)?.forEach { $0(id, names?[id]) }
         }
     }
 
