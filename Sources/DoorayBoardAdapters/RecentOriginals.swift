@@ -81,10 +81,11 @@ final class RecentOriginals: @unchecked Sendable {
 
     private func restoringTextLocked(of row: [String: Any], channelId: String) -> [String: Any] {
         guard ServerLogContent.isEdited(row) || ServerLogContent.isDeleted(row), let seq = DoorayChannelLogEntry.positiveSequence(in: row),
-              let text = originals[Key(channelId: channelId, seq: seq)]?.row["text"] else { return row }
+              let original = originals[Key(channelId: channelId, seq: seq)]?.row, let text = original["text"] else { return row }
         var row = row
         row[Self.latestTextKey] = row["text"]
         row["text"] = text
+        row["texts"] = original["texts"]
         return row
     }
 

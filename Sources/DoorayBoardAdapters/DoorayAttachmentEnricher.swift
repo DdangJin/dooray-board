@@ -16,6 +16,8 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
     public let isBotMessage: Bool
     public let mentionedMemberIds: Set<String>
     var rawText: String?
+    // The same message in other languages, as notifications would show it.
+    var translations: [String] = []
     /// What the row says happened to the message since it was sent.
     var change: MessageChange.Kind?
     var hasUnverifiedMemberSender = false
@@ -303,6 +305,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var envelopeAnomalies = AnomalyCounter()
     private let callbackQueue: DispatchQueue?
     private let mentionNormalizer: @Sendable (String) -> String
+    private let preferredLanguages: @Sendable () -> [String]
     private let isBotLike: @Sendable (DoorayNotification) -> Bool
 
     private let enrichQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.enrich", qos: .utility)
@@ -563,6 +566,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         logger: (any LoggerPort)? = nil,
         callbackQueue: DispatchQueue? = .main,
         mentionNormalizer: @escaping @Sendable (String) -> String = DoorayAttachmentEnricher.defaultMentionNormalizer,
+        preferredLanguages: @escaping @Sendable () -> [String] = { Locale.preferredLanguages },
         isBotLike: @escaping @Sendable (DoorayNotification) -> Bool = DoorayAttachmentEnricher.defaultIsBotLike
     ) {
         self.cookieDBPath = cookieDBPath
@@ -572,6 +576,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         self.logger = logger
         self.callbackQueue = callbackQueue
         self.mentionNormalizer = mentionNormalizer
+        self.preferredLanguages = preferredLanguages
         self.isBotLike = isBotLike
         self.scheduler = scheduler ?? DispatchScheduler(queue: enrichQueue)
 
@@ -1249,7 +1254,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 for field in fields {
                     let fTitle = (field["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     let fValue = (field["value"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let line = fTitle.isEmpty ? fValue : (fValue.isEmpty ? fTitle : "\(fTitle): \(fValue)")
+                    let separator = fTitle.isEmpty || fValue.isEmpty ? "" : (fTitle.hasSuffix(":") ? " " : ": ")
+                    let line = fTitle + separator + fValue
                     if fieldLines.count < 4 {
                         if !line.isEmpty { fieldLines.append(line) }
                     } else if let searchable = cleanAttachmentText(line) {
@@ -1429,7 +1435,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             let logSender = Self.normalizedAttachmentSender(logSenderName(log, sender: sender, bot: bot))
             if let targetSender, let logSender, logSender != targetSender { continue }
 
-            let logText = cleanAttachmentText(content["text"] as? String)
+            let logText = ServerLogContent.translations(of: content).lazy.compactMap { self.cleanAttachmentText($0) }
+                .first { $0.caseInsensitiveCompare(targetClean) == .orderedSame }
+                ?? cleanAttachmentText(content["text"] as? String)
             let matchText = logText
                 ?? cleanAttachmentText(bot?["name"] as? String)
                 ?? cleanAttachmentText(senderBot?["name"] as? String)
@@ -2199,7 +2207,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
         let references = result["references"] as? [String: Any]
         let channelMap = references?["channelMap"] as? [String: [String: Any]] ?? [:]
-        let channelLogMap = references?["channelLogMap"] as? [String: [String: Any]] ?? [:]
+        let languages = preferredLanguages()
+        let channelLogMap = (references?["channelLogMap"] as? [String: [String: Any]] ?? [:])
+            .mapValues { ServerLogContent.localized($0, languages: languages) }
 
         let parentInfo = channelMap[parentChannelId]
         let parentTitle = cleanAttachmentText(parentInfo?["title"] as? String)
@@ -2328,6 +2338,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let messageText = content["text"] as? String
         let isSticker = ServerLogContent.integer(content["type"]) == ServerLogContent.sticker
         var mentionedMemberIds: Set<String> = []
+        let translations = isEvent ? [] : ServerLogContent.translations(of: content).filter { $0 != messageText }
+            .map { MessageParser.prepareServerLogText($0, normalizeMentions: mentionNormalizer) }
         let text = isEvent ? "" : (isSticker ? "[스티커]" : MessageParser.prepareServerLogText(messageText ?? "") { prose in
             // A forwarded mention was addressed in another conversation.
             if type != ServerLogContent.forward { Self.collectMentionedMembers(in: prose, into: &mentionedMemberIds) }
@@ -2360,6 +2372,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             mentionedMemberIds: mentionedMemberIds
         )
         if !isEvent { entry.rawText = rawText }
+        entry.translations = translations
         entry.change = ServerLogContent.isDeleted(log) ? .deleted : DoorayChannelLogEntry.editedText(of: log).map { .edited($0) }
         if let thread = log["thread"] as? [String: Any], let id = thread["channelId"] as? String,
            DoorayDeepLinkResolver.isStrictAsciiDigits(id) {
@@ -2386,9 +2399,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
         // Keep usable entries even when paging is unknown. JSON numbers can
         // bridge to Bool, but only an explicit JSON false rules out earlier rows.
+        let languages = preferredLanguages()
         let flag = content["hasPrev"] as? NSNumber
         let hasPrev = flag.map { CFGetTypeID($0) != CFBooleanGetTypeID() || $0.boolValue } ?? true
-        return (logs: logs, hasPrev: hasPrev)
+        return (logs: logs.map { ServerLogContent.localized($0, languages: languages) }, hasPrev: hasPrev)
     }
 
     private func cachedLogs(channelId: String, limit: Int, requiredAccount: String?) -> (logs: [[String: Any]], hasPrev: Bool)? {

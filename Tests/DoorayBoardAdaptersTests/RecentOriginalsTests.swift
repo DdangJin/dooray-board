@@ -36,6 +36,23 @@ struct RecentOriginalsTests {
         #expect(texts(blanked) == ["글타래 원글"])
     }
 
+    @Test("An edited app message keeps its original translations, and reports the edit in the user's language")
+    func translatedEdit() {
+        func texts(_ time: Int) -> String { #""text":"Meeting at \#(time)","texts":{"en":"Meeting at \#(time)","ko":"회의는 \#(time)시"}"# }
+        let originals = RecentOriginals()
+        func events(_ action: String, _ time: Int, flags: Int) -> [ThreadSocketEvent] {
+            let json = #"{"type":"channelLog","action":"\#(action)","content":{"channelId":"201","id":"m6","seq":6,"flags":\#(flags),"type":6,\#(texts(time)),"senderId":"901"}}"#
+            return ThreadSocket.decode(Data(json.utf8), memberId: "7", originals: originals, languages: ["ko-KR"]).events
+        }
+        #expect(events("create", 3, flags: 0) == [.message(channelId: "201", seq: 6)])
+        #expect(events("update", 4, flags: 2) == [.messageChanged(MessageChange(channelId: "201", seq: 6, kind: .edited("회의는 4시")))])
+        let edited: [String: Any] = ["id": "m6", "channelId": "201", "seq": 6, "flags": 2, "type": 6, "text": "회의는 4시",
+                                     "texts": ["en": "Meeting at 4", "ko": "회의는 4시"]]
+        let restored = originals.restore([edited], channelId: "201", hasPrev: false)
+        #expect(self.texts(restored) == ["회의는 3시"])
+        #expect((restored.first?["texts"] as? [String: String])?["en"] == "Meeting at 3")
+    }
+
     @Test func forgetsOldAndExcessMessages() {
         let now = LockedBox<TimeInterval>(0)
         let originals = RecentOriginals(uptime: { now.value })

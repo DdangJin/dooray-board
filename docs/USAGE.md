@@ -491,7 +491,7 @@ macOS 집중 모드 연동으로 알림이 일시정지 중이면 보류 시간�
 `unknownTitle`이 많으면 `[read-sync] event=directoryLoaded`에서 제목 없는 단체 대화방(`untitledRooms`)과 상대 이름을 얻지 못한 1:1 대화방(`unnamedDirect`)의 수를 확인하세요. 그런 방을 읽으면 `event=roomRead`에 `hasTitle=false`가 남습니다.
  상대 ID가 있지만 이름을 얻지 못한 방이 있으면 이름을 다시 확인할 때까지 제목으로는 대화방을 열거나 읽음 처리하지 않습니다. 방 ID를 확인한 읽음은 계속 반영됩니다.
 서버 목록에 없는 방에서 새 활동이 오면 목록을 다시 확인합니다. 방을 찾지 못하거나 조회에 실패하면 60초 뒤 한 번 더 확인합니다. 이때도 찾지 못하면 같은 방의 활동만으로는 더 조회하지 않습니다. 목록에 없는 다른 방의 활동이나 읽음 복구 등 별도 사유로는 목록을 다시 확인할 수 있습니다. 그동안 이미 확인한 방은 열 수 있습니다.
-방을 찾으면 `[read-sync] event=roomIdentified`가 남습니다. 대조했지만 찾지 못하면 `roomUnidentified`와 그 이유가 남습니다. 예를 들어 같은 내용이 여러 방에 있거나(`sharedBody`), 보낸 사람을 확인하지 못했거나(`unverifiedSender`), 서버 조회가 실패한 경우(`fetchFailed`)입니다.
+방을 찾으면 `[read-sync] event=roomIdentified`가 남습니다. 대조했지만 찾지 못하면 `roomUnidentified`와 그 이유가 남습니다. 예를 들어 같은 내용이 여러 방에 있고 제목으로도 가릴 수 없거나(`sharedBody`), 보낸 사람을 확인하지 못했거나(`unverifiedSender`), 서버 조회가 실패한 경우(`fetchFailed`)입니다.
 메시지를 대조하기 전에 멈춘 이유도 남습니다. `noCandidate`는 대조할 방이 없음, `tooManyCandidates`는 동시에 새 메시지가 온 방이 5곳을 넘음, `noDirectRoom`은 보낸 사람이 없는 알림의 제목과 일치하는 방이나 1:1 상대가 없음, `noThread`는 글타래 알림의 부모 방에서 해당하는 글타래를 찾지 못함을 뜻합니다. 부모 방에서 글타래 후보를 찾으면 `threadsTraced`가 남습니다.
 `laggingLogs`는 후보 방의 메시지 기록이 알림 전후 5초 안에 수신한 순번까지 아직 도달하지 않아 대화방을 정하지 않았다는 뜻입니다.
 

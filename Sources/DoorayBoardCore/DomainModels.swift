@@ -533,7 +533,7 @@ extension DoorayNotification {
         if let sender = other.sender, result.sender == nil || serverReply { result.sender = sender }
         // Server text read after an edit must not replace the delivered text it is shown beside.
         if !other.cleanBody.isEmpty, other.cleanBody != revision?.editedText
-            && (cleanBody.isEmpty || (serverReply && (!hasUploadName || other.hasUploadName || other.isCaptionedPhoto))) {
+            && (cleanBody.isEmpty || isCut(from: other) || (serverReply && (!hasUploadName || other.hasUploadName || other.isCaptionedPhoto))) {
             result.cleanBody = other.cleanBody
             result.isCaptionedPhoto = other.isCaptionedPhoto
         }
@@ -720,7 +720,8 @@ extension DoorayNotification {
         let lhs = hasUploadName ? cleanBody : cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
         let rhs = other.hasUploadName ? other.cleanBody : other.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !lhs.isEmpty, !rhs.isEmpty else { return .unrelated }
-        let sameBody = lhs == rhs || (!isCaptionedPhoto && !other.isCaptionedPhoto && Self.hasEquivalentMedia(lhs, rhs))
+        let sameBody = lhs == rhs || isCut(from: other) || other.isCut(from: self)
+            || (!isCaptionedPhoto && !other.isCaptionedPhoto && Self.hasEquivalentMedia(lhs, rhs))
         if !sameBody {
             guard diagnose, !late, identity == nil, sender != nil, other.sender != nil,
                   min(lhs.utf8.count, rhs.utf8.count) >= 8,
@@ -804,6 +805,18 @@ extension DoorayNotification {
         }
         if ambiguous { return (nil, .ambiguous) }
         return (best, best == nil ? reason : nil)
+    }
+
+    private static let osBodyUTF16Limit = 1024
+
+    /// A long notification is stored without its end, while the server keeps the whole message.
+    private func isCut(from message: Self) -> Bool {
+        guard recId > 0, message.recId == 0, body.utf8.count >= Self.osBodyUTF16Limit,
+              body.utf16.count >= Self.osBodyUTF16Limit else { return false }
+        // The cut can fall inside a character or a closing code fence.
+        var start = cleanBody[...].unicodeScalars
+        while let last = start.last, last == "\u{FFFD}" || last == "`" || last.properties.isWhitespace { start.removeLast() }
+        return !start.isEmpty && message.cleanBody.unicodeScalars.starts(with: start)
     }
 
     private var hasUploadName: Bool { Self.hasUploadName(cleanBody) }

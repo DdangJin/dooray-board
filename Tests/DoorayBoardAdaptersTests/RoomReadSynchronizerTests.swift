@@ -2790,9 +2790,12 @@ struct RoomReadSynchronizerTests {
         var isVerified: Bool {
             switch self {
             case .verified, .embeddedMember, .idOnly, .duplicateTitle, .repeated: true
-            default: false
+            default: isSettledByTitle
             }
         }
+
+        // The same words in a room of another name are ruled out by reloading the room list.
+        var isSettledByTitle: Bool { self == .competingRoom || self == .competingUnknownSender }
     }
 
     @Test("A senderless DM is assigned its room only with verified opponent proof; otherwise its title still opens it",
@@ -2900,7 +2903,7 @@ struct RoomReadSynchronizerTests {
             callbackQueue.sync {}
             let current = try #require(board.snapshot.cards.first)
             if evidence.isVerified {
-                #expect(h.fetcher.logRequests.elements == ["101", "202"])
+                #expect(h.fetcher.logRequests.elements == (evidence.isSettledByTitle ? ["101", "202", "101", "202"] : ["101", "202"]))
                 #expect(resolved.elements.map(\.channelSeq) == [6])
                 #expect(current.channelId == "101")
                 #expect(current.messages.first?.sender == title)
@@ -3656,19 +3659,127 @@ struct RoomReadSynchronizerTests {
                 flush()
                 #expect(h.fetcher.logRequests.elements == ["101", "101", "202"])
             } else {
-                #expect(h.fetcher.logRequests.elements == ["101", "202"])
+                // Two matches make it reload the room list, which reports that both rooms now have this title.
+                #expect(h.fetcher.logRequests.elements == (duplicate ? ["101", "202", "101", "202"] : ["101", "202"]))
             }
             let resolved = try #require(board.snapshot.cards.first { $0.messages.contains { $0.id == delivery.id } })
             if duplicate || idleMatch {
                 #expect(enrichmentRooms.elements.isEmpty)
                 #expect(resolved.channelId == nil)
-                #expect(board.activateCard(cardId: resolved.id).contains(.executeActivation(titleAction)))
+                #expect(board.activateCard(cardId: resolved.id).contains(.executeActivation(duplicate ? .activateMessenger : titleAction)))
             } else {
                 #expect(enrichmentRooms.elements == ["101"])
                 #expect(resolved.channelId == "101")
                 let renamedLink = try #require(URL(string: "dooray-messenger-pubo://\(Self.host)/messenger/channel/101"))
                 #expect(board.activateCard(cardId: resolved.id).contains(.executeActivation(.openDeepLink(renamedLink))))
             }
+        }
+    }
+
+    @Test("An app message is identified in whichever language Messenger announced it", arguments: ["ko", "ja", "en", "fr"])
+    func translatedAppMessage(language: String) async throws {
+        let h = Harness(sharedTitles: ["서버 도구": ["201"]])
+        let at = h.clock.now()
+        let texts = ["en": "Kim wrote the report.", "ja": "Kimがレポートを作成しました。", "ko": "Kim 님이 보고서를 작성하였습니다."]
+        let row = """
+            {"seq":8,"sentAt":\(Int64(at.timeIntervalSince1970 * 1000)),"type":6,"senderId":"777","text":"\(texts["en"]!)",
+             "texts":{"en":"\(texts["en"]!)","ja":"\(texts["ja"]!)","ko":"\(texts["ko"]!)","zh":""},
+             "attachments":[{"title":"Report","titles":{"en":"Report","ko":"보고서"},
+                             "fields":[{"title":"What did:","titles":{"en":"What did:","ko":"완료한 일:"},"value":"배포"}]}]}
+            """
+        h.fetcher.pages.value = try await decodedLogPages(["201": [row]])
+        let entry = try #require(h.fetcher.pages.value["201"]?.entries.first)
+        #expect(entry.text == texts["ko"])
+        #expect(entry.attachment?.title == "보고서" && entry.attachment?.text == "완료한 일: 배포")
+        // Without a usable translation the default text stays.
+        for languages in [["fr-FR"], ["zh-Hans"], []] {
+            let page = try #require(try await decodedLogPages(["201": [row]], languages: languages)["201"])
+            #expect(page.entries.first?.text == texts["en"])
+        }
+
+        h.send(.connected)
+        let delivery = h.delivery(1, "서버 도구", "배포 도우미: \(texts[language] ?? "Kim a rédigé le rapport.")", at: at)
+        h.resolve(delivery)
+        #expect(h.identifiedDeliveries.elements == (language == "fr" ? [] : [delivery.id]))
+        #expect(h.identified.elements.map(\.cleanBody) == (language == "fr" ? [] : [texts[language]!]))
+    }
+
+    @Test("A notification cut at the storage limit is identified by the message it was cut from")
+    func cutDeliveryIsIdentified() throws {
+        try withBoard { h, board, flush in
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: flush)
+            let at = h.clock.now()
+            let text = "```\n[ 서버 ] 목록\n" + (1...200).map { "node-\($0)" }.joined(separator: "\n") + "\n```"
+            let row = DoorayChannelLogEntry(
+                id: "5", channelId: "201", seq: 5, type: 2, senderId: "777", senderName: "배포 봇",
+                sentAt: at, text: text, isBotMessage: true, attachment: nil
+            )
+            h.fetcher.pages.value = ["201": page(row)]
+            h.send(.message(channelId: "201", seq: 5))
+            let delivery = h.delivery(1, "서버 도구", String("배포 봇: \(text)".prefix(1024)), at: at)
+            _ = board.showBatch([delivery], bypassFilter: true)
+            h.resolve(delivery)
+            h.scheduler.advance(by: 6, drain: flush)
+            #expect(h.identified.elements.compactMap(\.channelId) == ["201"])
+            let shown = try #require(board.snapshot.cards.first?.messages.first)
+            #expect(shown.channelSeq == 5 && shown.cleanBody.hasSuffix("node-200"))
+        }
+    }
+
+    @Test("The same alert posted to two rooms belongs to the one a fresh room list names",
+          arguments: ["confirmed", "renamed", "twin", "untitledOnly", "reloadFails"])
+    func sameBodyIsSettledByTitle(scenario: String) throws {
+        try withBoard { h, _, flush in
+            if scenario == "twin" {
+                let twin = h.room("202", title: "서버 도구", seq: 9, read: 4)
+                h.fetcher.directory.withLock { $0?.append(twin) }
+            }
+            h.send(.connected)
+            h.scheduler.advance(by: 60, drain: flush)
+            func loads() -> Int { h.fetcher.requests.elements.filter { $0 == "all" }.count }
+            #expect(loads() == 1)
+            let at = h.clock.now()
+            let other = scenario == "twin" ? "202" : "301"
+            func row(_ room: String) -> DoorayChannelLogsPage {
+                page(DoorayChannelLogEntry(
+                    id: "5", channelId: room, seq: 5, type: 2, senderId: "777", senderName: "감시 봇",
+                    sentAt: at, text: "디스크 사용량 경고", isBotMessage: true, attachment: nil
+                ))
+            }
+            h.fetcher.pages.value = ["201": row("201"), other: row(other)]
+            h.send(.message(channelId: "201", seq: 5))
+            h.send(.message(channelId: other, seq: 5))
+            // The server knows a rename that no event has reported yet.
+            if scenario == "renamed" {
+                h.fetcher.directory.withLock { rooms in
+                    rooms = rooms?.map { room in
+                        switch room.channelId {
+                        case "201": h.room("201", title: "옛 서버 도구", seq: 9, read: 4)
+                        case "301": h.room("301", title: "서버 도구", seq: 9, read: 4)
+                        default: room
+                        }
+                    }
+                }
+            }
+            if scenario == "reloadFails" { h.fetcher.directory.value = nil }
+            let title = scenario == "untitledOnly" ? "모르는 방" : "서버 도구"
+            h.resolve(h.delivery(1, title, "감시 봇: 디스크 사용량 경고", at: at))
+            h.scheduler.advance(by: 6, drain: flush)
+            let expected: [String] = switch scenario {
+            case "confirmed": ["201"]
+            case "renamed": ["301"]
+            default: []
+            }
+            #expect(h.identified.elements.compactMap(\.channelId) == expected)
+            // A title that cannot settle the tie gives no reason to load the list again.
+            #expect(loads() == (["confirmed", "renamed", "reloadFails"].contains(scenario) ? 2 : 1))
+
+            // The list just loaded also covers the messages delivered before it.
+            guard scenario == "confirmed" else { return }
+            h.resolve(h.delivery(2, title, "감시 봇: 디스크 사용량 경고", at: at.addingTimeInterval(0.1)))
+            #expect(h.identified.elements.compactMap(\.channelId) == ["201", "201"])
+            #expect(loads() == 2)
         }
     }
 
@@ -4317,8 +4428,9 @@ struct RoomReadSynchronizerTests {
             h.send(.disconnected)
             h.send(.connected)
             #expect(h.fetcher.logRequests.elements == ["1", "2", "1", "2", "1", "2"])
-            #expect(h.identifiedDeliveries.elements == (scenario == .caughtUp ? [delivery.id] : []))
-            #expect(h.identified.elements.compactMap(\.channelSeq) == (scenario == .caughtUp ? [11] : []))
+            // The room list loaded since the delivery names Room 1 only, whatever Room 2 holds.
+            #expect(h.identifiedDeliveries.elements == [delivery.id])
+            #expect(h.identified.elements.compactMap(\.channelSeq) == [11])
         }
     }
 
@@ -4392,8 +4504,8 @@ struct RoomReadSynchronizerTests {
             case .beforeWindowEndSmallDirectory, .afterWindowEndWithQueuedMatch: ["1", "2"]
             }
             #expect(h.fetcher.logRequests.elements == expectedRequests)
-            let identified = scenario == .afterWindowEnd || scenario == .beforeWindowEnd
-            #expect(h.identified.elements.compactMap(\.channelId) == (identified ? ["1"] : []))
+            // The same words in Room 2 do not matter: the reloaded list gives the title to Room 1.
+            #expect(h.identified.elements.compactMap(\.channelId) == ["1"])
         }
     }
 
@@ -4718,7 +4830,7 @@ struct RoomReadSynchronizerTests {
     }
 
     private func decodedLogPages(
-        _ rowsByRoom: [String: [String]], pagination: [String: String] = [:]
+        _ rowsByRoom: [String: [String]], pagination: [String: String] = [:], languages: [String] = ["ko-KR", "en-KR"]
     ) async throws -> [String: DoorayChannelLogsPage] {
         var pages: [String: DoorayChannelLogsPage] = [:]
         try await withTempDirectoryAsync { dir in
@@ -4744,7 +4856,8 @@ struct RoomReadSynchronizerTests {
             let session = URLSession(configuration: config)
             defer { session.invalidateAndCancel() }
             let enricher = DoorayAttachmentEnricher(
-                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host), session: session, scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil
+                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host), session: session, scheduler: FakeScheduler(clock: FakeClock()), callbackQueue: nil,
+                preferredLanguages: { languages }
             )
             for id in rowsByRoom.keys.sorted() {
                 let page: DoorayChannelLogsPage? = await withCheckedContinuation { done in

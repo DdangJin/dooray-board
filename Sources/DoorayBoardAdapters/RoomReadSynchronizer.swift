@@ -320,6 +320,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var isLoadingDirectory = false
     private var hasDirectory = false
     private var hasCompleteTitles = false
+    // When the current titles were requested. A message delivered earlier was announced under one of them.
+    private var titlesConfirmedAt: Date?
     private var canIdentifyByTitle: Bool { hasCompleteTitles && directoryWatcher?.hasUsableTitleDirectory != false }
     private var membershipRetriedThrough: UInt64 = 0
     private var pendingPublications = 0
@@ -599,6 +601,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             if let boundary = sample.generationBeganAt {
                 observingMessagesSince = accountGeneration == nil ? nil : boundary
                 resetIdentification()
+                titlesConfirmedAt = nil
                 // Pending deliveries refer to the old dates, even when a
                 // correction makes the old and new wall-time ranges overlap.
                 unidentified.removeAll()
@@ -651,6 +654,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         isLoadingDirectory = false
         hasDirectory = false
         hasCompleteTitles = false
+        titlesConfirmedAt = nil
         membershipRetriedThrough = 0
         pendingPublications = 0
         // Retain only the hint needed to choose fresh work, never the old lookup or publication.
@@ -867,6 +871,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 }
                 sync.setDirectoryReady(true)
                 sync.hasCompleteTitles = update == .complete
+                sync.titlesConfirmedAt = sync.hasCompleteTitles && publication == .accepted ? requestedAt : nil
                 sync.scheduleMembershipRecheck()
                 if sync.hasCompleteTitles {
                     sync.titledRooms = served.reduce(into: [:]) { $0[$1.receipt.channelId] = $1.trimmedTitle }
@@ -1399,6 +1404,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         }
         let handler = onResolved
         var remaining: [Unidentified] = []
+        var needsFreshTitles = false
         for var item in unidentified {
             guard let rooms = round[item.delivery.id] else {
                 remaining.append(item)
@@ -1414,8 +1420,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 }
                 continue
             }
-            var matches: [DoorayNotification] = []
-            var matchIsBot = false
+            var matches: [(message: DoorayNotification, isBot: Bool)] = []
             var ambiguousUpload = false
             var unprovenOpponent = false
             for room in rooms {
@@ -1448,13 +1453,28 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 }
                 if ambiguousUpload { break }
                 if let newest {
-                    matches.append(newest)
-                    matchIsBot = newestIsBot
+                    matches.append((newest, newestIsBot))
+                }
+            }
+            // The same alert can be posted to several rooms, but its title names the one it was announced for.
+            // A rename may not have been reported yet, so only titles loaded after the delivery can tell.
+            var awaitsTitles = false
+            if verifiesAccountOwnedTitles, !ambiguousUpload, matches.count > 1, rooms.allSatisfy({ pages[$0] != nil }) {
+                let named = matches.filter { match in
+                    match.message.channelId.map { titled.contains($0) || item.directOpponents[$0] != nil } == true
+                }
+                if named.count == 1 {
+                    if let titlesConfirmedAt, titlesConfirmedAt > item.delivery.deliveredDate {
+                        matches = named
+                    } else {
+                        awaitsTitles = item.attempts < Self.maxIdentifyAttempts
+                    }
                 }
             }
             // A failed, incomplete, or truncated log could hide a second match.
             let earliestMatch = item.delivery.deliveredDate.addingTimeInterval(-Self.matchWindow)
-            let match = matches.first
+            let match = matches.first?.message
+            let matchIsBot = matches.first?.isBot == true
             let hasSender = match?.sender.map { ChannelTitleMatcher.normalize($0).isEmpty } == false
             let titleNamesRoom = match?.channelId.map { titled == [$0] } == true
             // Only a DM or a service room such as Dooray! News notifies without naming the sender.
@@ -1474,7 +1494,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 continue
             }
             guard let reason else {
-                let message = matches[0]
+                let message = matches[0].message
                 let id = item.delivery.id
                 let deliver: @Sendable () -> Void = { [logger] in
                     handler?(message, id)
@@ -1510,6 +1530,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             logger?.log("read-sync", "roomUnidentified", fields: [
                 "reason": .code(reason), "candidates": .number(rooms.count), "attempt": .number(item.attempts),
             ])
+            if awaitsTitles {
+                needsFreshTitles = true
+                remaining.append(item)
+                continue
+            }
             // Confirmed competing matches cannot become unique by rereading the logs.
             guard !ambiguousUpload, matches.count <= 1, item.attempts < Self.maxIdentifyAttempts else { continue }
             let isTransient = switch reason {
@@ -1522,6 +1547,10 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         }
         unidentified = remaining
         isIdentifying = false
+        if needsFreshTitles {
+            directoryReloadDue = true
+            lookUpNextRead()
+        }
         identifyNext()
     }
 
@@ -1604,19 +1633,22 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     ) -> DoorayNotification? {
         guard entry.channelId == room,
               abs(entry.sentAt.timeIntervalSince(delivery.deliveredDate)) <= matchWindow else { return nil }
-        let body = entry.displayText
-        var message = NotificationClassifier.makeNotification(
-            recId: 0, title: delivery.title, subtitle: nil, body: body, deliveredDate: entry.sentAt, isTest: false,
-            channelId: room, rule: MentionRule(), explicitSender: entry.senderName(resolving: names), inferSenderFromBody: false,
-            channelLogId: entry.channelLogId, channelSeq: entry.seq, originalBody: entry.rawText
-        )
-        // The delivery is already classified. Only its room is new.
-        message.priority = delivery.priority
-        message.tenantHost = delivery.tenantHost
-        message.roomReadAccountGeneration = delivery.roomReadAccountGeneration
-        message.tenantDiscriminator = delivery.tenantDiscriminator
-        message.isCaptionedPhoto = entry.isImageFile && body == entry.text
-        return delivery.matchesDelivery(of: message, within: matchWindow) ? message : nil
+        func candidate(_ body: String, originalBody: String?) -> DoorayNotification? {
+            var message = NotificationClassifier.makeNotification(
+                recId: 0, title: delivery.title, subtitle: nil, body: body, deliveredDate: entry.sentAt, isTest: false,
+                channelId: room, rule: MentionRule(), explicitSender: entry.senderName(resolving: names), inferSenderFromBody: false,
+                channelLogId: entry.channelLogId, channelSeq: entry.seq, originalBody: originalBody
+            )
+            // The delivery is already classified. Only its room is new.
+            message.priority = delivery.priority
+            message.tenantHost = delivery.tenantHost
+            message.roomReadAccountGeneration = delivery.roomReadAccountGeneration
+            message.tenantDiscriminator = delivery.tenantDiscriminator
+            message.isCaptionedPhoto = entry.isImageFile && body == entry.text
+            return delivery.matchesDelivery(of: message, within: matchWindow) ? message : nil
+        }
+        return candidate(entry.displayText, originalBody: entry.rawText)
+            ?? entry.translations.lazy.compactMap { candidate($0, originalBody: nil) }.first
     }
 
     private func fetch(

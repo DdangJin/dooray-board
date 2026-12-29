@@ -39,6 +39,31 @@ package enum ServerLogContent {
         }
     }
 
+    private static let translatedKeys = ["text", "title", "value", "pretext", "fallback"]
+
+    /// App messages carry their translations beside the default text: `texts` beside `text`, `titles` beside `title`.
+    /// Returns the row, with its attachments and their fields, in the first of `languages` that it offers.
+    package static func localized(_ row: [String: Any], languages: [String]) -> [String: Any] {
+        var row = row
+        for key in translatedKeys {
+            guard let translations = row[key + "s"] as? [String: Any], row[key] is String else { continue }
+            let text = languages.lazy.compactMap { language in
+                translations[language.prefix { $0 != "-" && $0 != "_" }.lowercased()] as? String
+            }.first { !$0.isEmpty }
+            if let text { row[key] = text }
+        }
+        for key in ["attachments", "fields"] {
+            guard let items = row[key] as? [[String: Any]], !items.isEmpty else { continue }
+            row[key] = items.map { localized($0, languages: languages) }
+        }
+        return row
+    }
+
+    /// Every wording of an app message. Messenger announces it in its own language, which may not be the Mac's.
+    package static func translations(of row: [String: Any]) -> [String] {
+        (row["texts"] as? [String: Any])?.values.compactMap { $0 as? String }.filter { !$0.isEmpty } ?? []
+    }
+
     /// A link preview updates the row as well, but only the sender's own edit sets this flag.
     package static func isEdited(_ row: [String: Any]) -> Bool { integer(row["flags"]) == 2 }
 

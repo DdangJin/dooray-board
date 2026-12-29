@@ -379,7 +379,8 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
     }
 
     static func decode(
-        _ data: Data, memberId: String, logger: (any LoggerPort)? = nil, originals: RecentOriginals? = nil
+        _ data: Data, memberId: String, logger: (any LoggerPort)? = nil, originals: RecentOriginals? = nil,
+        languages: [String] = Locale.preferredLanguages
     ) -> (pong: Bool, events: [ThreadSocketEvent]) {
         guard let frame = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let type = frame["type"] as? String else { return (false, []) }
@@ -396,12 +397,12 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         let payload = frame["content"] is NSNull ? frame["contents"] : frame["content"] ?? frame["contents"]
         let events: [ThreadSocketEvent]
         if let row = payload as? [String: Any] {
-            guard let event = decodeRow(row, kind: inbound, memberId: memberId, originals: originals) else { return (false, []) }
+            guard let event = decodeRow(row, kind: inbound, memberId: memberId, originals: originals, languages: languages) else { return (false, []) }
             events = [event]
         } else if let rows = payload as? [Any] {
             events = rows.compactMap { raw in
                 guard let row = raw as? [String: Any] else { return nil }
-                return decodeRow(row, kind: inbound, memberId: memberId, originals: originals)
+                return decodeRow(row, kind: inbound, memberId: memberId, originals: originals, languages: languages)
             }
         } else {
             return (false, [])
@@ -433,7 +434,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
     }
 
     private static func decodeRow(
-        _ row: [String: Any], kind: Inbound, memberId: String, originals: RecentOriginals?
+        _ row: [String: Any], kind: Inbound, memberId: String, originals: RecentOriginals?, languages: [String]
     ) -> ThreadSocketEvent? {
         guard let channelId = row["channelId"] as? String,
               DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else { return nil }
@@ -442,7 +443,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             let seq = DoorayChannelLogEntry.positiveSequence(in: row)
             // The user's own messages are never delivered as notifications.
             if let originals, let seq, row["senderId"] as? String != memberId {
-                originals.record(row, channelId: channelId, seq: seq)
+                originals.record(ServerLogContent.localized(row, languages: languages), channelId: channelId, seq: seq)
             }
             // Only a thread's log names a parent room.
             guard let parent = row["parentChannelId"], !(parent is NSNull) else {
@@ -451,7 +452,8 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             guard DoorayDeepLinkResolver.isStrictAsciiDigits(parent as? String) else { return nil }
             return .changed(channelId: channelId, seq: seq)
         case .channelLogUpdate:
-            guard let seq = DoorayChannelLogEntry.positiveSequence(in: row), let text = DoorayChannelLogEntry.editedText(of: row) else { return nil }
+            guard let seq = DoorayChannelLogEntry.positiveSequence(in: row), 
+                  let text = DoorayChannelLogEntry.editedText(of: ServerLogContent.localized(row, languages: languages)) else { return nil }
             return .messageChanged(MessageChange(channelId: channelId, seq: seq, kind: .edited(text)))
         case .channelLogDelete:
             guard let seq = DoorayChannelLogEntry.positiveSequence(in: row) else { return nil }
