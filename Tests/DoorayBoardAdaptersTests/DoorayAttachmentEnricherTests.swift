@@ -3751,6 +3751,8 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    private static let notificationPreferencesPath = "/messenger/v1/api/member/preferences"
+
     private static func profileFixture(_ request: URLRequest, member: String) throws -> (HTTPURLResponse, Data) {
         let url = try #require(request.url)
         let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
@@ -4190,6 +4192,8 @@ struct DoorayAttachmentEnricherTests {
             let handler: @Sendable (DeferredWAPIResponse.Response) -> Void = { response in
                 let request = response.transport.request
                 let url = request.url!
+                // Notification settings are fetched beside the directory and identify nothing.
+                if url.path == Self.notificationPreferencesPath { return response.send(Data(), status: 404) }
                 let query = url.lastPathComponent == "logs" ? (url.query.map { "?\($0)" } ?? "") : ""
                 paths.append(url.path + query)
                 switch url.path {
@@ -4387,6 +4391,10 @@ struct DoorayAttachmentEnricherTests {
             for registeredHost in [host, otherHost] {
                 StubURLProtocol.register(host: registeredHost) { request in
                     let url = try #require(request.url)
+                    // Notification settings are fetched beside the directory and are not a room follow-up.
+                    if url.path == Self.notificationPreferencesPath {
+                        return (try #require(HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)), Data())
+                    }
                     let alreadySent = requests.elements.contains("\(host)\(lookup)")
                     requests.append("\(registeredHost)\(url.path)")
                     if url.path == profile { return try Self.profileFixture(request, member: "910") }
@@ -4469,6 +4477,9 @@ struct DoorayAttachmentEnricherTests {
             if followup == .cutoff { expected.append(detail) }
             if rotation == .stable || rotation == .accountBeforeRetry { expected.append(lookup) }
             #expect(requests.elements == expected.map { "\(host)\($0)" })
+            // Submit the settings request before the session is invalidated.
+            sync.flushForTesting()
+            _ = enricher.attemptedCountForTesting
         }
     }
 

@@ -143,6 +143,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let accountGenerationProvider: (@Sendable () -> UInt64)?
     private let matchesObservedViewer: @Sendable (String, String) -> Bool
     private let sessionObserver: (any AuthenticatedSessionObserving)?
+    private let notificationContext: MessengerNotificationContext?
     private var tenantHost: String?
     private var startupThreadCandidates: (host: String?, ids: Set<String>)?
     private var tenantDiscriminator: String?
@@ -322,8 +323,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         eventStream: (any ThreadEventStreaming)? = nil,
         apiHostProvider: (@Sendable () -> String?)? = nil,
         accountGenerationProvider: (@Sendable () -> UInt64)? = nil,
+        notificationContext: MessengerNotificationContext? = nil,
         matchesObservedViewer: @escaping @Sendable (_ host: String, _ viewer: String) -> Bool = { _, _ in true }
     ) {
+        self.notificationContext = notificationContext
         self.logsFetcher = logsFetcher
         self.sessionObserver = logsFetcher as? any AuthenticatedSessionObserving
         self.eventStream = eventStream
@@ -650,6 +653,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 enqueueDetailLocked(thread.channelId)
             }
             refreshPendingLocked()
+        case .settingsChanged:
+            guard socketConnected else { return }
+            emitRoomSyncSignal(.settingsChanged)
         }
     }
 
@@ -1700,13 +1706,21 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private func exclusionLocked(_ entry: DoorayChannelLogEntry, rule: MentionRule?, followEpoch: UInt64? = nil) -> LogValue? {
         guard let thread = feedThreads[entry.channelId] else { return "untracked" }
-        guard !entry.displayText.isEmpty || entry.attachment != nil else { return "empty" }
         if let viewer = thread.viewerId, let currentViewerId, viewer != currentViewerId { return "accountChanged" }
-        if let me = viewerId(for: thread) {
-            if entry.senderId == me { return "self" }
-            if entry.mentionedMemberIds.contains(me) { return nil }
-        }
-        guard thread.isFollowing, followEpoch == nil || followEpoch == thread.replyState.followEpoch else { return "notFollowing" }
+        let message = MessengerNotificationRule.Message(entry, viewerId: viewerId(for: thread))
+        let suppression = MessengerNotificationRule.suppression(
+            of: message,
+            in: .thread(
+                isFollowing: thread.isFollowing && (followEpoch == nil || followEpoch == thread.replyState.followEpoch),
+                parentNotification: notificationContext?.roomNotification(
+                    thread.parentChannelId, tenantHost: tenantHost, accountGeneration: accountGeneration
+                ) ?? .unknown
+            ),
+            account: notificationContext?.account(tenantHost: tenantHost, accountGeneration: accountGeneration),
+            now: entry.sentAt, calendar: calendar.calendar
+        )
+        if let suppression { return .code(suppression.rawValue) }
+        if message.mentionsViewer { return nil }
         if entry.isBotMessage, let rule,
            !NotificationClassifier.containsMentionKeyword(in: entry.displayText, rule: rule),
            !NotificationClassifier.attachmentMentionsUser(entry.attachment, rule: rule) { return "bot" }

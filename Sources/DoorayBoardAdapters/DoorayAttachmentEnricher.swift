@@ -21,6 +21,8 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
     /// What the row says happened to the message since it was sent.
     var change: MessageChange.Kind?
     var hasUnverifiedMemberSender = false
+    /// An AI bot's intermediate output, which Messenger never announces.
+    var isReasoning = false
     // The thread started from this row, and when it last received a reply.
     var threadChannelId: String?
     var threadUpdatedAt: Date?
@@ -373,6 +375,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         case members
         case channelLogs(String)
         case rooms(String?)
+        case notificationSettings
 
         var measurement: MemoryOperation? {
             switch self {
@@ -380,7 +383,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             case .channelLogs: .channelLogsRequest
             case .members: .memberRequest
             case .socketAuthorization: .socketAuthorization
-            case .rooms: nil
+            case .rooms, .notificationSettings: nil
             case .mediaPreview: nil // Already covers the entire download, including any retry.
             }
         }
@@ -405,6 +408,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             case .rooms(let id):
                 fields["operation"] = "rooms"
                 fields["channelId"] = .id(id)
+            case .notificationSettings:
+                fields["operation"] = "notificationSettings"
             }
             return fields
         }
@@ -1904,6 +1909,47 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
     }
 
+    public func fetchNotificationAccount(
+        roomScope: RoomRequestScope, completion: @escaping @Sendable (MessengerNotificationRule.Account?) -> Void
+    ) {
+        let cbQueue = callbackQueue
+        enrichQueue.async { [weak self] in
+            guard let self else { return Self.deliverOnQueue(cbQueue) { completion(nil) } }
+            let tenant = self.currentTenant()
+            guard let requiredAccount = self.confirmedRoomAccount(for: roomScope, tenant: tenant) else {
+                return Self.deliverOnQueue(cbQueue) { completion(nil) }
+            }
+            self.fetchNotificationSettingOnQueue(
+                "/messenger/v1/api/member/preferences", tenant: tenant, requiredAccount: requiredAccount,
+                decode: MessengerNotificationRule.Account.init(preferences:)
+            ) { [weak self] account in
+                guard let self, let account else { return Self.deliverOnQueue(cbQueue) { completion(nil) } }
+                self.fetchNotificationSettingOnQueue(
+                    "/v2/wapi/members/me/settings/stream.push.receive-time", tenant: tenant, requiredAccount: requiredAccount,
+                    decode: { ($0["content"] as? [String: Any]).flatMap(MessengerNotificationRule.ReceiveWindow.init(setting:)) }
+                ) { [weak self] window in
+                    guard let self else { return Self.deliverOnQueue(cbQueue) { completion(nil) } }
+                    var account = account
+                    account.receiveWindow = window
+                    self.deliverTenantResult(account, fallback: nil, tenant: tenant, requiredAccount: requiredAccount, completion: completion)
+                }
+            }
+        }
+    }
+
+    private func fetchNotificationSettingOnQueue<Setting: Sendable>(
+        _ path: String, tenant: Tenant, requiredAccount: String, decode: @escaping @Sendable ([String: Any]) -> Setting?,
+        completion: @escaping @Sendable (Setting?) -> Void
+    ) {
+        fetchAuthenticatedWAPIAsync(
+            path: path, operation: .notificationSettings, expectedHost: tenant.host, tenant: tenant, requiredAccount: requiredAccount
+        ) { [weak self] data, owner in
+            guard let self else { return completion(nil) }
+            let setting = owner == tenant ? self.decodeWAPIResult(from: data).flatMap(decode) : nil
+            self.enrichQueue.async { completion(setting) }
+        }
+    }
+
     private func startPendingThreadDetails() {
         let tenant = currentTenant()
         guard !pendingThreadDetails.isEmpty else { return }
@@ -2372,6 +2418,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             mentionedMemberIds: mentionedMemberIds
         )
         if !isEvent { entry.rawText = rawText }
+        entry.isReasoning = log["isReasoning"] as? Bool == true
         entry.translations = translations
         entry.change = ServerLogContent.isDeleted(log) ? .deleted : DoorayChannelLogEntry.editedText(of: log).map { .edited($0) }
         if let thread = log["thread"] as? [String: Any], let id = thread["channelId"] as? String,

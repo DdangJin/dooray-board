@@ -963,7 +963,7 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.watcher.recentNotifications.compactMap(\.channelSeq).sorted() == [4, 6])
         let decisions = h.logger.messages.filter { $0.contains("event=filtered") || $0.contains("event=detected") }
         #expect(decisions.contains { $0.contains("reason=notFollowing") && $0.contains("seq=3 threadId=9101") })
-        #expect(decisions.contains { $0.contains("reason=self") && $0.contains("seq=5 threadId=9101") })
+        #expect(decisions.contains { $0.contains("reason=ownMessage") && $0.contains("seq=5 threadId=9101") })
         #expect(decisions.contains { $0.contains("event=detected") && $0.contains("seq=4 ") && $0.contains("threadId=9101") })
         #expect(!decisions.contains { $0.contains("동명이인") || $0.contains("발신자") || $0.contains("memberId") })
     }

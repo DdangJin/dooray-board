@@ -16,6 +16,8 @@ public enum ThreadSocketEvent: Equatable, Sendable {
     case read(channelId: String, through: Int64)
     case messageChanged(MessageChange)
     case renamed(channelId: String, title: String)
+    /// A room's or the account's preferences changed.
+    case settingsChanged
     case disconnected
 }
 
@@ -362,6 +364,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
     private enum Inbound {
         case channelLogCreate, channelLogUpdate, channelLogDelete, channelCreate, channelUpdate
         case threadChannelMemberJoin, threadChannelMemberLeave, channelMemberReadSeqUpdate
+        case channelPreferenceUpdate, memberPreferenceUpdate
 
         init?(normalized: String) {
             switch normalized {
@@ -373,6 +376,8 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             case "threadchannelmemberjoin": self = .threadChannelMemberJoin
             case "threadchannelmemberleave": self = .threadChannelMemberLeave
             case "channelmemberreadsequpdate": self = .channelMemberReadSeqUpdate
+            case "channelpreferenceupdate": self = .channelPreferenceUpdate
+            case "memberpreferenceupdate": self = .memberPreferenceUpdate
             default: return nil
             }
         }
@@ -394,6 +399,8 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         let kind = type.filter { !$0.isWhitespace }.lowercased() + action.filter { !$0.isWhitespace }.lowercased()
         if kind == "pong" { return (true, []) }
         guard let inbound = Inbound(normalized: kind) else { return (false, []) }
+        // Account preferences name no room, and either change is answered by one reload.
+        if inbound == .channelPreferenceUpdate || inbound == .memberPreferenceUpdate { return (false, [.settingsChanged]) }
         let payload = frame["content"] is NSNull ? frame["contents"] : frame["content"] ?? frame["contents"]
         let events: [ThreadSocketEvent]
         if let row = payload as? [String: Any] {
@@ -426,7 +433,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
                         "channelId": .id(id), "readSeq": .number(seq),
                     ])
                 // Ordinary rooms are far busier than threads. The heartbeat record carries their count instead.
-                case .connected, .disconnected, .message, .messageChanged, .renamed: break
+                case .connected, .disconnected, .message, .messageChanged, .renamed, .settingsChanged: break
                 }
             }
         }
@@ -475,6 +482,8 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             guard row["memberId"] as? String == memberId,
                   let through = DoorayChannelLogEntry.wireSequence(row["readSeq"]) else { return nil }
             return .read(channelId: channelId, through: through)
+        case .channelPreferenceUpdate, .memberPreferenceUpdate:
+            return .settingsChanged
         }
         return .changed(channelId: channelId)
     }

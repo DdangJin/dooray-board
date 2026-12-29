@@ -171,7 +171,7 @@ struct RoomReadSynchronizerTests {
             _ id: String, title: String? = nil, opponent: String? = nil, seq: Int64, read: Int64, unread: Int64? = nil
         ) -> DoorayRoomSummary {
             DoorayRoomSummary(
-                channelId: id, isDirect: opponent != nil, title: title, opponentId: opponent,
+                channelId: id, kind: opponent != nil ? .direct : .group, title: title, opponentId: opponent,
                 seq: seq, readSeq: read, unreadCount: unread ?? max(0, seq - read), updatedAt: clock.now()
             )
         }
@@ -1421,7 +1421,7 @@ struct RoomReadSynchronizerTests {
         let detailReadAt = h.clock.now()
         let firstUnreadAt = detailReadAt.addingTimeInterval(10)
         h.fetcher.directory.value = [DoorayRoomSummary(
-            channelId: "101", isDirect: false, title: nil, opponentId: nil,
+            channelId: "101", title: nil, opponentId: nil,
             seq: 6, readSeq: nil, unreadCount: 2, updatedAt: detailReadAt
         )]
         h.send(.connected)
@@ -4818,7 +4818,7 @@ struct RoomReadSynchronizerTests {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
         #expect(DoorayRoomSummary.decode(list) == [
             DoorayRoomSummary(channelId: "101", title: "배포 알림", seq: 9, readSeq: 7, unreadCount: 2, updatedAt: date),
-            DoorayRoomSummary(channelId: "102", isDirect: true, opponentId: "901", seq: 4, readSeq: 4, unreadCount: 0, updatedAt: date),
+            DoorayRoomSummary(channelId: "102", kind: .direct, opponentId: "901", seq: 4, readSeq: 4, unreadCount: 0, updatedAt: date),
         ])
         let thread = Data(#"{"result":{"content":{"channelId":"103","type":"thread","seq":1,"readSeq":0}}}"#.utf8)
         #expect(DoorayRoomSummary.decode(thread) == [])

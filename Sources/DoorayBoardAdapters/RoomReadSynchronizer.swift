@@ -8,24 +8,51 @@ public enum RoomSyncSignal: Equatable, Sendable {
     /// A room received a message.
     case message(channelId: String, seq: Int64? = nil)
     case renamed(channelId: String, title: String)
+    /// A room's or the account's notification setting changed. The event does not carry the new value reliably.
+    case settingsChanged
 }
 
 public struct DoorayRoomSummary: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case direct, group, bot, me, other
+
+        init(wireType: String) {
+            switch wireType {
+            case "direct", "directBot", "directNotice": self = .direct
+            case "private": self = .group
+            case "bot": self = .bot
+            case "me": self = .me
+            default: self = .other
+            }
+        }
+    }
+
     public let channelId: String
-    public let isDirect: Bool
+    public let kind: Kind
     public let title: String?
     public let opponentId: String?
+    public let notification: MessengerNotificationRule.Setting
+    /// The account the server answered for.
+    public let viewerId: String?
+    /// Kept only for an untitled room small enough to be named after its members.
+    public let memberIds: [String]?
     public let seq: Int64?
     public let readSeq: Int64?
     public let unreadCount: Int64?
     public let updatedAt: Date
 
+    public var isDirect: Bool { kind == .direct }
+
     public init(
-        channelId: String, isDirect: Bool = false, title: String? = nil, opponentId: String? = nil,
+        channelId: String, kind: Kind = .group, title: String? = nil, opponentId: String? = nil,
+        notification: MessengerNotificationRule.Setting = .unknown, viewerId: String? = nil, memberIds: [String]? = nil,
         seq: Int64?, readSeq: Int64?, unreadCount: Int64?, updatedAt: Date
     ) {
         self.channelId = channelId
-        self.isDirect = isDirect
+        self.kind = kind
+        self.notification = notification
+        self.viewerId = viewerId
+        self.memberIds = memberIds
         self.title = title
         self.opponentId = opponentId
         self.seq = seq.flatMap { $0 >= 0 ? $0 : nil }
@@ -50,10 +77,52 @@ public struct DoorayRoomSummary: Equatable, Sendable {
             let readSeq: Int64?
             let unreadCount: Int64?
             let updatedAt: Double?
+            let memberId: String?
+            let memberIds: [String]?
+            let notification: String?
+
+            private enum CodingKeys: String, CodingKey {
+                case channelId, type, title, opponentId, seq, readSeq, unreadCount, updatedAt, memberId, members, preferences
+            }
+
+            private struct Preference: Decodable {
+                struct Value: Decodable { let notification: String? }
+                let category: String?
+                let value: Value?
+
+                private enum CodingKeys: String, CodingKey { case category, value }
+
+                init(from decoder: any Decoder) throws {
+                    let row = try decoder.container(keyedBy: CodingKeys.self)
+                    category = try? row.decode(String.self, forKey: .category)
+                    value = try? row.decode(Value.self, forKey: .value)
+                }
+            }
+
+            init(from decoder: any Decoder) throws {
+                let row = try decoder.container(keyedBy: CodingKeys.self)
+                channelId = try row.decode(String.self, forKey: .channelId)
+                type = try row.decode(String.self, forKey: .type)
+                title = try row.decodeIfPresent(String.self, forKey: .title)
+                opponentId = try row.decodeIfPresent(String.self, forKey: .opponentId)
+                seq = try row.decodeIfPresent(Int64.self, forKey: .seq)
+                readSeq = try row.decodeIfPresent(Int64.self, forKey: .readSeq)
+                unreadCount = try row.decodeIfPresent(Int64.self, forKey: .unreadCount)
+                updatedAt = try row.decodeIfPresent(Double.self, forKey: .updatedAt)
+                // These only refine notifications, so a value of another shape must not cost the whole list.
+                memberId = try? row.decode(String.self, forKey: .memberId)
+                notification = (try? row.decode([Preference].self, forKey: .preferences))?
+                    .first { $0.category == "notification" }?.value?.notification
+                let isNamedAfterMembers = title?.isEmpty != false && Kind(wireType: type) != .direct
+                let members = isNamedAfterMembers ? try? row.decode([String].self, forKey: .members) : nil
+                memberIds = members.flatMap { $0.count <= maxNamedMembers ? $0 : nil }
+            }
         }
 
         let result: Result
     }
+
+    private static let maxNamedMembers = 50
 
     static func decode(_ data: Data, requestedRoom: String? = nil) -> [DoorayRoomSummary]? {
         guard let result = try? JSONDecoder().decode(Payload.self, from: data).result,
@@ -61,15 +130,20 @@ public struct DoorayRoomSummary: Equatable, Sendable {
               result.contents == nil || result.totalCount.map({ $0 <= rows.count }) != false else { return nil }
         // Verify the response before omitting threads: only a matching thread is an empty detail result.
         if let requestedRoom, rows.count != 1 || rows.first?.channelId != requestedRoom { return nil }
+        // A single silent room is off. A list without any setting means that the response no longer carries them.
+        let hasSettings = rows.contains { $0.notification != nil }
         var rooms: [DoorayRoomSummary] = []
         rooms.reserveCapacity(rows.count)
         for row in rows where row.type != "thread" {
             // Dropping a malformed room would make competing evidence look complete.
             guard DoorayDeepLinkResolver.isStrictAsciiDigits(row.channelId) else { return nil }
-            let isDirect = row.type == "direct"
+            let kind = Kind(wireType: row.type)
             rooms.append(DoorayRoomSummary(
-                channelId: row.channelId, isDirect: isDirect, title: row.title?.isEmpty == false ? row.title : nil,
-                opponentId: isDirect ? row.opponentId : nil,
+                channelId: row.channelId, kind: kind, title: row.title?.isEmpty == false ? row.title : nil,
+                // The opponent of a direct bot room is not a member whose name can be looked up.
+                opponentId: row.type == "direct" ? row.opponentId : nil,
+                notification: hasSettings ? .init(wireValue: row.notification) : .unknown,
+                viewerId: row.memberId, memberIds: row.memberIds,
                 seq: row.seq, readSeq: row.readSeq, unreadCount: row.unreadCount,
                 updatedAt: Date(timeIntervalSince1970: (row.updatedAt ?? 0) / 1_000)
             ))
@@ -112,6 +186,19 @@ public protocol RoomDirectoryFetching: AnyObject, Sendable {
         memberIds: Set<String>, roomScope: RoomRequestScope,
         completion: @escaping @Sendable ([String: String]) -> Void
     )
+
+    /// Fetches the account-wide notification settings; `nil` means that they could not be read.
+    func fetchNotificationAccount(
+        roomScope: RoomRequestScope, completion: @escaping @Sendable (MessengerNotificationRule.Account?) -> Void
+    )
+}
+
+public extension RoomDirectoryFetching {
+    func fetchNotificationAccount(
+        roomScope: RoomRequestScope, completion: @escaping @Sendable (MessengerNotificationRule.Account?) -> Void
+    ) {
+        completion(nil)
+    }
 }
 
 /// A room's title and read position as confirmed by the server.
@@ -278,6 +365,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private let directoryRetryScheduler: any SchedulerPort
     private let logger: (any LoggerPort)?
     private let directoryWatcher: DoorayLogWatcher?
+    private let notificationContext: MessengerNotificationContext?
     private let candidates: @Sendable (_ title: String, _ tenantHost: String?) -> Set<String>
     private let accountGenerationProvider: @Sendable (String?) -> UInt64?
     private let readClockGeneration: @Sendable () -> UInt64
@@ -340,6 +428,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var retry: (any SchedulerToken)?
     // A room with a title delivers under it, so it is never the source of a title that no room has.
     private var titledRooms: [String: String] = [:]
+    // Kept across reconnects of the same account when a later request fails.
+    private var notificationAccount: MessengerNotificationRule.Account?
     private var smallDirectory: Set<String>?
     private var directOpponents: [String: DirectOpponent]?
     private var observingMessagesSince: Date?
@@ -369,6 +459,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         logger: (any LoggerPort)? = nil,
         callbackQueue: DispatchQueue? = .main,
         directoryWatcher: DoorayLogWatcher? = nil,
+        notificationContext: MessengerNotificationContext? = nil,
         accountGenerationProvider: @escaping @Sendable (String?) -> UInt64?,
         readClockGeneration: @escaping @Sendable () -> UInt64,
         candidates: @escaping @Sendable (_ title: String, _ tenantHost: String?) -> Set<String> = { _, _ in [] },
@@ -385,6 +476,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         self.logger = logger
         self.callbackQueue = callbackQueue
         self.directoryWatcher = directoryWatcher
+        self.notificationContext = notificationContext
         self.accountGenerationProvider = accountGenerationProvider
         self.readClockGeneration = readClockGeneration
         self.candidates = candidates
@@ -483,6 +575,14 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 guard let self, self.connection == connection, self.tenantHost == tenantHost, self.isCurrentConnection,
                       self.directoryReadPositions.isListed(id), self.titledRooms[id] != title else { return }
                 // No later event repeats the new name, so a failed reload has to be retried.
+                self.directoryRecoveryPending = true
+                self.directoryReloadDue = true
+                self.lookUpNextRead()
+            }
+        case .settingsChanged:
+            let connection = connectionLock.withLock { latestConnection }
+            queue.async { [weak self] in
+                guard let self, self.connection == connection, self.tenantHost == tenantHost, self.isCurrentConnection else { return }
                 self.directoryRecoveryPending = true
                 self.directoryReloadDue = true
                 self.lookUpNextRead()
@@ -674,6 +774,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             directoryHost = tenantHost
             directoryReadPositions = RoomReadEvidence()
             failedReads.removeAll()
+            notificationAccount = nil
+            notificationContext?.clear()
         }
         retry?.cancel()
         retry = nil
@@ -886,10 +988,25 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                     sync.directOpponents = nil
                     sync.scheduleDirectoryReload(for: .recovery)
                 }
+                sync.updateNotificationSettings(from: rooms)
                 sync.logger?.log("read-sync", "directoryLoaded", fields: titleCounts)
                 for index in sync.unidentified.indices { sync.unidentified[index].isDue = true }
                 sync.lookUpNextRead()
                 sync.findMissedChanges()
+            }
+        }
+    }
+
+    private func updateNotificationSettings(from rooms: [DoorayRoomSummary]) {
+        guard let roomScope = roomRequestScope else { return }
+        let connection = connection
+        fetcher.fetchNotificationAccount(roomScope: roomScope) { [weak self] account in
+            self?.onQueue(for: connection) { sync in
+                sync.notificationAccount = account ?? sync.notificationAccount
+                sync.notificationContext?.replace(
+                    rooms: Dictionary(rooms.lazy.map { ($0.channelId, $0.notification) }, uniquingKeysWith: { $1 }),
+                    account: sync.notificationAccount, tenantHost: roomScope.host, accountGeneration: roomScope.accountGeneration
+                )
             }
         }
     }

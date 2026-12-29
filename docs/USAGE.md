@@ -234,6 +234,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 - **같은 답글을 두 경로로 받았을 때**: 먼저 받은 알림의 시각을 유지하고 서버에서 확인한 발신자와 파일명 또는 사진 설명을 표시합니다. 멘션 설정을 바꾸거나 보류를 해제해도 파일명과 그 안의 공백을 유지합니다.
 - **읽은 답글**: 최근 기록에 남은 답글은 같은 알림이 다시 도착해도 자동으로 열리지 않습니다. 최근 기록에서 직접 다시 볼 수 있습니다.
 - **팔로우 범위**: 보드가 직접 수집한 일반 답글은 팔로우 중인 글타래에서만 알립니다. 표시 전에 팔로우를 해제하면 대기 중인 일반 답글은 표시하지 않으며 다시 보기에도 넣지 않습니다. 이미 받은 답글은 다시 볼 수 있습니다. 팔로우하지 않아도 본인을 직접 멘션한 답글은 포함하며, 본인이 쓴 답글은 제외합니다.
+- **메신저 알림 설정**: 메신저에서 부모 대화방의 알림을 끄면 그 방의 글타래 답글도 표시하지 않습니다. 직접 멘션도 마찬가지입니다. 메신저에 등록한 수신 시간은 이 Mac의 시간대로 적용합니다.
   같은 수의 백틱 세 개 이상으로 열고 닫은 코드 블록 안의 멘션 링크는 직접 멘션으로 보지 않습니다.
 - **글타래 확인 전**: `개발팀 | 운영`처럼 구분자가 있는 이름도 일반 대화방으로 표시합니다. 글타래로 확인되면 부모방 숨김·VIP 설정을 적용합니다.
 - **글타래 VIP 별도 지정**: 부모방이 VIP여도 글타래를 따로 지정할 수 있습니다. 글타래 지정만 해제하면 부모방의 VIP 설정은 계속 적용됩니다.
@@ -476,7 +477,7 @@ macOS 집중 모드 연동으로 알림이 일시정지 중이면 보류 시간�
 |---|---|
 | `lastThreadSocketStatus` | 연결(`connected`), 첫 응답과 이후 약 1분 간격의 `pong`, 연결 시도 실패(`connectFailed`), 연결 후 단절(`disconnected`), 중지(`stopped`). `pong`의 `roomMessages`는 연결 이후 받은 일반 대화방 메시지 이벤트 수 |
 | `lastThreadSocketReceive` | WebSocket 수신. `channelCreate`는 글타래 생성, `channelLogCreate`는 답글, `channelMemberReadSeqUpdate`는 본인의 채널 읽음 순번 변경 |
-| `lastThreadWatcherStatus` | 글타래 조회·읽음·중복·알림 판정. `filtered reason=notFollowing`은 팔로우하지 않고 직접 멘션도 받지 않은 경우 |
+| `lastThreadWatcherStatus` | 글타래 조회·읽음·중복·알림 판정. `filtered reason=notFollowing`은 팔로우하지 않고 직접 멘션도 받지 않은 경우, `reason=roomOff`는 메신저에서 부모 대화방 알림을 끈 경우 |
 | `readSync` | 이번 실행에서 작동이 확인된 읽음 동기화 경로. `server`는 현재 연결에서 대화방 목록이 한 번 이상 반영된 상태, `messengerLog`는 감시 중 읽음 동기화에 쓰는 새 기록을 처리했고 지금도 같은 파일을 읽을 수 있는 상태, `serverAndMessengerLog`는 둘 다. `stopped`는 확인된 경로가 없는 상태 |
 | `messengerLog` | 메신저 로그 경로 유무만 표시. 읽을 수 없는 파일이나 업그레이드 전 남은 파일도 `present`일 수 있음. Dooray Messenger 4.1.1부터는 `missing`이 정상 |
 | `roomDirectory` | 서버 대화방 목록의 방 수(`rooms`), 제목 없는 단체 대화방 수(`untitledRooms`), 상대 이름을 얻지 못한 1:1 대화방 수(`unnamedDirect`) |

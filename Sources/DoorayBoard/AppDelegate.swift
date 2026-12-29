@@ -102,6 +102,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             apiHostProvider: { deepLinkResolver.apiHost },
             accountScopeProvider: { attachmentEnricher.observedLogAccount(forHost: $0) }
         )
+        let notificationContext = MessengerNotificationContext()
         let threadReplyWatcher = DoorayThreadReplyWatcher(
             logsFetcher: attachmentEnricher,
             settingsStore: settingsStore,
@@ -118,6 +119,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             eventStream: attachmentEnricher.makeThreadEventStream(),
             apiHostProvider: { deepLinkResolver.apiHost },
             accountGenerationProvider: { attachmentEnricher.observedAccountGeneration },
+            notificationContext: notificationContext,
             matchesObservedViewer: { attachmentEnricher.matchesObservedThreadViewer(host: $0, memberId: $1) }
         )
         doorayLogWatcher.onThreadCandidates = { [weak threadReplyWatcher] ids, tenantHost in
@@ -128,6 +130,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         let roomReadSynchronizer = RoomReadSynchronizer(
             fetcher: attachmentEnricher, clock: clock, logger: logger, directoryWatcher: doorayLogWatcher,
+            notificationContext: notificationContext,
             accountGenerationProvider: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: $0) },
             readClockGeneration: { doorayLogWatcher.captureReadClockGeneration() }
         ) { [weak doorayLogWatcher] rooms, update, tenantHost, accountGeneration, clockGeneration, isCurrent, published in
@@ -144,7 +147,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 generation = socketMemberId.flatMap {
                     attachmentEnricher.confirmedRoomAccountGeneration(forHost: tenantHost, memberId: $0)
                 }
-            case .disconnected, .read, .renamed:
+            case .disconnected, .read, .renamed, .settingsChanged:
                 generation = nil
             }
             roomReadSynchronizer.handle(signal, tenantHost: tenantHost, connectedAccountGeneration: generation)
