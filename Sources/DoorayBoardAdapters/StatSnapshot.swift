@@ -25,14 +25,6 @@ public struct StatSnapshot: Equatable, Sendable {
         return from(statBuffer: st)
     }
 
-    public static func capture(fileDescriptor fd: Int32) -> StatSnapshot {
-        var st = stat()
-        if fstat(fd, &st) != 0 {
-            return StatSnapshot(exists: false, mtimeSec: 0, mtimeNsec: 0, size: 0, inode: 0)
-        }
-        return from(statBuffer: st)
-    }
-
     private static func from(statBuffer st: stat) -> StatSnapshot {
         StatSnapshot(
             exists: true,
@@ -50,7 +42,6 @@ final class DirectoryEventMonitor {
     private let path: String
     private let queue: DispatchQueue
     private let onEvent: () -> Void
-    private let onOpenFailure: ((Int32) -> Void)?
 
     private var source: DispatchSourceFileSystemObject?
     private var fd: Int32 = -1
@@ -61,13 +52,11 @@ final class DirectoryEventMonitor {
     init(
         path: String,
         queue: DispatchQueue,
-        onEvent: @escaping () -> Void,
-        onOpenFailure: ((Int32) -> Void)? = nil
+        onEvent: @escaping () -> Void
     ) {
         self.path = path
         self.queue = queue
         self.onEvent = onEvent
-        self.onOpenFailure = onOpenFailure
     }
 
     func start() {
@@ -78,10 +67,7 @@ final class DirectoryEventMonitor {
     func ensureWatching() {
         guard isActive, source == nil else { return }
         let openedFD = open(path, O_EVTONLY)
-        guard openedFD >= 0 else {
-            onOpenFailure?(errno)
-            return
-        }
+        guard openedFD >= 0 else { return }
         fd = openedFD
         let newSource = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: openedFD,
@@ -182,20 +168,6 @@ final class FileEventMonitor {
         }
         source = newSource
         newSource.resume()
-    }
-
-    func reset() {
-        if let activeSource = source {
-            source = nil
-            fd = -1
-            activeSource.cancel()
-        } else if fd >= 0 {
-            close(fd)
-            fd = -1
-        }
-        if isActive {
-            ensureWatching()
-        }
     }
 
     func stop() {

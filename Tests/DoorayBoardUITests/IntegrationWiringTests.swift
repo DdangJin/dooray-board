@@ -92,7 +92,7 @@ final class IntegrationWiringTests: XCTestCase {
             channelId: "1001",
             rule: rule, channelSeq: 1
         )
-        let bot = NotificationClassifier.makeNotification(
+        var bot = NotificationClassifier.makeNotification(
             title: "Dooray! News",
             subtitle: nil,
             body: "Comment",
@@ -101,6 +101,7 @@ final class IntegrationWiringTests: XCTestCase {
             channelId: "1002",
             rule: rule, channelSeq: 2
         )
+        bot.roomReadAccountGeneration = 1
 
         coordinator.apply(engine.showBatch([dm, bot], bypassFilter: false))
         let board = try XCTUnwrap(coordinator.boardPanelForTesting)
@@ -129,9 +130,9 @@ final class IntegrationWiringTests: XCTestCase {
         coordinator.apply(engine.wakeDueSnoozedCards())
         XCTAssertGreaterThanOrEqual(coordinator.activeBannerCount, 1)
 
-        // Switch back to board & markChannelRead clears without undo history
+        // Switch back to board: a room the account read is cleared without undo history
         coordinator.apply(engine.setDisplayMode(.dedicatedBoard))
-        coordinator.apply(engine.markChannelRead(channelId: "1002"))
+        coordinator.apply(engine.markRoomsRead([RoomReadReceipt(channelId: "1002", through: 2)], tenantHost: nil, accountGeneration: 1))
         XCTAssertEqual(engine.snapshot.cards.count, 1)
         XCTAssertTrue(engine.snapshot.dismissedHistory.isEmpty)
     }
@@ -238,9 +239,11 @@ final class IntegrationWiringTests: XCTestCase {
         }
 
         func note(_ id: Int64, room: String, _ body: String, priority: PriorityTier = .dm) -> DoorayNotification {
-            DoorayNotification(title: "Room \(room)", subtitle: nil, body: body,
-                               cleanBody: body, priority: priority, deliveredDate: clock.now(),
-                               isTest: false, channelId: room, channelSeq: id)
+            var note = DoorayNotification(title: "Room \(room)", subtitle: nil, body: body,
+                                          cleanBody: body, priority: priority, deliveredDate: clock.now(),
+                                          isTest: false, channelId: room, channelSeq: id)
+            note.roomReadAccountGeneration = 1
+            return note
         }
         func shown(_ effects: [BoardEffect]) -> [UUID] {
             effects.compactMap { if case .showBanner(let note) = $0 { return note.id }; return nil }
@@ -296,7 +299,7 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertNil(originalA.summaryResult)
         XCTAssertNil(card.onHideBannerStack)
 
-        applyWhileHidden(engine.markChannelRead(channelId: "101"))
+        applyWhileHidden(engine.markRoomsRead([RoomReadReceipt(channelId: "101", through: 2)], tenantHost: nil, accountGeneration: 1))
         XCTAssertEqual(engine.visibleCount, 1)
         let afterRead = engine.snapshot
         XCTAssertEqual(afterRead.dailyHandledCount, beforeHide.dailyHandledCount + 2)
@@ -304,10 +307,11 @@ final class IntegrationWiringTests: XCTestCase {
         // A now exists only in history; B still exists in the hidden stack.
         clock.current = now.addingTimeInterval(4)
         clock.elapsedTime = .seconds(4)
-        let duplicateA = DoorayNotification(
+        var duplicateA = DoorayNotification(
             title: a.title, subtitle: nil, body: a.body, cleanBody: a.cleanBody,
             priority: .dm, deliveredDate: a.deliveredDate, isTest: false, channelId: a.channelId, channelSeq: 1
         )
+        duplicateA.roomReadAccountGeneration = a.roomReadAccountGeneration
         let duplicateEffects = engine.showBatch([duplicateA, b])
         XCTAssertTrue(enrichmentRequests(duplicateEffects).isEmpty)
         applyWhileHidden(duplicateEffects)
@@ -609,7 +613,7 @@ final class IntegrationWiringTests: XCTestCase {
         let server = MessengerServer()
         let context = MessengerNotificationContext()
         let threads = DoorayThreadReplyWatcher(
-            logsFetcher: server, settingsStore: settings, memberIdProvider: { nil }, activeChannelIdProvider: { nil },
+            logsFetcher: server, settingsStore: settings, memberIdProvider: { nil },
             clock: clock, calendar: FixedCalendar(), scheduler: InlineScheduler(), callbackQueue: nil,
             eventStream: stream, apiHostProvider: { host }, accountGenerationProvider: { 1 }, notificationContext: context
         )
@@ -766,8 +770,9 @@ final class IntegrationWiringTests: XCTestCase {
             overlay.onBannerActivated = { _, _ in actions += 1 }
             overlay.onBannerDismissed = { _ in actions += 1 }
             func show(_ id: Int) {
-                let note = DoorayNotification(title: "Room \(id)", subtitle: nil, body: "Text \(id)",
+                var note = DoorayNotification(title: "Room \(id)", subtitle: nil, body: "Text \(id)",
                                               deliveredDate: now, isTest: false, channelId: String(id), channelSeq: Int64(id))
+                note.roomReadAccountGeneration = 1
                 overlay.apply(engine.showBatch([note], bypassFilter: true))
             }
             show(1)
@@ -779,7 +784,9 @@ final class IntegrationWiringTests: XCTestCase {
             let originalButtonFrame = target.convert(target.bounds, to: nil)
             let originalParent = target.superview
             show(3)
-            overlay.apply(allRead ? engine.markAllRead() : engine.markChannelRead(channelId: "2"))
+            overlay.apply(allRead ? engine.markAllRead() : engine.markRoomsRead(
+                [RoomReadReceipt(channelId: "2", through: 2)], tenantHost: nil, accountGeneration: 1
+            ))
             show(4)
             overlay.refreshAppearance()
             overlay.bringBannersToFrontIfNeeded()

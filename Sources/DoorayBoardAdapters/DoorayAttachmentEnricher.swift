@@ -479,7 +479,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     // Legacy-only log processing does not claim that ownership.
     private enum ProvisionalScope { case legacy, legacyAfterBoundary, trackingThreads }
     private var provisionalScope = ProvisionalScope.legacy
-    private var profiledLogHosts: Set<String> = [] // Process-local evidence, never persisted.
+    private var profiledHosts: Set<String> = [] // Process-local evidence, never persisted.
     private var accountGeneration: UInt64 = 0
     private var tenant = Tenant() // Last generation applied to state on enrichQueue.
     private struct EnrichmentKey: Hashable {
@@ -930,20 +930,18 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         return true
     }
 
-    // The log watcher consumes observed ownership without requesting a profile. A changed
-    // session can invalidate that snapshot before a normal session observer runs,
-    // including while the connection is paused.
-    public func observedLogAccount(forHost host: String?) -> DoorayLogWatcher.AccountScope {
+    // Reports observed ownership without requesting a profile. A changed session can invalidate
+    // that snapshot before a normal session observer runs, including while the connection is paused.
+    public func observedAccount(forHost host: String?) -> RoomDirectory.AccountScope {
         tenantLock.withLock {
             if let host, let member = authenticatedMember, member.owner.host == host, member.owner == observedTenant,
                isObservedSessionCurrentLocked() {
-                return .init(generation: accountGeneration, discriminator: member.discriminator,
-                             session: .confirmed(member.owner.generation))
+                return .init(generation: accountGeneration, session: .confirmed(member.owner.generation))
             }
             if let host {
                 let provisionalFilesChanged = authenticatedMember == nil && provisionalScope == .trackingThreads
                     && observedTenant.host == host && observedSession?.value != nil && !isObservedSessionCurrentLocked()
-                if profiledLogHosts.contains(host) || provisionalFilesChanged {
+                if profiledHosts.contains(host) || provisionalFilesChanged {
                     return .init(generation: accountGeneration, session: .awaitingProfile)
                 }
             }
@@ -989,7 +987,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 accountGeneration &+= 1
             }
             authenticatedMember = (owner, discriminator, id)
-            profiledLogHosts.insert(host)
+            profiledHosts.insert(host)
             return true
         }
     }

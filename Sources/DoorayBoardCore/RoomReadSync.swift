@@ -82,17 +82,7 @@ public struct RoomDirectoryCounts: Equatable, Sendable {
     }
 }
 
-/// Which source can currently retire cards for rooms read in Messenger.
+/// Whether cards for rooms read in Messenger can currently be retired.
 public enum ReadSyncSource: String, Sendable {
-    case notRunning, server, messengerLog, serverAndMessengerLog, stopped
-
-    public static func resolve(isRunning: Bool, serverReady: Bool, messengerLogReady: Bool) -> ReadSyncSource {
-        guard isRunning else { return .notRunning }
-        switch (serverReady, messengerLogReady) {
-        case (true, true): return .serverAndMessengerLog
-        case (true, false): return .server
-        case (false, true): return .messengerLog
-        case (false, false): return .stopped
-        }
-    }
+    case notRunning, server, stopped
 }

@@ -309,10 +309,46 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
+    /// Lets a test fire the watcher's safety timer without moving the clock.
+    private final class SafetyTimer: SchedulerPort, @unchecked Sendable {
+        private struct Token: SchedulerToken {
+            let cancelAll: @Sendable () -> Void
+            func cancel() { cancelAll() }
+        }
+
+        private let base: FakeScheduler
+        private let armed = LockedBox<(serial: Int, action: (@Sendable () -> Void)?)>((0, nil))
+
+        init(base: FakeScheduler) { self.base = base }
+
+        func scheduleOnce(after delay: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            base.scheduleOnce(after: delay, action: action)
+        }
+
+        func scheduleRepeating(interval: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            let token = base.scheduleRepeating(interval: interval, action: action)
+            let serial = armed.withLock { armed -> Int in
+                armed = (armed.serial + 1, action)
+                return armed.serial
+            }
+            return Token { [armed] in
+                armed.withLock { if $0.serial == serial { $0.action = nil } }
+                token.cancel()
+            }
+        }
+
+        /// Returns whether a timer was armed to fire.
+        func fire() -> Bool {
+            guard let action = armed.value.action else { return false }
+            action()
+            return true
+        }
+    }
+
     private struct WatcherHarness {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
         let scheduler: FakeScheduler
-        let readClock: ReadClock
+        let safetyTimer: SafetyTimer
         let fetcher = MockLogsFetcher()
         let watcher: DoorayThreadReplyWatcher
         let emitted = LockedArray<DoorayNotification>()
@@ -325,16 +361,16 @@ struct ThreadAndAdapterResilienceTests {
             apiHostProvider: (@Sendable () -> String?)? = nil,
             accountGenerationProvider: (@Sendable () -> UInt64)? = nil,
             callbackQueue: DispatchQueue? = nil,
-            activeChannelIdProvider: @escaping @Sendable () -> String? = { nil },
             clockNotifications: NotificationCenter = NotificationCenter(),
             schedulerClock: FakeClock? = nil, minPollCooldown: TimeInterval = 0
         ) {
             scheduler = FakeScheduler(clock: schedulerClock ?? clock)
-            readClock = ReadClock(clock: clock, notificationCenter: clockNotifications, elapsed: clock.elapsed)
+            safetyTimer = SafetyTimer(base: scheduler)
+            let readClock = ReadClock(clock: clock, notificationCenter: clockNotifications, elapsed: clock.elapsed)
             watcher = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil },
-                activeChannelIdProvider: activeChannelIdProvider, clock: clock, monotonicClock: clock, readClock: readClock,
-                calendar: StubCal(), scheduler: scheduler,
+                clock: clock, monotonicClock: clock, readClock: readClock,
+                calendar: StubCal(), scheduler: safetyTimer,
                 logger: logger, callbackQueue: callbackQueue, minPollCooldown: minPollCooldown,
                 eventStream: stream, apiHostProvider: apiHostProvider, accountGenerationProvider: accountGenerationProvider
             )
@@ -366,10 +402,9 @@ struct ThreadAndAdapterResilienceTests {
             watcher.flushForTesting()
         }
 
+        /// Fires the safety timer, the only request the watcher makes without a socket event or a candidate.
         func poll() {
-            watcher.recordThreadsOverviewUnreadDecreased()
-            watcher.flushForTesting()
-            scheduler.advance(by: 1.5)
+            #expect(safetyTimer.fire(), "The safety timer is not armed")
             watcher.flushForTesting()
         }
     }
@@ -943,279 +978,69 @@ struct ThreadAndAdapterResilienceTests {
         #expect(board.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted() == [6])
     }
 
-    enum LegacyHintEvidence: CaseIterable {
-        case channelHint, allRead, threadReceipt, previousAccount
+    enum ThreadRetention: CaseIterable {
+        case tracked, expiredOnBoard, expiredSnoozed
+
+        var expired: Bool { self != .tracked }
     }
 
-    @Test("A pending keyword match distinguishes a legacy room hint from an actual read",
-          arguments: [DisplayMode.dedicatedBoard, .banner], LegacyHintEvidence.allCases)
-    func pendingKeywordMatchReadEvidence(mode: DisplayMode, evidence: LegacyHintEvidence) throws {
-        try withTempDirectory { dir in
-            let path = dir.appendingPathComponent("log.log")
-            try Data().write(to: path)
-            let host = "tenant.example.invalid"
-            let stream = Events()
-            let account = LockedBox(UInt64(1))
-            let activeChannel = LockedBox<String?>(nil)
-            let h = WatcherHarness(stream: stream, apiHostProvider: { host },
-                                   accountGenerationProvider: { account.value }, activeChannelIdProvider: { activeChannel.value })
-            let replies = h.watcher
-            defer { replies.stop() }
-            let logs = DoorayLogWatcher(logDirPath: dir.path, logFilePath: path.path, clock: h.clock,
-                                        readClock: h.readClock, scheduler: h.scheduler, callbackQueue: nil,
-                                        apiHostProvider: { host }, accountScopeProvider: { _ in
-                let generation = account.value
-                return .init(generation: generation, discriminator: "account-\(generation)", session: .confirmed(generation))
-            })
-            let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(SettingsSnapshot(
-                displayMode: mode, mutedKeywords: ["draft"]
-            )), scheduler: h.scheduler, readSyncWatcher: logs)
-            let channel = "9101"
-            let emissions = h.emitted
-            let wholeReads = LockedArray<Date>()
-            let threadReads = h.reads
-            replies.onThreadsConfirmed = { board.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
-            replies.onNotifications = { items in
-                items.forEach(emissions.append)
-                board.showBatch(items)
-            }
-            replies.needsInitialThreadRead = { id, seq, tenant, generation in
-                board.needsInitialThreadRead(channelId: id, through: seq, tenantHost: tenant, accountGeneration: generation)
-            }
-            replies.onThreadReadThrough = { id, seq, tenant, generation in
-                threadReads.append(id)
-                board.markThreadRead(channelId: id, through: seq, tenantHost: tenant, accountGeneration: generation)
-            }
-            logs.isConfirmedThread = { [weak replies, weak board] id, tenant, generation in
-                replies?.isConfirmedThread(channelId: id, tenantHost: tenant) == true
-                    || board?.hasRetainedVerifiedThread(channelId: id, tenantHost: tenant, accountGeneration: generation) == true
-            }
-            logs.onEvent = { [weak replies, weak board] event in
-                guard let replies, let board else { return }
-                switch event {
-                case .channelTransition(let transition):
-                    activeChannel.withLock { $0 = transition.toChannelId }
-                    replies.recordChannelTransition(transition, activeChannelId: transition.toChannelId)
-                case .channelRead(let id, let date, let tenant, let generation, let clockGeneration):
-                    replies.recordChannelRead(channelId: id, at: date, tenantHost: tenant, accountGeneration: generation,
-                                              originatingClockGeneration: clockGeneration)
-                    board.markObservedChannelRead(channelId: id, observedAt: date,
-                                                  tenantHost: tenant, accountGeneration: generation)
-                case .allReadBefore(let date, let tenant, let generation, let clockGeneration):
-                    wholeReads.append(date)
-                    replies.recordAllRead(before: date, tenantHost: tenant, accountGeneration: generation,
-                                          originatingClockGeneration: clockGeneration)
-                    board.markObservedAllRead(before: date, tenantHost: tenant, accountGeneration: generation)
-                default: break
-                }
-            }
-
-            let file = try FileHandle(forWritingTo: path)
-            defer { try? file.close() }
-            func appendLog(_ text: String) throws {
-                try file.write(contentsOf: Data(text.utf8))
-                logs.readIncrementalForTesting()
-                replies.flushForTesting()
-            }
-
-            logs.seedForTesting()
-            h.fetcher.setThreadSnapshot(.init(threads: []))
-            h.start()
-            stream.send(.connected(memberId: "42"))
-            replies.flushForTesting()
-            // The first transition after establishing a scope hydrates the active room.
-            try appendLog("[info] TenantDataStore.data :: Set\n\"\" -> \"99\"\n")
-            h.clock.advance(by: 2)
-            let hintAt = h.clock.now()
-            let hasChannelHint = evidence != .allRead
-            if hasChannelHint {
-                try appendLog("[info] TenantDataStore.data :: Set\n\"99\" -> \"\(channel)\"\n")
-            }
-            let previousChannel = hasChannelHint ? channel : "99"
-            try appendLog("[info] TenantDataStore.data :: Set\n\"\(previousChannel)\" -> \"100\"\n")
-            if evidence == .allRead {
-                try appendLog("[info] CountStore.data :: Set\n5 -> 0\n")
-                h.scheduler.advance(by: 3.1, drain: logs.syncForTesting)
-                replies.flushForTesting()
-                try #require(wholeReads.elements == [hintAt])
-            } else if evidence == .previousAccount {
-                stream.send(.disconnected)
-                replies.flushForTesting()
-                account.withLock { $0 = 2 }
-                logs.readIncrementalForTesting()
-                stream.send(.connected(memberId: "43"))
-                replies.flushForTesting()
-            }
-            h.clock.advance(by: 0.3)
-
-            let viewer = account.value == 1 ? "42" : "43"
-            let serverDate = hintAt.addingTimeInterval(evidence == .allRead ? -0.1 : 0.2)
-            let reply = DoorayChannelLogEntry(
-                id: "80", channelId: channel, seq: 1, type: 0, senderId: "12", senderName: "Sender",
-                sentAt: serverDate, text: "draft review", isBotMessage: false, attachment: nil,
-                mentionedMemberIds: [viewer]
-            )
-            h.fetcher.setThreadSnapshot(threadWatcherSnapshot(
-                channel, seq: 1, readSeq: evidence == .threadReceipt ? 1 : 0, at: h.clock.now(), entries: [reply],
-                following: false, viewerId: viewer
-            ))
-            stream.send(.changed(channelId: channel))
-            replies.flushForTesting()
-
-            func shown() -> [DoorayNotification] {
-                mode == .banner ? board.bannerNotifications : board.snapshot.cards.flatMap(\.messages)
-            }
-            let visible = shown()
-            let unread = evidence == .channelHint || evidence == .previousAccount
-            #expect(visible.map(\.priority) == (unread ? [.mention] : []))
-            #expect(board.snapshot.recentNotifications.filter { $0.conversationChannelId == channel }.map(\.id) == visible.map(\.id))
-            if evidence == .threadReceipt {
-                #expect(threadReads.elements.isEmpty)
-            }
-            #expect(emissions.elements.count == (unread ? 1 : 0))
-            if unread, let message = visible.first {
-                #expect(message.id == emissions.elements.first?.id)
-                #expect(message.deliveredDate == serverDate)
-                #expect(message.channelSeq == 1)
-            }
+    @Test("Replies outlive the tracking of their thread and retire only as socket reads cover them",
+          arguments: ThreadRetention.allCases)
+    func repliesOutliveThreadTracking(retention: ThreadRetention) throws {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(),
+                                settingsStore: MemSettings(SettingsSnapshot(displayMode: .dedicatedBoard)),
+                                scheduler: h.scheduler)
+        let replies = h.watcher
+        replies.needsInitialThreadRead = { id, seq, host, account in
+            board.needsInitialThreadRead(channelId: id, through: seq, tenantHost: host, accountGeneration: account)
         }
-    }
+        replies.onThreadsConfirmed = { board.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
+        replies.onNotifications = { board.showBatch($0, bypassFilter: false) }
+        replies.onThreadReadThrough = { board.markThreadRead(channelId: $0, through: $1, tenantHost: $2, accountGeneration: $3) }
+        let threadID = "9101"
+        func visibleSequences() -> [Int64] {
+            let snapshot = board.snapshot
+            let cards = retention == .expiredSnoozed ? snapshot.snoozedCards.map(\.card) : snapshot.cards
+            return cards.flatMap(\.messages).compactMap(\.channelSeq).sorted()
+        }
 
-    enum ThreadLogRetention: CaseIterable {
-        case tracked, reload, expiredOnBoard, expiredSnoozed
+        h.setFeed(3, read: 3)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        replies.flushForTesting()
 
-        var expired: Bool { self == .expiredOnBoard || self == .expiredSnoozed }
-    }
+        h.clock.advance(by: 2)
+        h.setFeed(5, read: 3, entries: [h.entry(4), h.entry(5)])
+        stream.send(.changed(channelId: threadID))
+        replies.flushForTesting()
+        let threadCard = try #require(board.snapshot.cards.first)
+        try #require(threadCard.messages.compactMap(\.channelSeq).sorted() == [4, 5])
+        try #require(threadCard.messages.allSatisfy { $0.thread?.channelId == threadID })
 
-    @Test("Opening a confirmed thread and a partial unread decrease are not reply receipts",
-          arguments: ThreadLogRetention.allCases)
-    func activeThreadCountDecreasePreservesUnreadReplies(retention: ThreadLogRetention) throws {
-        try withTempDirectory { dir in
-            let path = dir.appendingPathComponent("log.log")
-            try Data().write(to: path)
-            let stream = Events()
-            let activeChannel = LockedBox<String?>(nil)
-            let h = WatcherHarness(stream: stream, activeChannelIdProvider: { activeChannel.value })
-            defer { h.watcher.stop() }
-            let logs = DoorayLogWatcher(logDirPath: dir.path, logFilePath: path.path, clock: h.clock,
-                                        readClock: h.readClock, scheduler: h.scheduler, callbackQueue: nil)
-            let board = BoardEngine(clock: h.clock, calendar: StubCal(),
-                                    settingsStore: MemSettings(SettingsSnapshot(displayMode: .dedicatedBoard)),
-                                    scheduler: h.scheduler, readSyncWatcher: logs)
-            let replies = h.watcher
-            replies.needsInitialThreadRead = { id, seq, host, account in
-                board.needsInitialThreadRead(channelId: id, through: seq, tenantHost: host, accountGeneration: account)
-            }
-            logs.isConfirmedThread = { [weak replies, weak board] id, host, account in
-                replies?.isConfirmedThread(channelId: id, tenantHost: host) == true
-                    || board?.hasRetainedVerifiedThread(channelId: id, tenantHost: host, accountGeneration: account) == true
-            }
-            let threadID = "9101"
-            let roomID = "100"
-            let readChannels = LockedArray<String>()
-            logs.onEvent = { event in
-                switch event {
-                case .channelTransition(let transition):
-                    activeChannel.withLock { $0 = transition.toChannelId }
-                    replies.recordChannelTransition(transition, activeChannelId: transition.toChannelId)
-                case .channelRead(let id, let at, let host, let accountGeneration, let clockGeneration):
-                    readChannels.append(id)
-                    replies.recordChannelRead(channelId: id, at: at, tenantHost: host, accountGeneration: accountGeneration,
-                                              originatingClockGeneration: clockGeneration)
-                    board.markObservedChannelRead(channelId: id, observedAt: at,
-                                                  tenantHost: host, accountGeneration: accountGeneration)
-                default: break
-                }
-            }
-            replies.onThreadsConfirmed = { board.confirmThreads($0, tenantHost: $1, accountGeneration: $2) }
-            replies.onNotifications = { board.showBatch($0, bypassFilter: false) }
-            replies.onThreadReadThrough = { board.markThreadRead(channelId: $0, through: $1, tenantHost: $2, accountGeneration: $3) }
-
-            let file = try FileHandle(forWritingTo: path)
-            defer { try? file.close() }
-            func appendLog(_ text: String) throws {
-                try file.write(contentsOf: Data(text.utf8))
-                logs.readIncrementalForTesting()
-                replies.flushForTesting()
-            }
-            func visibleSequences() -> [Int64] {
-                let snapshot = board.snapshot
-                let cards = retention == .expiredSnoozed ? snapshot.snoozedCards.map(\.card) : snapshot.cards
-                return cards.flatMap(\.messages).compactMap(\.channelSeq).sorted()
-            }
-            func visibleRoomSequences() -> [Int64] {
-                board.snapshot.cards.filter { $0.channelId == roomID }.flatMap(\.messages).compactMap(\.channelSeq)
-            }
-
-            logs.seedForTesting()
-            h.setFeed(3, read: 3)
-            h.start()
-            stream.send(.connected(memberId: "42"))
+        if retention == .expiredSnoozed {
+            board.snoozeCard(cardId: threadCard.id, duration: 8 * 3600)
+        }
+        if retention.expired {
+            h.clock.advance(by: 4 * 3600 + 1)
+            replies.purgeCachesOnMemoryPressure(critical: false)
             replies.flushForTesting()
-
-            try appendLog("[info] TenantDataStore.data :: Set\n\"\" -> \"\(roomID)\"\n")
-            h.clock.advance(by: 2)
-            board.show(DoorayNotification(
-                title: "Release Room", subtitle: nil, body: "Room message", deliveredDate: h.clock.now(),
-                isTest: false, channelId: roomID, channelSeq: 8
-            ))
-            try #require(visibleRoomSequences() == [8])
-            try appendLog("[info] CountStore.data :: Set\n4 -> 3\n")
-            #expect(visibleRoomSequences().isEmpty)
-            #expect(readChannels.elements == [roomID, roomID])
-
-            h.clock.advance(by: 2)
-            h.setFeed(5, read: 3, entries: [h.entry(4), h.entry(5)])
+            try #require(replies.trackedThreadIdsForTesting.isEmpty)
+            try #require(visibleSequences() == [4, 5])
             stream.send(.changed(channelId: threadID))
             replies.flushForTesting()
-            let threadCard = try #require(board.snapshot.cards.first)
-            try #require(threadCard.messages.compactMap(\.channelSeq).sorted() == [4, 5])
-            try #require(threadCard.messages.allSatisfy { $0.thread?.channelId == threadID })
-
-            if retention == .expiredSnoozed {
-                board.snoozeCard(cardId: threadCard.id, duration: 8 * 3600)
-            }
-            if retention.expired {
-                h.clock.advance(by: 4 * 3600 + 1)
-                replies.purgeCachesOnMemoryPressure(critical: false)
-                replies.flushForTesting()
-                try #require(!replies.isConfirmedThread(channelId: threadID, tenantHost: nil))
-            }
-            try #require(visibleSequences() == [4, 5])
-
-            if retention == .reload { try appendLog("[info] ViewUrlStore.data :: Set\n") }
-            try appendLog("[info] TenantDataStore.data :: Set\n\"\(roomID)\" -> \"\(threadID)\"\n")
-            #expect(logs.activeChannelId == threadID)
-            #expect(visibleSequences() == [4, 5])
-            #expect(readChannels.elements == [roomID, roomID])
-
-            try appendLog("[info] CountStore.data :: Set\n3 -> 2\n")
-            #expect(visibleSequences() == [4, 5])
-            #expect(readChannels.elements == [roomID, roomID])
-
-            // A queued room hint can precede thread confirmation; application must independently
-            // preserve replies even if no publisher was able to classify the channel.
-            board.markChannelRead(channelId: threadID,
-                                  before: h.clock.now().addingTimeInterval(AppConstants.readSuppressionWindowSeconds))
-            #expect(visibleSequences() == [4, 5])
-
-            if retention.expired {
-                stream.send(.changed(channelId: threadID))
-                replies.flushForTesting()
-                try #require(replies.isConfirmedThread(channelId: threadID, tenantHost: nil))
-                #expect(visibleSequences() == [4, 5])
-            }
-            stream.send(.read(channelId: threadID, through: 4))
-            replies.flushForTesting()
-            #expect(visibleSequences() == [5])
-            if retention == .expiredSnoozed {
-                board.markChannelRead(channelId: threadID)
-            } else {
-                stream.send(.read(channelId: threadID, through: 5))
-                replies.flushForTesting()
-            }
-            #expect(visibleSequences().isEmpty)
+            try #require(replies.trackedThreadIdsForTesting == [threadID])
         }
+        #expect(visibleSequences() == [4, 5])
+
+        stream.send(.read(channelId: threadID, through: 4))
+        replies.flushForTesting()
+        #expect(visibleSequences() == [5])
+        stream.send(.read(channelId: threadID, through: 5))
+        replies.flushForTesting()
+        #expect(visibleSequences().isEmpty)
     }
 
     enum ThreadReadClockChange: CaseIterable {
@@ -1414,7 +1239,7 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [6])
     }
 
-    @Test("A confirmed global read does not consume an unread reply sent after zero was observed")
+    @Test("A simulated read of everything does not consume an unread reply sent after it")
     func globalReadCutoffDuringAuthorLookup() {
         let stream = Events()
         let h = WatcherHarness(stream: stream)
@@ -1435,7 +1260,7 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.isEmpty)
 
         h.scheduler.advance(by: 0.7)
-        h.watcher.recordAllRead(before: observedAt)
+        h.watcher.recordSimulatedReadOfAll(at: observedAt)
         h.watcher.flushForTesting()
         h.fetcher.resolveNames(["12": "김개발"])
         h.watcher.flushForTesting()
@@ -1445,15 +1270,17 @@ struct ThreadAndAdapterResilienceTests {
     }
 
     enum LocalReadClockChange: CaseIterable {
-        case unchanged, cachedRollback, queuedClockChangeEvent, staleSource, authorLookupRollback
+        case unchanged, cachedRollback, queuedClockChangeEvent, authorLookupRollback
     }
 
-    @Test("A local read date cannot consume a fresh reply after the clock changes",
+    @Test("A simulated read date cannot consume a fresh reply after the clock changes",
           arguments: LocalReadClockChange.allCases, [true, false])
     func localReadCutoffAcrossClockChange(change: LocalReadClockChange, all: Bool) throws {
         let stream = Events()
         let notifications = NotificationCenter()
-        let h = WatcherHarness(stream: stream, clockNotifications: notifications)
+        let host = "board.example.invalid"
+        let h = WatcherHarness(stream: stream, apiHostProvider: { host }, accountGenerationProvider: { 0 },
+                               clockNotifications: notifications)
         defer { h.watcher.stop() }
         h.setFeed(1, read: 1)
         h.start()
@@ -1462,11 +1289,13 @@ struct ThreadAndAdapterResilienceTests {
 
         let correctedDate = h.clock.now().addingTimeInterval(10)
         h.clock.advance(by: 60)
-        func recordLocalRead(originatingClockGeneration: UInt64? = nil) {
+        func recordLocalRead() {
             if all {
-                h.watcher.recordAllRead(before: h.clock.now(), originatingClockGeneration: originatingClockGeneration)
+                h.watcher.recordSimulatedReadOfAll(at: h.clock.now())
             } else {
-                h.watcher.recordChannelRead(channelId: "9101", at: h.clock.now(), originatingClockGeneration: originatingClockGeneration)
+                h.watcher.recordSimulatedRead(
+                    channelId: "9101", .init(tenantHost: host, accountGeneration: 0, observedAt: h.clock.now())
+                )
             }
         }
         if change == .queuedClockChangeEvent {
@@ -1485,10 +1314,6 @@ struct ThreadAndAdapterResilienceTests {
             recordLocalRead()
             // Keep wall time unchanged so comparing the cutoff with now cannot detect this change.
             notifications.post(name: .NSSystemClockDidChange, object: nil)
-        } else if change == .staleSource {
-            let originatingClockGeneration = h.readClock.sample().generation
-            notifications.post(name: .NSSystemClockDidChange, object: nil)
-            recordLocalRead(originatingClockGeneration: originatingClockGeneration)
         } else if change != .authorLookupRollback {
             recordLocalRead()
             h.watcher.flushForTesting()
@@ -1529,10 +1354,12 @@ struct ThreadAndAdapterResilienceTests {
         let old = h.entry(1, at: actualStart.addingTimeInterval(-10))
         let corrected = scenario != .unchangedClock
         if corrected { h.clock.set(actualStart.addingTimeInterval(120)) }
-        h.watcher.seedThreadCandidates(["9101"])
-        h.fetcher.deferFeed(true)
+        h.fetcher.setThreadSnapshot(.init(threads: []))
         h.start()
-        try #require(h.fetcher.requestedChannels.elements == [["9101"]])
+        h.fetcher.deferFeed(true)
+        h.watcher.seedThreadCandidates(["9101"])
+        h.watcher.flushForTesting()
+        try #require(h.fetcher.requestedChannels.elements == [[], ["9101"]])
 
         stream.send(.connected(memberId: "42"))
         h.watcher.flushForTesting()
@@ -1572,9 +1399,10 @@ struct ThreadAndAdapterResilienceTests {
         let h = WatcherHarness(stream: stream)
         defer { h.watcher.stop() }
         let old = h.entry(1, at: h.clock.now().addingTimeInterval(-10))
-        h.watcher.seedThreadCandidates(["9101"])
-        h.fetcher.deferFeed(true)
+        h.fetcher.setThreadSnapshot(.init(threads: []))
         h.start()
+        h.fetcher.deferFeed(true)
+        h.watcher.seedThreadCandidates(["9101"])
         stream.send(.connected(memberId: "42"))
         h.scheduler.advance(by: 2)
         h.setFeed(1, read: 0, entries: [old])
@@ -1593,8 +1421,8 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
     }
 
-    @Test("Delayed local discovery seeds old history without notifying and delivers the first live reply")
-    func lateLogSeed() {
+    @Test("A late candidate seeds old history without notifying and delivers the first live reply")
+    func lateCandidate() {
         let stream = Events()
         let h = WatcherHarness(stream: stream)
         defer { h.watcher.stop() }
@@ -1614,18 +1442,20 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [8])
     }
 
-    @Test("A reply at the startup timestamp remains silent history even when discovered later")
-    func startupBoundaryInitialVersusTargeted() throws {
+    @Test("A reply at the startup timestamp remains silent history, whether looked up at once or later")
+    func startupBoundaryImmediateVersusDelayed() throws {
         for offset in [-1.0, 0.0, 1.0] {
-            let initial = WatcherHarness()
-            defer { initial.watcher.stop() }
-            let at = initial.clock.now().addingTimeInterval(offset)
-            initial.watcher.seedThreadCandidates(["9101"])
-            initial.fetcher.setThreadSnapshot(threadWatcherSnapshot(
-                "9101", seq: 1, readSeq: 0, at: at, entries: [initial.entry(1, at: at)]
+            let immediate = WatcherHarness()
+            defer { immediate.watcher.stop() }
+            let at = immediate.clock.now().addingTimeInterval(offset)
+            immediate.fetcher.setThreadSnapshot(.init(threads: []))
+            immediate.start()
+            immediate.fetcher.setThreadSnapshot(threadWatcherSnapshot(
+                "9101", seq: 1, readSeq: 0, at: at, entries: [immediate.entry(1, at: at)]
             ))
-            initial.start()
-            try #require(initial.fetcher.requestedChannels.elements == [["9101"]])
+            immediate.watcher.seedThreadCandidates(["9101"])
+            immediate.watcher.flushForTesting()
+            try #require(immediate.fetcher.requestedChannels.elements == [[], ["9101"]])
 
             let stream = Events()
             let delayed = WatcherHarness(stream: stream)
@@ -1641,12 +1471,12 @@ struct ThreadAndAdapterResilienceTests {
             delayed.watcher.seedThreadCandidates(["9101"])
             delayed.watcher.flushForTesting()
             try #require(delayed.fetcher.requestedChannels.elements == [[], ["9101"]])
-            #expect(initial.watcher.recentNotifications.compactMap(\.channelSeq) == [1])
+            #expect(immediate.watcher.recentNotifications.compactMap(\.channelSeq) == [1])
             #expect(delayed.watcher.recentNotifications.compactMap(\.channelSeq) == [1])
 
             let expected: [Int64] = offset > 0 ? [1] : []
-            #expect(initial.emitted.elements.compactMap(\.channelSeq) == expected, "Initial at offset \(offset)")
-            #expect(delayed.emitted.elements.compactMap(\.channelSeq) == expected, "Targeted at offset \(offset)")
+            #expect(immediate.emitted.elements.compactMap(\.channelSeq) == expected, "Immediate at offset \(offset)")
+            #expect(delayed.emitted.elements.compactMap(\.channelSeq) == expected, "Delayed at offset \(offset)")
         }
     }
 
@@ -1790,7 +1620,7 @@ struct ThreadAndAdapterResilienceTests {
             let stream = Events()
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed),
-                settingsStore: MemSettings(), memberIdProvider: { nil }, activeChannelIdProvider: { nil },
+                settingsStore: MemSettings(), memberIdProvider: { nil },
                 clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: nil, eventStream: stream
             )
             defer { watcher.stop(); completed.finish() }
@@ -1836,7 +1666,7 @@ struct ThreadAndAdapterResilienceTests {
 
     @Test("Detail recovery retries the failed room, not the room already confirmed ordinary",
           .timeLimit(.minutes(1)), arguments: [false, true])
-    func ordinaryRoomDetailRecovery(initialBatch: Bool) async throws {
+    func ordinaryRoomDetailRecovery(connected: Bool) async throws {
         try await withTempDirectoryAsync { dir in
             let host = "ordinary-room-recovery.example.invalid"
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -1870,29 +1700,24 @@ struct ThreadAndAdapterResilienceTests {
             )
             let (batches, completed) = AsyncStream<[String]>.makeStream()
             let stream = Events()
-            let logger = StubLogger()
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed),
-                settingsStore: MemSettings(), memberIdProvider: { nil }, activeChannelIdProvider: { nil },
-                clock: clock, monotonicClock: clock, scheduler: scheduler, logger: logger, callbackQueue: nil,
+                settingsStore: MemSettings(), memberIdProvider: { nil },
+                clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: nil,
                 eventStream: stream
             )
             defer { watcher.stop(); completed.finish() }
             var batch = batches.makeAsyncIterator()
 
-            if initialBatch { watcher.seedThreadCandidates(["9101", "9102"]) }
             watcher.start()
-            if !initialBatch {
-                try #require(await batch.next() == [])
-                watcher.flushForTesting()
-                stream.send(.connected(memberId: "42"))
-                watcher.seedThreadCandidates(["9101", "9102"])
-            }
+            try #require(await batch.next() == [])
+            watcher.flushForTesting()
+            if connected { stream.send(.connected(memberId: "42")) }
+            watcher.seedThreadCandidates(["9101", "9102"])
             try #require(await batch.next() == ["9101", "9102"])
             watcher.flushForTesting()
             try #require(requests.elements.sorted() == ["9101", "9102"])
             #expect(watcher.trackedThreadIdsForTesting.isEmpty)
-            if initialBatch { #expect(!logger.messages.contains { $0.contains("event=initialized ") }) }
 
             recovered.withLock { $0 = true }
             scheduler.advance(by: 61, drain: watcher.flushForTesting)
@@ -1949,11 +1774,11 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
-    @Test("A visited room confirmed ordinary does not produce thread replies",
+    @Test("A tracked room later confirmed ordinary does not produce thread replies",
           .timeLimit(.minutes(1)), arguments: ["direct", "malformed", "thread"])
-    func visitedRoomDetailSupersedesStaleMembership(detail: String) async throws {
+    func roomDetailSupersedesStaleMembership(detail: String) async throws {
         try await withTempDirectoryAsync { dir in
-            let host = "visited-detail.example.invalid"
+            let host = "stale-detail.example.invalid"
             let cookieDB = dir.appendingPathComponent("Cookies").path
             Self.makeValidCookiesSQLite(at: cookieDB, host: host)
             let clock = FakeClock()
@@ -1995,25 +1820,22 @@ struct ThreadAndAdapterResilienceTests {
             }
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: MemSettings(), memberIdProvider: { nil },
-                activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock, calendar: StubCal(), scheduler: scheduler,
-                callbackQueue: nil, unreadCheckDelay: 1, minPollCooldown: 0
+                clock: clock, monotonicClock: clock, calendar: StubCal(), scheduler: scheduler,
+                callbackQueue: nil, minPollCooldown: 0
             )
             defer { watcher.stop(); completed.finish() }
             watcher.onNotifications = { emitted.append(contentsOf: $0) }
-            watcher.seedThreadCandidates(["9101"])
             watcher.start()
             var batch = batches.makeAsyncIterator()
+            try #require(await batch.next() == [])
+            watcher.seedThreadCandidates(["9101"])
             try #require(await batch.next() == ["9101"])
             watcher.flushForTesting()
             try #require(watcher.trackedThreadIdsForTesting == ["9101"])
             try #require(emitted.isEmpty)
 
-            watcher.recordChannelTransition(.init(fromChannelId: "9101", toChannelId: "9200",
-                                                  ), activeChannelId: "9200")
             stage.withLock { $0 = detail }
-            watcher.recordUnreadCountIncreased(activeChannelId: "9200")
-            watcher.flushForTesting()
-            scheduler.advance(by: 1, drain: watcher.flushForTesting)
+            scheduler.advance(by: 60, drain: watcher.flushForTesting)
             try #require(await batch.next() == ["9101"])
             watcher.flushForTesting()
             try #require(requested.elements == ["9101", "9101"])
@@ -2024,33 +1846,19 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
-    @Test("An unread count increase while disconnected polls the thread feed")
-    func unreadDemandPollsThreadFeed() {
-        let h = WatcherHarness()
-        defer { h.watcher.stop() }
-        h.setFeed(1, read: 1)
-        h.start()
-        h.clock.advance(by: 1)
-        h.setFeed(2, read: 1, entries: [h.entry(2, body: "Thread reply")])
-        h.watcher.recordUnreadCountIncreased(activeChannelId: nil)
-        h.watcher.flushForTesting()
-        #expect(h.fetcher.feedPollCount() == 1)
-        h.scheduler.advance(by: 8, drain: h.watcher.flushForTesting)
-        #expect(h.fetcher.feedPollCount() == 2)
-        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
-    }
-
-    @Test("Disconnected recovery from partial startup detail only delivers post-start replies")
-    func disconnectedPartialStartupDetails() throws {
+    @Test("Disconnected recovery from a partial first lookup only delivers post-start replies")
+    func disconnectedPartialDetails() throws {
         let h = WatcherHarness()
         defer { h.watcher.stop() }
         let startedAt = h.clock.now()
         let earlier = startedAt.addingTimeInterval(-10)
         let seeded = threadWatcherSnapshot("9101", seq: 1, readSeq: 0, at: earlier, entries: [h.entry(1, at: earlier)])
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
         h.fetcher.setThreadSnapshot(.init(threads: seeded.threads, failedChannelIds: ["9102"]))
         h.watcher.seedThreadCandidates(["9101", "9102"])
-        h.start()
-        try #require(h.fetcher.requestedChannels.elements == [["9101", "9102"]])
+        h.watcher.flushForTesting()
+        try #require(h.fetcher.requestedChannels.elements == [[], ["9101", "9102"]])
         try #require(h.emitted.isEmpty)
 
         h.clock.advance(by: 1)
@@ -2060,14 +1868,14 @@ struct ThreadAndAdapterResilienceTests {
         ])
         h.fetcher.setThreadSnapshot(.init(threads: seeded.threads + recovered.threads))
         h.poll()
-        try #require(h.fetcher.requestedChannels.elements == [["9101", "9102"], ["9101", "9102"]])
+        try #require(h.fetcher.requestedChannels.elements == [[], ["9101", "9102"], ["9101", "9102"]])
         h.poll()
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [3])
         #expect(h.reads.isEmpty && h.readSequences.isEmpty)
     }
 
-    @Test("Queued notification hints are not reused after switching tenants", arguments: [false, true])
-    func queuedLogHintStaysInItsTenant(beforeWatcherStart: Bool) throws {
+    @Test("Queued thread candidates are not reused after switching tenants", arguments: [false, true])
+    func queuedCandidateStaysInItsTenant(beforeWatcherStart: Bool) throws {
         final class GatedSocket: ThreadEventStreaming, @unchecked Sendable {
             let entered = DispatchSemaphore(value: 0)
             let resume = DispatchSemaphore(value: 0)
@@ -2088,65 +1896,35 @@ struct ThreadAndAdapterResilienceTests {
             func stop() {}
         }
 
-        try withTempDirectory { dir in
-            let alpha = "alpha.dooray.com"
-            let beta = "beta.dooray.com"
-            let host = LockedBox<String?>(alpha)
-            let log = dir.appendingPathComponent("log.log")
-            let stream = GatedSocket()
-            let h = WatcherHarness(stream: stream, apiHostProvider: { host.value })
-            h.fetcher.setThreadSnapshot(.init(threads: []))
-            let logs = DoorayLogWatcher(logDirPath: dir.path, logFilePath: log.path, clock: h.clock,
-                                        callbackQueue: nil, apiHostProvider: { host.value })
-            let replies = h.watcher
-            let hints = LockedArray<String>()
-            logs.onThreadCandidates = { ids, tenantHost in
-                ids.forEach { hints.append($0) }
-                replies.seedThreadCandidates(ids, tenantHost: tenantHost)
-            }
-            let oldID = "9101"
-            let newID = "9102"
-            func appendHint(_ id: String) throws {
-                let file = try FileHandle(forWritingTo: log)
-                defer { try? file.close() }
-                try file.seekToEnd()
-                try file.write(contentsOf: Data("[info] 노티 :: {\"channelId\":\"\(id)\",\"title\":\"Room | Topic\"}\n".utf8))
-            }
-
-            func deliverOldHint() throws {
-                logs.seedForTesting()
-                try appendHint(oldID)
-                logs.readIncrementalForTesting()
-            }
-
-            try Data().write(to: log)
-            defer { h.watcher.stop() }
-            if beforeWatcherStart {
-                try deliverOldHint()
-                try #require(hints.elements == [oldID])
-                h.watcher.flushForTesting()
-                host.withLock { $0 = beta }
-                stream.resume.signal()
-                h.watcher.start()
-            } else {
-                h.watcher.start()
-                defer { stream.resume.signal() }
-                try #require(stream.entered.wait(timeout: .now() + 30) == .success)
-                try deliverOldHint()
-                try #require(hints.elements == [oldID])
-                host.withLock { $0 = beta }
-            }
+        let alpha = "alpha.dooray.com"
+        let beta = "beta.dooray.com"
+        let host = LockedBox<String?>(alpha)
+        let stream = GatedSocket()
+        let h = WatcherHarness(stream: stream, apiHostProvider: { host.value })
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        let oldID = "9101"
+        let newID = "9102"
+        defer { h.watcher.stop() }
+        if beforeWatcherStart {
+            h.watcher.seedThreadCandidates([oldID], tenantHost: alpha)
             h.watcher.flushForTesting()
-            #expect(!h.fetcher.requestedChannels.elements.flatMap { $0 }.contains(oldID))
-
-            logs.readIncrementalForTesting()
-            try appendHint(newID)
-            logs.readIncrementalForTesting()
-            h.watcher.flushForTesting()
-            #expect(hints.elements == [oldID, newID])
-            #expect(h.fetcher.requestedChannels.elements.filter { !$0.isEmpty } == [[newID]])
-            #expect(h.fetcher.requestedDetailHosts.elements == [beta])
+            host.withLock { $0 = beta }
+            stream.resume.signal()
+            h.watcher.start()
+        } else {
+            h.watcher.start()
+            defer { stream.resume.signal() }
+            try #require(stream.entered.wait(timeout: .now() + 30) == .success)
+            h.watcher.seedThreadCandidates([oldID], tenantHost: alpha)
+            host.withLock { $0 = beta }
         }
+        h.watcher.flushForTesting()
+        #expect(!h.fetcher.requestedChannels.elements.flatMap { $0 }.contains(oldID))
+
+        h.watcher.seedThreadCandidates([newID], tenantHost: beta)
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.requestedChannels.elements.filter { !$0.isEmpty } == [[newID]])
+        #expect(h.fetcher.requestedDetailHosts.elements == [beta])
     }
 
     enum QueuedReadTransition: CaseIterable {
@@ -2218,7 +1996,8 @@ struct ThreadAndAdapterResilienceTests {
                 stream.send(.connected(memberId: "42"))
                 h.watcher.flushForTesting()
             } else {
-                h.poll()
+                stream.send(.changed(channelId: thread.channelId))
+                h.watcher.flushForTesting()
             }
             callbacks.sync {}
             #expect(reads.elements == [4, 5])
@@ -2547,8 +2326,10 @@ struct ThreadAndAdapterResilienceTests {
         h.watcher.flushForTesting()
         try #require(h.fetcher.requestedChannels.elements.last == [channel])
         stream.send(.read(channelId: channel, through: 100))
-        h.watcher.recordChannelRead(channelId: channel, at: h.clock.now(), tenantHost: host, accountGeneration: 0)
-        h.watcher.recordAllRead(before: h.clock.now(), tenantHost: host, accountGeneration: 0)
+        h.watcher.recordSimulatedRead(
+            channelId: channel, .init(tenantHost: host, accountGeneration: 0, observedAt: h.clock.now())
+        )
+        h.watcher.recordSimulatedReadOfAll(at: h.clock.now())
         h.watcher.flushForTesting()
         try #require(readSequences.elements == [100])
         let initialReads = h.reads.elements
@@ -2693,7 +2474,7 @@ struct ThreadAndAdapterResilienceTests {
             let callbackQueue = DispatchQueue(label: "sender-session-test")
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed, namesCompleted: namesCompleted),
-                settingsStore: MemSettings(), memberIdProvider: { nil }, activeChannelIdProvider: { nil },
+                settingsStore: MemSettings(), memberIdProvider: { nil },
                 clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: callbackQueue,
                 eventStream: stream, apiHostProvider: { resolver.apiHost },
                 accountGenerationProvider: { enricher.observedAccountGeneration },
@@ -2826,23 +2607,19 @@ struct ThreadAndAdapterResilienceTests {
             try #require(initialProfile?.memberId == (profiledInitially ? "42" : nil))
 
             let settings = MemSettings(.init(filterMode: .priorityAll, doorayMemberId: "42", useDeepLinkOnCardClick: true))
-            let log = dir.appendingPathComponent("log.log")
-            try Data().write(to: log)
-            let logWatcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
-                callbackQueue: nil, apiHostProvider: { resolver.apiHost },
-                accountScopeProvider: { enricher.observedLogAccount(forHost: $0) }
+            let directory = RoomDirectory(
+                clock: clock, callbackQueue: nil, hostProvider: { resolver.apiHost },
+                accountProvider: { enricher.observedAccount(forHost: $0) }
             )
-            logWatcher.seedForTesting()
             let board = BoardEngine(
                 clock: clock, calendar: StubCal(), settingsStore: settings, scheduler: scheduler, deepLinkResolver: resolver,
-                readSyncWatcher: logWatcher, activationAccountGeneration: { enricher.confirmedRoomAccountGeneration(forHost: $0) }
+                roomDirectory: directory, activationAccountGeneration: { enricher.confirmedRoomAccountGeneration(forHost: $0) }
             )
             let (batches, completed) = AsyncStream<[String]>.makeStream()
             let callbacks = DispatchQueue(label: "first-profile-test")
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed),
-                settingsStore: settings, memberIdProvider: { nil }, activeChannelIdProvider: { nil },
+                settingsStore: settings, memberIdProvider: { nil },
                 clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: callbacks,
                 eventStream: Events(), apiHostProvider: { resolver.apiHost },
                 accountGenerationProvider: { enricher.observedAccountGeneration },
@@ -2888,9 +2665,9 @@ struct ThreadAndAdapterResilienceTests {
             let card = try #require(board.snapshot.cards.first)
             // A rewritten file with the same session is not a replacement.
             let isReplaced = scenario != .sameSession
-            #expect((enricher.observedLogAccount(forHost: host).session == .awaitingProfile) == isReplaced)
+            #expect((enricher.observedAccount(forHost: host).session == .awaitingProfile) == isReplaced)
             #expect(board.cardRoomOpening(cardId: card.id).click == !isReplaced)
-            #expect((enricher.observedLogAccount(forHost: host).session == .awaitingProfile) == isReplaced
+            #expect((enricher.observedAccount(forHost: host).session == .awaitingProfile) == isReplaced
                     && enricher.observedAccountGeneration == originalGeneration,
                     "Render-time route queries must not adopt the replacement credentials")
 
@@ -2915,7 +2692,6 @@ struct ThreadAndAdapterResilienceTests {
 
             let newProfile = await enricher.authorizeThreadSocket()
             try #require(newProfile?.memberId == (sequential ? "44" : switchedAccount ? "43" : "42"))
-            logWatcher.readIncrementalForTesting()
             let link = try #require(resolver.buildChannelURL(channelId: channel, memberId: "42"))
             let expectedAction: BoardEffect = switchedAccount ? .executeActivation(.activateMessenger)
                 : .executeActivation(.openDeepLink(link))
@@ -2936,9 +2712,11 @@ struct ThreadAndAdapterResilienceTests {
         let h = WatcherHarness(stream: stream)
         defer { h.watcher.stop() }
 
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
         h.setFeed(4, read: 4, viewerId: "42")
         h.watcher.seedThreadCandidates(["9101"])
-        h.start()
+        h.watcher.flushForTesting()
         try #require(h.fetcher.requestedChannels.elements.last == ["9101"])
         try #require(h.emitted.elements.isEmpty)
         stream?.send(.connected(memberId: "42"))
@@ -2963,9 +2741,11 @@ struct ThreadAndAdapterResilienceTests {
         let h = WatcherHarness()
         defer { h.watcher.stop() }
 
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
         h.setFeed(4, read: 4, viewerId: "42")
         h.watcher.seedThreadCandidates(["9101"])
-        h.start()
+        h.watcher.flushForTesting()
         try #require(h.fetcher.requestedChannels.elements.last == ["9101"])
         try #require(h.emitted.elements.isEmpty)
         h.clock.advance(by: 1)
@@ -3101,104 +2881,36 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.readSequences.elements == [5, 6, 7])
     }
 
-    @Test("A pending overview read still clears a read thread after a request that began before it during pause")
-    func overviewReadSurvivesHeldRequestWhilePaused() throws {
-        let settings = MemSettings()
-        let h = WatcherHarness(settings: settings)
-        defer { h.watcher.stop() }
-        h.setFeed(5, read: 4)
-        h.start()
-        settings.update { $0.isPaused = true }
-        h.fetcher.deferFeed(true)
-        h.poll()
-        h.poll()
-        try #require(h.fetcher.feedPollCount() == 2)
-
-        // The held request saw the old cursor; only the follow-up can report the read.
-        h.fetcher.resolveFeed()
-        h.watcher.flushForTesting()
-        let requestsAfterOldResponse = h.fetcher.feedPollCount()
-        h.setFeed(5, read: 5)
-        h.fetcher.deferFeed(false)
-        h.fetcher.resolveFeed()
-        h.watcher.flushForTesting()
-
-        #expect(requestsAfterOldResponse == 3)
-        #expect(h.reads.elements == ["9101"])
-        #expect(h.emitted.elements.isEmpty)
-    }
-
-    @Test("Overlapping overview read demands coalesce without consuming unread replies while paused")
-    func overviewReadDemandWhileFeedInFlight() {
+    @Test("A paused, disconnected watcher leaves unread replies for the first poll after the pause")
+    func pausedPollLeavesRepliesUnconsumed() {
         let settings = MemSettings()
         let h = WatcherHarness(settings: settings)
         defer { h.watcher.stop() }
         h.setFeed(5, read: 5)
         h.start()
         settings.update { $0.isPaused = true }
-        h.fetcher.deferFeed(true)
-        h.setFeed(7, read: 5, entries: [h.entry(6), h.entry(7)])
-        h.poll()
-        h.poll()
-        h.poll()
-        #expect(h.fetcher.feedPollCount() == 2)
-
-        h.fetcher.resolveFeed()
-        h.watcher.flushForTesting()
-        #expect(h.fetcher.feedPollCount() == 3)
-        #expect(h.readSequences.elements.isEmpty)
-        #expect(h.emitted.elements.isEmpty)
-
         h.setFeed(7, read: 6, entries: [h.entry(6), h.entry(7)])
-        h.fetcher.deferFeed(false)
-        h.fetcher.resolveFeed()
-        h.watcher.flushForTesting()
-        #expect(h.fetcher.feedPollCount() == 3)
-        #expect(h.readSequences.elements == [6])
+        h.poll()
+        #expect(h.fetcher.feedPollCount() == 1)
+        #expect(h.readSequences.elements.isEmpty)
         #expect(h.emitted.elements.isEmpty)
 
         settings.update { $0.isPaused = false }
         h.poll()
+        #expect(h.readSequences.elements == [6])
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [7])
     }
 
-    @Test("A debounced overview read waits for display wake and does not retry on failure")
-    func overviewReadDemandWhileDisplaySleeps() {
-        let settings = MemSettings()
-        let h = WatcherHarness(settings: settings)
-        defer { h.watcher.stop() }
-        h.setFeed(5, read: 5)
-        h.start()
-        settings.update { $0.isPaused = true }
-        h.watcher.recordThreadsOverviewUnreadDecreased()
-        h.watcher.setDisplaySleeping(true)
-        h.watcher.flushForTesting()
-        h.scheduler.advance(by: 1.5)
-        h.watcher.flushForTesting()
-        #expect(h.fetcher.feedPollCount() == 1)
-
-        h.fetcher.setThreadSnapshot(nil)
-        h.watcher.setDisplaySleeping(false)
-        h.watcher.flushForTesting()
-        #expect(h.fetcher.feedPollCount() == 2)
-        #expect(h.readSequences.elements.isEmpty)
-
-        h.setFeed(7, read: 6, entries: [h.entry(6), h.entry(7)])
-        h.poll()
-        #expect(h.fetcher.feedPollCount() == 3)
-        #expect(h.readSequences.elements == [6])
-        #expect(h.emitted.elements.isEmpty)
-    }
-
-    @Test("The authoritative feed allows a reply just after a local read")
-    func localReadDoesNotSuppressLaterFeedReply() {
-        let h = WatcherHarness()
+    @Test("A simulated read suppresses only the replies sent before it")
+    func simulatedReadSuppressesOnlyEarlierReplies() {
+        let host = "board.example.invalid"
+        let h = WatcherHarness(apiHostProvider: { host }, accountGenerationProvider: { 0 })
         defer { h.watcher.stop() }
         h.setFeed(5, read: 5)
         h.start()
         let readAt = h.clock.now()
         h.clock.advance(by: 4)
-        h.watcher.recordChannelRead(channelId: "9101", at: readAt)
+        h.watcher.recordSimulatedRead(channelId: "9101", .init(tenantHost: host, accountGeneration: 0, observedAt: readAt))
         h.setFeed(7, read: 5, entries: [
             h.entry(6, at: readAt.addingTimeInterval(-0.5)),
             h.entry(7, at: readAt.addingTimeInterval(0.5)),
@@ -3212,17 +2924,19 @@ struct ThreadAndAdapterResilienceTests {
         let h = WatcherHarness()
         defer { h.watcher.stop() }
         let startedAt = h.clock.now()
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
         h.setFeed(2, read: 0, entries: [
             h.entry(1, at: startedAt),
             h.entry(2, at: startedAt.addingTimeInterval(1)),
         ])
         h.watcher.seedThreadCandidates(["9101"])
-        h.start()
+        h.watcher.flushForTesting()
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
     }
 
-    @Test("Cold startup with the display asleep delivers a known thread's new unread reply on wake, without an overview event")
-    func sleepingStartupWithoutOverviewDeliversNewReply() throws {
+    @Test("Cold startup with the display asleep delivers a known thread's new unread reply on wake")
+    func sleepingStartupDeliversNewReplyOnWake() throws {
         let stream = Events()
         let h = WatcherHarness(stream: stream)
         defer { h.watcher.stop() }
@@ -3252,34 +2966,29 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [2, 3])
     }
 
-    @Test("Disconnected REST keeps its unread and safety deadlines after a wall-clock correction",
-          arguments: [-18_000.0, 18_000.0], [true, false])
-    func disconnectedFallbackAfterClockCorrection(correction: TimeInterval, unreadHint: Bool) throws {
+    @Test("Disconnected REST keeps its safety deadline after a wall-clock correction", arguments: [-18_000.0, 18_000.0])
+    func disconnectedFallbackAfterClockCorrection(correction: TimeInterval) throws {
         let timerClock = FakeClock()
         let h = WatcherHarness(schedulerClock: timerClock, minPollCooldown: 10)
         defer { h.watcher.stop() }
         h.setFeed(1, read: 1)
         h.start()
-        h.clock.advance(by: 1.5)
-        h.poll() // Establish a regular REST poll, without any socket or OS delivery.
+        func elapse(_ seconds: TimeInterval) {
+            h.clock.advance(by: seconds)
+            h.scheduler.advance(by: seconds, drain: h.watcher.flushForTesting)
+        }
+        elapse(60) // Establish a regular REST poll, without any socket or OS delivery.
         let before = h.fetcher.feedPollCount()
         try #require(before == 2)
         let reply = h.entry(2, at: h.clock.now().addingTimeInterval(1))
         h.setFeed(2, read: 1, entries: [reply])
 
         h.clock.set(h.clock.now().addingTimeInterval(correction))
-        if unreadHint {
-            h.watcher.recordUnreadCountIncreased(activeChannelId: nil)
-            h.watcher.flushForTesting()
-        }
-        let deadline = unreadHint ? 10.0 : 58.5 // 60 seconds from startup for the existing safety timer.
-        h.clock.advance(by: deadline - 1)
-        h.scheduler.advance(by: deadline - 1, drain: h.watcher.flushForTesting)
+        elapse(59)
         #expect(h.fetcher.feedPollCount() == before)
         #expect(h.emitted.elements.isEmpty)
 
-        h.clock.advance(by: 1)
-        h.scheduler.advance(by: 1, drain: h.watcher.flushForTesting)
+        elapse(1)
         #expect(h.fetcher.feedPollCount() == before + 1)
         #expect(h.fetcher.requestedChannels.elements.last == ["9101"])
         #expect(h.emitted.elements.map(\.channelSeq) == [2])
@@ -3292,10 +3001,11 @@ struct ThreadAndAdapterResilienceTests {
     func baselineRetryAfterClockCorrection(correction: TimeInterval) throws {
         let h = WatcherHarness(schedulerClock: FakeClock())
         defer { h.watcher.stop() }
-        h.watcher.seedThreadCandidates(["9101"])
         h.fetcher.setThreadSnapshot(nil, fail: true)
         h.start()
-        try #require(h.fetcher.requestedChannels.elements == [["9101"]])
+        h.watcher.seedThreadCandidates(["9101"])
+        h.watcher.flushForTesting()
+        try #require(h.fetcher.requestedChannels.elements == [[], ["9101"]])
         let reply = h.entry(2, at: h.clock.now().addingTimeInterval(1))
         h.setFeed(2, read: 1, entries: [reply])
         h.clock.set(h.clock.now().addingTimeInterval(correction))
@@ -3308,9 +3018,9 @@ struct ThreadAndAdapterResilienceTests {
             h.watcher.flushForTesting()
         }
         wake(after: 59)
-        #expect(h.fetcher.requestedChannels.elements == [["9101"]])
+        #expect(h.fetcher.requestedChannels.elements == [[], ["9101"]])
         wake(after: 1)
-        #expect(h.fetcher.requestedChannels.elements == [["9101"], ["9101"]])
+        #expect(h.fetcher.requestedChannels.elements == [[], ["9101"], ["9101"]])
         #expect(h.emitted.elements.map(\.channelSeq) == [2])
     }
 
@@ -3397,9 +3107,10 @@ struct ThreadAndAdapterResilienceTests {
         let stream = Events()
         let h = WatcherHarness(stream: stream)
         defer { h.watcher.stop() }
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
         h.setFeed(1, read: 1)
         h.watcher.seedThreadCandidates(["9101"])
-        h.start()
         stream.send(.connected(memberId: "42"))
         h.watcher.flushForTesting()
         // Reply 2 is deleted before its log is read, and reply 4 is deleted while it is the latest.
@@ -3433,11 +3144,13 @@ struct ThreadAndAdapterResilienceTests {
         let first = "9101"
         let second = "9102"
         let threads: [(String, Int64)] = [(first, 50), (second, secondCount)]
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
         h.fetcher.setThreadSnapshot(.init(threads: threads.flatMap { id, _ in
             threadWatcherSnapshot(id, seq: 0, readSeq: 0, at: h.clock.now()).threads
         }))
         h.watcher.seedThreadCandidates([first, second])
-        h.start()
+        h.watcher.flushForTesting()
         h.clock.advance(by: 1)
 
         h.fetcher.deferLookups(members: true)
@@ -3530,7 +3243,7 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.reads.isEmpty && h.readSequences.isEmpty)
     }
 
-    @Test("Replayed socket frames and overview reads respect gap backoff but new replies do not wait")
+    @Test("Replayed socket frames and the safety timer respect gap backoff but new replies do not wait")
     func duplicateSocketFrameRespectsLiveGapBackoff() throws {
         let stream = Events()
         let h = WatcherHarness(stream: stream)
@@ -3625,9 +3338,11 @@ struct ThreadAndAdapterResilienceTests {
 
             let follower = #""members":["42","12"],"#
             let nonmember = #""members":["12"],"#
+            h.fetcher.setThreadSnapshot(.init(threads: []))
+            h.start()
             h.setFeed(5, read: 5)
             h.watcher.seedThreadCandidates(["9101"])
-            h.start()
+            h.watcher.flushForTesting()
             try #require(h.emitted.isEmpty)
 
             let first = await detail(membership == "missing" ? "" : membership == "nonmember" ? nonmember : follower)
@@ -3654,6 +3369,8 @@ struct ThreadAndAdapterResilienceTests {
             changes.append(change)
         }
         h.watcher.onRoomSyncSignal = { signal, _, _ in signals.append(signal) }
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
         h.fetcher.setThreadSnapshot(.init(threads: [
             .init(isFollowing: true, viewerId: nil, channelId: "9101", parentChannelId: "9100",
                   parentChannelTitle: "개발팀", parentChannelOpponentId: nil, parentChannelLogId: "800",
@@ -3661,7 +3378,7 @@ struct ThreadAndAdapterResilienceTests {
                   recentEntries: []),
         ]))
         h.watcher.seedThreadCandidates(["9101"], tenantHost: "board.example.invalid")
-        h.start()
+        h.watcher.flushForTesting()
         let change = MessageChange(channelId: "9101", seq: 5, kind: .deleted)
         stream.send(.messageChanged(change))
         h.watcher.flushForTesting()
@@ -3760,26 +3477,6 @@ struct ThreadAndAdapterResilienceTests {
 
         #expect(h.emitted.elements.compactMap(\.channelSeq) == (disposition == "unread" ? [6] : []))
         #expect(h.emitted.elements.first?.sender == (disposition == "unread" ? "발신자" : nil))
-    }
-
-    @Test("Overview unread decrease reconciles reads while paused with the socket disconnected")
-    func overviewReadSyncWhilePausedAndDisconnected() {
-        let stream = Events()
-        let settings = MemSettings()
-        let h = WatcherHarness(stream: stream, settings: settings)
-        defer { h.watcher.stop() }
-        h.setFeed(6, read: 5)
-        h.start()
-        stream.send(.connected(memberId: "42"))
-        h.watcher.flushForTesting()
-
-        settings.update { $0.isPaused = true }
-        stream.send(.disconnected)
-        h.watcher.flushForTesting()
-        h.setFeed(6, read: 6)
-        h.poll()
-
-        #expect(h.reads.elements == ["9101"])
     }
 
     @Test("A deferred reply uses the mention rule current when its sender resolves", arguments: [false, true])
@@ -4045,12 +3742,10 @@ struct ThreadAndAdapterResilienceTests {
             logsFetcher: fetcher,
             settingsStore: settings,
             memberIdProvider: { "1001" },
-            activeChannelIdProvider: { nil },
             clock: clock, monotonicClock: clock,
             calendar: StubCal(),
             scheduler: scheduler,
             callbackQueue: nil,
-            unreadCheckDelay: 1.0,
             minPollCooldown: 1.0,
             safetyPollInterval: 60.0
         )
@@ -4100,195 +3795,77 @@ struct ThreadAndAdapterResilienceTests {
         #expect(readEvents.elements.contains(threadId))
     }
 
-    @Test("Thread watcher self-heals from offline baseline and 0-thread baseline, and syncs reads while paused")
-    func threadWatcherStallRecoveriesAndPausedReadSync() {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
+    @Test("A watcher whose first request failed still tracks a thread found later and delivers its next reply")
+    func failedBaselineDoesNotBlockLaterDiscovery() {
+        let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+        let scheduler = FakeScheduler(clock: clock)
+        let fetcher = MockLogsFetcher()
+        fetcher.setThreadSnapshot(nil, fail: true)
+        let watcher = DoorayThreadReplyWatcher(
+            logsFetcher: fetcher,
+            settingsStore: MemSettings(),
+            memberIdProvider: { "1001" },
+            clock: clock, monotonicClock: clock,
+            calendar: StubCal(),
+            scheduler: scheduler,
+            callbackQueue: nil,
+            minPollCooldown: 1.0,
+            safetyPollInterval: 60.0
+        )
+        let emitted = LockedArray<DoorayNotification>()
+        watcher.onNotifications = { for item in $0 { emitted.append(item) } }
+        watcher.start()
+        defer { watcher.stop() }
+        watcher.flushForTesting()
+        #expect(fetcher.feedPollCount() == 1)
 
-        // 1. Offline baseline -> recovers on safety timer and catches subsequent reply
-        do {
-            let clock = FakeClock(initialDate: now)
-            let scheduler = FakeScheduler(clock: clock)
-            let fetcher = MockLogsFetcher()
-            fetcher.setThreadSnapshot(nil, fail: true)
-            let watcher = DoorayThreadReplyWatcher(
-                logsFetcher: fetcher,
-                settingsStore: MemSettings(),
-                memberIdProvider: { "1001" },
-                activeChannelIdProvider: { nil },
-                clock: clock, monotonicClock: clock,
-                calendar: StubCal(),
-                scheduler: scheduler,
-                callbackQueue: nil,
-                unreadCheckDelay: 1.0,
-                minPollCooldown: 1.0,
-                safetyPollInterval: 60.0
-            )
-            let emitted = LockedArray<DoorayNotification>()
-            watcher.onNotifications = { for item in $0 { emitted.append(item) } }
-            watcher.start()
-            defer { watcher.stop() }
-            watcher.flushForTesting()
-            #expect(fetcher.feedPollCount() == 1)
+        // The network recovers before a delivery is traced to the thread.
+        fetcher.setThreadSnapshot(
+            DoorayThreadChannelsSnapshot(threads: [
+                DoorayThreadChannelSummary(
+                    isFollowing: true,
+                    channelId: "9001", parentChannelId: "100", parentChannelTitle: "[팀] 코어",
+                    parentChannelOpponentId: nil, parentChannelLogId: "101", rootMessageText: "스레드",
+                    title: nil, seq: 1, readSeq: 0, unreadCount: 1, updatedAt: clock.now(),
+                    recentEntries: [
+                        DoorayChannelLogEntry(
+                            id: "r1", channelId: "9001", seq: 1, type: 0,
+                            senderId: "2002", senderName: "박리드", sentAt: clock.now(),
+                            text: "오프라인 복구 후 답글", isBotMessage: false, attachment: nil
+                        )
+                    ]
+                )
+            ]),
+            fail: false
+        )
+        clock.advance(by: 65.0)
+        watcher.seedThreadCandidates(["9001"])
+        watcher.flushForTesting()
+        #expect(watcher.trackedThreadIdsForTesting == ["9001"])
 
-            // Network recovers and unread count bumps -> retries baseline instead of staying permanently dead
-            fetcher.setThreadSnapshot(
-                DoorayThreadChannelsSnapshot(threads: [
-                    DoorayThreadChannelSummary(
-                        isFollowing: true,
-                        channelId: "9001", parentChannelId: "100", parentChannelTitle: "[팀] 코어",
-                        parentChannelOpponentId: nil, parentChannelLogId: "101", rootMessageText: "스레드",
-                        title: nil, seq: 1, readSeq: 0, unreadCount: 1, updatedAt: clock.now(),
-                        recentEntries: [
-                            DoorayChannelLogEntry(
-                                id: "r1", channelId: "9001", seq: 1, type: 0,
-                                senderId: "2002", senderName: "박리드", sentAt: clock.now(),
-                                text: "오프라인 복구 후 답글", isBotMessage: false, attachment: nil
-                            )
-                        ]
-                    )
-                ]),
-                fail: false
-            )
-            clock.advance(by: 65.0)
-            watcher.recordUnreadCountIncreased(delta: 1, activeChannelId: nil)
-            watcher.flushForTesting()
-            scheduler.advance(by: 1.5)
-            watcher.flushForTesting()
-            #expect(watcher.trackedThreadIdsForTesting == ["9001"])
-
-            // Next reply after recovered baseline must emit cleanly
-            clock.advance(by: 60.0)
-            let t2 = clock.now()
-            fetcher.setThreadSnapshot(
-                DoorayThreadChannelsSnapshot(threads: [
-                    DoorayThreadChannelSummary(
-                        isFollowing: true,
-                        channelId: "9001", parentChannelId: "100", parentChannelTitle: "[팀] 코어",
-                        parentChannelOpponentId: nil, parentChannelLogId: "101", rootMessageText: "스레드",
-                        title: nil, seq: 2, readSeq: 0, unreadCount: 2, updatedAt: t2,
-                        recentEntries: [
-                            DoorayChannelLogEntry(
-                                id: "r2", channelId: "9001", seq: 2, type: 0,
-                                senderId: "2002", senderName: "박리드", sentAt: t2,
-                                text: "복구 완료!", isBotMessage: false, attachment: nil
-                            )
-                        ]
-                    )
-                ])
-            )
-            scheduler.advance(by: 60.0)
-            watcher.flushForTesting()
-            #expect(emitted.elements.contains(where: { $0.cleanBody == "복구 완료!" }))
-        }
-
-        // 2. Startup baselines immediately & supports read-sync while paused
-        do {
-            let clock = FakeClock(initialDate: now)
-            let scheduler = FakeScheduler(clock: clock)
-            let fetcher = MockLogsFetcher()
-            let settings = MemSettings()
-            let t0 = clock.now()
-            fetcher.setThreadSnapshot(
-                DoorayThreadChannelsSnapshot(threads: [
-                    DoorayThreadChannelSummary(
-                        isFollowing: true,
-                        channelId: "9002", parentChannelId: "100", parentChannelTitle: "[팀] 코어",
-                        parentChannelOpponentId: nil, parentChannelLogId: "102", rootMessageText: "저전력",
-                        title: nil, seq: 2, readSeq: 1, unreadCount: 1, updatedAt: t0,
-                        recentEntries: []
-                    )
-                ])
-            )
-            let watcher = DoorayThreadReplyWatcher(
-                logsFetcher: fetcher,
-                settingsStore: settings,
-                memberIdProvider: { "1001" },
-                activeChannelIdProvider: { nil },
-                clock: clock, monotonicClock: clock,
-                calendar: StubCal(),
-                scheduler: scheduler,
-                callbackQueue: nil,
-                unreadCheckDelay: 1.0,
-                minPollCooldown: 1.0,
-                safetyPollInterval: 60.0
-            )
-            let readEvents = LockedArray<String>()
-            watcher.onThreadReadThrough = { chId, _, _, _ in readEvents.append(chId) }
-            watcher.start()
-            defer { watcher.stop() }
-            watcher.flushForTesting()
-
-            #expect(watcher.trackedThreadIdsForTesting == ["9002"])
-
-            // Even if paused, overview read-sync MUST still dismiss read threads
-            settings.update { $0.isPaused = true }
-            fetcher.setThreadSnapshot(
-                DoorayThreadChannelsSnapshot(threads: [
-                    DoorayThreadChannelSummary(
-                        isFollowing: true,
-                        channelId: "9002", parentChannelId: "100", parentChannelTitle: "[팀] 코어",
-                        parentChannelOpponentId: nil, parentChannelLogId: "102", rootMessageText: "저전력",
-                        title: nil, seq: 2, readSeq: 2, unreadCount: 0, updatedAt: t0,
-                        recentEntries: []
-                    )
-                ])
-            )
-            watcher.recordThreadsOverviewUnreadDecreased()
-            watcher.flushForTesting()
-            scheduler.advance(by: 2.0)
-            watcher.flushForTesting()
-            #expect(readEvents.elements.contains("9002"))
-        }
-
-        // 3. Baseline succeeds with 0 threads -> later unreadCountIncreased(delta: 2) still polls feed and catches brand-new thread
-        do {
-            let clock = FakeClock(initialDate: now)
-            let scheduler = FakeScheduler(clock: clock)
-            let fetcher = MockLogsFetcher()
-            fetcher.setThreadSnapshot(DoorayThreadChannelsSnapshot(threads: []))
-            let watcher = DoorayThreadReplyWatcher(
-                logsFetcher: fetcher,
-                settingsStore: MemSettings(),
-                memberIdProvider: { "1001" },
-                activeChannelIdProvider: { nil },
-                clock: clock, monotonicClock: clock,
-                calendar: StubCal(),
-                scheduler: scheduler,
-                callbackQueue: nil,
-                unreadCheckDelay: 1.0,
-                minPollCooldown: 1.0,
-                safetyPollInterval: 60.0
-            )
-            let emitted = LockedArray<DoorayNotification>()
-            watcher.onNotifications = { for item in $0 { emitted.append(item) } }
-            watcher.start()
-            defer { watcher.stop() }
-            watcher.flushForTesting()
-
-            let tNew = clock.now().addingTimeInterval(1.0)
-            fetcher.setThreadSnapshot(
-                DoorayThreadChannelsSnapshot(threads: [
-                    DoorayThreadChannelSummary(
-                        isFollowing: true,
-                        channelId: "9003", parentChannelId: "100", parentChannelTitle: "[팀] 코어",
-                        parentChannelOpponentId: nil, parentChannelLogId: "103", rootMessageText: "신규 스레드",
-                        title: nil, seq: 1, readSeq: 0, unreadCount: 1, updatedAt: tNew,
-                        recentEntries: [
-                            DoorayChannelLogEntry(
-                                id: "n1", channelId: "9003", seq: 1, type: 0,
-                                senderId: "2002", senderName: "이디자인", sentAt: tNew,
-                                text: "새 글타래 첫 답글", isBotMessage: false, attachment: nil
-                            )
-                        ]
-                    )
-                ])
-            )
-            watcher.recordUnreadCountIncreased(delta: 2, activeChannelId: nil)
-            watcher.flushForTesting()
-            scheduler.advance(by: 1.5)
-            watcher.flushForTesting()
-            #expect(emitted.elements.contains(where: { $0.channelId == "9003" }))
-        }
+        // Next reply after recovered baseline must emit cleanly
+        clock.advance(by: 60.0)
+        let t2 = clock.now()
+        fetcher.setThreadSnapshot(
+            DoorayThreadChannelsSnapshot(threads: [
+                DoorayThreadChannelSummary(
+                    isFollowing: true,
+                    channelId: "9001", parentChannelId: "100", parentChannelTitle: "[팀] 코어",
+                    parentChannelOpponentId: nil, parentChannelLogId: "101", rootMessageText: "스레드",
+                    title: nil, seq: 2, readSeq: 0, unreadCount: 2, updatedAt: t2,
+                    recentEntries: [
+                        DoorayChannelLogEntry(
+                            id: "r2", channelId: "9001", seq: 2, type: 0,
+                            senderId: "2002", senderName: "박리드", sentAt: t2,
+                            text: "복구 완료!", isBotMessage: false, attachment: nil
+                        )
+                    ]
+                )
+            ])
+        )
+        scheduler.advance(by: 60.0)
+        watcher.flushForTesting()
+        #expect(emitted.elements.contains(where: { $0.cleanBody == "복구 완료!" }))
     }
 
     @Test("Recovered replies arrive with their media and thread title; a thread without names still gets a thread title")
@@ -4311,12 +3888,10 @@ struct ThreadAndAdapterResilienceTests {
             logsFetcher: fetcher,
             settingsStore: MemSettings(),
             memberIdProvider: { "1001" },
-            activeChannelIdProvider: { nil },
             clock: clock, monotonicClock: clock,
             calendar: StubCal(),
             scheduler: scheduler,
             callbackQueue: nil,
-            unreadCheckDelay: 1.0,
             minPollCooldown: 1.0,
             safetyPollInterval: 60.0
         )

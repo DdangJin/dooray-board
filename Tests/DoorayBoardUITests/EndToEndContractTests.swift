@@ -318,19 +318,13 @@ final class EndToEndContractTests: XCTestCase {
         }
     }
 
-    private final class FakeReadSyncWatcher: @unchecked Sendable, ReadSyncWatcherPort {
-        var activeChannelId: String?
+    private final class FakeRoomDirectory: @unchecked Sendable, RoomDirectoryPort {
         var routingAccountGeneration: UInt64?
         func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool {
             accountGeneration == routingAccountGeneration
         }
-        var onEvent: (@Sendable (ReadSyncEvent) -> Void)?
-        func start() {}
-        func stop() {}
-        func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
-        func setLowPowerMode(_ enabled: Bool) { _ = enabled }
-        func recordSimulatedRead(channelId: String?) -> SimulatedChannelRead? { nil }
-        func captureReadClockGeneration() -> UInt64 { 0 }
+        var onRoomsRead: (@Sendable ([RoomReadReceipt], String?, UInt64, Bool) -> Void)?
+        func simulateRead() -> SimulatedChannelRead? { nil }
     }
 
     private final class FakeFocusWatcher: @unchecked Sendable, FocusModeWatcherPort {
@@ -374,17 +368,8 @@ final class EndToEndContractTests: XCTestCase {
         func start() {}
         func stop() {}
         func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
-        func seedRecentTransitions(_ transitions: [ChannelTransitionRecord], activeChannelId: String?) {
-            _ = (transitions, activeChannelId)
-        }
-        func recordChannelTransition(_ transition: ChannelTransitionRecord, activeChannelId: String?) {
-            _ = (transition, activeChannelId)
-        }
-        func recordUnreadCountIncreased(activeChannelId: String?) { _ = activeChannelId }
-        func recordUnreadCountIncreased(delta: Int, activeChannelId: String?) { _ = (delta, activeChannelId) }
-        func recordThreadsOverviewUnreadDecreased() {}
-        func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?, accountGeneration: UInt64?,
-                               originatingClockGeneration: UInt64?) {}
+        func recordSimulatedRead(channelId: String, _ read: SimulatedChannelRead) { _ = (channelId, read) }
+        func recordSimulatedReadOfAll(at observedAt: Date) { _ = observedAt }
         func purgeCachesOnMemoryPressure(critical: Bool) { _ = critical }
     }
     private final class FakeMessageSummarizer: @unchecked Sendable, MessageSummarizerPort {
@@ -438,9 +423,11 @@ final class EndToEndContractTests: XCTestCase {
         var motionInput = AccessibilityMotionInput()
         var openedURLs: [URL] = []
         var activateCount = 0
-        func isDoorayMessengerRunning() -> Bool { true }
+        var doorayRunning = true
+        func isDoorayMessengerRunning() -> Bool { doorayRunning }
         func activateDoorayMessenger() -> Bool {
             activateCount += 1
+            doorayRunning = true
             return true
         }
         func openURL(_ url: URL) -> Bool {
@@ -465,7 +452,7 @@ final class EndToEndContractTests: XCTestCase {
         let settings: MemorySettings
         let connection: FakeConnectionStatus
         let roomFeed: FakeRoomFeed
-        let readSyncWatcher: FakeReadSyncWatcher
+        let roomDirectory: FakeRoomDirectory
         let focusWatcher: FakeFocusWatcher
         let threadReplyWatcher: FakeThreadReplyWatcher
         let summarizer: FakeMessageSummarizer
@@ -501,7 +488,7 @@ final class EndToEndContractTests: XCTestCase {
         ))
         let connection = FakeConnectionStatus()
         let roomFeed = FakeRoomFeed()
-        let readSync = FakeReadSyncWatcher()
+        let roomDirectory = FakeRoomDirectory()
         let focus = FakeFocusWatcher()
         let enricher = FakeAttachmentEnricher()
         let threadReplyWatcher = FakeThreadReplyWatcher()
@@ -516,7 +503,7 @@ final class EndToEndContractTests: XCTestCase {
             scheduler: InlineScheduler(),
             deepLinkResolver: FakeDeepLinkResolver(),
             workspace: workspace,
-            readSyncWatcher: readSync
+            roomDirectory: roomDirectory
         )
         let overlay = OverlayCoordinator(
             displaysProvider: { [display] },
@@ -535,7 +522,7 @@ final class EndToEndContractTests: XCTestCase {
             logger: nil,
             workspace: workspace,
             connectionStatus: connection,
-            doorayLogWatcher: readSync,
+            roomDirectory: roomDirectory,
             focusWatcher: focus,
             attachmentEnricher: enricher,
             threadReplyWatcher: threadReplyWatcher,
@@ -554,7 +541,7 @@ final class EndToEndContractTests: XCTestCase {
             settings: settings,
             connection: connection,
             roomFeed: roomFeed,
-            readSyncWatcher: readSync,
+            roomDirectory: roomDirectory,
             focusWatcher: focus,
             threadReplyWatcher: threadReplyWatcher,
             summarizer: summarizer,
@@ -923,15 +910,15 @@ final class EndToEndContractTests: XCTestCase {
 
     func testRetainedQuickControlOpeningDoesNotChangeDestination() throws {
         for recent in [false, true] {
+            // Messenger quits after the row is drawn, so the gesture that only brought it forward needs the room link.
             for (preferDeepLink, option, changesDestination) in [
-                (true, false, true), (false, true, true), (true, true, false)
+                (true, true, true), (false, false, true), (true, false, false)
             ] {
                 let h = makeHarness(initialSettings: SettingsSnapshot(
                     displayMode: .dedicatedBoard, toastDuration: 0, useDeepLinkOnCardClick: preferDeepLink
                 ))
                 defer { h.overlay.stop() }
-                h.readSyncWatcher.activeChannelId = "42"
-                h.readSyncWatcher.routingAccountGeneration = 1
+                h.roomDirectory.routingAccountGeneration = 1
                 var notification = DoorayNotification(
                     title: "Shortcut Room", subtitle: nil, body: "Review", priority: .dm,
                     deliveredDate: h.clock.now(), isTest: false, channelId: "42", channelSeq: 1
@@ -942,24 +929,22 @@ final class EndToEndContractTests: XCTestCase {
                 let panel = showShortcutPanel(h, recent: recent)
                 defer { panel.dismiss() }
                 let retained = try shortcutRow(in: panel, recent: recent)
-                h.readSyncWatcher.activeChannelId = "99"
+                h.workspace.doorayRunning = false
                 let context = "recent: \(recent), Option: \(option), changed: \(changesDestination)"
                 if option {
                     try optionClickShortcut(retained, in: panel)
                 } else {
                     XCTAssertEqual(retained.accessibilityPerformPress(), !changesDestination, context)
                 }
-                XCTAssertTrue(h.workspace.openedURLs.isEmpty, context)
-                XCTAssertEqual(h.workspace.activateCount, changesDestination ? 0 : 1, context)
+                XCTAssertEqual(h.workspace.openedURLs.map(\.path), changesDestination ? [] : ["/messenger/channel/42"], context)
+                XCTAssertEqual(h.workspace.activateCount, 0, context)
                 guard changesDestination else { continue }
 
                 XCTAssertTrue(panel.isPanelVisibleForTesting, context)
                 h.coordinator.onOpeningDestinationsNeedUpdate = { [weak panel] in
                     panel?.refreshShortcutOpenings()
                 }
-                h.coordinator.handleReadSyncEvent(.channelTransition(ChannelTransitionRecord(
-                    fromChannelId: "42", toChannelId: "99"
-                )))
+                h.coordinator.handleExternalWindowActivationOrSpaceChange()
                 let fresh = try shortcutRow(in: panel, recent: recent)
                 XCTAssertFalse(fresh === retained)
                 if option {
@@ -979,10 +964,12 @@ final class EndToEndContractTests: XCTestCase {
                 displayMode: .dedicatedBoard, toastDuration: 0, useDeepLinkOnCardClick: true
             ))
             defer { h.overlay.stop() }
-            let notification = DoorayNotification(
+            h.roomDirectory.routingAccountGeneration = 1
+            var notification = DoorayNotification(
                 title: "Shortcut Room", subtitle: nil, body: "Review", priority: .dm,
                 deliveredDate: h.clock.now(), isTest: false, channelId: "42", channelSeq: 1
             )
+            notification.roomReadAccountGeneration = 1
             h.roomFeed.deliver([notification])
             let panel = showShortcutPanel(h, recent: recent)
             defer { panel.dismiss() }
@@ -1016,7 +1003,9 @@ final class EndToEndContractTests: XCTestCase {
                 XCTAssertFalse(h.settings.load().isBoardHidden)
                 XCTAssertEqual(h.coordinator.recentNotificationMenuItems().first?.isCurrentlyVisible, true)
             } else {
-                h.coordinator.applyEffects(h.engine.markChannelRead(channelId: "42"))
+                h.coordinator.applyEffects(h.engine.markRoomsRead(
+                    [RoomReadReceipt(channelId: "42", through: 1)], tenantHost: nil, accountGeneration: 1
+                ))
                 XCTAssertFalse(onScreen.accessibilityPerformPress(), "removed important shortcut before repaint")
                 panel.update(state: h.coordinator.buildQuickControlState(displays: [h.display]))
                 XCTAssertTrue(panel.highPriorityRowLabelsListForTesting.isEmpty)
@@ -1223,13 +1212,15 @@ final class EndToEndContractTests: XCTestCase {
             toastDuration: 0, enableGlobalHotKeys: false, useDeepLinkOnCardClick: true
         ))
         defer { h.overlay.stop() }
+        h.roomDirectory.routingAccountGeneration = 1
 
         func add(_ receipt: Int, room: Int, title: String, body: String,
-                 priority: PriorityTier = .dm, offset: Int) -> DoorayNotification {
-            let item = DoorayNotification(
+                 priority: PriorityTier = .dm, offset: Int, owner: UInt64? = nil) -> DoorayNotification {
+            var item = DoorayNotification(
                 title: title, subtitle: nil, body: body, priority: priority,
                 deliveredDate: h.clock.now().addingTimeInterval(Double(offset)), isTest: false, channelId: "\(room)", channelSeq: Int64(receipt)
             )
+            item.roomReadAccountGeneration = owner
             h.roomFeed.deliver([item])
             return item
         }
@@ -1250,7 +1241,7 @@ final class EndToEndContractTests: XCTestCase {
         let matching = add(131, room: 101, title: "Room 101", body: "@Example merged update", priority: .mention, offset: 1)
         let newest = add(132, room: 41, title: "Waiting", body: "Latest DM", offset: 5)
         _ = add(133, room: 41, title: "Waiting", body: "Older DM delivered late", offset: 2)
-        let read = add(134, room: 42, title: "Read", body: "Read this", offset: 3)
+        let read = add(134, room: 42, title: "Read", body: "Read this", offset: 3, owner: 1)
         let hidden = add(135, room: 43, title: "Hidden", body: "Hide this", offset: 4)
 
         h.coordinator.selectDisplayMode(.dedicatedBoard)
@@ -1264,7 +1255,7 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertEqual(h.engine.totalHighPriorityRoomCount, 4)
         XCTAssertEqual(Set(initial.highPriorityItems.map(\.id)), [merged.id, newest.id, read.id, hidden.id])
 
-        h.engine.markChannelRead(channelId: "42")
+        h.engine.markRoomsRead([RoomReadReceipt(channelId: "42", through: 134)], tenantHost: nil, accountGeneration: 1)
         h.engine.hideChannel(title: hidden.title)
         let afterRemoval = state()
         XCTAssertEqual(h.engine.totalHighPriorityRoomCount, 2)
@@ -1510,11 +1501,13 @@ final class EndToEndContractTests: XCTestCase {
             title: "Example Room", subtitle: nil, body: "Example message",
             priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "101", channelSeq: 1
         )
-        let bot = DoorayNotification(
+        var bot = DoorayNotification(
             title: "Example Alerts", subtitle: nil, body: "Status changed",
             sender: "Example Bot", priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "102",
             attachment: NotificationAttachment(title: "Report", text: nil, titleLink: oldURL.absoluteString, colorHex: nil), channelSeq: 2
         )
+        bot.roomReadAccountGeneration = 1
+        h.roomDirectory.routingAccountGeneration = 1
         h.roomFeed.deliver([human, bot])
         let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
         let ticker = try XCTUnwrap(panel.botTickerViewForTesting)
@@ -1561,7 +1554,7 @@ final class EndToEndContractTests: XCTestCase {
             XCTAssertEqual(h.workspace.openedURLs.count, beforeFresh + 1)
             XCTAssertEqual(h.workspace.openedURLs.last, newURL)
 
-            h.readSyncWatcher.onEvent?(.channelRead(channelId: "102", observedAt: h.clock.now()))
+            h.roomDirectory.onRoomsRead?([RoomReadReceipt(channelId: "102", through: 2)], nil, 1, false)
             XCTAssertEqual(h.engine.snapshot.cards.map(\.channelId), ["101"])
             let beforeRemoved = h.workspace.openedURLs.count
             try send(freshLink)
@@ -2788,7 +2781,7 @@ final class EndToEndContractTests: XCTestCase {
             scheduler: InlineScheduler(),
             deepLinkResolver: FakeDeepLinkResolver(),
             workspace: FakeWorkspace(),
-            readSyncWatcher: FakeReadSyncWatcher()
+            roomDirectory: FakeRoomDirectory()
         )
         let overlay = OverlayCoordinator(
             displaysProvider: { [display] },
@@ -2807,7 +2800,7 @@ final class EndToEndContractTests: XCTestCase {
             logger: nil,
             workspace: FakeWorkspace(),
             connectionStatus: FakeConnectionStatus(),
-            doorayLogWatcher: FakeReadSyncWatcher(),
+            roomDirectory: FakeRoomDirectory(),
             focusWatcher: focus,
             attachmentEnricher: FakeAttachmentEnricher(),
             threadReplyWatcher: FakeThreadReplyWatcher(),

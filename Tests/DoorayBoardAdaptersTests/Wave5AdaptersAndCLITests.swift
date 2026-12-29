@@ -108,48 +108,9 @@ struct Wave5AdaptersAndCLITests {
         }
     }
 
-    @Test("DoorayLogWatcher skips non-channel pendingBlock arrows")
-    func doorayLogWatcherSkipsNonChannelPendingBlockArrows() throws {
-        try withTempDirectory { dir in
-            let logFile = dir.appendingPathComponent("log.log")
-            try Data().write(to: logFile)
-
-            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
-            let scheduler = FakeScheduler(clock: clock)
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path,
-                logFilePath: logFile.path,
-                clock: clock,
-                scheduler: scheduler,
-                callbackQueue: nil
-            )
-
-            let events = LockedArray<ReadSyncEvent>()
-            watcher.onEvent = { events.append($0) }
-            watcher.seedForTesting()
-
-            // Incremental pendingBlock with a non-channel '->' metadata line followed by real channel transition
-            let incremental = """
-            [2026-12-14 10:00:00] TenantDataStore.data :: Set
-            theme -> dark
-            "222" -> "333"
-
-            """
-            try incremental.write(to: logFile, atomically: true, encoding: .utf8)
-            watcher.readIncrementalForTesting(emitEvents: true)
-
-            let didEmit333 = events.elements.contains {
-                if case .channelRead(let channelId, _, _, _, _) = $0 { return channelId == "333" }
-                return false
-            }
-            #expect(didEmit333)
-            #expect(watcher.activeChannelId == "333")
-        }
-    }
-
-    @Test("DoorayThreadReplyWatcher checks attachment mentions when unread signals prompt a poll",
+    @Test("DoorayThreadReplyWatcher checks attachment mentions in a bot reply fetched by a safety poll",
           arguments: [true, false])
-    func threadWatcherAttachmentMentionsAndUnreadDelta(mentionsViewer: Bool) throws {
+    func threadWatcherAttachmentMentionsInFetchedBotReply(mentionsViewer: Bool) throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
         let scheduler = FakeScheduler(clock: clock)
         let fetcher = CountingLogsFetcher()
@@ -187,12 +148,10 @@ struct Wave5AdaptersAndCLITests {
             logsFetcher: fetcher,
             settingsStore: settings,
             memberIdProvider: { "self-1" },
-            activeChannelIdProvider: { nil },
             clock: clock, monotonicClock: clock,
             calendar: StubCalendar(),
             scheduler: scheduler,
-            callbackQueue: nil,
-            unreadCheckDelay: 1.5
+            callbackQueue: nil
         )
         let delivered = LockedArray<[DoorayNotification]>()
         watcher.onNotifications = { delivered.append($0) }
@@ -200,23 +159,10 @@ struct Wave5AdaptersAndCLITests {
         watcher.start()
         defer { watcher.stop() }
         watcher.flushForTesting()
-        fetcher.snapshot.value = DoorayThreadChannelsSnapshot(threads: [])
 
-        watcher.recordChannelTransition(
-            ChannelTransitionRecord(
-                fromChannelId: AppConstants.doorayThreadsOverviewChannelId,
-                toChannelId: "9001"
-            ),
-            activeChannelId: "9001"
-        )
-        watcher.flushForTesting()
-
-        // Two unread count bumps share one WAPI poll.
+        // The thread's detail reports a reply it does not include.
+        fetcher.snapshot.value = threadWatcherSnapshot("9001", seq: 2, readSeq: 1, at: clock.now().addingTimeInterval(1))
         let beforePollCount = fetcher.fetchCount(for: "9001")
-        watcher.recordUnreadCountIncreased(activeChannelId: nil)
-        watcher.flushForTesting()
-        watcher.recordUnreadCountIncreased(activeChannelId: nil)
-        watcher.flushForTesting()
 
         // With no attachment mention, the server's bot flag suppresses the reply.
         fetcher.setPage(
@@ -244,8 +190,7 @@ struct Wave5AdaptersAndCLITests {
             for: "9001"
         )
 
-        scheduler.advance(by: 2.0)
-        watcher.flushForTesting()
+        scheduler.advance(by: 60, drain: watcher.flushForTesting)
 
         #expect(fetcher.fetchCount(for: "9001") == beforePollCount + 1)
         let all = delivered.elements.flatMap { $0 }

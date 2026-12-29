@@ -140,23 +140,6 @@ struct Wave4AdaptersTests {
         }
     }
 
-    @Test("DoorayLogWatcher keeps kqueue cadence when the log file is temporarily absent")
-    func logWatcherKeepsKqueueWhenLogAbsent() throws {
-        try withTempDirectory { dir in
-            let clock = FakeClock()
-            let logDir = dir.appendingPathComponent("dooray-logs", isDirectory: true)
-            try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
-            let logPath = logDir.appendingPathComponent("log.log").path
-            let logScheduler = FakeScheduler(clock: clock)
-            let logWatcher = DoorayLogWatcher(logDirPath: logDir.path, logFilePath: logPath, clock: clock, scheduler: logScheduler, callbackQueue: nil)
-            logWatcher.start()
-            logWatcher.syncForTesting()
-            #expect(logWatcher.isUsingKqueueModeForTesting == true)
-            #expect(!logScheduler.repeatingIntervals.contains(2.0))
-            logWatcher.stop()
-        }
-    }
-
     @Test("AppleIntelligenceSummarizer non-blocking timeout unblocks hung XPC task and fans out duplicate callers")
     func summarizerNonBlockingTimeoutAndDedupFanOut() async {
         final class Counter: @unchecked Sendable {
@@ -560,8 +543,8 @@ struct Wave4AdaptersTests {
         #expect(reservations.value == 1)
     }
 
-    @Test("DoorayThreadReplyWatcher polls a tracked thread once per unread signal and emits the new reply")
-    func threadWatcherUnreadSignalPollsTrackedThread() throws {
+    @Test("DoorayThreadReplyWatcher fetches a tracked thread's missing reply once per safety poll and emits it")
+    func threadWatcherSafetyPollFetchesMissingReply() throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
         let scheduler = FakeScheduler(clock: clock)
         let fetcher = CountingLogsFetcher()
@@ -570,7 +553,6 @@ struct Wave4AdaptersTests {
             logsFetcher: fetcher,
             settingsStore: settings,
             memberIdProvider: { "me" },
-            activeChannelIdProvider: { "888002" },
             clock: clock, monotonicClock: clock,
             calendar: StubCalendar(),
             scheduler: scheduler,
@@ -581,10 +563,6 @@ struct Wave4AdaptersTests {
             for item in batch { emitted.append(item) }
         }
 
-        let transition = ChannelTransitionRecord(
-            fromChannelId: AppConstants.doorayThreadsOverviewChannelId,
-            toChannelId: "888001"
-        )
         fetcher.setPage(
             DoorayChannelLogsPage(entries: [
                 DoorayChannelLogEntry(id: "m1", channelId: "888001", seq: 1, type: 0, senderId: "other", senderName: "김개발", sentAt: clock.now(), text: "첫 댓글", isBotMessage: false, attachment: nil),
@@ -595,19 +573,11 @@ struct Wave4AdaptersTests {
         watcher.start()
         defer { watcher.stop() }
         watcher.flushForTesting()
-        watcher.recordChannelTransition(transition, activeChannelId: "888001")
-        watcher.flushForTesting()
         #expect(fetcher.fetchCount(for: "888001") == 0)
-        fetcher.snapshot.value = DoorayThreadChannelsSnapshot(threads: [])
 
-        // Move away from 888001 so it becomes eligible
-        watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "888001", toChannelId: "888002"),
-            activeChannelId: "888002"
-        )
-        watcher.flushForTesting()
-
+        // The thread's detail reports a reply it does not include.
         clock.advance(by: 5.0)
+        fetcher.snapshot.value = threadWatcherSnapshot("888001", seq: 2, readSeq: 1, at: clock.now())
         fetcher.setPage(
             DoorayChannelLogsPage(entries: [
                 DoorayChannelLogEntry(id: "m2", channelId: "888001", seq: 2, type: 0, senderId: "peer", senderName: "이영희", sentAt: clock.now(), text: "API 배포 이상 무", isBotMessage: false, attachment: nil),
@@ -616,10 +586,7 @@ struct Wave4AdaptersTests {
         )
 
         let baselineFetches = fetcher.fetchCount(for: "888001")
-        watcher.recordUnreadCountIncreased(activeChannelId: "888002")
-        watcher.flushForTesting()
-        scheduler.advance(by: 9.0)
-        watcher.flushForTesting()
+        scheduler.advance(by: 60, drain: watcher.flushForTesting)
         #expect(fetcher.fetchCount(for: "888001") == baselineFetches + 1)
         #expect(emitted.elements.map(\.cleanBody) == ["API 배포 이상 무"])
         watcher.stop()
@@ -694,64 +661,6 @@ struct Wave4AdaptersTests {
             #expect(extracted?.text?.contains("CPU 99%") == true)
             #expect(extracted?.text?.contains("호스트: api-01") == true)
             #expect(extracted?.extraSearchableText?.contains("@bob") == true)
-        }
-    }
-
-    @Test("DoorayLogWatcher tolerates interleaved pendingBlock line, skips threads-overview unread decrease, and timestamps allRead")
-    func logWatcherPendingBlockThreadsOverviewAndTimestampedAllRead() throws {
-        try withTempDirectory { dir in
-            let logPath = dir.appendingPathComponent("log.log").path
-            FileManager.default.createFile(atPath: logPath, contents: Data())
-
-            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
-            let scheduler = FakeScheduler(clock: clock)
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path,
-                logFilePath: logPath,
-                clock: clock,
-                scheduler: scheduler,
-                callbackQueue: nil
-            )
-            let events = LockedArray<ReadSyncEvent>()
-            watcher.onEvent = { events.append($0) }
-            watcher.seedForTesting()
-
-            // Interleaved heartbeat line between TenantDataStore.data :: Set and value transition
-            let payload = """
-            [2026-12-02 10:00:00.000] [info] TenantDataStore.data :: Set
-            [2026-12-02 10:00:00.001] [debug] unrelated heartbeat line
-              "old" -> "\(AppConstants.doorayThreadsOverviewChannelId)"
-            [2026-12-02 10:00:00.002] [info] CountStore.data :: Set
-              2 -> 1
-            [2026-12-02 10:00:00.003] [info] CountStore.data :: Set
-              1 -> 0
-
-            """
-            let fh = try #require(FileHandle(forWritingAtPath: logPath))
-            try fh.write(contentsOf: Data(payload.utf8))
-            try fh.close()
-
-            let timestamp = DateFormatter()
-            timestamp.locale = Locale(identifier: "en_US_POSIX")
-            timestamp.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-            let tZero = try #require(timestamp.date(from: "2026-12-02 10:00:00.003"))
-            watcher.readIncrementalForTesting(emitEvents: true)
-
-            // Must NOT emit channelRead for AppConstants.doorayThreadsOverviewChannelId on 2 -> 1
-            let overviewRead = events.elements.contains {
-                if case .channelRead(let chId, _, _, _, _) = $0 {
-                    return chId == AppConstants.doorayThreadsOverviewChannelId
-                }
-                return false
-            }
-            #expect(!overviewRead)
-
-            scheduler.advance(by: 5.0)
-            let allReadBefore = events.elements.compactMap { event -> Date? in
-                if case .allReadBefore(let before, _, _, _) = event { return before }
-                return nil
-            }.first
-            #expect(allReadBefore == tZero)
         }
     }
 }

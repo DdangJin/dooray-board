@@ -143,14 +143,11 @@ struct DoorayThreadReplyWatcherTests {
             logsFetcher: logsFetcher,
             settingsStore: InMemorySettingsStore(),
             memberIdProvider: { "1001" },
-            activeChannelIdProvider: { nil },
             clock: clock, monotonicClock: clock,
             calendar: StubCalendar(),
             scheduler: scheduler,
             logger: StubLogger(),
-            callbackQueue: nil,
-            unreadCheckDelay: 2,
-            minPollCooldown: 2
+            callbackQueue: nil
         )
         let emitted = LockedArray<DoorayNotification>()
         watcher.onNotifications = { for item in $0 { emitted.append(item) } }
@@ -173,10 +170,7 @@ struct DoorayThreadReplyWatcherTests {
         logsFetcher.setThreadSnapshot(threadWatcherSnapshot(
             threadId, seq: 3, readSeq: 1, at: now, entries: [wrapped, plain]
         ))
-        watcher.recordUnreadCountIncreased(activeChannelId: nil)
-        watcher.flushForTesting()
-        scheduler.advance(by: 2)
-        watcher.flushForTesting()
+        scheduler.advance(by: 60, drain: watcher.flushForTesting)
 
         let wrappedReply = try #require(emitted.elements.first { $0.channelSeq == 2 })
         #expect(wrappedReply.sender == nil)
@@ -188,20 +182,18 @@ struct DoorayThreadReplyWatcherTests {
         #expect(plainReply.cleanBody == "테스트: 완료")
     }
 
-    @Test("Tracks muted alert-room thread, baselines self posts and emits peer reply on unread increase")
+    @Test("Tracks a muted alert-room thread and emits only the peer's reply to it")
     func tracksMutedThreadEmitsPeerReply() throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_200_000))
         let scheduler = FakeScheduler(clock: clock)
         let settings = InMemorySettingsStore(initial: SettingsSnapshot(mentionKeywords: ["@김개발"]))
         let logsFetcher = StubLogsFetcher()
         let logger = StubLogger()
-        let activeChannel = LockedBox<String?>("32520001")
 
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: logsFetcher,
             settingsStore: settings,
             memberIdProvider: { "1001" },
-            activeChannelIdProvider: { activeChannel.value },
             clock: clock, monotonicClock: clock,
             calendar: StubCalendar(),
             scheduler: scheduler,
@@ -219,60 +211,6 @@ struct DoorayThreadReplyWatcherTests {
 
         let threadId = "44830001"
         let t0 = clock.now()
-        logsFetcher.setPage(
-            DoorayChannelLogsPage(
-                entries: [
-                    DoorayChannelLogEntry(
-                        id: "m1",
-                        channelId: threadId,
-                        seq: 1,
-                        type: 0,
-                        senderId: "1001",
-                        senderName: "김개발",
-                        sentAt: t0.addingTimeInterval(-30),
-                        text: "메모리 읽기 에러 발생",
-                        isBotMessage: false,
-                        attachment: nil
-                    ),
-                    DoorayChannelLogEntry(
-                        id: "m2",
-                        channelId: threadId,
-                        seq: 2,
-                        type: 0,
-                        senderId: "1001",
-                        senderName: "김개발",
-                        sentAt: t0.addingTimeInterval(-10),
-                        text: "원인 확인 중입니다",
-                        isBotMessage: false,
-                        attachment: nil
-                    ),
-                ],
-                hasPrev: false
-            ),
-            for: threadId
-        )
-
-        // A short channel with our own posts is not evidence of a thread, even next to the overview.
-        let overview = AppConstants.doorayThreadsOverviewChannelId
-        watcher.seedRecentTransitions([
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId),
-            ChannelTransitionRecord(fromChannelId: threadId, toChannelId: overview),
-            ChannelTransitionRecord(fromChannelId: overview, toChannelId: threadId),
-        ], activeChannelId: nil)
-        watcher.flushForTesting()
-        #expect(watcher.trackedThreadIdsForTesting.isEmpty)
-        #expect(logsFetcher.fetchCount(for: threadId) == 0)
-
-        activeChannel.value = threadId
-        watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId),
-            activeChannelId: threadId
-        )
-        watcher.flushForTesting()
-        #expect(watcher.trackedThreadIdsForTesting.isEmpty)
-        #expect(logsFetcher.fetchCount(for: threadId) == 0)
-        #expect(emitted.elements.isEmpty)
-
         let confirmations = LockedArray<ThreadIdentity>()
         watcher.onThreadsConfirmed = { threads, _, _ in
             for thread in threads { confirmations.append(thread) }
@@ -280,76 +218,59 @@ struct DoorayThreadReplyWatcherTests {
         logsFetcher.setThreadSnapshot(threadWatcherSnapshot(
             threadId, seq: 2, readSeq: 2, at: t0, parent: "Monitor Alerts | KR", topic: "메모리 읽기 에러 발생"
         ))
-        watcher.recordThreadsOverviewUnreadDecreased()
-        watcher.flushForTesting()
-        scheduler.advance(by: 1.5)
+        watcher.seedThreadCandidates([threadId])
         watcher.flushForTesting()
         #expect(confirmations.elements.map(\.parentRoom) == ["Monitor Alerts | KR"])
-        #expect(logsFetcher.fetchCount(for: threadId) == 0)
-        logsFetcher.setThreadSnapshot(DoorayThreadChannelsSnapshot(threads: []))
-
-        activeChannel.value = "32520001"
-        watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: threadId, toChannelId: "32520001"),
-            activeChannelId: "32520001"
-        )
-        watcher.flushForTesting()
-        // Regular parent room must NOT be tracked as a thread
         #expect(watcher.trackedThreadIdsForTesting == [threadId])
+        #expect(emitted.elements.isEmpty)
 
-        // 2. Peer writes seq=3 AND user writes seq=4; CountStore increments
+        // The peer writes seq=3 and the viewer answers with seq=4.
         let replyTime = clock.now().addingTimeInterval(2)
-        logsFetcher.setPage(
-            DoorayChannelLogsPage(
-                entries: [
-                    DoorayChannelLogEntry(
-                        id: "m2",
-                        channelId: threadId,
-                        seq: 2,
-                        type: 0,
-                        senderId: "1001",
-                        senderName: "김개발",
-                        sentAt: t0.addingTimeInterval(-10),
-                        text: "원인 확인 중입니다",
-                        isBotMessage: false,
-                        attachment: nil
-                    ),
-                    DoorayChannelLogEntry(
-                        id: "m3",
-                        channelId: threadId,
-                        seq: 3,
-                        type: 10,
-                        senderId: "2002",
-                        senderName: "박리드",
-                        sentAt: replyTime,
-                        text: "RE: 정정된 메모리 읽기 에러 1건",
-                        isBotMessage: false,
-                        attachment: nil
-                    ),
-                    DoorayChannelLogEntry(
-                        id: "m4",
-                        channelId: threadId,
-                        seq: 4,
-                        type: 0,
-                        senderId: "1001",
-                        senderName: "김개발",
-                        sentAt: replyTime.addingTimeInterval(1),
-                        text: "제가 한 번 더 볼게요",
-                        isBotMessage: false,
-                        attachment: nil
-                    ),
-                ],
-                hasPrev: false
-            ),
-            for: threadId
-        )
-
-        watcher.recordUnreadCountIncreased(activeChannelId: "32520001")
-        watcher.flushForTesting()
-        scheduler.advance(by: 8.0)
-        watcher.flushForTesting()
+        logsFetcher.setThreadSnapshot(threadWatcherSnapshot(
+            threadId, seq: 4, readSeq: 2, at: replyTime, parent: "Monitor Alerts | KR", topic: "메모리 읽기 에러 발생",
+            entries: [
+                DoorayChannelLogEntry(
+                    id: "m2",
+                    channelId: threadId,
+                    seq: 2,
+                    type: 0,
+                    senderId: "1001",
+                    senderName: "김개발",
+                    sentAt: t0.addingTimeInterval(-10),
+                    text: "원인 확인 중입니다",
+                    isBotMessage: false,
+                    attachment: nil
+                ),
+                DoorayChannelLogEntry(
+                    id: "m3",
+                    channelId: threadId,
+                    seq: 3,
+                    type: 10,
+                    senderId: "2002",
+                    senderName: "박리드",
+                    sentAt: replyTime,
+                    text: "RE: 정정된 메모리 읽기 에러 1건",
+                    isBotMessage: false,
+                    attachment: nil
+                ),
+                DoorayChannelLogEntry(
+                    id: "m4",
+                    channelId: threadId,
+                    seq: 4,
+                    type: 0,
+                    senderId: "1001",
+                    senderName: "김개발",
+                    sentAt: replyTime.addingTimeInterval(1),
+                    text: "제가 한 번 더 볼게요",
+                    isBotMessage: false,
+                    attachment: nil
+                ),
+            ]
+        ))
+        scheduler.advance(by: 60, drain: watcher.flushForTesting)
 
         // Only seq=3 from peer is emitted, categorized as .group despite "Monitor Alerts" parent!
+        #expect(logsFetcher.fetchCount(for: threadId) == 0)
         #expect(emitted.elements.count == 1)
         let reply = try #require(emitted.elements.first)
         #expect(reply.channelId == threadId)
@@ -359,128 +280,6 @@ struct DoorayThreadReplyWatcherTests {
         #expect(reply.sender == "박리드")
         #expect(reply.cleanBody == "RE: 정정된 메모리 읽기 에러 1건")
         #expect(reply.priority == .group)
-
-        // A large unmapped room must also stay out of thread tracking.
-        let bigRoomId = "99990001"
-        logsFetcher.setPage(
-            DoorayChannelLogsPage(
-                entries: [
-                    DoorayChannelLogEntry(
-                        id: "b1",
-                        channelId: bigRoomId,
-                        seq: 39_000,
-                        type: 0,
-                        senderId: "1001",
-                        senderName: "김개발",
-                        sentAt: clock.now(),
-                        text: "대형 채널",
-                        isBotMessage: false,
-                        attachment: nil
-                    ),
-                ],
-                hasPrev: true
-            ),
-            for: bigRoomId
-        )
-        watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: bigRoomId),
-            activeChannelId: bigRoomId
-        )
-        watcher.flushForTesting()
-        #expect(!watcher.trackedThreadIdsForTesting.contains(bigRoomId))
-    }
-
-    @Test("Respects active channel and read sync suppression")
-    func respectsActiveChannelAndReadSync() {
-        let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_201_000))
-        let scheduler = FakeScheduler(clock: clock)
-        let settings = InMemorySettingsStore()
-        let logsFetcher = StubLogsFetcher()
-        let activeChannel = LockedBox<String?>("44830002")
-
-        let watcher = DoorayThreadReplyWatcher(
-            logsFetcher: logsFetcher,
-            settingsStore: settings,
-            memberIdProvider: { "1001" },
-            activeChannelIdProvider: { activeChannel.value },
-            clock: clock, monotonicClock: clock,
-            calendar: StubCalendar(),
-            scheduler: scheduler,
-            callbackQueue: nil,
-            minPollCooldown: 8
-        )
-        let emitted = LockedArray<DoorayNotification>()
-        watcher.onNotifications = { items in
-            for item in items { emitted.append(item) }
-        }
-        let threadId = "44830002"
-        logsFetcher.setThreadSnapshot(threadWatcherSnapshot(threadId, seq: 1, readSeq: 1, at: clock.now()))
-        watcher.start()
-        defer { watcher.stop() }
-        watcher.flushForTesting()
-        logsFetcher.setThreadSnapshot(DoorayThreadChannelsSnapshot(threads: []))
-        logsFetcher.setPage(
-            DoorayChannelLogsPage(
-                entries: [
-                    DoorayChannelLogEntry(
-                        id: "r1",
-                        channelId: threadId,
-                        seq: 1,
-                        type: 0,
-                        senderId: "1001",
-                        senderName: nil,
-                        sentAt: clock.now(),
-                        text: "초기 스레드",
-                        isBotMessage: false,
-                        attachment: nil
-                    ),
-                ],
-                hasPrev: false
-            ),
-            for: threadId
-        )
-        watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId),
-            activeChannelId: threadId
-        )
-        watcher.flushForTesting()
-
-        let fetchesWhileActive = logsFetcher.fetchCount(for: threadId)
-        watcher.recordUnreadCountIncreased(activeChannelId: threadId)
-        watcher.flushForTesting()
-        scheduler.advance(by: 8.0)
-        watcher.flushForTesting()
-        // Should not poll while user is actively viewing the thread
-        #expect(logsFetcher.fetchCount(for: threadId) == fetchesWhileActive)
-
-        // Move away, record channel read, and deliver message within 1.5s grace window -> suppressed
-        activeChannel.value = "32520001"
-        watcher.recordChannelRead(channelId: threadId, at: clock.now())
-        logsFetcher.setPage(
-            DoorayChannelLogsPage(
-                entries: [
-                    DoorayChannelLogEntry(
-                        id: "r2",
-                        channelId: threadId,
-                        seq: 2,
-                        type: 0,
-                        senderId: "2002",
-                        senderName: "박리드",
-                        sentAt: clock.now().addingTimeInterval(0.5),
-                        text: "방금 읽힌 답글",
-                        isBotMessage: false,
-                        attachment: nil
-                    ),
-                ],
-                hasPrev: false
-            ),
-            for: threadId
-        )
-        watcher.recordUnreadCountIncreased(activeChannelId: "32520001")
-        watcher.flushForTesting()
-        scheduler.advance(by: 8.0)
-        watcher.flushForTesting()
-        #expect(emitted.elements.isEmpty)
     }
 
     @Test("End-to-end DoorayAttachmentEnricher ChannelLogsFetching via StubURLProtocol feeds DoorayThreadReplyWatcher", .timeLimit(.minutes(1)))
@@ -568,12 +367,10 @@ struct DoorayThreadReplyWatcherTests {
                 logsFetcher: enricher,
                 settingsStore: InMemorySettingsStore(),
                 memberIdProvider: { "3507001" },
-                activeChannelIdProvider: { "32520001" },
                 clock: clock, monotonicClock: clock,
                 calendar: StubCalendar(),
                 scheduler: scheduler,
                 callbackQueue: nil,
-                unreadCheckDelay: 0.05,
                 safetyPollInterval: 60.0
             )
             let emitted = LockedArray<DoorayNotification>()
@@ -583,9 +380,9 @@ struct DoorayThreadReplyWatcherTests {
                 for item in items { emitted.append(item) }
                 if !items.isEmpty { emittedSink.yield(()) }
             }
-            watcher.seedThreadCandidates([threadId])
             watcher.start()
             defer { watcher.stop() }
+            watcher.seedThreadCandidates([threadId])
 
             let trackDeadline = Date().addingTimeInterval(30)
             while watcher.trackedThreadIdsForTesting.isEmpty && Date() < trackDeadline {
@@ -594,9 +391,7 @@ struct DoorayThreadReplyWatcherTests {
             try #require(watcher.trackedThreadIdsForTesting == [threadId])
 
             phase.value = 2
-            watcher.recordUnreadCountIncreased(activeChannelId: "32520001")
-            watcher.flushForTesting()
-            scheduler.advance(by: 0.05)
+            scheduler.advance(by: 60, drain: watcher.flushForTesting)
 
             var emittedIter = emittedStream.makeAsyncIterator()
             while emitted.elements.count < 2 {
@@ -616,24 +411,21 @@ struct DoorayThreadReplyWatcherTests {
         }
     }
 
-    @Test("Promotes thread attachment mentions, emits a rapid second reply, and throttles unread bumps without starving")
-    func threadAttachmentMentionRapidSecondReplyAndUnreadThrottle() throws {
+    @Test("Promotes thread attachment mentions and emits a rapid second reply")
+    func threadAttachmentMentionAndRapidSecondReply() throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_250_000))
         let scheduler = FakeScheduler(clock: clock)
         let settings = InMemorySettingsStore(initial: SettingsSnapshot(mentionKeywords: ["@김개발"]))
         let logsFetcher = StubLogsFetcher()
-        let activeChannel = LockedBox<String?>("32520001")
 
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: logsFetcher,
             settingsStore: settings,
             memberIdProvider: { "1001" },
-            activeChannelIdProvider: { activeChannel.value },
             clock: clock, monotonicClock: clock,
             calendar: StubCalendar(),
             scheduler: scheduler,
-            callbackQueue: nil,
-            unreadCheckDelay: 8.0
+            callbackQueue: nil
         )
         let emitted = LockedArray<DoorayNotification>()
         watcher.onNotifications = { items in
@@ -645,49 +437,23 @@ struct DoorayThreadReplyWatcherTests {
         watcher.start()
         defer { watcher.stop() }
         watcher.flushForTesting()
-        logsFetcher.setThreadSnapshot(DoorayThreadChannelsSnapshot(threads: []))
-        logsFetcher.setPage(
-            DoorayChannelLogsPage(
-                entries: [
-                    DoorayChannelLogEntry(id: "m1", channelId: threadId, seq: 1, type: 0, senderId: "1001", senderName: "김개발", sentAt: t0, text: "스레드 시작", isBotMessage: false, attachment: nil),
-                ],
-                hasPrev: false
-            ),
-            for: threadId
-        )
-        watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId),
-            activeChannelId: "32520001"
-        )
-        watcher.flushForTesting()
 
         // Reply #1 arrives at t0+2s; rapid reply #2 arrives at t0+5s with a different body & attachment mention
         let mentionAtt = NotificationAttachment(title: "릴리즈 태스크", text: "@김개발 리뷰 요청", titleLink: nil, colorHex: nil)
-        logsFetcher.setPage(
-            DoorayChannelLogsPage(
-                entries: [
-                    DoorayChannelLogEntry(id: "m2", channelId: threadId, seq: 2, type: 0, senderId: "2002", senderName: "박리드", sentAt: t0.addingTimeInterval(2), text: "첫 번째 답글", isBotMessage: false, attachment: nil),
-                    DoorayChannelLogEntry(id: "m3", channelId: threadId, seq: 3, type: 0, senderId: "3003", senderName: "이디자인", sentAt: t0.addingTimeInterval(5), text: "두 번째 다른 답글", isBotMessage: false, attachment: mentionAtt),
-                ],
-                hasPrev: false
-            ),
-            for: threadId
-        )
-
-        // Repeated unread bumps every 4s must NOT starve the pending 8s timer past 8s
-        watcher.recordUnreadCountIncreased(activeChannelId: "32520001")
-        watcher.flushForTesting()
-        scheduler.advance(by: 4.0)
-        watcher.recordUnreadCountIncreased(activeChannelId: "32520001")
-        watcher.flushForTesting()
-        scheduler.advance(by: 4.0)
-        watcher.flushForTesting()
+        logsFetcher.setThreadSnapshot(threadWatcherSnapshot(
+            threadId, seq: 3, readSeq: 1, at: t0.addingTimeInterval(5), parent: "개발방", topic: "스레드 시작",
+            entries: [
+                DoorayChannelLogEntry(id: "m2", channelId: threadId, seq: 2, type: 0, senderId: "2002", senderName: "박리드", sentAt: t0.addingTimeInterval(2), text: "첫 번째 답글", isBotMessage: false, attachment: nil),
+                DoorayChannelLogEntry(id: "m3", channelId: threadId, seq: 3, type: 0, senderId: "3003", senderName: "이디자인", sentAt: t0.addingTimeInterval(5), text: "두 번째 다른 답글", isBotMessage: false, attachment: mentionAtt),
+            ]
+        ))
+        scheduler.advance(by: 60, drain: watcher.flushForTesting)
 
         #expect(emitted.elements.map(\.cleanBody) == ["첫 번째 답글", "두 번째 다른 답글"])
         #expect(emitted.elements.map(\.priority) == [.group, .mention])
     }
 
-    @Test("Milestone 8: disarms idle timer when trackedThreads empty/pruned")
+    @Test("The safety timer is disarmed while no thread is tracked, and again once the last one expires")
     func idleTimerDisarmAndTTLPrune() throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_260_000))
         let scheduler = FakeScheduler(clock: clock)
@@ -697,12 +463,10 @@ struct DoorayThreadReplyWatcherTests {
             logsFetcher: logsFetcher,
             settingsStore: settings,
             memberIdProvider: { "1001" },
-            activeChannelIdProvider: { "32520001" },
             clock: clock, monotonicClock: clock,
             calendar: StubCalendar(),
             scheduler: scheduler,
             callbackQueue: nil,
-            unreadCheckDelay: 1.0,
             minPollCooldown: 10.0,
             safetyPollInterval: 60.0,
             threadTTL: 300.0
@@ -721,41 +485,19 @@ struct DoorayThreadReplyWatcherTests {
         let threadB = "55010002"
         let t0 = clock.now()
         logsFetcher.setThreadSnapshot(threadWatcherSnapshot(threadB, seq: 1, readSeq: 1, at: t0, parent: "방B", topic: "스레드B 시작"))
-        watcher.recordThreadsOverviewUnreadDecreased()
-        watcher.flushForTesting()
-        scheduler.advance(by: 1.5)
-        watcher.flushForTesting()
-        logsFetcher.setThreadSnapshot(DoorayThreadChannelsSnapshot(threads: []))
-        logsFetcher.setPage(
-            DoorayChannelLogsPage(
-                entries: [
-                    DoorayChannelLogEntry(id: "m1", channelId: threadB, seq: 1, type: 0, senderId: "1001", senderName: "김개발", sentAt: t0, text: "스레드B 시작", isBotMessage: false, attachment: nil),
-                ],
-                hasPrev: false
-            ),
-            for: threadB
-        )
-        watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadB),
-            activeChannelId: "32520001"
-        )
+        watcher.seedThreadCandidates([threadB])
         watcher.flushForTesting()
         #expect(scheduler.pendingCount == 1)
 
-        logsFetcher.setPage(
-            DoorayChannelLogsPage(
-                entries: [
-                    DoorayChannelLogEntry(id: "m2", channelId: threadB, seq: 2, type: 0, senderId: "2002", senderName: "박리드", sentAt: t0.addingTimeInterval(3), text: "확인", isBotMessage: false, attachment: nil),
-                ],
-                hasPrev: false
-            ),
-            for: threadB
-        )
-        watcher.recordUnreadCountIncreased(activeChannelId: "32520001")
-        watcher.flushForTesting()
-        scheduler.advance(by: 10.0)
-        watcher.flushForTesting()
+        logsFetcher.setThreadSnapshot(threadWatcherSnapshot(
+            threadB, seq: 2, readSeq: 1, at: t0.addingTimeInterval(3), parent: "방B", topic: "스레드B 시작",
+            entries: [
+                DoorayChannelLogEntry(id: "m2", channelId: threadB, seq: 2, type: 0, senderId: "2002", senderName: "박리드", sentAt: t0.addingTimeInterval(3), text: "확인", isBotMessage: false, attachment: nil),
+            ]
+        ))
+        scheduler.advance(by: 60.0, drain: watcher.flushForTesting)
         #expect(emitted.elements.count == 1)
+        logsFetcher.setThreadSnapshot(DoorayThreadChannelsSnapshot(threads: []))
 
         // Advance past threadTTL (300s) -> next safety poll prunes expired threadB and disarms safety timer
         clock.advance(by: 350.0)
@@ -764,13 +506,12 @@ struct DoorayThreadReplyWatcherTests {
         #expect(scheduler.pendingCount == 0)
     }
 
-    @Test("Authoritative thread feed discovers threads without local clicks, resolves member names, emits file replies, and syncs remote reads")
-    func authoritativeFeedDiscoveryAuthorResolutionFileReplyAndRemoteReadSync() throws {
+    @Test("Thread details admit candidates found later, resolve member names, emit file replies, and sync remote reads")
+    func candidateDiscoveryAuthorResolutionFileReplyAndRemoteReadSync() throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_290_000))
         let scheduler = FakeScheduler(clock: clock)
         let settings = InMemorySettingsStore()
         let logsFetcher = StubLogsFetcher()
-        let activeChannel = LockedBox<String?>("32520001")
 
         let threadA = "7101001"
         let threadB = "7101002"
@@ -809,12 +550,10 @@ struct DoorayThreadReplyWatcherTests {
             logsFetcher: logsFetcher,
             settingsStore: settings,
             memberIdProvider: { "1001" },
-            activeChannelIdProvider: { activeChannel.value },
             clock: clock, monotonicClock: clock,
             calendar: StubCalendar(),
             scheduler: scheduler,
             callbackQueue: nil,
-            unreadCheckDelay: 2.0,
             minPollCooldown: 2.0,
             safetyPollInterval: 60.0
         )
@@ -841,7 +580,7 @@ struct DoorayThreadReplyWatcherTests {
         #expect(watcher.recentNotifications.first?.cleanBody == "이전 답글")
 
         // 1. Reply in threadA (missing senderName -> resolved via resolveMemberNames, preserving "참고:" body)
-        //    AND brand-new threadB (never clicked locally!) with DM opponentId parent + image file reply
+        //    AND brand-new threadB, first seen as a candidate, with DM opponentId parent + image file reply
         clock.advance(by: 5.0)
         let t1 = clock.now()
         logsFetcher.setThreadSnapshot(
@@ -882,9 +621,7 @@ struct DoorayThreadReplyWatcherTests {
                 ),
             ])
         )
-        watcher.recordUnreadCountIncreased(activeChannelId: "32520001")
-        watcher.flushForTesting()
-        scheduler.advance(by: 2.0)
+        watcher.seedThreadCandidates([threadB])
         watcher.flushForTesting()
 
         // Zero extra per-channel /logs requests because recentEntries covered all seqs
@@ -927,7 +664,7 @@ struct DoorayThreadReplyWatcherTests {
                     rootMessageText: "repo 서버 반영 확인",
                     title: nil,
                     seq: 3,
-                    readSeq: 3, // Remotely / overview read!
+                    readSeq: 3, // Read on another device
                     unreadCount: 0,
                     updatedAt: t2,
                     recentEntries: []
@@ -949,11 +686,8 @@ struct DoorayThreadReplyWatcherTests {
                 ),
             ])
         )
-        // Trigger 1.5s overview unread decrease poll -> detects threadA readSync and baselines threadC at seq=1
-        activeChannel.value = AppConstants.doorayThreadsOverviewChannelId
-        watcher.recordThreadsOverviewUnreadDecreased()
-        watcher.flushForTesting()
-        scheduler.advance(by: 1.5)
+        // Looking up threadC also reports threadA's remote read, and baselines threadC at seq=1
+        watcher.seedThreadCandidates([threadC])
         watcher.flushForTesting()
 
         #expect(readSyncs.elements.count == 1)
@@ -983,7 +717,6 @@ struct DoorayThreadReplyWatcherTests {
                 ),
             ])
         )
-        activeChannel.value = "5001"
         scheduler.advance(by: 60.0)
         watcher.flushForTesting()
 
@@ -1009,7 +742,7 @@ struct DoorayThreadReplyWatcherTests {
         let askedHosts = LockedArray<String>()
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: StubLogsFetcher(), settingsStore: InMemorySettingsStore(), memberIdProvider: { nil },
-            activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: nil,
+            clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: nil,
             eventStream: stream, apiHostProvider: { scenario == .noTenant ? nil : host }, accountGenerationProvider: { 1 },
             connectionMonitor: monitor,
             hasSession: {
@@ -1048,7 +781,7 @@ struct DoorayThreadReplyWatcherTests {
         let stream = SocketStub()
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: StubLogsFetcher(), settingsStore: InMemorySettingsStore(), memberIdProvider: { nil },
-            activeChannelIdProvider: { nil }, clock: h.clock, monotonicClock: h.clock, scheduler: h.scheduler, callbackQueue: nil,
+            clock: h.clock, monotonicClock: h.clock, scheduler: h.scheduler, callbackQueue: nil,
             eventStream: stream, apiHostProvider: { RoomFeedHarness.host }, accountGenerationProvider: { 1 },
             connectionMonitor: h.monitor
         )

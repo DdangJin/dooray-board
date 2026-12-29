@@ -3,7 +3,7 @@ import DoorayBoardCore
 import Foundation
 import Testing
 
-@Suite("Ordinary room read sync without the Messenger log")
+@Suite("Ordinary room read sync")
 struct RoomReadSynchronizerTests {
     private static let host = "example.invalid"
 
@@ -118,7 +118,7 @@ struct RoomReadSynchronizerTests {
             beforeAccountRead: @escaping @Sendable () -> Void = {},
             confirmedAccount: (@Sendable (String?) -> UInt64?)? = nil,
             callbackQueue: DispatchQueue? = nil, clock: FakeClock = FakeClock(),
-            scheduler: FakeScheduler? = nil, directoryWatcher: DoorayLogWatcher? = nil,
+            scheduler: FakeScheduler? = nil, directory: RoomDirectory? = nil,
             publish: @escaping @Sendable (
                 [ServerRoom], RoomDirectoryUpdate, @escaping @Sendable (_ accepted: Bool) -> Void
             ) -> Void = { _, _, done in done(true) }
@@ -128,7 +128,7 @@ struct RoomReadSynchronizerTests {
             let (applied, completeLists, order) = (applied, completeLists, order)
             sync = RoomReadSynchronizer(
                 fetcher: fetcher, clock: clock, scheduler: self.scheduler, logger: logger, callbackQueue: callbackQueue,
-                directoryWatcher: directoryWatcher, accountGenerationProvider: { [accountGeneration] host in
+                directory: directory, accountGenerationProvider: { [accountGeneration] host in
                     beforeAccountRead()
                     if let confirmedAccount { return confirmedAccount(host) }
                     return accountGeneration.value
@@ -495,114 +495,105 @@ struct RoomReadSynchronizerTests {
     @Test("A live message from an unlisted room leaves every title unproven until the room list names the room",
           arguments: DirectoryRecovery.allCases, [false, true])
     func liveUnlistedRoomLeavesTitlesUnproven(recovery: DirectoryRecovery, beforeAccountAdoption: Bool) throws {
-        try withTempDirectory { dir in
-            let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-            let at = clock.now()
-            let generation = LockedBox(UInt64(0))
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
-                clock: clock, scheduler: scheduler, callbackQueue: nil,
-                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: generation.value) }
-            )
-            watcher.start()
-            watcher.syncForTesting()
-            let fetcher = StubFetcher()
-            func room(_ id: String) -> DoorayRoomSummary {
-                DoorayRoomSummary(channelId: id, title: "Ops", seq: 5, readSeq: 0, unreadCount: 5, updatedAt: at)
-            }
+        let clock = FakeClock()
+        let scheduler = FakeScheduler(clock: clock)
+        let at = clock.now()
+        let generation = LockedBox(UInt64(0))
+        let directory = RoomDirectory(
+            clock: clock, callbackQueue: nil,
+            hostProvider: { Self.host }, accountProvider: { _ in .init(generation: generation.value) }
+        )
+        let fetcher = StubFetcher()
+        func room(_ id: String) -> DoorayRoomSummary {
+            DoorayRoomSummary(channelId: id, title: "Ops", seq: 5, readSeq: 0, unreadCount: 5, updatedAt: at)
+        }
 
-            fetcher.directory.value = [room("101")]
-            let sync = RoomReadSynchronizer(
-                fetcher: fetcher, clock: clock, scheduler: scheduler, callbackQueue: nil,
-                directoryWatcher: watcher, accountGenerationProvider: { _ in generation.value }
-            ) { rooms, update, host, owner, isCurrent, published in
-                watcher.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner, update: update,
-                                          isCurrent: isCurrent, published: published)
+        fetcher.directory.value = [room("101")]
+        let sync = RoomReadSynchronizer(
+            fetcher: fetcher, clock: clock, scheduler: scheduler, callbackQueue: nil,
+            directory: directory, accountGenerationProvider: { _ in generation.value }
+        ) { rooms, update, host, owner, isCurrent, published in
+            directory.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner, update: update,
+                                      isCurrent: isCurrent, published: published)
+        }
+        // Whether the title "Ops" could belong to a room other than 101.
+        func isShared() -> Bool { directory.isRoomTitleShared("Ops", besides: "101") }
+        func flush() { sync.flushForTesting() }
+        func receive(_ id: String, from accountGeneration: UInt64? = nil) throws {
+            let frame = #"{"type":"channelLogCreate","content":{"channelId":"\#(id)","seq":5}}"#
+            let events = ThreadSocket.decode(Data(frame.utf8), memberId: "7").events
+            let event = try #require(events.first)
+            guard case .message(let channelId, let seq) = event else {
+                Issue.record("Expected ordinary-room activity, got \(event)")
+                return
             }
-            // Whether the title "Ops" could belong to a room other than 101.
-            func isShared() -> Bool { watcher.isRoomTitleShared("Ops", besides: "101") }
-            func flush() {
-                sync.flushForTesting()
-                watcher.syncForTesting()
-                sync.flushForTesting()
-            }
-            func receive(_ id: String, from accountGeneration: UInt64? = nil) throws {
-                let frame = #"{"type":"channelLogCreate","content":{"channelId":"\#(id)","seq":5}}"#
-                let events = ThreadSocket.decode(Data(frame.utf8), memberId: "7").events
-                let event = try #require(events.first)
-                guard case .message(let channelId, let seq) = event else {
-                    Issue.record("Expected ordinary-room activity, got \(event)")
-                    return
-                }
-                sync.handle(.message(channelId: channelId, seq: seq), tenantHost: Self.host,
-                            connectedAccountGeneration: accountGeneration ?? generation.value)
-            }
-            func connect() {
-                sync.handle(.connected, tenantHost: Self.host, connectedAccountGeneration: generation.value)
-            }
+            sync.handle(.message(channelId: channelId, seq: seq), tenantHost: Self.host,
+                        connectedAccountGeneration: accountGeneration ?? generation.value)
+        }
+        func connect() {
+            sync.handle(.connected, tenantHost: Self.host, connectedAccountGeneration: generation.value)
+        }
+        connect()
+        flush()
+        try receive("101")
+        flush()
+        #expect(fetcher.requests.elements == ["all"])
+        #expect(!isShared())
+
+        if beforeAccountAdoption {
+            generation.value += 1
+            fetcher.holdsDirectory.value = true
             connect()
+            sync.flushForTesting()
+            let release = try #require(fetcher.heldDirectory.withLock { held in defer { held = nil }; return held })
+            try receive("202")
+            try receive("303", from: 0) // A late event from the previous account must not block recovery.
+            sync.flushForTesting()
+            fetcher.holdsDirectory.value = false
+            release()
             flush()
-            try receive("101")
-            flush()
-            #expect(fetcher.requests.elements == ["all"])
-            #expect(!isShared())
+        }
 
-            if beforeAccountAdoption {
-                generation.value += 1
-                fetcher.holdsDirectory.value = true
-                connect()
-                sync.flushForTesting()
-                let release = try #require(fetcher.heldDirectory.withLock { held in defer { held = nil }; return held })
-                try receive("202")
-                try receive("303", from: 0) // A late event from the previous account must not block recovery.
-                sync.flushForTesting()
-                fetcher.holdsDirectory.value = false
-                release()
-                flush()
-            }
-
-            // The first refresh still sees the old list. Repeated traffic must neither prove the
-            // old title nor trigger more requests while the directory is catching up.
-            if !beforeAccountAdoption {
-                try receive("202")
-                #expect(isShared())
-                flush()
-                try receive("202")
-                flush()
-            }
+        // The first refresh still sees the old list. Repeated traffic must neither prove the
+        // old title nor trigger more requests while the directory is catching up.
+        if !beforeAccountAdoption {
+            try receive("202")
             #expect(isShared())
-            #expect(fetcher.requests.elements == ["all", "all"])
+            flush()
+            try receive("202")
+            flush()
+        }
+        #expect(isShared())
+        #expect(fetcher.requests.elements == ["all", "all"])
 
-            if recovery == .retry { fetcher.directory.value = [room("101"), room("202")] }
+        if recovery == .retry { fetcher.directory.value = [room("101"), room("202")] }
+        scheduler.advance(by: 60) { flush() }
+        #expect(fetcher.requests.elements == ["all", "all", "all"])
+        if recovery != .retry {
+            try receive("202")
+            try receive("202")
             scheduler.advance(by: 60) { flush() }
             #expect(fetcher.requests.elements == ["all", "all", "all"])
-            if recovery != .retry {
-                try receive("202")
-                try receive("202")
-                scheduler.advance(by: 60) { flush() }
-                #expect(fetcher.requests.elements == ["all", "all", "all"])
-                #expect(isShared())
-                let recovered = [room("101"), room("202")]
-                if recovery == .distinctActivity {
-                    let another = DoorayRoomSummary(
-                        channelId: "404", title: "Another room", seq: 5, readSeq: 0, unreadCount: 5, updatedAt: at
-                    )
-                    fetcher.directory.value = recovered + [another]
-                    try receive("404")
-                } else {
-                    fetcher.directory.value = recovered
-                    connect()
-                }
-                flush()
-                #expect(fetcher.requests.elements == ["all", "all", "all", "all"])
-            }
-            scheduler.advance(by: 120) { flush() }
-            #expect(fetcher.requests.elements.count == (recovery == .retry ? 3 : 4))
-            // Two rooms now share the title, so it still names neither of them.
             #expect(isShared())
-            #expect(watcher.isRoomTitleShared("Ops", besides: "202"))
+            let recovered = [room("101"), room("202")]
+            if recovery == .distinctActivity {
+                let another = DoorayRoomSummary(
+                    channelId: "404", title: "Another room", seq: 5, readSeq: 0, unreadCount: 5, updatedAt: at
+                )
+                fetcher.directory.value = recovered + [another]
+                try receive("404")
+            } else {
+                fetcher.directory.value = recovered
+                connect()
+            }
+            flush()
+            #expect(fetcher.requests.elements == ["all", "all", "all", "all"])
         }
+        scheduler.advance(by: 120) { flush() }
+        #expect(fetcher.requests.elements.count == (recovery == .retry ? 3 : 4))
+        // Two rooms now share the title, so it still names neither of them.
+        #expect(isShared())
+        #expect(directory.isRoomTitleShared("Ops", besides: "202"))
     }
 
     enum DirectoryRecoveryDemand: CaseIterable {
@@ -612,141 +603,121 @@ struct RoomReadSynchronizerTests {
     @Test("A failed membership recheck stops unless the directory has another reason to recover",
           arguments: DirectoryRecoveryDemand.allCases)
     func failedMembershipRecheck(demand: DirectoryRecoveryDemand) throws {
-        try withTempDirectory { dir in
-            let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
-                clock: clock, scheduler: scheduler, callbackQueue: nil, apiHostProvider: { Self.host }
-            )
-            watcher.start()
-            defer { watcher.stop() }
-            let h = Harness(clock: clock, scheduler: scheduler, directoryWatcher: watcher, publish: { rooms, update, done in
-                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, update: update, published: done)
-            })
-            func flush() {
-                h.sync.flushForTesting()
-                watcher.syncForTesting()
-                h.sync.flushForTesting()
-            }
-            let original = h.room("101", title: "Ops", seq: 6, read: 5)
-            h.fetcher.directory.value = [original]
-            h.send(.connected)
-            flush()
-            try #require(!watcher.isRoomTitleShared("Ops", besides: "101"))
+        let clock = FakeClock()
+        let scheduler = FakeScheduler(clock: clock)
+        let directory = RoomDirectory(clock: clock, callbackQueue: nil, hostProvider: { Self.host },
+                                    accountProvider: { _ in .init(generation: 0) })
+        let h = Harness(clock: clock, scheduler: scheduler, directory: directory, publish: { rooms, update, done in
+            directory.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, update: update, published: done)
+        })
+        func flush() { h.sync.flushForTesting() }
+        let original = h.room("101", title: "Ops", seq: 6, read: 5)
+        h.fetcher.directory.value = [original]
+        h.send(.connected)
+        flush()
+        try #require(!directory.isRoomTitleShared("Ops", besides: "101"))
 
-            let direct = h.room("404", opponent: "44", seq: 1, read: 0)
-            let incomplete = [original, direct]
-            let keepsRecovering = demand == .missingName
-            switch demand {
-            case .membershipOnly, .failedRead, .newRoomDuringRecheck: h.fetcher.directory.value = [original]
-            case .failedImmediateRefresh: h.fetcher.directory.value = nil
-            case .missingName: h.fetcher.directory.value = incomplete
-            }
-            h.send(.message(channelId: "202", seq: 5))
-            flush()
-            try #require(h.fetcher.requests.elements == ["all", "all"])
-            try #require(watcher.isRoomTitleShared("Ops", besides: "101"))
-            var expected = ["all", "all"]
-            if demand == .failedRead {
-                h.send(.read(channelId: "101", through: 5))
-                expected.append("101")
-            }
-            h.fetcher.directory.value = nil
-            h.fetcher.holdsDirectory.value = demand == .newRoomDuringRecheck
-            scheduler.advance(by: 60, drain: flush)
-            expected.append("all")
-            try #require(h.fetcher.requests.elements == expected)
-            if demand == .newRoomDuringRecheck {
-                let release = try #require(h.fetcher.heldDirectory.value)
-                h.send(.message(channelId: "303", seq: 1))
-                h.fetcher.holdsDirectory.value = false
-                release()
-                flush()
-                #expect(h.fetcher.requests.elements == expected)
-            }
-
-            h.send(.message(channelId: "202", seq: 6))
-            scheduler.advance(by: 60, drain: flush)
-            if keepsRecovering || demand == .newRoomDuringRecheck { expected.append("all") }
-            #expect(h.fetcher.requests.elements == expected)
-
-            h.fetcher.directory.value = demand == .missingName ? incomplete : [original]
-            h.fetcher.names.value = ["44": "Partner"]
-            scheduler.advance(by: 60, drain: flush)
-            if keepsRecovering { expected.append("all") }
-            #expect(h.fetcher.requests.elements == expected)
-
-            scheduler.advance(by: 60, drain: flush)
-            #expect(h.fetcher.requests.elements == expected)
-            h.fetcher.directory.value = [
-                original, h.room("202", seq: 6, read: 0), h.room("303", seq: 1, read: 0), h.room("505", seq: 1, read: 0),
-            ]
-            h.send(.message(channelId: "505", seq: 1))
-            flush()
-            #expect(h.fetcher.requests.elements == expected + ["all"])
-            #expect(!watcher.isRoomTitleShared("Ops", besides: "101"))
+        let direct = h.room("404", opponent: "44", seq: 1, read: 0)
+        let incomplete = [original, direct]
+        let keepsRecovering = demand == .missingName
+        switch demand {
+        case .membershipOnly, .failedRead, .newRoomDuringRecheck: h.fetcher.directory.value = [original]
+        case .failedImmediateRefresh: h.fetcher.directory.value = nil
+        case .missingName: h.fetcher.directory.value = incomplete
         }
+        h.send(.message(channelId: "202", seq: 5))
+        flush()
+        try #require(h.fetcher.requests.elements == ["all", "all"])
+        try #require(directory.isRoomTitleShared("Ops", besides: "101"))
+        var expected = ["all", "all"]
+        if demand == .failedRead {
+            h.send(.read(channelId: "101", through: 5))
+            expected.append("101")
+        }
+        h.fetcher.directory.value = nil
+        h.fetcher.holdsDirectory.value = demand == .newRoomDuringRecheck
+        scheduler.advance(by: 60, drain: flush)
+        expected.append("all")
+        try #require(h.fetcher.requests.elements == expected)
+        if demand == .newRoomDuringRecheck {
+            let release = try #require(h.fetcher.heldDirectory.value)
+            h.send(.message(channelId: "303", seq: 1))
+            h.fetcher.holdsDirectory.value = false
+            release()
+            flush()
+            #expect(h.fetcher.requests.elements == expected)
+        }
+
+        h.send(.message(channelId: "202", seq: 6))
+        scheduler.advance(by: 60, drain: flush)
+        if keepsRecovering || demand == .newRoomDuringRecheck { expected.append("all") }
+        #expect(h.fetcher.requests.elements == expected)
+
+        h.fetcher.directory.value = demand == .missingName ? incomplete : [original]
+        h.fetcher.names.value = ["44": "Partner"]
+        scheduler.advance(by: 60, drain: flush)
+        if keepsRecovering { expected.append("all") }
+        #expect(h.fetcher.requests.elements == expected)
+
+        scheduler.advance(by: 60, drain: flush)
+        #expect(h.fetcher.requests.elements == expected)
+        h.fetcher.directory.value = [
+            original, h.room("202", seq: 6, read: 0), h.room("303", seq: 1, read: 0), h.room("505", seq: 1, read: 0),
+        ]
+        h.send(.message(channelId: "505", seq: 1))
+        flush()
+        #expect(h.fetcher.requests.elements == expected + ["all"])
+        #expect(!directory.isRoomTitleShared("Ops", besides: "101"))
     }
 
     @Test("New room observations coalesce with an outstanding membership retry", arguments: [false, true])
     func membershipRetryCoalescesNewRoomObservations(overflow: Bool) throws {
-        try withTempDirectory { dir in
-            let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
-                clock: clock, scheduler: scheduler, callbackQueue: nil, apiHostProvider: { Self.host }
-            )
-            watcher.start()
-            watcher.syncForTesting()
-            let harness = Harness(clock: clock, scheduler: scheduler, directoryWatcher: watcher, publish: { rooms, update, done in
-                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, update: update, published: done)
-            })
-            let fetcher = harness.fetcher
-            func flush() {
-                harness.sync.flushForTesting()
-                watcher.syncForTesting()
-                harness.sync.flushForTesting()
-            }
-            let original = harness.room("101", title: "Ops", seq: 5, read: 0)
-            fetcher.directory.value = [original]
-            harness.send(.connected)
-            flush()
-            #expect(!watcher.isRoomTitleShared("Ops", besides: "101"))
-            harness.send(.message(channelId: "202", seq: 5))
-            flush()
-            #expect(fetcher.requests.elements.count == 2)
+        let clock = FakeClock()
+        let scheduler = FakeScheduler(clock: clock)
+        let directory = RoomDirectory(clock: clock, callbackQueue: nil, hostProvider: { Self.host },
+                                    accountProvider: { _ in .init(generation: 0) })
+        let harness = Harness(clock: clock, scheduler: scheduler, directory: directory, publish: { rooms, update, done in
+            directory.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, update: update, published: done)
+        })
+        let fetcher = harness.fetcher
+        func flush() { harness.sync.flushForTesting() }
+        let original = harness.room("101", title: "Ops", seq: 5, read: 0)
+        fetcher.directory.value = [original]
+        harness.send(.connected)
+        flush()
+        #expect(!directory.isRoomTitleShared("Ops", besides: "101"))
+        harness.send(.message(channelId: "202", seq: 5))
+        flush()
+        #expect(fetcher.requests.elements.count == 2)
 
-            fetcher.holdsDirectory.value = true
-            let newRooms = (300..<(overflow ? 600 : 302)).map {
-                harness.room(String($0), title: "Room \($0)", seq: 5, read: 0)
-            }
-            if !overflow { fetcher.directory.value = [original] + newRooms }
-            scheduler.advance(by: 60) { flush() }
-            let release = try #require(fetcher.heldDirectory.withLock { held in defer { held = nil }; return held })
-            for room in newRooms {
-                harness.sync.handle(.message(channelId: room.channelId, seq: 5), tenantHost: Self.host, connectedAccountGeneration: 0)
-            }
-            flush()
-            #expect(fetcher.requests.elements.count == 3)
-            fetcher.holdsDirectory.value = false
-            release()
-            flush()
-            #expect(fetcher.requests.elements.count == 3)
-            #expect(watcher.isRoomTitleShared("Ops", besides: "101"))
-
-            if overflow {
-                // The next list accounts for every retained ID, but not the overflow.
-                fetcher.directory.value = [original, harness.room("202", title: "Other", seq: 5, read: 0)]
-                    + Array(newRooms.prefix(255))
-            }
-            scheduler.advance(by: 60) { flush() }
-            #expect(fetcher.requests.elements.count == (overflow ? 4 : 3))
-            #expect(watcher.isRoomTitleShared("Ops", besides: "101"))
-            scheduler.advance(by: 120) { flush() }
-            #expect(fetcher.requests.elements.count == (overflow ? 4 : 3))
+        fetcher.holdsDirectory.value = true
+        let newRooms = (300..<(overflow ? 600 : 302)).map {
+            harness.room(String($0), title: "Room \($0)", seq: 5, read: 0)
         }
+        if !overflow { fetcher.directory.value = [original] + newRooms }
+        scheduler.advance(by: 60) { flush() }
+        let release = try #require(fetcher.heldDirectory.withLock { held in defer { held = nil }; return held })
+        for room in newRooms {
+            harness.sync.handle(.message(channelId: room.channelId, seq: 5), tenantHost: Self.host, connectedAccountGeneration: 0)
+        }
+        flush()
+        #expect(fetcher.requests.elements.count == 3)
+        fetcher.holdsDirectory.value = false
+        release()
+        flush()
+        #expect(fetcher.requests.elements.count == 3)
+        #expect(directory.isRoomTitleShared("Ops", besides: "101"))
+
+        if overflow {
+            // The next list accounts for every retained ID, but not the overflow.
+            fetcher.directory.value = [original, harness.room("202", title: "Other", seq: 5, read: 0)]
+                + Array(newRooms.prefix(255))
+        }
+        scheduler.advance(by: 60) { flush() }
+        #expect(fetcher.requests.elements.count == (overflow ? 4 : 3))
+        #expect(directory.isRoomTitleShared("Ops", besides: "101"))
+        scheduler.advance(by: 120) { flush() }
+        #expect(fetcher.requests.elements.count == (overflow ? 4 : 3))
     }
 
     private final class RoomLinks: DeepLinkResolverPort, @unchecked Sendable {
@@ -759,36 +730,29 @@ struct RoomReadSynchronizerTests {
     private func withBoard(
         mode: DisplayMode = .dedicatedBoard, _ body: (Harness, BoardEngine, @escaping () -> Void) throws -> Void
     ) throws {
-        try withTempDirectory { dir in
-            let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
-                clock: clock, scheduler: scheduler, callbackQueue: nil,
-                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
-            )
-            watcher.seedForTesting()
-            let board = BoardEngine(
-                clock: clock, calendar: SystemCalendar(), settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(
-                    displayMode: mode, useDeepLinkOnCardClick: true
-                )), scheduler: scheduler, deepLinkResolver: RoomLinks(), readSyncWatcher: watcher
-            )
-            let h = Harness(
-                clock: clock, scheduler: scheduler, directoryWatcher: watcher,
-                publish: { rooms, update, published in
-                    watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, update: update,
-                                              published: published)
-                    watcher.syncForTesting()
-                }
-            )
-            // More rooms than can be checked without evidence that narrows them.
-            h.fetcher.directory.value = [
-                h.room("101", opponent: "901", seq: 9, read: 4), h.room("201", title: "서버 도구", seq: 9, read: 4),
-                h.room("700", title: "Dooray! News", seq: 9, read: 4),
-            ] + (301...306).map { h.room("\($0)", title: "방 \($0)", seq: 1, read: 0) }
-            h.fetcher.names.value = ["901": "홍길동", "902": "김개발"]
-            try body(h, board, h.sync.flushForTesting)
-        }
+        let clock = FakeClock()
+        let scheduler = FakeScheduler(clock: clock)
+        let directory = RoomDirectory(clock: clock, callbackQueue: nil, hostProvider: { Self.host },
+                                    accountProvider: { _ in .init(generation: 0) })
+        let board = BoardEngine(
+            clock: clock, calendar: SystemCalendar(), settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(
+                displayMode: mode, useDeepLinkOnCardClick: true
+            )), scheduler: scheduler, deepLinkResolver: RoomLinks(), roomDirectory: directory
+        )
+        let h = Harness(
+            clock: clock, scheduler: scheduler, directory: directory,
+            publish: { rooms, update, published in
+                directory.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, update: update,
+                                          published: published)
+            }
+        )
+        // More rooms than can be checked without evidence that narrows them.
+        h.fetcher.directory.value = [
+            h.room("101", opponent: "901", seq: 9, read: 4), h.room("201", title: "서버 도구", seq: 9, read: 4),
+            h.room("700", title: "Dooray! News", seq: 9, read: 4),
+        ] + (301...306).map { h.room("\($0)", title: "방 \($0)", seq: 1, read: 0) }
+        h.fetcher.names.value = ["901": "홍길동", "902": "김개발"]
+        try body(h, board, h.sync.flushForTesting)
     }
 
     /// A row as the server sends it: people are identified by ID, never by name.
@@ -915,7 +879,7 @@ struct RoomReadSynchronizerTests {
             let stream = Stream()
             let threads = DoorayThreadReplyWatcher(
                 logsFetcher: h.fetcher, settingsStore: InMemorySettingsStore(initial: SettingsSnapshot()),
-                memberIdProvider: { nil }, activeChannelIdProvider: { nil }, clock: h.clock, monotonicClock: h.clock,
+                memberIdProvider: { nil }, clock: h.clock, monotonicClock: h.clock,
                 scheduler: h.scheduler, callbackQueue: nil,
                 eventStream: stream, apiHostProvider: { Self.host }, accountGenerationProvider: { 0 }
             )
@@ -989,214 +953,202 @@ struct RoomReadSynchronizerTests {
 
     @Test("A queued room result cannot adopt a different confirmed account on the same host")
     func queuedRoomResultKeepsItsAccount() throws {
-        try withTempDirectory { dir in
-            let clock = FakeClock()
-            let generation = LockedBox(UInt64(0))
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
-                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil,
-                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: generation.value) }
-            )
-            let events = LockedArray<ReadSyncEvent>()
-            let entered = DispatchSemaphore(value: 0)
-            let resume = DispatchSemaphore(value: 0)
-            watcher.onEvent = { event in
-                events.append(event)
-                if case .roomsRead(let receipts, _, _, _) = event, receipts.first?.channelId == "101" {
-                    entered.signal()
-                    _ = resume.wait(timeout: .now() + 30)
-                }
-            }
-            watcher.start()
-            watcher.syncForTesting()
-            func room(_ id: String, _ title: String) -> ServerRoom {
-                ServerRoom(title: title, updatedAt: clock.now(),
-                           receipt: RoomReadReceipt(channelId: id, through: 5))
-            }
-
-            let fetcher = StubFetcher()
-            let synchronizer = RoomReadSynchronizer(
-                fetcher: fetcher, clock: clock, callbackQueue: nil, accountGenerationProvider: { _ in generation.value }
-            ) { rooms, update, host, owner, isCurrent, published in
-                watcher.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner,
-                                          update: update, isCurrent: isCurrent, published: published)
-            }
-            func enqueueDirectory(_ id: String, _ title: String) {
-                fetcher.directory.value = [
-                    DoorayRoomSummary(channelId: id, title: title, seq: 5, readSeq: 5, unreadCount: 0, updatedAt: clock.now()),
-                ]
-                synchronizer.handle(.connected, tenantHost: Self.host, connectedAccountGeneration: generation.value)
-                synchronizer.flushForTesting()
-            }
-
-            let first = room("101", "First A")
-            let current = room("103", "Current B")
-            watcher.recordServerRooms([first], tenantHost: Self.host, accountGeneration: 0)
-            #expect(entered.wait(timeout: .now() + 30) == .success)
-            enqueueDirectory("102", "Queued A")
-            generation.withLock { $0 += 1 }
-            resume.signal()
-            watcher.syncForTesting()
-
-            enqueueDirectory("103", "Current B")
-            watcher.syncForTesting()
-            // The current list names room 103 only.
-            #expect(!watcher.isRoomTitleShared("Queued A", besides: nil))
-            #expect(watcher.isRoomTitleShared("Current B", besides: nil))
-            #expect(!watcher.isRoomTitleShared("Current B", besides: "103"))
-            #expect(events.elements == [
-                .roomsRead([first.receipt], tenantHost: Self.host, accountGeneration: 0),
-                .roomsRead([current.receipt], tenantHost: Self.host, accountGeneration: 1, replacesDirectory: true),
-            ])
+        let clock = FakeClock()
+        let generation = LockedBox(UInt64(0))
+        // Results wait behind a delivery in progress, as they do behind the main queue in the app.
+        let deliveries = DispatchQueue(label: "test.queued-room-result")
+        let directory = RoomDirectory(
+            clock: clock, callbackQueue: deliveries,
+            hostProvider: { Self.host }, accountProvider: { _ in .init(generation: generation.value) }
+        )
+        struct Delivery: Equatable {
+            let receipts: [RoomReadReceipt]
+            let accountGeneration: UInt64
+            let replacesDirectory: Bool
         }
+        let events = LockedArray<Delivery>()
+        let entered = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        directory.onRoomsRead = { receipts, host, accountGeneration, replacesDirectory in
+            #expect(host == Self.host)
+            events.append(Delivery(receipts: receipts, accountGeneration: accountGeneration, replacesDirectory: replacesDirectory))
+            if receipts.first?.channelId == "101" {
+                entered.signal()
+                _ = resume.wait(timeout: .now() + 30)
+            }
+        }
+        func room(_ id: String, _ title: String) -> ServerRoom {
+            ServerRoom(title: title, updatedAt: clock.now(),
+                       receipt: RoomReadReceipt(channelId: id, through: 5))
+        }
+
+        let fetcher = StubFetcher()
+        let synchronizer = RoomReadSynchronizer(
+            fetcher: fetcher, clock: clock, callbackQueue: nil, accountGenerationProvider: { _ in generation.value }
+        ) { rooms, update, host, owner, isCurrent, published in
+            directory.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner,
+                                      update: update, isCurrent: isCurrent, published: published)
+        }
+        func enqueueDirectory(_ id: String, _ title: String) {
+            fetcher.directory.value = [
+                DoorayRoomSummary(channelId: id, title: title, seq: 5, readSeq: 5, unreadCount: 0, updatedAt: clock.now()),
+            ]
+            synchronizer.handle(.connected, tenantHost: Self.host, connectedAccountGeneration: generation.value)
+            synchronizer.flushForTesting()
+        }
+
+        let first = room("101", "First A")
+        let current = room("103", "Current B")
+        directory.recordServerRooms([first], tenantHost: Self.host, accountGeneration: 0)
+        #expect(entered.wait(timeout: .now() + 30) == .success)
+        enqueueDirectory("102", "Queued A")
+        generation.withLock { $0 += 1 }
+        resume.signal()
+        deliveries.sync {}
+
+        enqueueDirectory("103", "Current B")
+        deliveries.sync {}
+        // The current list names room 103 only.
+        #expect(!directory.isRoomTitleShared("Queued A", besides: nil))
+        #expect(directory.isRoomTitleShared("Current B", besides: nil))
+        #expect(!directory.isRoomTitleShared("Current B", besides: "103"))
+        #expect(events.elements == [
+            Delivery(receipts: [first.receipt], accountGeneration: 0, replacesDirectory: false),
+            Delivery(receipts: [current.receipt], accountGeneration: 1, replacesDirectory: true),
+        ])
     }
 
     @Test("Only the current connection and credentials can publish queued room evidence",
           arguments: [false, true], ["unchanged", "disconnect", "displaySleep", "reconnect", "partial", "credentials"])
     func queuedRoomEvidenceKeepsItsConnection(holdDelivery: Bool, transition: String) throws {
-        try withTempDirectory { dir in
-            final class Stream: ThreadEventStreaming, @unchecked Sendable {
-                let receiver = LockedBox<(@Sendable (ThreadSocketEvent) -> Void)?>(nil)
-                func start(_ receive: @escaping @Sendable (ThreadSocketEvent) -> Void) { receiver.value = receive }
-                func stop() { receiver.value = nil }
-            }
-            let clock = FakeClock()
-            let scheduler = FakeScheduler(clock: clock)
-            let settings = InMemorySettingsStore(initial: SettingsSnapshot())
-            let callbacks = DispatchQueue(label: "test.queued-room-read")
-            let log = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
-                clock: clock, scheduler: scheduler, callbackQueue: holdDelivery ? callbacks : nil,
-                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
-            )
-            log.seedForTesting()
-            let board = BoardEngine(clock: clock, calendar: SystemCalendar(), settingsStore: settings,
-                                    scheduler: scheduler, readSyncWatcher: log)
-            let entered = DispatchSemaphore(value: 0)
-            let resume = DispatchSemaphore(value: 0)
-            let received = LockedArray<RoomReadReceipt>()
-            log.onEvent = { [weak board] event in
-                guard case .roomsRead(let receipts, let host, let account, let replacesDirectory) = event else { return }
-                board?.markRoomsRead(receipts, tenantHost: host, accountGeneration: account, replacesDirectory: replacesDirectory)
-                received.append(contentsOf: receipts)
-                if !holdDelivery, receipts.first?.channelId == "100" {
-                    entered.signal()
-                    _ = resume.wait(timeout: .now() + 30)
-                }
-            }
-            let fetcher = StubFetcher()
-            let confirmedAccount = LockedBox<UInt64?>(0)
-            let sync = RoomReadSynchronizer(
-                fetcher: fetcher, clock: clock, scheduler: scheduler, callbackQueue: nil, directoryWatcher: log,
-                accountGenerationProvider: { _ in confirmedAccount.value }
-            ) { rooms, update, host, owner, isCurrent, published in
-                log.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner, update: update,
+        final class Stream: ThreadEventStreaming, @unchecked Sendable {
+            let receiver = LockedBox<(@Sendable (ThreadSocketEvent) -> Void)?>(nil)
+            func start(_ receive: @escaping @Sendable (ThreadSocketEvent) -> Void) { receiver.value = receive }
+            func stop() { receiver.value = nil }
+        }
+        let clock = FakeClock()
+        let scheduler = FakeScheduler(clock: clock)
+        let settings = InMemorySettingsStore(initial: SettingsSnapshot())
+        let callbacks = DispatchQueue(label: "test.queued-room-read")
+        let directory = RoomDirectory(
+            clock: clock, callbackQueue: holdDelivery ? callbacks : nil,
+            hostProvider: { Self.host }, accountProvider: { _ in .init(generation: 0) }
+        )
+        let board = BoardEngine(clock: clock, calendar: SystemCalendar(), settingsStore: settings,
+                                scheduler: scheduler, roomDirectory: directory)
+        let received = LockedArray<RoomReadReceipt>()
+        directory.onRoomsRead = { [weak board] receipts, host, account, replacesDirectory in
+            board?.markRoomsRead(receipts, tenantHost: host, accountGeneration: account, replacesDirectory: replacesDirectory)
+            received.append(contentsOf: receipts)
+        }
+        let fetcher = StubFetcher()
+        let confirmedAccount = LockedBox<UInt64?>(0)
+        // Without a held delivery, the result itself waits before the directory sees it.
+        let holdsResults = LockedBox(false)
+        let heldResult = LockedBox<(@Sendable () -> Void)?>(nil)
+        let sync = RoomReadSynchronizer(
+            fetcher: fetcher, clock: clock, scheduler: scheduler, callbackQueue: nil, directory: directory,
+            accountGenerationProvider: { _ in confirmedAccount.value }
+        ) { rooms, update, host, owner, isCurrent, published in
+            let record: @Sendable () -> Void = {
+                directory.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner, update: update,
                                       isCurrent: isCurrent, published: published)
             }
-            let stream = Stream()
-            let thread = DoorayThreadReplyWatcher(
-                logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil }, activeChannelIdProvider: { nil },
-                clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: nil,
-                eventStream: stream, apiHostProvider: { Self.host }
-            )
-            thread.onRoomSyncSignal = { signal, host, _ in
-                sync.handle(signal, tenantHost: host, connectedAccountGeneration: confirmedAccount.value)
-            }
-            thread.start()
+            if holdsResults.value { heldResult.value = record } else { record() }
+        }
+        let stream = Stream()
+        let thread = DoorayThreadReplyWatcher(
+            logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil },
+            clock: clock, monotonicClock: clock, scheduler: scheduler, callbackQueue: nil,
+            eventStream: stream, apiHostProvider: { Self.host }
+        )
+        thread.onRoomSyncSignal = { signal, host, _ in
+            sync.handle(signal, tenantHost: host, connectedAccountGeneration: confirmedAccount.value)
+        }
+        thread.start()
+        thread.flushForTesting()
+        defer { thread.stop() }
+        func send(_ event: ThreadSocketEvent) {
+            stream.receiver.value?(event)
             thread.flushForTesting()
-            defer { thread.stop() }
-            func send(_ event: ThreadSocketEvent) {
-                stream.receiver.value?(event)
-                thread.flushForTesting()
-                sync.flushForTesting()
-            }
-            func drain() {
-                log.syncForTesting()
-                sync.flushForTesting()
-            }
+            sync.flushForTesting()
+        }
+        func drain() { sync.flushForTesting() }
 
-            let partial = transition == "partial"
-            if partial {
-                fetcher.directory.value = [
-                    DoorayRoomSummary(channelId: "101", title: "Queued read", seq: 6, readSeq: 4, unreadCount: 2, updatedAt: clock.now()),
-                ]
+        let partial = transition == "partial"
+        if partial {
+            fetcher.directory.value = [
+                DoorayRoomSummary(channelId: "101", title: "Queued read", seq: 6, readSeq: 4, unreadCount: 2, updatedAt: clock.now()),
+            ]
+        }
+        send(.connected(memberId: "42"))
+        drain()
+        callbacks.sync {}
+        received.removeAll()
+        let room = DoorayRoomSummary(
+            channelId: "101", title: "Queued read", seq: partial ? 6 : 5, readSeq: 5,
+            unreadCount: partial ? 1 : 0, updatedAt: clock.now()
+        )
+        fetcher.details.value = ["101": room]
+        if holdDelivery { callbacks.suspend() } else { holdsResults.value = true }
+
+        send(.read(channelId: "101", through: 5))
+        holdsResults.value = false
+        let release = heldResult.value
+        try #require((release == nil) == holdDelivery)
+        switch transition {
+        case "credentials":
+            // The observed account is still the same, but its current session has not been confirmed.
+            confirmedAccount.value = nil
+        case "displaySleep":
+            thread.setDisplaySleeping(true)
+            thread.flushForTesting()
+            sync.flushForTesting()
+        case "disconnect", "reconnect", "partial":
+            send(.disconnected)
+            if transition == "reconnect" {
+                // Only the old connection's lookup succeeds; the fresh recovery cannot confirm it.
+                fetcher.details.value = [:]
+                send(.connected(memberId: "42"))
+            }
+        default:
+            break
+        }
+
+        if holdDelivery { callbacks.resume() } else { release?() }
+        drain()
+        callbacks.sync {}
+        sync.flushForTesting()
+        let accepted = transition == "unchanged"
+        #expect(received.elements.filter { $0.channelId == "101" }.map(\.through) == (accepted ? [5] : []))
+        func message(_ sequence: Int64) -> DoorayNotification {
+            var item = NotificationClassifier.makeNotification(
+                title: "Queued read", subtitle: nil, body: "Message \(sequence)",
+                deliveredDate: clock.now(), isTest: false, channelId: "101", rule: MentionRule(), channelSeq: sequence
+            )
+            item.tenantHost = Self.host
+            item.roomReadAccountGeneration = 0
+            return item
+        }
+        let read = message(5)
+        let later = message(6)
+        board.showBatch([read, later])
+        #expect(Set(board.snapshot.cards.flatMap(\.messages).map(\.id)) == Set(accepted ? [later.id] : [read.id, later.id]))
+        #expect(fetcher.requests.elements == (transition == "reconnect" ? ["all", "101", "all"] : ["all", "101"]))
+
+        if transition == "displaySleep" || transition == "disconnect" || transition == "credentials" || partial {
+            confirmedAccount.value = 0
+            fetcher.directory.value = [room]
+            if transition == "displaySleep" {
+                thread.setDisplaySleeping(false)
+                thread.flushForTesting()
             }
             send(.connected(memberId: "42"))
             drain()
             callbacks.sync {}
-            received.removeAll()
-            let room = DoorayRoomSummary(
-                channelId: "101", title: "Queued read", seq: partial ? 6 : 5, readSeq: 5,
-                unreadCount: partial ? 1 : 0, updatedAt: clock.now()
-            )
-            fetcher.details.value = ["101": room]
-            if holdDelivery {
-                callbacks.suspend()
-            } else {
-                let barrier = RoomReadReceipt(channelId: "100", through: 0)
-                log.recordServerRooms([ServerRoom(title: nil, updatedAt: clock.now(), receipt: barrier)],
-                                      tenantHost: Self.host, accountGeneration: 0)
-            }
-            if !holdDelivery {
-                #expect(entered.wait(timeout: .now() + 30) == .success)
-            }
-
-            send(.read(channelId: "101", through: 5))
-            if holdDelivery { drain() }
-            switch transition {
-            case "credentials":
-                // The observed account is still the same, but its current session has not been confirmed.
-                confirmedAccount.value = nil
-            case "displaySleep":
-                thread.setDisplaySleeping(true)
-                thread.flushForTesting()
-                sync.flushForTesting()
-            case "disconnect", "reconnect", "partial":
-                send(.disconnected)
-                if transition == "reconnect" {
-                    // Only the old connection's lookup succeeds; the fresh recovery cannot confirm it.
-                    fetcher.details.value = [:]
-                    send(.connected(memberId: "42"))
-                }
-            default:
-                break
-            }
-
-            if holdDelivery { callbacks.resume() } else { resume.signal() }
-            drain()
-            callbacks.sync {}
-            sync.flushForTesting()
-            let accepted = transition == "unchanged"
-            #expect(received.elements.filter { $0.channelId == "101" }.map(\.through) == (accepted ? [5] : []))
-            func message(_ sequence: Int64) -> DoorayNotification {
-                var item = NotificationClassifier.makeNotification(
-                    title: "Queued read", subtitle: nil, body: "Message \(sequence)",
-                    deliveredDate: clock.now(), isTest: false, channelId: "101", rule: MentionRule(), channelSeq: sequence
-                )
-                item.tenantHost = Self.host
-                item.roomReadAccountGeneration = 0
-                return item
-            }
-            let read = message(5)
-            let later = message(6)
-            board.showBatch([read, later])
-            #expect(Set(board.snapshot.cards.flatMap(\.messages).map(\.id)) == Set(accepted ? [later.id] : [read.id, later.id]))
-            #expect(fetcher.requests.elements == (transition == "reconnect" ? ["all", "101", "all"] : ["all", "101"]))
-
-            if transition == "displaySleep" || transition == "disconnect" || transition == "credentials" || partial {
-                confirmedAccount.value = 0
-                fetcher.directory.value = [room]
-                if transition == "displaySleep" {
-                    thread.setDisplaySleeping(false)
-                    thread.flushForTesting()
-                }
-                send(.connected(memberId: "42"))
-                drain()
-                callbacks.sync {}
-                #expect(received.elements.filter { $0.channelId == "101" }.map(\.through) == [5])
-                #expect(fetcher.requests.elements == ["all", "101", "all"])
-                #expect(Set(board.snapshot.cards.flatMap(\.messages).map(\.id)) == [later.id])
-            }
+            #expect(received.elements.filter { $0.channelId == "101" }.map(\.through) == [5])
+            #expect(fetcher.requests.elements == ["all", "101", "all"])
+            #expect(Set(board.snapshot.cards.flatMap(\.messages).map(\.id)) == [later.id])
         }
     }
 
@@ -1211,7 +1163,7 @@ struct RoomReadSynchronizerTests {
         let stream = Stream()
         let watcher = DoorayThreadReplyWatcher(
             logsFetcher: StubFetcher(), settingsStore: InMemorySettingsStore(initial: SettingsSnapshot()),
-            memberIdProvider: { nil }, activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock,
+            memberIdProvider: { nil }, clock: clock, monotonicClock: clock,
             scheduler: FakeScheduler(clock: clock), callbackQueue: nil,
             eventStream: stream, apiHostProvider: { Self.host }
         )
@@ -1472,16 +1424,25 @@ struct RoomReadSynchronizerTests {
         let lines = logger.messages.map { "[2026-01-01T00:00:00.000Z] \($0)\n" }.joined()
         try Data(lines.utf8).write(to: file)
         let run = ConsoleLogger.currentRun(at: file.path, runningPIDs: [123], launchedAt: Date(timeIntervalSince1970: 0))
-        return run.readSyncSource(isRunning: true, messengerLogPath: file.deletingLastPathComponent().appendingPathComponent("missing.log").path)
+        return run.readSyncSource(isRunning: true)
     }
 
-    @Test("Read-sync readiness survives diagnostics rotation without trusting a heartbeat")
-    func statusAfterDiagnosticsRotation() throws {
+    enum DiagnosticsGrowth: CaseIterable, Sendable {
+        /// The file is cut down to its newest records.
+        case rotation
+        /// Later records fill the part of the file that status reads.
+        case longLog
+    }
+
+    @Test("Read-sync readiness outlasts rotation and a long log without trusting a heartbeat",
+          arguments: DiagnosticsGrowth.allCases)
+    func statusAfterDiagnosticsGrowth(growth: DiagnosticsGrowth) throws {
         try withTempDirectory { dir in
             let file = dir.appendingPathComponent("history.log")
-            let messengerLog = dir.appendingPathComponent("messenger.log")
-            try Data().write(to: messengerLog)
-            let logger = ConsoleLogger(filePath: file.path, maxBytes: 1_024, keepBytes: 128)
+            let logger = switch growth {
+            case .rotation: ConsoleLogger(filePath: file.path, maxBytes: 1_024, keepBytes: 128)
+            case .longLog: ConsoleLogger(filePath: file.path)
+            }
             let launch = Date()
             let pid: Int32 = 123
 
@@ -1490,10 +1451,11 @@ struct RoomReadSynchronizerTests {
                 return ConsoleLogger.currentRun(at: file.path, runningPIDs: [pid], launchedAt: launch)
             }
             func source() -> ReadSyncSource {
-                run().readSyncSource(isRunning: true, messengerLogPath: messengerLog.path)
+                run().readSyncSource(isRunning: true)
             }
-            func rotate() {
-                for index in 0..<30 {
+            func grow() {
+                // A long log needs more than the 512 KiB that status reads.
+                for index in 0..<(growth == .rotation ? 30 : 8_000) {
                     logger.log("board", "renderRequested", fields: ["cardCount": .number(index)])
                 }
             }
@@ -1503,22 +1465,20 @@ struct RoomReadSynchronizerTests {
             #expect(run().latestEvents["thread-socket"]?.hasSuffix("event=pong") == true)
             #expect(source() == .stopped)
 
-            let logHandle = try FileHandle(forReadingFrom: messengerLog)
-            defer { try? logHandle.close() }
-            let logReady = try #require(ReadSyncReadiness.messengerLogReady(in: logHandle))
-            logger.log(ReadSyncReadiness.server.record(true))
-            logger.log(logReady)
-            rotate()
+            logger.log(ReadSyncReadiness.record(true))
+            grow()
             #expect(run().latestEvents["thread-socket"] == nil)
-            #expect(source() == .serverAndMessengerLog)
-            #expect(run().readSyncSource(isRunning: false, messengerLogPath: messengerLog.path) == .notRunning)
-
-            logger.log(ReadSyncReadiness.server.record(false))
-            rotate()
-            #expect(source() == .messengerLog)
+            #expect(source() == .server)
+            #expect(run().readSyncSource(isRunning: false) == .notRunning)
             let next = Date().addingTimeInterval(1)
-            let old = ConsoleLogger.currentRun(at: file.path, runningPIDs: [pid + 1], launchedAt: next)
-            #expect(old.readSyncSource(isRunning: true, messengerLogPath: messengerLog.path) == .stopped)
+            let other = ConsoleLogger.currentRun(at: file.path, runningPIDs: [pid + 1], launchedAt: next)
+            #expect(other.readSyncSource(isRunning: true) == .stopped)
+
+            logger.log(ReadSyncReadiness.record(false))
+            grow()
+            #expect(source() == .stopped)
+            logger.log(ReadSyncReadiness.record(true))
+            #expect(source() == .server)
         }
     }
 

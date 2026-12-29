@@ -260,8 +260,7 @@ struct ReadSyncAndFilterTests {
 
         readThread(engine, through: 5)
         #expect(engine.snapshot.dailyHandledCount == 1)
-        // Messenger's log reports a whole conversation as read, without a sequence.
-        engine.markChannelRead(channelId: "101", tenantHost: Self.host, accountGeneration: 1)
+        readThread(engine, through: 7)
         #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [other.id])
         #expect(engine.snapshot.dailyHandledCount == 3)
     }

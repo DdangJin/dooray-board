@@ -151,38 +151,6 @@ struct Wave4CoreTests {
         #expect(h.engine.snapshot.cards.first?.highestPriority == .dm)
     }
 
-    @Test("Timestamp-bounded markAllRead(before:) preserves newer arrivals")
-    func markAllReadBeforePreservesNewer() {
-        let h = makeHarness()
-        let older = DoorayNotification(
-            title: "방 A",
-            subtitle: nil,
-            body: "이전 메시지",
-            priority: .group,
-            deliveredDate: h.clock.now().addingTimeInterval(-30),
-            isTest: false,
-            channelId: "10",
-            channelSeq: 10
-        )
-        let newer = DoorayNotification(
-            title: "방 A",
-            subtitle: nil,
-            body: "방금 도착한 메시지",
-            priority: .group,
-            deliveredDate: h.clock.now().addingTimeInterval(5),
-            isTest: false,
-            channelId: "10",
-            channelSeq: 11
-        )
-        h.engine.show(older)
-        h.engine.show(newer)
-        #expect(h.engine.snapshot.cards.first?.messages.count == 2)
-
-        h.engine.markAllRead(includeTest: false, before: h.clock.now())
-        #expect(h.engine.snapshot.cards.count == 1)
-        #expect(h.engine.snapshot.cards.first?.messages.map(\.id) == [newer.id])
-    }
-
     @Test(arguments: [false, true])
     func enablingSummariesOutOfViewDefersTheFirstRequestUntilReveal(screenLocked: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(enableOnDeviceSummary: false))

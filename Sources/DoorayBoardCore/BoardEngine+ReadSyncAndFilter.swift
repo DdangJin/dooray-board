@@ -22,54 +22,6 @@ extension BoardEngine {
         return roomReadThrough[channelId]
     }
 
-    @discardableResult
-    public func markChannelRead(
-        channelId: String, before cutoffDate: Date? = nil, tenantHost: String? = nil,
-        accountGeneration: UInt64? = nil
-    ) -> [BoardEffect] {
-        markChannelRead(channelId: channelId, before: cutoffDate, observedAt: nil,
-                        tenantHost: tenantHost, accountGeneration: accountGeneration)
-    }
-
-    @discardableResult
-    package func markObservedChannelRead(
-        channelId: String, observedAt: Date, tenantHost: String?, accountGeneration: UInt64?
-    ) -> [BoardEffect] {
-        markChannelRead(channelId: channelId,
-                        before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
-                        observedAt: observedAt, tenantHost: tenantHost, accountGeneration: accountGeneration)
-    }
-
-    private func markChannelRead(
-        channelId: String, before cutoffDate: Date?, observedAt: Date?,
-        tenantHost: String?, accountGeneration: UInt64?
-    ) -> [BoardEffect] {
-        lock.lock()
-        defer { lock.unlock() }
-
-        let clockGeneration = observedAt == nil ? nil : readSyncWatcher?.captureReadClockGeneration()
-        let readThrough = cutoffDate == nil ? nil
-            : roomReadCursorLocked(channelId: channelId, tenantHost: tenantHost, accountGeneration: accountGeneration)?.through
-        return markReadLocked(reason: "channelRead") { item in
-            if let tenantHost, item.receipt.tenantHost != tenantHost { return false }
-            if let cutoffDate {
-                // A room hint may already be queued when this delivery gets verified as a thread.
-                guard !item.isVerifiedThreadDelivery, item.receipt.roomReadAccountGeneration == accountGeneration,
-                      item.receipt.date <= cutoffDate else { return false }
-                // The delivery grace window is not evidence that a later replay was read.
-                if let observedAt, item.receipt.wasReplayed(after: observedAt, clockGeneration: clockGeneration) {
-                    return false
-                }
-            }
-            // An automatic log cutoff does not advance the server's confirmed position.
-            if let readThrough, let seq = item.channelSeq, seq > readThrough,
-               item.receipt.tenantHost == tenantHost, item.channelId == channelId, !item.isTest {
-                return false
-            }
-            return item.channelId == channelId
-        }
-    }
-
     package func markSimulatedChannelRead(channelId: String, observation: SimulatedChannelRead?) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
@@ -82,16 +34,6 @@ extension BoardEngine {
             return item.receipt.tenantHost == observation.tenantHost
                 && item.receipt.roomReadAccountGeneration == observation.accountGeneration
                 && item.receipt.date <= cutoff
-        }
-    }
-
-    /// A confirmed reply can survive the watcher's tracking window, including in snooze.
-    public func hasRetainedVerifiedThread(channelId: String, tenantHost: String?, accountGeneration: UInt64?) -> Bool {
-        lock.withLock {
-            containsRetainedDeliveryLocked { message in
-                message.thread?.channelId == channelId && message.isVerifiedThreadDelivery
-                    && message.tenantHost == tenantHost && message.roomReadAccountGeneration == accountGeneration
-            }
         }
     }
 
@@ -140,7 +82,7 @@ extension BoardEngine {
         return markReadLocked(reason: "threadRead") { item in
             guard !item.isTest, item.receipt.tenantHost == tenantHost,
                   item.receipt.roomReadAccountGeneration == accountGeneration else { return false }
-            if let revision = item.receipt.replayReadStamp?.sequenceRevision {
+            if let revision = item.receipt.replayReadRevision {
                 guard let cursor, cursor.through == seq, cursor.revision > revision else { return false }
             }
             return advancesRead && item.channelId == channelId && item.channelSeq.map { $0 <= seq } == true
@@ -177,7 +119,7 @@ extension BoardEngine {
             guard !item.isTest, item.receipt.tenantHost == tenantHost,
                   item.receipt.roomReadAccountGeneration == accountGeneration,
                   let id = item.channelId, let seq = item.channelSeq, let through = receiptsByRoom[id]?.through else { return false }
-            if let revision = item.receipt.replayReadStamp?.sequenceRevision {
+            if let revision = item.receipt.replayReadRevision {
                 guard let cursor = roomReadThrough[id], cursor.through == through,
                       cursor.revision > revision else { return false }
             }
@@ -187,36 +129,8 @@ extension BoardEngine {
 
     @discardableResult
     public func markAllRead(includeTest: Bool = false) -> [BoardEffect] {
-        markAllRead(includeTest: includeTest, before: nil)
-    }
-
-    @discardableResult
-    public func markAllRead(
-        includeTest: Bool = false, before cutoffDate: Date?, tenantHost: String? = nil, accountGeneration: UInt64? = nil
-    ) -> [BoardEffect] {
-        markAllRead(includeTest: includeTest, before: cutoffDate, tenantHost: tenantHost,
-                    accountGeneration: accountGeneration, protectsLaterReplay: false)
-    }
-
-    @discardableResult
-    package func markObservedAllRead(before observation: Date, tenantHost: String?, accountGeneration: UInt64?) -> [BoardEffect] {
-        markAllRead(includeTest: false, before: observation, tenantHost: tenantHost,
-                    accountGeneration: accountGeneration, protectsLaterReplay: true)
-    }
-
-    private func markAllRead(
-        includeTest: Bool, before cutoffDate: Date?, tenantHost: String?, accountGeneration: UInt64?, protectsLaterReplay: Bool
-    ) -> [BoardEffect] {
-        lock.lock()
-        defer { lock.unlock() }
-
-        let clockGeneration = protectsLaterReplay ? readSyncWatcher?.captureReadClockGeneration() : nil
-        return markReadLocked(reason: "allRead") { item in
-            guard includeTest || !item.isTest else { return false }
-            if let tenantHost, item.receipt.tenantHost != tenantHost { return false }
-            guard let cutoffDate else { return true }
-            return item.receipt.roomReadAccountGeneration == accountGeneration && item.receipt.date <= cutoffDate
-                && (!protectsLaterReplay || !item.receipt.wasReplayed(after: cutoffDate, clockGeneration: clockGeneration))
+        lock.withLock {
+            markReadLocked(reason: "allRead") { includeTest || !$0.isTest }
         }
     }
 
@@ -432,7 +346,7 @@ extension BoardEngine {
         let currentAccount = isCurrentRoutingAccount(tenantHost: item.tenantHost, accountGeneration: item.accountGeneration)
         // The current room list cannot prove that a name from a previous account is unique.
         let requiresScopedMute = !currentAccount
-            || (item.tenantHost != nil && readSyncWatcher?.isRoomTitleShared(title, besides: id) == true)
+            || (item.tenantHost != nil && roomDirectory?.isRoomTitleShared(title, besides: id) == true)
             || _snapshot.recentNotifications.contains(where: competingDelivery)
             || bannerNotifications.contains(where: competingDelivery)
             || pausedArrivals.contains(where: competingDelivery)

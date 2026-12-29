@@ -52,7 +52,6 @@ struct ThreadAndParityContractTests {
             scheduler: scheduler,
             deepLinkResolver: deepLinkResolver,
             workspace: workspace,
-            readSyncWatcher: nil,
             logger: StubLogger()
         )
         return (engine, clock, cal, store, scheduler, workspace)
@@ -824,7 +823,8 @@ struct ThreadAndParityContractTests {
         _ = h.engine.snoozeCard(cardId: snoozeTarget.id, duration: 1800)
         #expect(h.engine.snapshot.snoozedCards.count == 1)
         let sibling = makeMsg(title: ThreadTitles.sibling, body: "이운영: 결과", sender: "이운영", cleanBody: "결과", deliveredDate: now.addingTimeInterval(1), seq: 1, confirmed: true)
-        let parent = makeMsg(title: ThreadTitles.parent, body: "박리드: 공지", sender: "박리드", cleanBody: "공지", deliveredDate: now.addingTimeInterval(2), channelId: ThreadTitles.parentChannelId, seq: 1)
+        var parent = makeMsg(title: ThreadTitles.parent, body: "박리드: 공지", sender: "박리드", cleanBody: "공지", deliveredDate: now.addingTimeInterval(2), channelId: ThreadTitles.parentChannelId, seq: 1)
+        parent.roomReadAccountGeneration = 0
         _ = h.engine.showBatch([sibling, parent], bypassFilter: false)
         #expect(h.engine.snapshot.cards.count == 2)
 
@@ -832,13 +832,14 @@ struct ThreadAndParityContractTests {
         #expect(h.engine.snapshot.snoozedCards.isEmpty)
         #expect(Set(h.engine.snapshot.cards.map(\.title)) == [ThreadTitles.sibling, ThreadTitles.parent])
 
-        // Messenger's log reports the parent room as read: the thread keeps its own card
-        let second = makeMsg(title: ThreadTitles.feedSnippet, body: "김개발: 2차", sender: "김개발", cleanBody: "2차", deliveredDate: now.addingTimeInterval(3), seq: 2, confirmed: true)
+        // The same account reads the parent room past the reply's sequence: the thread keeps its own card
+        var second = makeMsg(title: ThreadTitles.feedSnippet, body: "김개발: 2차", sender: "김개발", cleanBody: "2차", deliveredDate: now.addingTimeInterval(3), seq: 2, confirmed: true)
+        second.roomReadAccountGeneration = 0
         _ = h.engine.showBatch([second], bypassFilter: false)
-        h.engine.markChannelRead(channelId: ThreadTitles.parentChannelId)
+        h.engine.markRoomsRead([RoomReadReceipt(channelId: ThreadTitles.parentChannelId, through: 2)], tenantHost: nil, accountGeneration: 0)
         #expect(Set(h.engine.snapshot.cards.map(\.title)) == [ThreadTitles.sibling, ThreadTitles.feedSnippet])
 
-        h.engine.markThreadRead(channelId: id, through: 2)
+        h.engine.markThreadRead(channelId: id, through: 2, accountGeneration: 0)
         #expect(h.engine.snapshot.cards.map(\.title) == [ThreadTitles.sibling])
 
         // Paused arrivals

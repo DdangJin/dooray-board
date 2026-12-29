@@ -158,8 +158,6 @@ struct DeepLinkAndFocusTests {
     func partialTenantSwitchDoesNotActivatePreviousRoom(domains: String?) throws {
         try withTempDirectory { dir in
             let config = dir.appendingPathComponent("config.json")
-            let log = dir.appendingPathComponent("log.log")
-            try Data().write(to: log)
             func replaceConfig(_ json: String) throws {
                 try json.write(to: config, atomically: true, encoding: .utf8)
             }
@@ -173,15 +171,13 @@ struct DeepLinkAndFocusTests {
                 displayMode: .dedicatedBoard, filterMode: .priorityAll,
                 doorayMemberId: "998877", useDeepLinkOnCardClick: true
             ))
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
-                callbackQueue: nil, apiHostProvider: { resolver.apiHost },
-                accountScopeProvider: { _ in .init(generation: generation) }
+            let directory = RoomDirectory(
+                clock: clock, callbackQueue: nil, hostProvider: { resolver.apiHost },
+                accountProvider: { _ in .init(generation: generation) }
             )
-            watcher.seedForTesting()
             let engine = BoardEngine(
                 clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
-                deepLinkResolver: resolver, readSyncWatcher: watcher,
+                deepLinkResolver: resolver, roomDirectory: directory,
                 activationAccountGeneration: { $0 == host ? generation : nil }
             )
             var item = DoorayNotification(
@@ -1092,7 +1088,7 @@ struct DeepLinkAndFocusTests {
             reused.log(LogEvent("thread-watcher", "detected"), at: later)
             reused.flush()
             let previous = ConsoleLogger(filePath: file.path, launchContext: previousBoot)
-            previous.log(LogEvent("dooray-log", "started"), at: later)
+            previous.log(LogEvent("connection", "status"), at: later)
             previous.flush()
             logger.log(LogEvent("thread-socket", "connected"), at: launchedAt.addingTimeInterval(-2))
             logger.log(LogEvent("read-sync", "directoryLoaded", fields: ["rooms": .number(7)]),
@@ -1102,9 +1098,9 @@ struct DeepLinkAndFocusTests {
             let latest = ConsoleLogger.currentRun(at: file.path, launches: [launch]).latestEvents
             #expect(latest["thread-socket"]?.hasSuffix("event=connected") == true)
             #expect(latest["read-sync"]?.hasSuffix("event=directoryLoaded rooms=7") == true)
-            #expect(latest["connection"] == nil) // This run's older record is beyond the 512 KiB limit.
+            // This run's record is beyond the 512 KiB limit; the newer one has the same PID and start ticks, from the previous boot.
+            #expect(latest["connection"] == nil)
             #expect(latest["thread-watcher"] == nil) // Same PID, earlier launch in this boot.
-            #expect(latest["dooray-log"] == nil) // Same PID and start ticks, previous boot.
             #expect(latest["thread-socket-rx"] == nil) // Future-dated legacy record.
             #expect(ConsoleLogger.currentRun(at: file.path, launches: []).latestEvents.isEmpty)
         }

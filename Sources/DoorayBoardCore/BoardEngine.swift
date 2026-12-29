@@ -75,7 +75,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     let scheduler: any SchedulerPort
     let deepLinkResolver: (any DeepLinkResolverPort)?
     let workspace: (any WorkspacePort)?
-    let readSyncWatcher: (any ReadSyncWatcherPort)?
+    let roomDirectory: (any RoomDirectoryPort)?
     let activationAccountGeneration: (@Sendable (String) -> UInt64?)?
     // Called with BoardEngine.lock held, so it must only read cached state.
     let accountMemberId: (@Sendable (String) -> String?)?
@@ -383,7 +383,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         scheduler: any SchedulerPort,
         deepLinkResolver: (any DeepLinkResolverPort)? = nil,
         workspace: (any WorkspacePort)? = nil,
-        readSyncWatcher: (any ReadSyncWatcherPort)? = nil,
+        roomDirectory: (any RoomDirectoryPort)? = nil,
         activationAccountGeneration: (@Sendable (String) -> UInt64?)? = nil,
         accountMemberId: (@Sendable (String) -> String?)? = nil,
         logger: (any LoggerPort)? = nil,
@@ -397,7 +397,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         self.scheduler = scheduler
         self.deepLinkResolver = deepLinkResolver
         self.workspace = workspace
-        self.readSyncWatcher = readSyncWatcher
+        self.roomDirectory = roomDirectory
         self.activationAccountGeneration = activationAccountGeneration
         self.accountMemberId = accountMemberId
         self.logger = logger

@@ -211,7 +211,7 @@ struct MessengerSettingsTests {
         init() {
             watcher = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: InMemorySettingsStore(), memberIdProvider: { nil },
-                activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock, scheduler: FakeScheduler(clock: clock),
+                clock: clock, monotonicClock: clock, scheduler: FakeScheduler(clock: clock),
                 logger: logger, callbackQueue: nil, eventStream: stream,
                 apiHostProvider: { Self.host }, accountGenerationProvider: { 1 }, notificationContext: context
             )

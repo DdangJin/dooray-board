@@ -67,27 +67,6 @@ public protocol ConnectionStatusPort: AnyObject, Sendable {
     var onStatusChanged: (@Sendable (ServerConnectionStatus) -> Void)? { get set }
 }
 
-public struct ChannelTransitionRecord: Equatable, Sendable {
-    public let fromChannelId: String?
-    public let toChannelId: String
-
-    public init(fromChannelId: String?, toChannelId: String) {
-        self.fromChannelId = fromChannelId
-        self.toChannelId = toChannelId
-    }
-}
-
-public enum ReadSyncEvent: Equatable, Sendable {
-    case channelRead(channelId: String, observedAt: Date, tenantHost: String? = nil,
-                     accountGeneration: UInt64? = nil, readClockGeneration: UInt64? = nil)
-    case roomsRead([RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64, replacesDirectory: Bool = false)
-    case allRead
-    case allReadBefore(Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil, readClockGeneration: UInt64? = nil)
-    case channelTransition(ChannelTransitionRecord)
-    case unreadCountIncreased(oldCount: Int, newCount: Int)
-    case threadsOverviewUnreadDecreased
-}
-
 public protocol ThreadReplyWatcherPort: AnyObject {
     var recentNotifications: [DoorayNotification] { get }
     var onNotifications: (@Sendable ([DoorayNotification]) -> Void)? { get set }
@@ -98,14 +77,9 @@ public protocol ThreadReplyWatcherPort: AnyObject {
     func start()
     func stop()
     func setDisplaySleeping(_ sleeping: Bool)
-    func seedRecentTransitions(_ transitions: [ChannelTransitionRecord], activeChannelId: String?)
-    func recordChannelTransition(_ transition: ChannelTransitionRecord, activeChannelId: String?)
-    func recordUnreadCountIncreased(activeChannelId: String?)
-    func recordUnreadCountIncreased(delta: Int, activeChannelId: String?)
-    func recordThreadsOverviewUnreadDecreased()
-    func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?, accountGeneration: UInt64?,
-                           originatingClockGeneration: UInt64?)
-    func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?, originatingClockGeneration: UInt64?)
+    /// Withholds replies sent before a simulated read that have not arrived yet.
+    func recordSimulatedRead(channelId: String, _ read: SimulatedChannelRead)
+    func recordSimulatedReadOfAll(at observedAt: Date)
     /// Publishes any change to `recentNotifications` before returning so controls can refresh immediately.
     func purgeCachesOnMemoryPressure(critical: Bool)
 }
@@ -117,49 +91,36 @@ public extension ThreadReplyWatcherPort {
         get { nil }
         set {}
     }
-
-    func recordUnreadCountIncreased(delta: Int, activeChannelId: String?) {
-        _ = delta
-        recordUnreadCountIncreased(activeChannelId: activeChannelId)
-    }
-
-    func recordThreadsOverviewUnreadDecreased() {}
-    func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?, originatingClockGeneration: UInt64?) {}
 }
 
 public struct SimulatedChannelRead: Sendable {
     public let tenantHost: String
     public let accountGeneration: UInt64
     public let observedAt: Date
-    public let clockGeneration: UInt64
 
-    public init(tenantHost: String, accountGeneration: UInt64, observedAt: Date, clockGeneration: UInt64) {
+    public init(tenantHost: String, accountGeneration: UInt64, observedAt: Date) {
         self.tenantHost = tenantHost
         self.accountGeneration = accountGeneration
         self.observedAt = observedAt
-        self.clockGeneration = clockGeneration
     }
 }
 
-public protocol ReadSyncWatcherPort: AnyObject {
-    var activeChannelId: String? { get }
+/// Answers questions about the rooms the server last listed.
+public protocol RoomDirectoryPort: AnyObject {
+    /// Receives read positions the server confirmed. A full list replaces what earlier lists said.
+    var onRoomsRead: (@Sendable (
+        _ receipts: [RoomReadReceipt], _ tenantHost: String?, _ accountGeneration: UInt64, _ replacesDirectory: Bool
+    ) -> Void)? { get set }
+
     /// A passive check of the account that owns the routing data.
     func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool
-    var onEvent: (@Sendable (ReadSyncEvent) -> Void)? { get set }
-
-    func start()
-    func stop()
-    func setDisplaySleeping(_ sleeping: Bool)
-    func setLowPowerMode(_ enabled: Bool)
     /// Whether another listed room uses this title, or the room list cannot rule it out.
     func isRoomTitleShared(_ title: String, besides channelId: String?) -> Bool
-    /// Returns the account and clock that owned a simulated channel read, if known.
-    @discardableResult
-    func recordSimulatedRead(channelId: String?) -> SimulatedChannelRead?
-    func captureReadClockGeneration() -> UInt64
+    /// A read of a room by the current account at this moment, if that account is confirmed.
+    func simulateRead() -> SimulatedChannelRead?
 }
 
-public extension ReadSyncWatcherPort {
+public extension RoomDirectoryPort {
     func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool { accountGeneration == nil }
     func isRoomTitleShared(_ title: String, besides channelId: String?) -> Bool { false }
 }

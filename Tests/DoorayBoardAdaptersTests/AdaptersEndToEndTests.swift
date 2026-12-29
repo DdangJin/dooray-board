@@ -189,7 +189,7 @@ struct AdaptersEndToEndTests {
         #expect(unread.map(\.channelId) == ["201"])
     }
 
-    @Test("A photo gets its preview from its own row of the room's log, and a read in Messenger's log clears the card")
+    @Test("A photo gets its preview from its own row of the room's log, and the server's read position clears the card")
     func endToEndPreviewAndReadSync() async throws {
         try await withTempDirectoryAsync { dir in
             let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_173_200))
@@ -206,15 +206,8 @@ struct AdaptersEndToEndTests {
                 execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
                 execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('.dooray.com', 'SESSION', 'secret-token-value', 200, 100);")
             }
-            let logFileURL = dir.appendingPathComponent("log.log")
-            try "".write(to: logFileURL, atomically: true, encoding: .utf8)
 
             let deepLinkResolver = DoorayDeepLinkResolver(configPath: configURL.path)
-            let logWatcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: logFileURL.path, clock: clock, scheduler: scheduler,
-                logger: logger, callbackQueue: nil
-            )
-            logWatcher.seedForTesting()
 
             let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAEAAAABAAQAAAACCEkxzAAAAEklEQVR4nGP4DwUMo4xRBukMAOPT/hD4qL4fAAAAAElFTkSuQmCC"))
             let sentAtMs = Int64(clock.now().timeIntervalSince1970 * 1000.0)
@@ -243,9 +236,13 @@ struct AdaptersEndToEndTests {
                 cookieDBPath: cookieDBURL.path, deepLinkResolver: deepLinkResolver, session: session,
                 clock: clock, scheduler: scheduler, logger: logger, callbackQueue: nil
             )
+            let directory = RoomDirectory(
+                clock: clock, logger: logger, callbackQueue: nil,
+                hostProvider: { deepLinkResolver.apiHost }, accountProvider: { enricher.observedAccount(forHost: $0) }
+            )
             let engine = BoardEngine(
                 clock: clock, calendar: FakeCalendar(), settingsStore: store, scheduler: scheduler,
-                deepLinkResolver: deepLinkResolver, readSyncWatcher: logWatcher, logger: logger
+                deepLinkResolver: deepLinkResolver, roomDirectory: directory, logger: logger
             )
 
             var photo = DoorayNotification(
@@ -253,6 +250,7 @@ struct AdaptersEndToEndTests {
                 deliveredDate: clock.now(), isTest: false, channelId: "55501", channelSeq: 7
             )
             photo.tenantHost = host
+            photo.roomReadAccountGeneration = enricher.observedAccountGeneration
             let requests = engine.show(photo).compactMap { effect -> (DoorayNotification, String)? in
                 if case .requestAttachmentEnrichment(let notification, let channelId) = effect { return (notification, channelId) }
                 return nil
@@ -274,27 +272,22 @@ struct AdaptersEndToEndTests {
             #expect(updated.priority == shown.priority && updated.cleanBody == shown.cleanBody)
             #expect(logger.messages.allSatisfy { !$0.contains("secret-token-value") })
 
-            let readLog = """
-            [TenantDataStore.data :: Set]
-            "99999" -> "55501"
-            [CountStore.data :: Set]
-            12 -> 10
-            """
-            let handle = try FileHandle(forUpdating: logFileURL)
-            try handle.seekToEnd()
-            try handle.write(contentsOf: Data(readLog.utf8))
-            try handle.close()
-
-            let reads = LockedArray<String>()
-            logWatcher.onEvent = { event in
-                guard case .channelRead(let channelId, let observedAt, let tenantHost, let accountGeneration, _) = event else { return }
-                reads.append(channelId)
-                _ = engine.markObservedChannelRead(
-                    channelId: channelId, observedAt: observedAt, tenantHost: tenantHost, accountGeneration: accountGeneration
+            let reads = LockedArray<RoomReadReceipt>()
+            directory.onRoomsRead = { receipts, tenantHost, accountGeneration, replacesDirectory in
+                reads.append(contentsOf: receipts)
+                _ = engine.markRoomsRead(receipts, tenantHost: tenantHost, accountGeneration: accountGeneration,
+                                         replacesDirectory: replacesDirectory)
+            }
+            func read(through seq: Int64) {
+                directory.recordServerRooms(
+                    [ServerRoom(title: "개발방", updatedAt: clock.now(), receipt: RoomReadReceipt(channelId: "55501", through: seq))],
+                    tenantHost: host, accountGeneration: enricher.observedAccountGeneration
                 )
             }
-            logWatcher.readIncrementalForTesting(emitEvents: true)
-            #expect(reads.elements == ["55501"])
+            read(through: 6)
+            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [photo.id])
+            read(through: 7)
+            #expect(reads.elements.map(\.through) == [6, 7])
             #expect(engine.snapshot.cards.isEmpty)
             #expect(engine.snapshot.dismissedHistory.isEmpty)
         }

@@ -106,11 +106,11 @@ struct AdaptersHarnessTests {
         #expect(store.load().displayMode == .dedicatedBoard)
     }
 
-    @Test("APFS atomic rename allocates a fresh inode for log rotation detection")
+    @Test("APFS atomic rename allocates a fresh inode, so a replaced file differs from the one it replaced")
     func apfsAtomicRenameChangesInode() throws {
         try withTempDirectory { dir in
-            let activePath = dir.appendingPathComponent("log.log").path
-            let nextPath = dir.appendingPathComponent("log.log.next").path
+            let activePath = dir.appendingPathComponent("config.json").path
+            let nextPath = dir.appendingPathComponent("config.json.next").path
             try "line-1\n".write(toFile: activePath, atomically: false, encoding: .utf8)
 
             var st1 = stat()

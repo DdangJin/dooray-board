@@ -19,8 +19,6 @@ public enum AppConstants {
     // Relative paths inside the user's home directory (resolved by Adapters).
     public static let doorayConfigRelativePath = "Library/Application Support/Dooray Messenger/config.json"
     public static let doorayCookieDBRelativePath = "Library/Application Support/Dooray Messenger/Cookies"
-    public static let doorayLogDirRelativePath = "Library/Logs/Dooray Messenger"
-    public static let doorayLogFileRelativePath = "Library/Logs/Dooray Messenger/log.log"
     public static let dndDirRelativePath = "Library/DoNotDisturb/DB"
     public static let dndAssertionsRelativePath = "Library/DoNotDisturb/DB/Assertions.json"
     public static let appLogFileRelativePath = "Library/Logs/dooray-board.log"
@@ -220,20 +218,10 @@ public enum RoomMuteTarget: Hashable, Sendable {
     }
 }
 
-// Keep replay bookkeeping with retained receipts, but out of notification and effect equality.
+// The read revision a replay started from. Kept with retained receipts, but out of notification and effect equality.
 @propertyWrapper
-struct ReplayReadStamp: Equatable, Sendable {
-    struct Value: Sendable {
-        let sequenceRevision: UInt64
-        let clockGeneration: UInt64?
-        let date: Date
-
-        func isOlder(than other: Self) -> Bool {
-            (sequenceRevision, clockGeneration ?? 0, date) < (other.sequenceRevision, other.clockGeneration ?? 0, other.date)
-        }
-    }
-
-    var wrappedValue: Value? = nil
+struct ReplayReadRevision: Equatable, Sendable {
+    var wrappedValue: UInt64? = nil
 
     static func == (_: Self, _: Self) -> Bool { true }
 }
@@ -283,7 +271,7 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     // In-process delivery owner shared by room reads and thread reconciliation.
     package var roomReadAccountGeneration: UInt64?
     // Presentation only: historical reads must not discard an explicitly replayed receipt.
-    @ReplayReadStamp var replayReadStamp: ReplayReadStamp.Value?
+    @ReplayReadRevision var replayReadRevision: UInt64?
     // Stable adapter-provided scope for durable preferences; never displayed.
     package var tenantDiscriminator: String?
 
@@ -296,7 +284,6 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     }
 
     public var isThread: Bool { thread != nil }
-    var isVerifiedThreadDelivery: Bool { isThread && !isTest }
 
     public init(
         id: UUID = UUID(),
@@ -386,7 +373,7 @@ extension DoorayNotification {
         channelSeq = receipt.channelSeq
         deliveredDate = receipt.date
         roomReadAccountGeneration = receipt.roomReadAccountGeneration
-        replayReadStamp = receipt.replayReadStamp
+        replayReadRevision = receipt.replayReadRevision
     }
 
     func forEachReceipt(_ visit: (NotificationReceipt) -> Void) {
@@ -479,9 +466,7 @@ extension DoorayNotification {
     /// Another copy of the same message. This copy stays, and takes only what it lacks.
     func mergingCopy(_ other: Self, rule: MentionRule) -> Self {
         var result = self
-        if let stamp = other.replayReadStamp, replayReadStamp?.isOlder(than: stamp) ?? true {
-            result.replayReadStamp = stamp
-        }
+        if let revision = other.replayReadRevision { result.replayReadRevision = max(replayReadRevision ?? revision, revision) }
         result.sender = sender ?? other.sender
         if result.cleanBody == other.learnedStandaloneBroadcastBody {
             result.learnedStandaloneBroadcastBody = other.learnedStandaloneBroadcastBody
@@ -548,7 +533,7 @@ struct NotificationReceipt: Equatable, Sendable {
     let count: Int
     let tenantHost: String?
     let roomReadAccountGeneration: UInt64?
-    @ReplayReadStamp private(set) var replayReadStamp: ReplayReadStamp.Value?
+    @ReplayReadRevision private(set) var replayReadRevision: UInt64?
     let channelSeq: Int64?
 
     init(_ message: DoorayNotification) {
@@ -557,13 +542,8 @@ struct NotificationReceipt: Equatable, Sendable {
         count = message.repeatCount
         tenantHost = message.tenantHost
         roomReadAccountGeneration = message.roomReadAccountGeneration
-        replayReadStamp = message.replayReadStamp
+        replayReadRevision = message.replayReadRevision
         channelSeq = message.channelSeq
-    }
-
-    func wasReplayed(after observation: Date, clockGeneration: UInt64?) -> Bool {
-        guard let replayReadStamp, replayReadStamp.clockGeneration == clockGeneration else { return false }
-        return replayReadStamp.date > observation
     }
 
     // Receipts are folded only within one room, so the sequence identifies the message.
@@ -582,14 +562,12 @@ struct NotificationReadMetadata: Equatable, Sendable {
     let channelId: String?
     let channelSeq: Int64?
     let isTest: Bool
-    let isVerifiedThreadDelivery: Bool
 
     init(_ message: DoorayNotification, receipt: NotificationReceipt? = nil) {
         self.receipt = receipt ?? NotificationReceipt(message)
         channelId = message.thread?.channelId ?? message.channelId
         channelSeq = self.receipt.channelSeq
         isTest = message.isTest
-        isVerifiedThreadDelivery = message.isVerifiedThreadDelivery
     }
 }
 

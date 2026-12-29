@@ -144,13 +144,7 @@ public protocol BoardEngineProtocol: AnyObject {
     @discardableResult
     func applyMessageChange(_ change: MessageChange, tenantHost: String?, accountGeneration: UInt64?) -> [BoardEffect]
     @discardableResult
-    func markChannelRead(
-        channelId: String, before cutoffDate: Date?, tenantHost: String?, accountGeneration: UInt64?
-    ) -> [BoardEffect]
-    @discardableResult
     func markAllRead(includeTest: Bool) -> [BoardEffect]
-    @discardableResult
-    func markAllRead(includeTest: Bool, before: Date?, tenantHost: String?, accountGeneration: UInt64?) -> [BoardEffect]
     @discardableResult
     func hideChannel(title: String) -> [BoardEffect]
     @discardableResult

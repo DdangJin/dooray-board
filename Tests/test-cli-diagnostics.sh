@@ -21,9 +21,6 @@ trap 'rm -rf -- "$work"' EXIT
             sub(/SystemCalendar\(\)/, "FixtureCalendar()")
             print
         }' Sources/DoorayBoard/DoorayBoardMain.swift
-    printf '%s\n' 'enum DoorayLogWatcher {'
-    sed -n '/^    static func openRegularLog(/,/^    }$/p' Sources/DoorayBoardAdapters/DoorayLogWatcher.swift
-    printf '%s\n' '}'
     printf '%s\n' '@MainActor func handleRemoteOptions(_ cli: CLIOptions) {'
     awk '/^        var remoteCommands:/ { emit = 1 }
         /^        if let probeChannel/ { exit }
@@ -293,31 +290,11 @@ for (name, connected, credential) in displayCases {
 DoorayDeepLinkResolver.configuredHost = nil
 NSRunningApplication.running = [.init(processIdentifier: 55, bundleURL: installationURL)]
 let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
-let messengerLog = home.appendingPathComponent(AppConstants.doorayLogFileRelativePath)
-try FileManager.default.createDirectory(at: messengerLog.deletingLastPathComponent(), withIntermediateDirectories: true)
-try Data("synthetic old record".utf8).write(to: messengerLog)
 Probe.profile = home.path
 let readinessLog = home.appendingPathComponent(AppConstants.appLogFileRelativePath)
 try FileManager.default.createDirectory(at: readinessLog.deletingLastPathComponent(), withIntermediateDirectories: true)
 let readinessLogger = ConsoleLogger(filePath: readinessLog.path, launchContext: fixtureLaunch(pid: 55))
 readinessLogger.log("thread-socket", "pong", fields: [:])
-let watchedFile = try FileHandle(forReadingFrom: messengerLog)
-let messengerLogReady = ReadSyncReadiness.messengerLogReady(in: watchedFile)!
-try watchedFile.close()
-
-for source in [ReadSyncSource.stopped, .messengerLog] {
-    readinessLogger.log(source == .messengerLog ? messengerLogReady : ReadSyncReadiness.messengerLog.record(false))
-    readinessLogger.flush()
-    Probe.lines.removeAll()
-    printStatus(settingsStore: store, jsonOutput: false)
-    expect(Probe.lines.contains { $0.hasPrefix("readSync: \(source.rawValue) (messengerLog=present)") },
-           "text reports file presence separately from an active source in low-power mode")
-    Probe.lines.removeAll()
-    printStatus(settingsStore: store, jsonOutput: true)
-    let readStatus = try JSONSerialization.jsonObject(with: Data(Probe.lines.joined().utf8)) as? [String: Any]
-    expect(readStatus?["readSync"] as? String == source.rawValue && readStatus?["messengerLog"] as? String == "present",
-           "JSON reports file presence separately from an active source in low-power mode")
-}
 
 // Cross the status read budget without approaching the logger's rotation limit.
 @MainActor func checkReadiness(_ source: ReadSyncSource, _ scenario: String, statusVisible: Bool) throws {
@@ -331,7 +308,7 @@ for source in [ReadSyncSource.stopped, .messengerLog] {
             expect((connection?.hasSuffix("event=status state=connected") == true) == statusVisible,
                    "\(scenario): JSON does not expand the ordinary log read budget")
         } else {
-            expect(Probe.lines.contains { $0.hasPrefix("readSync: \(source.rawValue) (messengerLog=present)") },
+            expect(Probe.lines.contains { $0.split(separator: " ").prefix(2) == ["readSync:", source.rawValue[...]] },
                    "\(scenario): text reports recorded readiness")
             expect(Probe.lines.contains { $0.hasPrefix("lastConnectionStatus:") && $0.hasSuffix("event=status state=connected") }
                    == statusVisible, "\(scenario): text does not expand the ordinary log read budget")
@@ -341,10 +318,9 @@ for source in [ReadSyncSource.stopped, .messengerLog] {
 
 readinessLogger.log("app", "started", fields: ["pid": .number(55)])
 readinessLogger.log("connection", "status", fields: ["state": "connected"])
-readinessLogger.log(ReadSyncReadiness.server.record(true))
-readinessLogger.log(messengerLogReady)
+readinessLogger.log(ReadSyncReadiness.record(true))
 readinessLogger.flush()
-try checkReadiness(.serverAndMessengerLog, "before the log budget", statusVisible: true)
+try checkReadiness(.server, "before the log budget", statusVisible: true)
 
 let fields = Dictionary(uniqueKeysWithValues: (0..<20).map { ("count\($0)", LogValue.number(Int64.max)) })
 let ordinaryEvent = LogEvent("board", "renderRequested", fields: fields)
@@ -360,18 +336,13 @@ let ordinaryEvent = LogEvent("board", "renderRequested", fields: fields)
 }
 
 try fillLogBeyondDiagnosticBudget()
-try checkReadiness(.serverAndMessengerLog, "after ordinary records age out", statusVisible: false)
-readinessLogger.log(ReadSyncReadiness.server.record(false))
+try checkReadiness(.server, "after ordinary records age out", statusVisible: false)
+readinessLogger.log(ReadSyncReadiness.record(false))
 try fillLogBeyondDiagnosticBudget()
-try checkReadiness(.messengerLog, "after server readiness is withdrawn", statusVisible: false)
-
-let rotatedLog = messengerLog.appendingPathExtension("old")
-try FileManager.default.moveItem(at: messengerLog, to: rotatedLog)
-try Data("synthetic old record".utf8).write(to: messengerLog)
-try checkReadiness(.stopped, "replacement before the watcher polls", statusVisible: false)
-try FileManager.default.removeItem(at: messengerLog)
-try FileManager.default.moveItem(at: rotatedLog, to: messengerLog)
-try checkReadiness(.messengerLog, "original readable file", statusVisible: false)
+try checkReadiness(.stopped, "after server readiness is withdrawn", statusVisible: false)
+readinessLogger.log(ReadSyncReadiness.record(true))
+readinessLogger.flush()
+try checkReadiness(.server, "after server readiness returns", statusVisible: false)
 
 NSRunningApplication.running = [.init(processIdentifier: 56, bundleURL: installationURL)]
 try checkReadiness(.stopped, "previous run", statusVisible: false)

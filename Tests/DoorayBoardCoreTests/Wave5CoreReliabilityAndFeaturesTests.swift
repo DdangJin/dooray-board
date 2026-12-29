@@ -77,7 +77,6 @@ struct Wave5CoreReliabilityAndFeaturesTests {
     private func makeTestEngine(
         initialSettings: SettingsSnapshot = SettingsSnapshot(),
         startNow: Date = Date(timeIntervalSince1970: 1_800_000_000),
-        readSync: (any ReadSyncWatcherPort)? = nil,
         deepLinkResolver: (any DeepLinkResolverPort)? = nil,
         accountMemberId: (@Sendable (String) -> String?)? = nil
     ) -> (
@@ -98,7 +97,6 @@ struct Wave5CoreReliabilityAndFeaturesTests {
             scheduler: scheduler,
             deepLinkResolver: deepLinkResolver,
             workspace: LocalStubWorkspace(),
-            readSyncWatcher: readSync,
             accountMemberId: accountMemberId,
             logger: StubLogger()
         )

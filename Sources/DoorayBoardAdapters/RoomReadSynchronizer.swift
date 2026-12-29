@@ -271,7 +271,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
     private let scheduler: any SchedulerPort
     private let directoryRetryScheduler: any SchedulerPort
     private let logger: (any LoggerPort)?
-    private let directoryWatcher: DoorayLogWatcher?
+    private let directory: RoomDirectory?
     private let notificationContext: MessengerNotificationContext?
     private let connectionMonitor: ServerConnectionMonitor?
     private let calendar: any CalendarPort
@@ -297,7 +297,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
     private var _onThreadCandidates: (@Sendable (_ ids: [String], _ tenantHost: String) -> Void)?
 
     // Invalidate queued publications as soon as the socket changes, without having the
-    // log or delivery queue wait for this queue (which can itself consult the log watcher).
+    // delivery queue wait for this queue (which can itself consult the room directory).
     private let connectionLock = NSLock()
     private var latestConnection: UInt64 = 0
 
@@ -350,7 +350,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         scheduler: (any SchedulerPort)? = nil,
         logger: (any LoggerPort)? = nil,
         callbackQueue: DispatchQueue? = .main,
-        directoryWatcher: DoorayLogWatcher? = nil,
+        directory: RoomDirectory? = nil,
         notificationContext: MessengerNotificationContext? = nil,
         connectionMonitor: ServerConnectionMonitor? = nil,
         calendar: any CalendarPort = SystemCalendar(),
@@ -366,7 +366,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         directoryRetryScheduler = scheduler ?? DispatchScheduler(queue: queue, longDelaysUseWallClock: Self.directoryRetryUsesWallClock)
         self.logger = logger
         self.callbackQueue = callbackQueue
-        self.directoryWatcher = directoryWatcher
+        self.directory = directory
         self.notificationContext = notificationContext
         self.connectionMonitor = connectionMonitor
         self.calendar = calendar
@@ -409,13 +409,13 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
             let connection = connectionLock.withLock { latestConnection }
             let receivedAt = clock.now()
             let needsDirectoryRefresh = connectedAccountGeneration.map {
-                directoryWatcher?.observeServerRoomMessage(id, tenantHost: tenantHost, accountGeneration: $0) == true
+                directory?.observeServerRoomMessage(id, tenantHost: tenantHost, accountGeneration: $0) == true
             } ?? false
             queue.async { [weak self] in
                 guard let self, self.connection == connection, self.tenantHost == tenantHost,
-                      self.directoryWatcher == nil || self.accountGeneration == connectedAccountGeneration else { return }
+                      self.directory == nil || self.accountGeneration == connectedAccountGeneration else { return }
                 if needsDirectoryRefresh, self.isCurrentConnection, !self.isLoadingDirectory, self.retry == nil,
-                   self.directoryWatcher?.unlistedRoomRevision(after: self.membershipRetriedThrough) != nil {
+                   self.directory?.unlistedRoomRevision(after: self.membershipRetriedThrough) != nil {
                     self.directoryReloadDue = true
                     self.lookUpNextRead()
                 }
@@ -445,7 +445,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
             connectionMonitor?.connecting()
             let connection = connectionLock.withLock {
                 latestConnection &+= 1
-                logger?.log(ReadSyncReadiness.server.record(false))
+                logger?.log(ReadSyncReadiness.record(false))
                 return latestConnection
             }
             queue.async { [weak self] in
@@ -541,7 +541,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
     }
 
     private func scheduleMembershipRecheck() {
-        guard let revision = directoryWatcher?.unlistedRoomRevision(after: membershipRetriedThrough) else { return }
+        guard let revision = directory?.unlistedRoomRevision(after: membershipRetriedThrough) else { return }
         // Only observations not already covered by a scheduled recheck can request another.
         membershipRetriedThrough = revision
         scheduleDirectoryReload(for: .membership)
@@ -554,7 +554,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         // Serialize the record with connection invalidation, not just the fetch callback.
         connectionLock.withLock {
             guard latestConnection == connection else { return }
-            logger?.log(ReadSyncReadiness.server.record(ready))
+            logger?.log(ReadSyncReadiness.record(ready))
         }
     }
 
@@ -682,7 +682,6 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         }
     }
 
-    // The title index lives on the log watcher's queue, not this one.
     private func publish(
         _ rooms: [ServerRoom], update: RoomDirectoryUpdate, completion: @escaping @Sendable (RoomReadSynchronizer, _ accepted: Bool) -> Void
     ) {

@@ -437,12 +437,12 @@ struct DoorayAttachmentEnricherTests {
             )
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: enricher, settingsStore: InMemorySettingsStore(), memberIdProvider: { "9000" },
-                activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock, calendar: SystemCalendar(),
+                clock: clock, monotonicClock: clock, calendar: SystemCalendar(),
                 scheduler: scheduler, callbackQueue: nil
             )
-            watcher.seedThreadCandidates([channelId])
             watcher.start()
             defer { watcher.stop() }
+            watcher.seedThreadCandidates([channelId])
             let deadline = Date().addingTimeInterval(30)
             while watcher.recentNotifications.isEmpty && Date() < deadline {
                 try await Task.sleep(nanoseconds: 5_000_000)
@@ -2910,19 +2910,15 @@ struct DoorayAttachmentEnricherTests {
             }
             try #require(detail?.threads.first?.channelId == channel)
 
-            let log = dir.appendingPathComponent("log.log")
-            try Data().write(to: log)
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
-                callbackQueue: nil, apiHostProvider: { resolver.apiHost },
-                accountScopeProvider: { enricher.observedLogAccount(forHost: $0) }
+            let directory = RoomDirectory(
+                clock: clock, callbackQueue: nil, hostProvider: { resolver.apiHost },
+                accountProvider: { enricher.observedAccount(forHost: $0) }
             )
-            watcher.seedForTesting()
             let generation = enricher.observedAccountGeneration
             let board = BoardEngine(
                 clock: clock, calendar: SystemCalendar(),
                 settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
-                scheduler: scheduler, readSyncWatcher: watcher
+                scheduler: scheduler, roomDirectory: directory
             )
             func add(_ seq: Int64, generation: UInt64?, test: Bool = false) -> UUID {
                 var alert = DoorayNotification(
@@ -2940,7 +2936,7 @@ struct DoorayAttachmentEnricherTests {
             let test = add(3, generation: nil, test: true)
             try #require(visible() == [current, unknown, test])
 
-            let observation = watcher.recordSimulatedRead(channelId: channel)
+            let observation = directory.simulateRead()
             #expect(observation?.tenantHost == (confirmed ? host : nil))
             #expect(observation?.accountGeneration == (confirmed ? generation : nil))
             _ = board.markSimulatedChannelRead(channelId: channel, observation: observation)
@@ -2972,44 +2968,40 @@ struct DoorayAttachmentEnricherTests {
             )
             try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
             let clock = FakeClock()
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
-                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil,
-                apiHostProvider: { resolver.apiHost }, accountScopeProvider: { enricher.observedLogAccount(forHost: $0) }
+            let directory = RoomDirectory(
+                clock: clock, callbackQueue: nil,
+                hostProvider: { resolver.apiHost }, accountProvider: { enricher.observedAccount(forHost: $0) }
             )
-            watcher.seedForTesting()
             let generation = enricher.observedAccountGeneration
-            watcher.recordServerRooms([ServerRoom(
+            directory.recordServerRooms([ServerRoom(
                 title: "서버 도구", updatedAt: clock.now(),
                 receipt: RoomReadReceipt(channelId: "201", through: 1)
             )], tenantHost: host, accountGeneration: generation, update: .complete)
-            watcher.syncForTesting()
-            try #require(!watcher.isRoomTitleShared("서버 도구", besides: "201"))
+            try #require(!directory.isRoomTitleShared("서버 도구", besides: "201"))
 
             try FileManager.default.removeItem(at: db)
             try FileManager.default.moveItem(at: replacement, to: db)
             // Messenger rewrites this file every few minutes; nothing else observes the session in between.
             for _ in 0..<2 {
-                #expect(watcher.isRoomTitleShared("서버 도구", besides: "201") == !sameSession)
-                #expect(watcher.isCurrentRoutingAccount(tenantHost: host, accountGeneration: generation) == sameSession)
-                watcher.readIncrementalForTesting()
+                #expect(directory.isRoomTitleShared("서버 도구", besides: "201") == !sameSession)
+                #expect(directory.isCurrentRoutingAccount(tenantHost: host, accountGeneration: generation) == sameSession)
             }
             #expect(enricher.confirmedMemberId(forHost: host) == "910")
             #expect(enricher.confirmedMemberId(forHost: "other.example.invalid") == nil)
         }
     }
 
-    enum LegacyLogSessionScenario: CaseIterable {
-        case unprofiled, unchanged, sameMember, otherMember, sameMemberBeforeParsing
+    enum UnconfirmedSessionScenario: CaseIterable {
+        case unprofiled, unchanged, sameMember, otherMember
         case passiveSameMember, passiveOtherMember
         case returnToProfiledTenant, returnToUnprofiledTenant
     }
 
-    @Test("Legacy log reads wait for the observed session's owner without requesting its profile",
-          arguments: LegacyLogSessionScenario.allCases)
-    func legacyLogAcrossUnconfirmedSession(scenario: LegacyLogSessionScenario) async throws {
+    @Test("Room reads wait for the observed session's owner without requesting its profile",
+          arguments: UnconfirmedSessionScenario.allCases)
+    func roomReadsAcrossUnconfirmedSession(scenario: UnconfirmedSessionScenario) async throws {
         try await withTempDirectoryAsync { dir in
-            let host = "legacy-session-\(UUID().uuidString.lowercased()).example.invalid"
+            let host = "room-read-session-\(UUID().uuidString.lowercased()).example.invalid"
             let configFile = dir.appendingPathComponent("config.json")
             func select(_ host: String) throws {
                 try #"{"tenantDomains":[{"id":"1","default":true,"domain":"\#(host)"}]}"#
@@ -3042,31 +3034,22 @@ struct DoorayAttachmentEnricherTests {
             }
             let oldSession = enricher.authenticatedSessionGeneration
             let oldGeneration = enricher.observedAccountGeneration
-            let log = dir.appendingPathComponent("log.log")
-            try Data().write(to: log)
-            let file = try FileHandle(forWritingTo: log)
-            defer { try? file.close() }
             let clock = FakeClock()
             let scheduler = FakeScheduler(clock: clock)
             let settings = InMemorySettingsStore()
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
-                callbackQueue: nil, apiHostProvider: { resolver.apiHost },
-                accountScopeProvider: { enricher.observedLogAccount(forHost: $0) }
+            let directory = RoomDirectory(
+                clock: clock, callbackQueue: nil, hostProvider: { resolver.apiHost },
+                accountProvider: { enricher.observedAccount(forHost: $0) }
             )
             let engine = BoardEngine(
                 clock: clock, calendar: SystemCalendar(), settingsStore: settings,
-                scheduler: scheduler, readSyncWatcher: watcher
+                scheduler: scheduler, roomDirectory: directory
             )
-            let receipts = LockedArray<UInt64?>()
-            watcher.onEvent = { event in
-                if case .allReadBefore(let date, let host, let generation, _) = event {
-                    receipts.append(generation)
-                    engine.markObservedAllRead(before: date, tenantHost: host, accountGeneration: generation)
-                }
+            let receipts = LockedArray<UInt64>()
+            directory.onRoomsRead = { read, host, generation, replacesDirectory in
+                receipts.append(generation)
+                engine.markRoomsRead(read, tenantHost: host, accountGeneration: generation, replacesDirectory: replacesDirectory)
             }
-            watcher.setLowPowerMode(true)
-            watcher.seedForTesting()
             func addAlert(_ id: Int64, generation: UInt64) -> UUID {
                 var alert = DoorayNotification(
                     title: "Room", subtitle: nil, body: "Alert \(id)",
@@ -3077,12 +3060,12 @@ struct DoorayAttachmentEnricherTests {
                 engine.show(alert)
                 return alert.id
             }
-            func appendZero() throws {
-                try file.write(contentsOf: Data("[info] CountStore.data :: Set\n2 -> 0\n".utf8))
-            }
-            func processLog() {
-                watcher.readIncrementalForTesting()
-                scheduler.advance(by: 4, drain: watcher.syncForTesting)
+            /// The server's answer for the room, owned by the account observed when it arrives.
+            func read(through seq: Int64) {
+                directory.recordServerRooms(
+                    [ServerRoom(title: "Room", updatedAt: clock.now(), receipt: RoomReadReceipt(channelId: "201", through: seq))],
+                    tenantHost: resolver.apiHost, accountGeneration: enricher.observedAccountGeneration
+                )
             }
             func visibleAlerts() -> [UUID] {
                 engine.snapshot.cards.flatMap(\.messages).map(\.id)
@@ -3102,16 +3085,13 @@ struct DoorayAttachmentEnricherTests {
                 try FileManager.default.removeItem(at: db)
                 try FileManager.default.moveItem(at: otherDB, to: db)
                 try #require(await enricher.authorizeThreadSocket()?.memberId == "920")
-                processLog()
 
                 try select(host)
                 try FileManager.default.removeItem(at: db)
                 try FileManager.default.moveItem(at: replacement, to: db)
-                processLog() // Establish the return boundary before appending a live record.
                 let returningGeneration = enricher.observedAccountGeneration
                 let returningAlert = addAlert(1, generation: returningGeneration)
-                try appendZero()
-                processLog()
+                read(through: 1)
 
                 let profilePath = "/messenger/v1/api/members/me"
                 if scenario == .returnToUnprofiledTenant {
@@ -3126,15 +3106,13 @@ struct DoorayAttachmentEnricherTests {
                 #expect(visibleAlerts() == [returningAlert])
 
                 try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
-                processLog()
                 #expect(receipts.elements.isEmpty)
                 #expect(visibleAlerts() == [returningAlert])
 
                 let confirmedGeneration = enricher.observedAccountGeneration
                 let confirmedAlert = addAlert(2, generation: confirmedGeneration)
                 #expect(visibleAlerts().contains(confirmedAlert))
-                try appendZero()
-                processLog()
+                read(through: 2)
                 #expect(receipts.elements == [confirmedGeneration])
                 #expect(visibleAlerts() == [returningAlert])
                 #expect(requests.elements == [profilePath, profilePath, profilePath])
@@ -3145,17 +3123,13 @@ struct DoorayAttachmentEnricherTests {
             if scenario != .unchanged {
                 try FileManager.default.removeItem(at: db)
                 try FileManager.default.moveItem(at: replacement, to: db)
-                // In Low Power Mode the log can run before any active session observer.
+                // A room read can arrive before any active session observer runs.
                 if scenario != .passiveSameMember && scenario != .passiveOtherMember {
                     #expect(enricher.authenticatedSessionGeneration != oldSession)
                 }
                 #expect(enricher.observedAccountGeneration == oldGeneration)
             }
-            try appendZero()
-            if scenario == .sameMemberBeforeParsing {
-                try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
-            }
-            processLog()
+            read(through: 1)
             if scenario == .unprofiled || scenario == .unchanged {
                 #expect(receipts.elements == [oldGeneration])
                 #expect(visibleAlerts().isEmpty)
@@ -3165,20 +3139,16 @@ struct DoorayAttachmentEnricherTests {
             #expect(receipts.elements.isEmpty)
             #expect(visibleAlerts() == [oldAlert])
             let changesMember = scenario == .otherMember || scenario == .passiveOtherMember
-            if scenario != .sameMemberBeforeParsing {
-                #expect(requests.elements == ["/messenger/v1/api/members/me"])
-                if changesMember { member.value = "920" }
-                try #require(await enricher.authorizeThreadSocket()?.memberId == member.value)
-            }
+            #expect(requests.elements == ["/messenger/v1/api/members/me"])
+            if changesMember { member.value = "920" }
+            try #require(await enricher.authorizeThreadSocket()?.memberId == member.value)
             let generation = enricher.observedAccountGeneration
-            processLog()
             #expect(receipts.elements.isEmpty)
             #expect(visibleAlerts() == [oldAlert])
 
             let newAlert = addAlert(2, generation: generation)
             #expect(visibleAlerts().contains(newAlert))
-            try appendZero()
-            processLog()
+            read(through: 2)
             #expect(receipts.elements == [generation])
             #expect(visibleAlerts() == (changesMember ? [oldAlert] : []))
             #expect(requests.elements == Array(repeating: "/messenger/v1/api/members/me", count: 2))
@@ -3478,20 +3448,17 @@ struct DoorayAttachmentEnricherTests {
             ))
             let callbacks = DispatchQueue(label: "test.room-read-callback")
             let resume = DispatchSemaphore(value: 0)
-            let watcher = DoorayLogWatcher(
-                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
-                clock: clock, scheduler: scheduler, callbackQueue: callbacks,
-                apiHostProvider: { resolver.apiHost }, accountScopeProvider: { enricher.observedLogAccount(forHost: $0) }
+            let directory = RoomDirectory(
+                clock: clock, callbackQueue: callbacks,
+                hostProvider: { resolver.apiHost }, accountProvider: { enricher.observedAccount(forHost: $0) }
             )
             let engine = BoardEngine(
                 clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
-                deepLinkResolver: resolver, readSyncWatcher: watcher,
+                deepLinkResolver: resolver, roomDirectory: directory,
                 activationAccountGeneration: { enricher.confirmedRoomAccountGeneration(forHost: $0) }
             )
-            let receipts = LockedArray<ReadSyncEvent>()
-            watcher.onEvent = { receipts.append($0) }
-            watcher.start()
-            watcher.syncForTesting()
+            let receipts = LockedArray<RoomReadReceipt>()
+            directory.onRoomsRead = { read, _, _, _ in receipts.append(contentsOf: read) }
             var notification = DoorayNotification(
                 title: "Room", subtitle: "Sender", body: "New alert", sender: "Sender",
                 deliveredDate: clock.now(), isTest: false, channelId: "101"
@@ -3517,9 +3484,8 @@ struct DoorayAttachmentEnricherTests {
             let isAccountCurrent: @Sendable () -> Bool = {
                 enricher.confirmedRoomAccountGeneration(forHost: host) == oldGeneration
             }
-            watcher.recordServerRooms([serverRoom], tenantHost: host, accountGeneration: oldGeneration,
-                                      isCurrent: isAccountCurrent) { checked.append($0) }
-            watcher.syncForTesting()
+            directory.recordServerRooms([serverRoom], tenantHost: host, accountGeneration: oldGeneration,
+                                        isCurrent: isAccountCurrent) { checked.append($0) }
             #expect(checked.elements.isEmpty)
             try FileManager.default.removeItem(at: db)
             try FileManager.default.moveItem(at: replacement, to: db)
@@ -3531,9 +3497,8 @@ struct DoorayAttachmentEnricherTests {
             #expect(checked.elements == [false])
 
             let blocked = ServerRoom(title: "Unverified", updatedAt: clock.now(), receipt: serverRoom.receipt)
-            watcher.recordServerRooms([blocked], tenantHost: host, accountGeneration: oldGeneration,
-                                      isCurrent: isAccountCurrent) { checked.append($0) }
-            watcher.syncForTesting()
+            directory.recordServerRooms([blocked], tenantHost: host, accountGeneration: oldGeneration,
+                                        isCurrent: isAccountCurrent) { checked.append($0) }
             #expect(checked.elements == [false, false])
 
             #expect(enricher.confirmedRoomAccountGeneration(forHost: host) == nil)
@@ -3547,7 +3512,6 @@ struct DoorayAttachmentEnricherTests {
             try #require(await enricher.authorizeThreadSocket()?.memberId == member)
             let newGeneration = try #require(enricher.confirmedRoomAccountGeneration(forHost: host, memberId: member))
             #expect((newGeneration != oldGeneration) == changesMember)
-            watcher.readIncrementalForTesting()
             #expect(engine.activateCard(cardId: cardId) == (changesMember ? openMessenger : openRoom))
             if changesMember { #expect(await room(expectedGeneration: oldGeneration) == nil) }
             #expect(await room(expectedGeneration: newGeneration)?.map(\.channelId) == ["101"])
@@ -4191,7 +4155,7 @@ struct DoorayAttachmentEnricherTests {
             )
             let watcher = DoorayThreadReplyWatcher(
                 logsFetcher: enricher, settingsStore: settings, memberIdProvider: { "9000" },
-                activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock, calendar: calendar,
+                clock: clock, monotonicClock: clock, calendar: calendar,
                 scheduler: scheduler, callbackQueue: nil
             )
             let emitted = LockedArray<DoorayNotification>()
@@ -4210,9 +4174,9 @@ struct DoorayAttachmentEnricherTests {
                 reads.append(id)
                 readsSink.yield(())
             }
-            watcher.seedThreadCandidates([channelId])
             watcher.start()
             defer { watcher.stop() }
+            watcher.seedThreadCandidates([channelId])
 
             let baselineDeadline = Date().addingTimeInterval(30)
             while watcher.recentNotifications.isEmpty && Date() < baselineDeadline {
@@ -4222,9 +4186,7 @@ struct DoorayAttachmentEnricherTests {
             #expect(emitted.elements.isEmpty)
 
             phase.value = 1
-            watcher.recordThreadsOverviewUnreadDecreased()
-            watcher.flushForTesting()
-            scheduler.advance(by: 2, drain: watcher.flushForTesting)
+            scheduler.advance(by: 60, drain: watcher.flushForTesting)
             var emittedIter = emittedStream.makeAsyncIterator()
             if emitted.elements.isEmpty {
                 _ = await emittedIter.next()
@@ -4245,9 +4207,7 @@ struct DoorayAttachmentEnricherTests {
             #expect(summary.messages.allSatisfy { $0.attachment == nil })
 
             phase.value = 2
-            watcher.recordThreadsOverviewUnreadDecreased()
-            watcher.flushForTesting()
-            scheduler.advance(by: 2, drain: watcher.flushForTesting)
+            scheduler.advance(by: 60, drain: watcher.flushForTesting)
             var readsIter = readsStream.makeAsyncIterator()
             if reads.elements.isEmpty {
                 _ = await readsIter.next()

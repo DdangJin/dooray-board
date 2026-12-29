@@ -23,17 +23,11 @@ package struct CardRoomOpening: Equatable {
 extension BoardEngine {
     public static func shouldUseDeepLink(
         channelId: String?,
-        activeChannelId: String?,
         isDoorayRunning: Bool,
         preferDeepLink: Bool,
         optionPressed: Bool
     ) -> Bool {
-        guard DeepLinkValidator.isStrictAsciiDigits(channelId), let chId = channelId else {
-            return false
-        }
-        if isDoorayRunning, activeChannelId == chId {
-            return false
-        }
+        guard DeepLinkValidator.isStrictAsciiDigits(channelId) else { return false }
         if !isDoorayRunning {
             return true
         }
@@ -73,7 +67,7 @@ extension BoardEngine {
         // Resolve only the gesture that asks for a deep link. A stopped Messenger uses the same link for either gesture.
         guard let url = activationURL(
             context: context, optionPressed: !prefersDeepLink,
-            isRunning: isRunning, activeChannelId: readSyncWatcher?.activeChannelId
+            isRunning: isRunning
         ) else { return CardRoomOpening(click: false, optionClick: false) }
         return CardRoomOpening(click: !isRunning || prefersDeepLink, optionClick: !isRunning || !prefersDeepLink, roomURL: url)
     }
@@ -123,11 +117,10 @@ extension BoardEngine {
     }
 
     private func activationURL(
-        context: ActivationContext, optionPressed: Bool, isRunning: Bool, activeChannelId: String?
+        context: ActivationContext, optionPressed: Bool, isRunning: Bool
     ) -> URL? {
         guard Self.shouldUseDeepLink(
             channelId: context.navChannelId,
-            activeChannelId: activeChannelId,
             isDoorayRunning: isRunning,
             preferDeepLink: context.settings.useDeepLinkOnCardClick,
             optionPressed: optionPressed
@@ -151,11 +144,7 @@ extension BoardEngine {
         // Recheck the session only for actual activation, outside BoardEngine.lock.
         // Render-time labels use the passive routing state.
         let isRunning = workspace?.isDoorayMessengerRunning() ?? true
-        let activeCh = readSyncWatcher?.activeChannelId
-
-        let candidateURL = activationURL(
-            context: context, optionPressed: optionPressed, isRunning: isRunning, activeChannelId: activeCh
-        )
+        let candidateURL = activationURL(context: context, optionPressed: optionPressed, isRunning: isRunning)
         let url = candidateURL != nil && matchesCurrentActivationSession(context) ? candidateURL : nil
         let current = CardRoomOpening(click: url != nil, optionClick: url != nil, roomURL: url)
         let action: ActivationAction?
@@ -173,7 +162,6 @@ extension BoardEngine {
             action = .activateMessenger
             logger?.log("activate", "activateMessenger", fields: [
                 "hasChannelId": .bool(context.navChannelId != nil),
-                "activeMatch": .bool(activeCh != nil && activeCh == context.navChannelId),
                 "threadId": .id(context.threadId),
                 "seq": .number(context.channelSeq),
             ])

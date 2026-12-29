@@ -10,7 +10,7 @@ public final class AppSessionCoordinator {
     public let logger: (any LoggerPort)?
     public let workspace: any WorkspacePort
     public let connectionStatus: any ConnectionStatusPort
-    public let doorayLogWatcher: any ReadSyncWatcherPort
+    public let roomDirectory: any RoomDirectoryPort
     public let focusWatcher: any FocusModeWatcherPort
     public let attachmentEnricher: any AttachmentEnricherPort
     public let threadReplyWatcher: (any ThreadReplyWatcherPort)?
@@ -57,7 +57,7 @@ public final class AppSessionCoordinator {
         logger: (any LoggerPort)?,
         workspace: any WorkspacePort,
         connectionStatus: any ConnectionStatusPort,
-        doorayLogWatcher: any ReadSyncWatcherPort,
+        roomDirectory: any RoomDirectoryPort,
         focusWatcher: any FocusModeWatcherPort,
         attachmentEnricher: any AttachmentEnricherPort,
         threadReplyWatcher: (any ThreadReplyWatcherPort)? = nil,
@@ -75,7 +75,7 @@ public final class AppSessionCoordinator {
         self.logger = logger
         self.workspace = workspace
         self.connectionStatus = connectionStatus
-        self.doorayLogWatcher = doorayLogWatcher
+        self.roomDirectory = roomDirectory
         self.focusWatcher = focusWatcher
         self.attachmentEnricher = attachmentEnricher
         self.threadReplyWatcher = threadReplyWatcher
@@ -257,9 +257,12 @@ public final class AppSessionCoordinator {
         }
         refreshConnectionStatus()
 
-        doorayLogWatcher.onEvent = { [weak self] event in
+        roomDirectory.onRoomsRead = { [weak self] receipts, tenantHost, accountGeneration, replacesDirectory in
             Self.dispatchToMain { [weak self] in
-                self?.handleReadSyncEvent(event)
+                guard let self else { return }
+                self.applyAdmissionEffects(self.engine.markRoomsRead(
+                    receipts, tenantHost: tenantHost, accountGeneration: accountGeneration, replacesDirectory: replacesDirectory
+                ))
             }
         }
 
@@ -482,44 +485,6 @@ public final class AppSessionCoordinator {
         applyEffects(engine.updateConnectionStatus(connectionStatus.currentStatus), refreshStatus: true)
     }
 
-    public func handleReadSyncEvent(_ event: ReadSyncEvent) {
-        switch event {
-        case .channelRead(let channelId, let observedAt, let tenantHost, let accountGeneration, let clockGeneration):
-            if let clockGeneration, clockGeneration != doorayLogWatcher.captureReadClockGeneration() { return }
-            guard !engine.hasRetainedVerifiedThread(channelId: channelId, tenantHost: tenantHost,
-                                                     accountGeneration: accountGeneration) else { return }
-            threadReplyWatcher?.recordChannelRead(
-                channelId: channelId, at: observedAt, tenantHost: tenantHost, accountGeneration: accountGeneration,
-                originatingClockGeneration: clockGeneration
-            )
-            applyAdmissionEffects(engine.markObservedChannelRead(
-                channelId: channelId, observedAt: observedAt, tenantHost: tenantHost, accountGeneration: accountGeneration
-            ))
-        case .roomsRead(let receipts, let tenantHost, let accountGeneration, let replacesDirectory):
-            applyAdmissionEffects(engine.markRoomsRead(
-                receipts, tenantHost: tenantHost, accountGeneration: accountGeneration, replacesDirectory: replacesDirectory
-            ))
-        case .allRead:
-            threadReplyWatcher?.recordAllRead(before: clock.now(), tenantHost: nil, accountGeneration: nil, originatingClockGeneration: nil)
-            applyAdmissionEffects(engine.markAllRead(includeTest: false))
-        case .allReadBefore(let before, let tenantHost, let accountGeneration, let clockGeneration):
-            if let clockGeneration, clockGeneration != doorayLogWatcher.captureReadClockGeneration() { return }
-            threadReplyWatcher?.recordAllRead(before: before, tenantHost: tenantHost, accountGeneration: accountGeneration,
-                                              originatingClockGeneration: clockGeneration)
-            applyAdmissionEffects(engine.markObservedAllRead(before: before, tenantHost: tenantHost, accountGeneration: accountGeneration))
-        case .channelTransition(let transition):
-            threadReplyWatcher?.recordChannelTransition(transition, activeChannelId: doorayLogWatcher.activeChannelId)
-            refreshOpeningDestinations()
-        case .unreadCountIncreased(let oldCount, let newCount):
-            threadReplyWatcher?.recordUnreadCountIncreased(
-                delta: max(1, newCount - oldCount),
-                activeChannelId: doorayLogWatcher.activeChannelId
-            )
-        case .threadsOverviewUnreadDecreased:
-            threadReplyWatcher?.recordThreadsOverviewUnreadDecreased()
-        }
-    }
-
     @discardableResult
     private func reconcileObservedFocusState() -> Bool {
         let settings = settingsStore.load()
@@ -601,7 +566,6 @@ public final class AppSessionCoordinator {
     }
 
     public func handleDisplaySleeping() {
-        doorayLogWatcher.setDisplaySleeping(true)
         threadReplyWatcher?.setDisplaySleeping(true)
         focusWatcher.setDisplaySleeping(true)
         applyEffects(engine.setDisplaySleeping(true))
@@ -609,7 +573,6 @@ public final class AppSessionCoordinator {
     }
 
     public func handleDisplayOrSystemWake() {
-        doorayLogWatcher.setDisplaySleeping(false)
         threadReplyWatcher?.setDisplaySleeping(false)
         focusWatcher.setDisplaySleeping(false)
         refreshSyncedFocusState()
@@ -665,7 +628,6 @@ public final class AppSessionCoordinator {
     }
 
     public func handleLowPowerModeChanged(_ isLowPower: Bool) {
-        doorayLogWatcher.setLowPowerMode(isLowPower)
         overlayCoordinator.refreshAppearance()
         if !isLowPower {
             prewarmSummarizerIfEligible()
@@ -1718,20 +1680,12 @@ public final class AppSessionCoordinator {
     public func handleSimulateRead(all: Bool, channelId: String?) {
         if all {
             logger?.log("cli", "simulateReadReceived", fields: ["scope": "all"])
-            doorayLogWatcher.recordSimulatedRead(channelId: nil)
-            threadReplyWatcher?.recordAllRead(before: clock.now(), tenantHost: nil, accountGeneration: nil, originatingClockGeneration: nil)
+            threadReplyWatcher?.recordSimulatedReadOfAll(at: clock.now())
             applyAdmissionEffects(engine.markAllRead(includeTest: true))
         } else if let channelId, !channelId.isEmpty {
             logger?.log("cli", "simulateReadReceived", fields: ["scope": "channel"])
-            let observation: SimulatedChannelRead? = doorayLogWatcher.recordSimulatedRead(channelId: channelId).flatMap { observation in
-                observation.clockGeneration == doorayLogWatcher.captureReadClockGeneration() ? observation : nil
-            }
-            if let observation {
-                threadReplyWatcher?.recordChannelRead(
-                    channelId: channelId, at: observation.observedAt, tenantHost: observation.tenantHost,
-                    accountGeneration: observation.accountGeneration, originatingClockGeneration: observation.clockGeneration
-                )
-            }
+            let observation = roomDirectory.simulateRead()
+            if let observation { threadReplyWatcher?.recordSimulatedRead(channelId: channelId, observation) }
             applyAdmissionEffects(engine.markSimulatedChannelRead(channelId: channelId, observation: observation))
         }
     }

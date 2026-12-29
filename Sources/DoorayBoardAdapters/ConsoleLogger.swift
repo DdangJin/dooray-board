@@ -1,45 +1,13 @@
-import CryptoKit
 import Darwin
 import DoorayBoardCore
 import Foundation
 import os
 
-enum ReadSyncReadiness: CaseIterable {
-    case server, messengerLog
+enum ReadSyncReadiness {
+    static let category: StaticString = "read-sync-server"
 
-    var category: StaticString {
-        switch self {
-        case .server: "read-sync-server"
-        case .messengerLog: "read-sync-log"
-        }
-    }
-
-    static func source(for category: String) -> Self? {
-        switch category {
-        case Self.server.category.description: .server
-        case Self.messengerLog.category.description: .messengerLog
-        default: nil
-        }
-    }
-
-    func record(_ ready: Bool) -> LogEvent {
+    static func record(_ ready: Bool) -> LogEvent {
         LogEvent(category, ready ? "ready" : "unavailable")
-    }
-
-    static func messengerLogReady(in file: FileHandle) -> LogEvent? {
-        guard let fingerprint = fileFingerprint(file) else { return nil }
-        return LogEvent(Self.messengerLog.category, "ready", fields: ["fileFingerprint": .code(fingerprint)])
-    }
-
-    fileprivate static func fileFingerprint(_ file: FileHandle) -> String? {
-        var info = stat()
-        guard fstat(file.fileDescriptor, &info) == 0 else { return nil }
-        // Compare the descriptor that supplied the record with the file currently at the log path.
-        // Birth time distinguishes inode reuse; appends and permission changes do not change it.
-        let identity = "\(info.st_dev):\(info.st_ino):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec)"
-        var digest = SHA256()
-        digest.update(data: Data(identity.utf8))
-        return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -66,7 +34,7 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     private static let diagnosticsReadLimit: UInt64 = 512 * 1024
     private var retryAfter: DispatchTime?
     private var pendingLaunch: (String, Date)?
-    private var readSyncReadiness: [ReadSyncReadiness: (String, Date)] = [:]
+    private var readSyncReadiness: (message: String, date: Date)?
     private var readinessRefreshOffset: UInt64 = 0
 
     public convenience init(filePath: String? = nil, maxBytes: UInt64 = 5 * 1024 * 1024, keepBytes: Int = 256 * 1024) {
@@ -116,10 +84,10 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
             let isLaunch = event.category == "app" && event.name == "started"
             if isLaunch {
                 self.pendingLaunch = (message, timestamp)
-                self.readSyncReadiness.removeAll()
+                self.readSyncReadiness = nil
             }
-            let readiness = ReadSyncReadiness.source(for: event.category)
-            if let readiness { self.readSyncReadiness[readiness] = (message, timestamp) }
+            let isReadiness = event.category == ReadSyncReadiness.category.description
+            if isReadiness { self.readSyncReadiness = (message, timestamp) }
             guard let file = self.file else { return }
             do {
                 // Keep the launch boundary across failed writes, not an unbounded event backlog.
@@ -132,14 +100,16 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
                 if self.retryAfter != nil {
                     // Opening can succeed while the disk is still full. Confirm an actual write first.
                     let recovered = LogEvent("logging", "recovered")
-                    try self.appendReadSyncReadiness(to: file, excluding: readiness)
+                    if !isReadiness { try self.appendReadSyncReadiness(to: file) }
                     try self.append(recovered.message, at: Date(), to: file)
                     self.retryAfter = nil
                     self.publish(recovered)
                 }
                 try self.rotateIfNeeded(file)
-                if !self.readSyncReadiness.isEmpty, self.size - self.readinessRefreshOffset >= Self.diagnosticsReadLimit / 2 {
-                    try self.appendReadSyncReadiness(to: file, excluding: readiness)
+                if isReadiness {
+                    self.readinessRefreshOffset = self.size
+                } else if self.size - self.readinessRefreshOffset >= Self.diagnosticsReadLimit / 2 {
+                    try self.appendReadSyncReadiness(to: file)
                 }
             } catch {
                 self.fileFailed("writeFailed", error: error)
@@ -243,14 +213,10 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         try appendReadSyncReadiness(to: file)
     }
 
-    // Refresh only the latest transition for each source with its original timestamp,
-    // before new events push it beyond the diagnostic tail.
-    private func appendReadSyncReadiness(to file: FileHandle, excluding: ReadSyncReadiness? = nil) throws {
-        for source in ReadSyncReadiness.allCases where source != excluding {
-            if let (event, timestamp) = readSyncReadiness[source] {
-                try append(event, at: timestamp, to: file)
-            }
-        }
+    // Repeat the latest transition with its original timestamp before new events push it beyond the diagnostic tail.
+    private func appendReadSyncReadiness(to file: FileHandle) throws {
+        guard let readSyncReadiness else { return }
+        try append(readSyncReadiness.message, at: readSyncReadiness.date, to: file)
         readinessRefreshOffset = size
     }
 
@@ -292,7 +258,7 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
                 let category = String(record.category)
                 guard result[category] == nil else { continue }
                 switch category {
-                case "connection", "thread-watcher", "thread-socket", "thread-socket-rx", "dooray-log",
+                case "connection", "thread-watcher", "thread-socket", "thread-socket-rx",
                      "read-sync" where record.event.hasPrefix("directory"):
                     result[category] = String(record.line)
                 default: break
@@ -301,20 +267,11 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
             return result
         }
 
-        /// Uses this run's readiness for the current server connection and the currently readable messenger log.
-        public func readSyncSource(isRunning: Bool, messengerLogPath: String) -> ReadSyncSource {
+        /// Uses this run's readiness for the current server connection.
+        public func readSyncSource(isRunning: Bool) -> ReadSyncSource {
             guard isRunning else { return .notRunning }
-            let serverReady = records.first { $0.category == ReadSyncReadiness.server.category.description }?.event == "ready"
-            let messengerLog = records.first { $0.category == ReadSyncReadiness.messengerLog.category.description }
-            let messengerLogReady: Bool
-            if let messengerLog, messengerLog.event == "ready",
-               let file = DoorayLogWatcher.openRegularLog(atPath: messengerLogPath),
-               let fingerprint = ReadSyncReadiness.fileFingerprint(file) {
-                messengerLogReady = messengerLog.line.split(separator: " ").contains("fileFingerprint=\(fingerprint)")
-            } else {
-                messengerLogReady = false
-            }
-            return .resolve(isRunning: true, serverReady: serverReady, messengerLogReady: messengerLogReady)
+            let latest = records.first { $0.category == ReadSyncReadiness.category.description }
+            return latest?.event == "ready" ? .server : .stopped
         }
 
         /// Counts the records of one event across the given categories by the value of one field.

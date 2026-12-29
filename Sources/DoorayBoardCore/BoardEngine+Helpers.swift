@@ -86,7 +86,7 @@ extension BoardEngine {
     func isCurrentRoutingAccount(tenantHost: String?, accountGeneration: UInt64?) -> Bool {
         if tenantHost == nil && accountGeneration == nil { return true } // Local deliveries.
         if let tenantHost, tenantHost != deepLinkResolver?.apiHost?.lowercased() { return false }
-        return readSyncWatcher?.isCurrentRoutingAccount(tenantHost: tenantHost, accountGeneration: accountGeneration)
+        return roomDirectory?.isCurrentRoutingAccount(tenantHost: tenantHost, accountGeneration: accountGeneration)
             ?? (accountGeneration == nil)
     }
 
@@ -310,10 +310,7 @@ extension BoardEngine {
     func prepareForReplayLocked(_ raw: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
         var replayed = applyingConfirmedThreadLocked(raw, settings: settings)
         applyKnownRevisionLocked(to: &replayed)
-        replayed.replayReadStamp = .init(
-            sequenceRevision: sequenceReadRevision, clockGeneration: readSyncWatcher?.captureReadClockGeneration(),
-            date: clock.now()
-        )
+        replayed.replayReadRevision = sequenceReadRevision
         replayed = reclassifyNotification(replayed, rule: settings.mentionRule)
         return replayed
     }
