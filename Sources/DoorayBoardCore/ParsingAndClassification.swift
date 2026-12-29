@@ -94,6 +94,15 @@ public enum DoorayTextNormalizer {
 
 public enum MessageParser {
     public static func cleanBodyPreservingPrefix(_ body: String) -> String {
+        guard !body.isEmpty else { return body }
+        // LF (including CRLF), code fences and mention links are the only structural cases.
+        let plain = body.utf8.withContiguousStorageIfAvailable { bytes in
+            guard let base = bytes.baseAddress else { return false }
+            return memchr(base, 0x0A, bytes.count) == nil
+                && memchr(base, 0x60, bytes.count) == nil  // `
+                && memchr(base, 0x5D, bytes.count) == nil  // ]
+        }
+        if plain == true { return body.trimmingCharacters(in: .whitespacesAndNewlines) }
         let lines = body.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         return cleanLines(lines, keepFences: false, normalizeProse: DoorayTextNormalizer.normalizeMentions)
     }
@@ -223,25 +232,34 @@ public struct MentionHighlighter: MentionRangeMatching, Sendable {
     }
 
     public static func containsMatch(in text: String, rule: MentionRule) -> Bool {
-        guard !text.isEmpty else { return false }
+        guard !text.isEmpty, !rule.keywords.isEmpty || rule.includeChannelMention else { return false }
+        // Only ASCII has one UTF-8 byte per UTF-16 unit. Folding it preserves every token boundary.
+        let ascii = text.utf8.count == text.utf16.count
+        var folded: String?
+        func contains(_ token: String) -> Bool {
+            let boundary = needsWordBoundary(for: token)
+            if ascii, token.utf8.count == token.utf16.count {
+                let haystack = folded ?? text.lowercased()
+                folded = haystack
+                return firstMatch(of: token.lowercased(), in: haystack, from: haystack.startIndex,
+                                  needsBoundary: boundary, options: .literal) != nil
+            }
+            return firstMatch(of: token, in: text, from: text.startIndex, needsBoundary: boundary) != nil
+        }
         for kw in rule.keywords {
             let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            if firstMatch(of: trimmed, in: text, from: text.startIndex, needsBoundary: needsWordBoundary(for: trimmed)) != nil {
-                return true
-            }
+            if !trimmed.isEmpty && contains(trimmed) { return true }
         }
-        return rule.includeChannelMention && channelTokens.contains {
-            firstMatch(of: $0, in: text, from: text.startIndex, needsBoundary: true) != nil
-        }
+        return rule.includeChannelMention && channelTokens.contains(where: contains)
     }
 
     private static func firstMatch(
-        of token: String, in text: String, from start: String.Index, needsBoundary: Bool
+        of token: String, in text: String, from start: String.Index, needsBoundary: Bool,
+        options: String.CompareOptions = .caseInsensitive
     ) -> Range<String.Index>? {
         var searchStart = start
         while searchStart < text.endIndex,
-              let found = text.range(of: token, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
+              let found = text.range(of: token, options: options, range: searchStart..<text.endIndex) {
             if !needsBoundary || isTokenBoundary(text, range: found) {
                 return found
             }
@@ -346,9 +364,11 @@ public enum NotificationClassifier {
     package static func priority(for item: DoorayNotification, rule: MentionRule) -> PriorityTier {
         // The original content is discarded; a placeholder is never evidence of a mention.
         if item.contentVisibility != .everything { return item.hasDirectMemberMention ? .mention : item.priority }
-        if item.hasDirectMemberMention || containsMentionKeyword(in: item.cleanBody, rule: rule)
-            || attachmentMentionsUser(item.attachment, rule: rule) { return .mention }
-        return item.isThread && item.messageKind == .dm ? .group : item.messageKind.priority
+        if item.hasDirectMemberMention { return .mention }
+        let base = item.isThread && item.messageKind == .dm ? PriorityTier.group : item.messageKind.priority
+        guard !rule.keywords.isEmpty || rule.includeChannelMention else { return base }
+        return containsMentionKeyword(in: item.cleanBody, rule: rule)
+            || attachmentMentionsUser(item.attachment, rule: rule) ? .mention : base
     }
 
     /// Whether the message shows a picture that still has to be downloaded.

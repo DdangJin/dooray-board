@@ -21,16 +21,19 @@ enum ServerMessageFactory {
         viewerId: String?, sender: String?, mentionRule: MentionRule, scope: Scope,
         visibility: MessengerNotificationRule.ContentVisibility = .everything, isBotRoom: Bool = false
     ) -> DoorayNotification {
-        let body = entry.displayText
+        let directMention = viewerId.map(entry.mentionedMemberIds.contains) ?? false
+        // Hidden content only matters while keyword classification is still undecided.
+        let needsContent = visibility == .everything || (!directMention && (!mentionRule.keywords.isEmpty || mentionRule.includeChannelMention))
+        let body = needsContent ? entry.displayText : ""
         let kind: MessageKind = isBotRoom || entry.isBotMessage ? .bot : (isDirect && thread == nil ? .dm : .group)
         var notification = NotificationClassifier.makeNotification(
             title: title, subtitle: nil, body: body, deliveredDate: entry.sentAt, isTest: false,
-            channelId: entry.channelId, attachment: entry.attachment, rule: mentionRule,
+            channelId: entry.channelId, attachment: needsContent ? entry.attachment : nil, rule: mentionRule,
             explicitSender: sender, thread: thread, channelSeq: entry.seq,
             originalBody: entry.rawText, messageKind: kind, mediaKind: entry.mediaKind, botSenderID: entry.senderId
         )
         if entry.fileName != nil, entry.text.isEmpty { notification.cleanBody = body }
-        if let viewerId, entry.mentionedMemberIds.contains(viewerId) {
+        if directMention {
             notification.hasDirectMemberMention = true
             notification.priority = .mention
         }

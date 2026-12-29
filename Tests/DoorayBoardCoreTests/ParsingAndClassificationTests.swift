@@ -65,6 +65,25 @@ struct ParsingAndClassificationTests {
         #expect(matches.first == TextRange(utf16Location: 6, utf16Length: 4))
     }
 
+    @Test("Priority matches the highlighted ranges across case, boundaries and Unicode")
+    func priorityAndHighlightsAgree() {
+        let rule = MentionRule(keywords: [" DEPLOY ", "ops OPS", "Straße", "@팀", "café"], includeChannelMention: true)
+        for text in ["deploy", "xdeploy", "deploy.dev", "DEPloY.", "dev@all.com", "@AlL", "@CHANNEL",
+                     "xOPS OPS OPS", "STRASSE", "@팀장", "cafe\u{301}", "배포 Deploy", "deploy\u{301}", "none"] {
+            let highlighted = !MentionHighlighter.matchRanges(in: text, rule: rule).isEmpty
+            #expect(MentionHighlighter.containsMatch(in: text, rule: rule) == highlighted)
+        }
+    }
+
+    @Test("Ordinary prose and special lines keep distinct formatting rules")
+    func singleLineFormatting() {
+        #expect(MessageParser.cleanBodyPreservingPrefix("  ```swift") == "")
+        #expect(MessageParser.cleanBodyPreservingPrefix("````") == "")
+        #expect(MessageParser.cleanBodyPreservingPrefix("첫 줄\r\n둘째 줄") == "첫 줄\n둘째 줄")
+        #expect(MessageParser.cleanBodyPreservingPrefix("\u{00a0}Deploy\t") == "Deploy")
+        #expect(MessageParser.cleanBodyPreservingPrefix("ping [@팀](dooray://1/members/2)") == "ping @팀")
+    }
+
     @Test("NotificationClassifier.makeNotification parses body and promotes attachment mentions")
     func makeNotificationParsesAndPromotesAttachment() {
         let att = NotificationAttachment(
