@@ -8,10 +8,7 @@ extension SettingsSnapshot {
 
 enum ConversationLabel {
     static func title(_ title: String, thread: ThreadIdentity?, masked: Bool) -> String {
-        if masked, let thread {
-            return ChannelTitleMatcher.displayTitle(thread.parentRoom)
-        }
-        return ChannelTitleMatcher.displayTitle(title, hidingThreadTopic: masked)
+        ChannelTitleFormatter.displayTitle(title, hidingThreadTopic: masked, thread: thread)
     }
 }
 
@@ -32,7 +29,7 @@ extension DoorayNotification {
 
 enum MessageCopy {
     static func conversation(_ messages: some Sequence<DoorayNotification>, title: String, calendar: Calendar) -> String {
-        var result = "[\(ChannelTitleMatcher.displayTitle(title))]"
+        var result = "[\(ChannelTitleFormatter.displayTitle(title))]"
         for message in messages {
             let time = message.isTest ? "테스트" : BoardFormatters.formatTime(message.deliveredDate, calendar: calendar)
             result += "\n(\(time)) "
@@ -53,7 +50,7 @@ enum MessageCopy {
     }
 
     static func text(for message: DoorayNotification, conversationTitle: String) -> String {
-        var header = "[\(ChannelTitleMatcher.displayTitle(conversationTitle))]"
+        var header = "[\(ChannelTitleFormatter.displayTitle(conversationTitle))]"
         if let sender = message.sender, !sender.isEmpty {
             header += " \(sender)"
             if !message.annotatedBody.isEmpty { header += ":" }
@@ -76,6 +73,10 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
         calendar: Calendar,
         motionInput: AccessibilityMotionInput
     ) -> BoardViewState {
+        let masked = settings.masksNotificationContent
+        let undoTitle = snapshot.dismissedHistory.first.map {
+            ConversationLabel.title($0.title, thread: $0.thread, masked: masked)
+        }
         let highMessageCount = snapshot.cards.reduce(0) { $0 + $1.highPriorityMessageCount }
         let header = BoardHeaderViewState(
             roomCount: snapshot.cards.count,
@@ -83,7 +84,7 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
             boardWidth: boardWidth,
             connectionStatus: snapshot.connectionStatus,
             pauseStatusText: settings.pauseStatusText(at: now, calendar: calendar),
-            undoTitle: snapshot.dismissedHistory.first?.title,
+            undoTitle: undoTitle,
             snoozedCount: snapshot.snoozedCards.count,
             isFilterActive: settings.filterMode != .priorityAll
         )
@@ -110,19 +111,19 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
             )
             let cardState = BoardCardViewState(
                 id: card.id,
-                title: card.title,
+                title: ConversationLabel.title(card.title, thread: card.thread, masked: masked),
                 priority: card.highestPriority,
                 isPinned: card.isPinned,
-                sender: latest?.sender,
-                body: latest?.annotatedBody ?? "",
-                attachment: latest?.attachment,
+                sender: masked ? nil : latest?.sender,
+                body: masked ? "" : latest?.annotatedBody ?? "",
+                attachment: masked ? nil : latest?.attachment,
                 relativeTimeText: relativeTimeText,
                 visualDecayAlpha: decayAlpha,
                 unreadCount: card.totalMessageCount,
-                accessibilityLabel: Self.cardAccessibilitySummary(for: card, privacyModeEnabled: settings.masksNotificationContent),
-                summaryText: card.summaryText,
-                summaryActionTag: card.summaryActionTag,
-                isSummarizing: card.isSummarizing
+                accessibilityLabel: Self.cardAccessibilitySummary(for: card, privacyModeEnabled: masked),
+                summaryText: masked ? nil : card.summaryText,
+                summaryActionTag: masked ? nil : card.summaryActionTag,
+                isSummarizing: !masked && card.isSummarizing
             )
             if hasNonBotOrPinned && !card.isPinned && card.highestPriority == .bot {
                 botTickerCards.append(cardState)
@@ -178,9 +179,9 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
         if privacyModeEnabled {
             if let threadParts = card.threadComponents {
                 parts.append("글타래")
-                parts.append(ChannelTitleMatcher.displayTitle(threadParts.parentRoom))
+                parts.append(ChannelTitleFormatter.displayTitle(threadParts.parentRoom))
             } else {
-                parts.append(ChannelTitleMatcher.displayTitle(card.title, hidingThreadTopic: true))
+                parts.append(ChannelTitleFormatter.displayTitle(card.title))
             }
             parts.append("\(prioLabel) 알림 \(card.totalMessageCount)건")
             parts.append("내용 가림 적용됨")
@@ -188,10 +189,10 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
         }
         if let threadParts = card.threadComponents {
             parts.append("글타래")
-            parts.append(ChannelTitleMatcher.displayTitle(threadParts.parentRoom))
-            parts.append(ChannelTitleMatcher.displayTitle(threadParts.threadTopic))
+            parts.append(ChannelTitleFormatter.displayTitle(threadParts.parentRoom))
+            parts.append(ChannelTitleFormatter.displayTitle(threadParts.threadTopic))
         } else {
-            parts.append(ChannelTitleMatcher.displayTitle(card.title))
+            parts.append(ChannelTitleFormatter.displayTitle(card.title))
         }
         parts.append("\(prioLabel) 알림 \(card.totalMessageCount)건")
         let latest = card.messages.first
@@ -219,16 +220,17 @@ public struct DefaultBannerPresenter: BannerPresenterProtocol {
         notification: DoorayNotification,
         settings: SettingsSnapshot
     ) -> BannerViewState {
-        BannerViewState(
+        let masked = settings.masksNotificationContent
+        return BannerViewState(
             notificationId: notification.id,
-            title: notification.title,
-            sender: notification.sender,
-            body: notification.annotatedBody,
+            title: ConversationLabel.title(notification.title, thread: notification.thread, masked: masked),
+            sender: masked ? nil : notification.sender,
+            body: masked ? "" : notification.annotatedBody,
             priority: notification.priority,
-            attachment: notification.attachment,
+            attachment: masked ? nil : notification.attachment,
             accessibilityLabel: Self.accessibilitySummary(
                 for: notification,
-                privacyModeEnabled: settings.masksNotificationContent
+                privacyModeEnabled: masked
             ),
             displayDuration: settings.toastDuration
         )
@@ -240,15 +242,15 @@ public struct DefaultBannerPresenter: BannerPresenterProtocol {
     ) -> String {
         if privacyModeEnabled {
             if let threadParts = notification.threadComponents {
-                return "글타래, \(ChannelTitleMatcher.displayTitle(threadParts.parentRoom)), 새 알림, 내용 가림 적용됨"
+                return "글타래, \(ChannelTitleFormatter.displayTitle(threadParts.parentRoom)), 새 알림, 내용 가림 적용됨"
             }
-            return "\(ChannelTitleMatcher.displayTitle(notification.title, hidingThreadTopic: true)), 새 알림, 내용 가림 적용됨"
+            return "\(ChannelTitleFormatter.displayTitle(notification.title)), 새 알림, 내용 가림 적용됨"
         }
         let titlePart: String
         if let threadParts = notification.threadComponents {
-            titlePart = "글타래, \(ChannelTitleMatcher.displayTitle(threadParts.parentRoom)), \(ChannelTitleMatcher.displayTitle(threadParts.threadTopic))"
+            titlePart = "글타래, \(ChannelTitleFormatter.displayTitle(threadParts.parentRoom)), \(ChannelTitleFormatter.displayTitle(threadParts.threadTopic))"
         } else {
-            titlePart = ChannelTitleMatcher.displayTitle(notification.title)
+            titlePart = ChannelTitleFormatter.displayTitle(notification.title)
         }
         let bodyText: String
         if let sender = notification.sender, !sender.isEmpty {

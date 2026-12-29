@@ -13,7 +13,7 @@ struct DoorayAttachmentEnricherTests {
     /// A photo message as the server reports it, before its picture is loaded.
     private static func photo(_ seq: Int64 = 1, in channel: String, at date: Date) -> DoorayNotification {
         DoorayNotification(title: "테스트", subtitle: nil, body: "[사진] photo-\(seq).png", deliveredDate: date,
-                           isTest: false, channelId: channel, channelSeq: seq)
+                           isTest: false, channelId: channel, channelSeq: seq, mediaKind: .photo)
     }
 
     private static func photoRow(_ seq: Int64 = 1, in channel: String, file: String = "81") -> [String: Any] {
@@ -233,38 +233,36 @@ struct DoorayAttachmentEnricherTests {
         let photo: [String: Any] = [
             "seq": 1, "type": 4, "sentAt": ms - 500, "file": ["id": "34", "mimeType": "image/png"],
         ]
-        func path(_ logs: [[String: Any]], _ body: String, seq: Int64) -> String? {
-            let item = DoorayNotification(title: "테스트", subtitle: nil, body: body, deliveredDate: date,
-                                          isTest: false, channelId: "12", channelSeq: seq)
+        func path(_ logs: [[String: Any]], _ mediaKind: MediaKind?, seq: Int64) -> String? {
+            let item = DoorayNotification(title: "테스트", subtitle: nil, body: "[스티커]", deliveredDate: date,
+                                          isTest: false, channelId: "12", channelSeq: seq, mediaKind: mediaKind)
             return MediaPreview.path(in: logs, for: item, channelId: "12")
         }
-        let body = "[스티커]"
-        #expect(path([photo, sticker], body, seq: 2) == "/messenger/v1/api/stickers/16/01?size=large")
+        #expect(path([photo, sticker], .sticker, seq: 2) == "/messenger/v1/api/stickers/16/01?size=large")
         let quotedSticker = sticker.merging([
             "type": 10, "text": #"{"type":5,"text":"{\"stickerPackId\":16,\"stickerId\":\"01\"}"}"#,
         ]) { $1 }
-        #expect(path([quotedSticker], body, seq: 2) == "/messenger/v1/api/stickers/16/01?size=large")
-        let photoBody = "[사진] a.png"
+        #expect(path([quotedSticker], .sticker, seq: 2) == "/messenger/v1/api/stickers/16/01?size=large")
         let photoPath = "/messenger/v2/api/channel/12/file/34"
-        #expect(path([sticker, photo], photoBody, seq: 1) == photoPath)
-        #expect(path([sticker], "[스티커] 확인 부탁드립니다.", seq: 2) == nil)
-        #expect(path([photo, sticker], body, seq: 1) == nil)
-        #expect(path([photo, sticker], photoBody, seq: 2) == nil)
+        #expect(path([sticker, photo], .photo, seq: 1) == photoPath)
+        #expect(path([sticker], nil, seq: 2) == nil)
+        #expect(path([photo, sticker], .sticker, seq: 1) == nil)
+        #expect(path([photo, sticker], .photo, seq: 2) == nil)
         let explicitPhoto = photo.merging(["channelId": "12"]) { $1 }
-        #expect(path([explicitPhoto], photoBody, seq: 1) == photoPath)
+        #expect(path([explicitPhoto], .photo, seq: 1) == photoPath)
         for wrongRoom: Any in ["99", NSNull(), 12] {
             let impostor = photo.merging([
                 "channelId": wrongRoom, "file": ["id": "35", "mimeType": "image/png"],
             ]) { $1 }
-            #expect(path([impostor], photoBody, seq: 1) == nil)
-            #expect(path([impostor, photo], photoBody, seq: 1) == photoPath)
-            #expect(path([explicitPhoto, impostor], photoBody, seq: 1) == photoPath)
+            #expect(path([impostor], .photo, seq: 1) == nil)
+            #expect(path([impostor, photo], .photo, seq: 1) == photoPath)
+            #expect(path([explicitPhoto, impostor], .photo, seq: 1) == photoPath)
         }
         for change: [String: Any] in [
             ["channelId": "99"], ["channelId": NSNull()], ["channelId": 12], ["seq": 3], ["type": 1],
             ["text": #"{"stickerPackId":16,"stickerId":"../01"}"#],
         ] {
-            #expect(path([sticker.merging(change) { $1 }], body, seq: 2) == nil)
+            #expect(path([sticker.merging(change) { $1 }], .sticker, seq: 2) == nil)
         }
         #expect(MediaPreview.validatedImage(Data("not an image".utf8)) == nil)
         #expect(MediaPreview.validatedImage(Self.gif) == Self.gif)
@@ -351,7 +349,7 @@ struct DoorayAttachmentEnricherTests {
     func serverPhotoFilenameFidelity(name: String) async throws {
         let photo = ["id": "81", "fileName": name, "mimeType": "image/png"]
         let reply = try await serverReply(wireText: name, file: photo)
-        #expect(reply.cleanBody == "[사진] \(name)")
+        #expect(reply.cleanBody == "[사진] \(name)" && reply.mediaKind == .photo)
     }
 
     @Test("The row type decides whether text is a payload or the message itself", arguments: [
@@ -361,18 +359,19 @@ struct DoorayAttachmentEnricherTests {
         (10, #"{"type":5,"text":"{\"stickerPackId\":16,\"stickerId\":\"01\"}"}"#, nil, "[스티커]"),
         (10, #"{"type":77,"text":"private-example"}"#, nil, "지원하지 않는 형식의 메시지"),
         (9, #"{"channelTitle":"예시","log":{"type":0,"text":"전달한 글"}}"#, nil, "전달한 글"),
+        (9, #"{"channelTitle":"예시","log":{"type":5,"text":"{\"stickerPackId\":16,\"stickerId\":\"01\"}"}}"#, nil, "[스티커]"),
         (9, #"{"channelTitle":"예시","log":{"type":4,"text":"표.csv","file":{"fileName":"표.csv","mimeType":"text/csv"}}}"#, nil, "[파일] 표.csv"),
         (9, #"{"channelTitle":"예시","log":{"type":10,"text":"{\"type\":0,\"text\":\"전달한 답장\"}"}}"#, nil, "전달한 답장"),
         (9, #"{"channelTitle":"예시"}"#, nil, "지원하지 않는 형식의 메시지"),
         (0, #"{"type":0,"text":"직접 쓴 JSON"}"#, nil, #"{"type":0,"text":"직접 쓴 JSON"}"#),
-        (97, #"{"value":1}"#, nil, "지원하지 않는 형식의 메시지"),
-        (97, "새 종류의 일반 글", nil, "새 종류의 일반 글"),
     ] as [(Int, String, String?, String)])
     func rowTypeSelectsBody(type: Int, wireText: String, photo: String?, expected: String) async throws {
         let file = photo.map { ["id": "81", "fileName": $0, "mimeType": "image/png"] }
         let reply = try await serverReply(wireText: wireText, file: file, type: type)
         #expect(reply.cleanBody == expected)
         #expect(reply.body == wireText)
+        let mediaKind: MediaKind? = photo != nil ? .photo : (expected == "[스티커]" ? .sticker : nil)
+        #expect(reply.mediaKind == mediaKind)
     }
 
     @Test("Only a reply can mention the viewer directly; a forwarded mention was addressed elsewhere")
@@ -1646,10 +1645,10 @@ struct DoorayAttachmentEnricherTests {
               {"id":"8001008","seq":3,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"잘린 본문\""},
               {"id":"8001009","seq":4,"sentAt":\#(t2Ms),"text":"발신자가 대화방에 초대했습니다"},
               {"seq":5,"type":4,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"파일 설명\"}","file":{"fileName":"sample.csv","mimeType":"text/csv"}},
-              {"seq":6,"type":0,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"사진 설명\"}","file":{"fileName":"sample.png","mimeType":"image/png"}},
+              {"seq":6,"type":0,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"사진 설명\"}","file":{"fileName":"sample.png","mimeType":"image/png"},"sender":{"bot":{"name":"사진 앱"}}},
               {"seq":7,"type":0,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"봇 본문\"}","bot":{"name":"예시 봇"}},
               {"seq":8,"type":5,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"스티커 본문\"}"},
-              {"seq":9,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"본문\",\"extra\":true}"},
+              {"seq":9,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":2,\"text\":\"본문\",\"extra\":true}"},
               {"seq":10,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":false,\"text\":\"본문\"}"},
               {"seq":11,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":\"0\",\"text\":\"본문\"}"},
               {"seq":12,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":1,\"text\":\"본문\"}"},
@@ -1739,7 +1738,7 @@ struct DoorayAttachmentEnricherTests {
             #expect(snapshot.threads[1].updatedAt == baseTime.addingTimeInterval(-60))
             #expect(snapshot.threads[0].parentChannelTitle == "[팀] 서비스 배포")
             #expect(snapshot.threads[0].rootMessageText == "검토: 완료")
-            #expect(snapshot.threads[0].title == nil)
+            #expect(snapshot.threads[0].title == #"{"type":"createChannel","createChannel":{"host":"9001"}}"#)
             let firstEntries = snapshot.threads[0].recentEntries
             #expect(firstEntries.map(\.seq) == [4, 5, 6, 7, 8])
             #expect(firstEntries.map(\.displayText) == [
@@ -1795,8 +1794,9 @@ struct DoorayAttachmentEnricherTests {
                 "지원하지 않는 형식의 메시지",
             ])
             let anomalies = diagnosticLog.messages.filter { $0.contains("event=messageAnomaly") }
-            #expect(anomalies.contains { $0.contains("reason=unsupportedLogType") && $0.contains("logType=97") })
-            #expect(anomalies.contains { $0.contains("count=2 reason=unsupportedLogType source=server") })
+            let unknownKinds = anomalies.filter { $0.contains("reason=unsupportedLogType") }
+            #expect(unknownKinds.contains { $0.contains("count=2 reason=unsupportedLogType source=server") })
+            #expect(unknownKinds.allSatisfy { !$0.contains("logType=") })
             #expect(anomalies.contains { $0.contains("reason=malformedEnvelope") })
             #expect(anomalies.filter { $0.contains("reason=unsupportedEnvelope") }.map {
                 $0.split(separator: " ").first { $0.hasPrefix("count=") }.map(String.init)
@@ -1810,7 +1810,11 @@ struct DoorayAttachmentEnricherTests {
             #expect(recoveredReply.id == "8001007")
             #expect(logEntries.first?.id == "7001001:1")
             #expect(logEntries.first(where: { $0.seq == 5 })?.fileName == "sample.csv")
-            #expect(logEntries.first(where: { $0.seq == 6 })?.isImageFile == true)
+            let photoByApp = try #require(logEntries.first { $0.seq == 6 })
+            #expect(photoByApp.isImageFile && photoByApp.isBotMessage && photoByApp.senderName == "사진 앱")
+            #expect(logEntries.first(where: { $0.seq == 7 })?.isBotMessage == true)
+            #expect(logEntries.first(where: { $0.seq == 9 })?.isBotMessage == false)
+            #expect(logEntries.filter { [4, 14, 19, 20].contains($0.seq) }.allSatisfy { !$0.hasKnownMessageType })
 
             #expect(enricher.probeLatestAttachment(channelId: "7001002")?.attachment.title == "Expected")
 
@@ -2104,7 +2108,7 @@ struct DoorayAttachmentEnricherTests {
             enricher.resolveMemberNames(memberIds: ["31"]) { name.yield($0); name.finish() }
             let oldNames = try #require(await pending.next())
             let notification = DoorayNotification(title: "Synthetic", subtitle: nil, body: "[스티커]", deliveredDate: clock.now(),
-                                                  isTest: false, channelId: "31", channelSeq: 1)
+                                                  isTest: false, channelId: "31", channelSeq: 1, mediaKind: .sticker)
             enricher.enrich(notification: notification, channelId: "31") { _, result in
                 preview.yield(result); preview.finish()
             }
@@ -4130,7 +4134,7 @@ struct DoorayAttachmentEnricherTests {
                     "content": [
                         "type": "thread", "channelId": channelId, "parentChannelId": "7100", "parentChannelLogId": "0",
                         "memberId": "9000", "members": ["9000"],
-                        "title": event, "seq": seq, "readSeq": readSeq, "unreadCount": seq - readSeq,
+                        "seq": seq, "readSeq": readSeq, "unreadCount": seq - readSeq,
                         "updatedAt": ms,
                     ],
                     "references": [

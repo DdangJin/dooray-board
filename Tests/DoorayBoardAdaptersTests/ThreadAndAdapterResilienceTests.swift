@@ -1143,8 +1143,8 @@ struct ThreadAndAdapterResilienceTests {
                 case "\(path)/\(channel)/logs":
                     payload = """
                     {"result":{"content":{"hasPrev":false,"logs":[
-                    {"id":"81","seq":\(wire),"sentAt":\(ms + 1),"text":"Candidate reply"},
-                    {"id":"82","seq":\(tail + 1),"sentAt":\(ms + 2),"text":"Independent valid reply"}
+                    {"id":"81","seq":\(wire),"type":0,"sentAt":\(ms + 1),"text":"Candidate reply"},
+                    {"id":"82","seq":\(tail + 1),"type":0,"sentAt":\(ms + 2),"text":"Independent valid reply"}
                     ]}}}
                     """
                 default:
@@ -1610,9 +1610,9 @@ struct ThreadAndAdapterResilienceTests {
                         "memberId":"42","members":["42","12"],\#(latest)"readSeq":\#(replyAlreadyRead ? 6 : 5),
                         "unreadCount":\#(replyAlreadyRead ? 0 : 1),"threadLogs":["806","899"]},
                       "references":{"channelLogMap":{
-                        "805":{"channelId":"9101","seq":5,"senderId":"12","senderName":"Peer","sentAt":\#(replyDate),"text":"Old reply"},
-                        "806":{"seq":6,"senderId":"12","senderName":"Peer","sentAt":\#(replyDate),"text":"New reply"},
-                        "899":{"channelId":"9100","seq":99,"senderId":"12","senderName":"Peer","sentAt":\#(replyDate),"text":"Other room"}
+                        "805":{"channelId":"9101","seq":5,"type":0,"senderId":"12","sentAt":\#(replyDate),"text":"Old reply"},
+                        "806":{"seq":6,"type":0,"senderId":"12","sentAt":\#(replyDate),"text":"New reply"},
+                        "899":{"channelId":"9100","seq":99,"type":0,"senderId":"12","sentAt":\#(replyDate),"text":"Other room"}
                       }}
                     }}
                     """#
@@ -1775,8 +1775,8 @@ struct ThreadAndAdapterResilienceTests {
             let entries = try #require(page?.entries)
             #expect(entries.map(\.seq) == forms.map(\.seq))
             let previewItem = DoorayNotification(title: "Thread", subtitle: nil, body: "[사진] test.png",
-                                                 deliveredDate: clock.now(), isTest: false, channelId: "9101", channelSeq: 7)
-            try #require(previewItem.mediaKind == .photo)
+                                                 deliveredDate: clock.now(), isTest: false, channelId: "9101",
+                                                 channelSeq: 7, mediaKind: .photo)
             for (form, row) in zip(forms, rows) {
                 let log = try #require(JSONSerialization.jsonObject(with: Data(row.utf8)) as? [String: Any])
                 #expect(MediaPreview.path(in: [log], for: previewItem, channelId: "9101")
@@ -3613,7 +3613,7 @@ struct ThreadAndAdapterResilienceTests {
             DispatchQueue.main.async { continuation.resume() }
         }
         #expect(arrivals.elements.compactMap(\.channelSeq) == [2])
-        #expect(arrivals.elements.map(\.priority) == [.bot])
+        #expect(arrivals.elements.map(\.priority) == [.group])
         #expect(arrivals.elements.map(\.sender) == ["Build Bot"])
         let explicit = try #require(h.watcher.recentNotifications.first { $0.channelSeq == 3 })
         let replay = board.replayNotification(id: explicit.id, fallbackCandidates: h.watcher.recentNotifications)
@@ -4044,7 +4044,7 @@ struct ThreadAndAdapterResilienceTests {
             return (resp, Data(#"{"result":{"content":{"logs":[],"hasPrev":false}}}"#.utf8))
         }
         let notif = DoorayNotification(title: "테스트", subtitle: nil, body: "[사진] a.png", deliveredDate: clock.now(),
-                                       isTest: false, channelId: "700", channelSeq: 1)
+                                       isTest: false, channelId: "700", channelSeq: 1, mediaKind: .photo)
         await withCheckedContinuation { cont in
             enricher.enrich(notification: notif, channelId: "700") { _, _ in cont.resume() }
             enricher.purgeCachesOnMemoryPressure(critical: true)

@@ -15,11 +15,9 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
     public let isBotMessage: Bool
     public let mentionedMemberIds: Set<String>
     var rawText: String?
-    // The same message in other languages, as notifications would show it.
-    var translations: [String] = []
     /// What the row says happened to the message since it was sent.
     var change: MessageChange.Kind?
-    var hasUnverifiedMemberSender = false
+    var hasWrappedSticker = false
     /// An AI bot's intermediate output, which Messenger never announces.
     var isReasoning = false
     // The thread started from this row, and when it last received a reply.
@@ -82,9 +80,25 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
         return milliseconds.isFinite ? milliseconds : nil
     }
 
-    /// Dooray names bots on the row but identifies people only by ID.
+    var isSystemEvent: Bool { type == 1 || type == -1 }
+
+    var hasKnownMessageType: Bool { Self.isMessageType(type) }
+
+    static func isMessageType(_ type: Int) -> Bool {
+        switch type {
+        case 0, 2, 4, ServerLogContent.sticker, 6, ServerLogContent.forward, 10: true
+        default: false
+        }
+    }
+
+    var mediaKind: MediaKind? {
+        if type == ServerLogContent.sticker || hasWrappedSticker { return .sticker }
+        return isImageFile ? .photo : nil
+    }
+
+    /// App commands have app IDs; the name resolver checks apps as well as members.
     var unnamedSenderId: String? {
-        guard !isBotMessage, Self.nonempty(senderName) == nil,
+        guard (type == 6 || !isBotMessage), Self.nonempty(senderName) == nil,
               DoorayDeepLinkResolver.isStrictAsciiDigits(senderId) else { return nil }
         return senderId
     }
@@ -130,7 +144,7 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
         self.senderName = senderName
         self.sentAt = sentAt
         self.text = text
-        self.isBotMessage = isBotMessage
+        self.isBotMessage = type == 2 || type == 6 || isBotMessage
         self.attachment = attachment
         self.fileName = fileName
         self.isImageFile = isImageFile
@@ -1922,7 +1936,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                       !id.isEmpty, !conflicts.contains(id),
                       let name = cleanAttachmentText(item["name"] as? String) else { continue }
                 if let previous = mapped[id] {
-                    if ChannelTitleMatcher.normalize(previous) != ChannelTitleMatcher.normalize(name) {
+                    if ChannelTitleFormatter.normalize(previous) != ChannelTitleFormatter.normalize(name) {
                         conflicts.insert(id)
                         mapped[id] = nil
                     }
@@ -1971,7 +1985,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let parentLogId = parentLogRaw?.isEmpty == false ? parentLogRaw : nil
         let rootMessageText: String? = parentLogId.flatMap { logId in
             guard let root = channelLogMap[logId],
-                  let entry = parseChannelLogEntry(root, fallbackChannelId: parentChannelId, referencedLogId: logId) else {
+                  let entry = parseChannelLogEntry(root, fallbackChannelId: parentChannelId, referencedLogId: logId),
+                  entry.hasKnownMessageType else {
                 return nil
             }
             let text = entry.displayText
@@ -2003,7 +2018,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
         let updatedAt = DoorayChannelLogEntry.wireTimestampMilliseconds(item["updatedAt"])
             .map { Date(timeIntervalSince1970: $0 / 1000.0) } ?? clock.now()
-        let rawTitle = item["title"] as? String
+        let title = cleanAttachmentText(item["title"] as? String)
         let viewerId = (item["memberId"] as? String).flatMap {
             DoorayDeepLinkResolver.isStrictAsciiDigits($0) ? $0 : nil
         }
@@ -2017,7 +2032,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             parentChannelOpponentId: parentOpponentId,
             parentChannelLogId: parentLogId,
             rootMessageText: rootMessageText,
-            title: ServerLogContent.isChannelEvent(rawTitle) ? nil : cleanAttachmentText(rawTitle),
+            title: title,
             seq: DoorayChannelLogEntry.wireSequence(item["seq"]) ?? 0,
             readSeq: DoorayChannelLogEntry.wireSequence(item["readSeq"]) ?? 0,
             unreadCount: Int(DoorayChannelLogEntry.wireSequence(item["unreadCount"]) ?? 0),
@@ -2061,7 +2076,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
         let seq = DoorayChannelLogEntry.wireSequence(log["seq"]) ?? 0
         let logType = ServerLogContent.integer(log["type"])
-        let type = logType ?? 0
+        let type = logType ?? Int.min
         let senderDict = log["sender"] as? [String: Any]
         let senderMember = senderDict?["member"] as? [String: Any]
         let senderBot = senderDict?["bot"] as? [String: Any]
@@ -2073,23 +2088,27 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
         let senderName = logSenderName(log, sender: senderDict, bot: botDict)
 
-        let isBotMessage = (type == 2 || botDict != nil || senderBot != nil)
+        let isBotMessage = botDict != nil || senderBot != nil
         let rawText = log["text"] as? String
         // Keep the sequence number even when a page contains only system events.
         var isEvent = false
         var content = log
         switch ServerLogContent.resolve(log) {
         case .event: isEvent = true
-        case .message(let row): content = row
+        case .message(let row):
+            content = row
+            if !DoorayChannelLogEntry.isMessageType(type) {
+                // Keep the row for cursor and edit reconciliation, not for presentation.
+                envelopeAnomalies.record(.unsupportedLogType, source: "server", logger: logger)
+            }
         case .unsupported(let issue):
-            envelopeAnomalies.record(issue, source: "server", logType: logType, logger: logger)
+            envelopeAnomalies.record(issue, source: "server",
+                                     logType: DoorayChannelLogEntry.isMessageType(type) ? type : nil, logger: logger)
             content["text"] = ServerLogContent.unsupportedText
         }
         let messageText = content["text"] as? String
         let isSticker = ServerLogContent.integer(content["type"]) == ServerLogContent.sticker
         var mentionedMemberIds: Set<String> = []
-        let translations = isEvent ? [] : ServerLogContent.translations(of: content).filter { $0 != messageText }
-            .map { MessageParser.prepareServerLogText($0, normalizeMentions: mentionNormalizer) }
         let text = isEvent ? "" : (isSticker ? "[스티커]" : MessageParser.prepareServerLogText(messageText ?? "") { prose in
             // A forwarded mention was addressed in another conversation.
             if type != ServerLogContent.forward { Self.collectMentionedMembers(in: prose, into: &mentionedMemberIds) }
@@ -2121,21 +2140,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         )
         if !isEvent { entry.rawText = rawText }
         entry.isReasoning = log["isReasoning"] as? Bool == true
-        entry.translations = translations
+        entry.hasWrappedSticker = !isEvent && isSticker && type != ServerLogContent.sticker
         entry.change = ServerLogContent.isDeleted(log) ? .deleted : DoorayChannelLogEntry.editedText(of: log).map { .edited($0) }
         if let thread = log["thread"] as? [String: Any], let id = thread["channelId"] as? String,
            DoorayDeepLinkResolver.isStrictAsciiDigits(id) {
             entry.threadChannelId = id
             entry.threadUpdatedAt = DoorayChannelLogEntry.wireTimestampMilliseconds(thread["lastUpdatedAt"])
                 .map { Date(timeIntervalSince1970: $0 / 1000.0) }
-        }
-        if senderId != nil {
-            let embeddedId = (senderMember?["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let explicitName = cleanAttachmentText(log["senderName"] as? String).map(ChannelTitleMatcher.normalize)
-            let embeddedName = cleanAttachmentText(senderMember?["name"] as? String).map(ChannelTitleMatcher.normalize)
-            entry.hasUnverifiedMemberSender = (embeddedId != nil && embeddedId != senderId)
-                || (explicitName != nil && embeddedName != nil && explicitName != embeddedName)
-                || senderName.map(ChannelTitleMatcher.normalize) != (explicitName ?? embeddedName)
         }
         return entry
     }

@@ -138,7 +138,7 @@ public enum StatusIconPresenter {
                     : "DoorayBoard (\(countDesc) · 내용 가림)"
             } else {
                 let trimmedTitles = topUnreadTitles
-                    .map { ChannelTitleMatcher.displayTitle($0) }
+                    .map { ChannelTitleFormatter.displayTitle($0) }
                     .filter { !$0.isEmpty }
                     .prefix(2)
                 if !trimmedTitles.isEmpty {

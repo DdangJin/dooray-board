@@ -25,7 +25,7 @@ struct MessageRevisionTests {
         var item = DoorayNotification(
             title: thread == nil ? "개발팀" : "개발팀 | 점검", subtitle: nil, body: body, sender: "김철수",
             priority: priority, deliveredDate: now.addingTimeInterval(Double(seq)), isTest: false,
-            channelId: room, thread: thread, channelSeq: seq
+            channelId: room, thread: thread, channelSeq: seq, botSenderID: priority == .bot ? "777" : nil
         )
         item.tenantHost = Self.host
         item.roomReadAccountGeneration = 1

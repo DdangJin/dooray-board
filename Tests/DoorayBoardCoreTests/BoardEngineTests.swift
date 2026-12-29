@@ -318,10 +318,12 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
         let room = "400"
         let host = "tenant.example"
-        var previous = makeNotif(title: "Builds", body: "GitHub Bot: Build completed.",
-                                 deliveredDate: h.clock.now(), channelId: room, channelSeq: 4)
+        var previous = makeNotif(title: "Builds", body: "Build completed.",
+                                 deliveredDate: h.clock.now(), channelId: room, channelSeq: 4,
+                                 kind: .bot, sender: "GitHub Bot")
         var current = makeNotif(title: previous.title, body: previous.body,
-                                deliveredDate: previous.deliveredDate.addingTimeInterval(1), channelId: room, channelSeq: 5)
+                                deliveredDate: previous.deliveredDate.addingTimeInterval(1), channelId: room,
+                                channelSeq: 5, kind: .bot, sender: previous.sender)
         previous.tenantHost = host
         previous.roomReadAccountGeneration = 0
         current.tenantHost = host
@@ -441,8 +443,8 @@ struct BoardEngineTests {
             ),
             deepLinkResolver: resolver, roomDirectory: directory
         )
-        var item = makeNotif(title: "Weekly Updates", body: "Alex: Schedule posted",
-                             deliveredDate: h.clock.now(), channelId: "901")
+        var item = makeNotif(title: "Weekly Updates", body: "Schedule posted",
+                             deliveredDate: h.clock.now(), channelId: "901", kind: .group, sender: "Alex")
         item.tenantHost = "alpha.example"
         h.engine.show(item)
         let target = surface == "board" ? try #require(h.engine.snapshot.cards.first?.id) : item.id
@@ -522,10 +524,12 @@ struct BoardEngineTests {
     func groupingAndDismissalFollowTheRoom(mode: DisplayMode, scenario: String) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
         let title = "Weekly Updates"
-        var first = makeNotif(title: title, body: "Alex: Schedule posted", deliveredDate: h.clock.now(), channelId: "901")
-        var second = makeNotif(title: scenario == "renamed room" ? "Weekly Notes" : title, body: "Blair: Notes published",
+        var first = makeNotif(title: title, body: "Schedule posted", deliveredDate: h.clock.now(), channelId: "901",
+                              kind: .group, sender: "Alex")
+        var second = makeNotif(title: scenario == "renamed room" ? "Weekly Notes" : title, body: "Notes published",
                                deliveredDate: h.clock.now().addingTimeInterval(1),
-                               channelId: scenario == "another room with the same title" ? "902" : "901")
+                               channelId: scenario == "another room with the same title" ? "902" : "901",
+                               kind: .group, sender: "Blair")
         first.tenantHost = "alpha.example"
         second.tenantHost = scenario == "same room number in another tenant" ? "beta.example" : "alpha.example"
         h.engine.showBatch([first, second])
@@ -547,7 +551,8 @@ struct BoardEngineTests {
         let resolver = SwitchingDeepLinkResolver()
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard), deepLinkResolver: resolver)
         let title = "Weekly Updates | Notes"
-        var first = makeNotif(title: title, body: "Alex: Schedule posted", deliveredDate: h.clock.now(), channelId: "901")
+        var first = makeNotif(title: title, body: "Schedule posted", deliveredDate: h.clock.now(), channelId: "901",
+                              kind: .group, sender: "Alex")
         first.tenantHost = "alpha.example"
         h.engine.show(first)
 
@@ -556,8 +561,9 @@ struct BoardEngineTests {
                                 tenantHost: "beta.example")
         #expect(h.engine.snapshot.cards.first?.thread == nil)
 
-        var second = makeNotif(title: title, body: "Blair: Notes published",
-                               deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "901")
+        var second = makeNotif(title: title, body: "Notes published",
+                               deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "901",
+                               kind: .group, sender: "Blair")
         second.tenantHost = "beta.example"
         h.engine.show(second)
         let messages = h.engine.snapshot.cards.flatMap(\.messages)
@@ -571,10 +577,12 @@ struct BoardEngineTests {
     func serverStableDeliveryIDsAreTenantScoped(sameOrigin: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let title = "Weekly Updates"
-        let body = "Alex: Follow-up"
-        var first = makeNotif(title: title, body: body, deliveredDate: h.clock.now(), channelId: "901")
+        let body = "Follow-up"
+        var first = makeNotif(title: title, body: body, deliveredDate: h.clock.now(), channelId: "901",
+                              kind: .group, sender: "Alex")
         var second = makeNotif(title: title, body: body,
-                               deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "901")
+                               deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "901",
+                               kind: .group, sender: "Alex")
         first.tenantHost = "alpha.example"
         second.tenantHost = sameOrigin ? "alpha.example" : "beta.example"
         first.channelSeq = 42
@@ -604,7 +612,8 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode),
                             deepLinkResolver: resolver, roomDirectory: directory)
         let scope = String(repeating: "b", count: 64)
-        var item = makeNotif(title: "Shared Room", body: "Alex: Current", deliveredDate: h.clock.now(), channelId: "902")
+        var item = makeNotif(title: "Shared Room", body: "Current", deliveredDate: h.clock.now(), channelId: "902",
+                             kind: .group, sender: "Alex")
         item.tenantHost = resolver.apiHost
         item.roomReadAccountGeneration = 1
         item.accountDiscriminator = scope
@@ -648,9 +657,9 @@ struct BoardEngineTests {
         let resolver = SwitchingDeepLinkResolver()
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode), deepLinkResolver: resolver)
         func item(_ record: Int64, _ host: String, _ title: String, _ channel: String) -> DoorayNotification {
-            var notification = makeNotif(title: title, body: "Alex: Note \(record)",
+            var notification = makeNotif(title: title, body: "Note \(record)",
                                          deliveredDate: h.clock.now().addingTimeInterval(Double(record)),
-                                         channelId: channel)
+                                         channelId: channel, kind: .group, sender: "Alex")
             notification.tenantHost = host
             notification.accountDiscriminator = String(repeating: host == "alpha.example" ? "a" : "b", count: 64)
             return notification
@@ -680,14 +689,15 @@ struct BoardEngineTests {
     func bannerRemovalDoesNotStrandBoardSummary(scenario: String) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
         let engine = h.engine
-        let bodies = [
-            "Dana: Prepare the deployment checklist before the scheduled maintenance window.",
-            "Lee: Confirm the database backup is available before changing the configuration.",
-            scenario == "acknowledgment" ? "Alex: 확인" : "Alex: Send the service owners an update once the deployment has finished."
+        let examples = [
+            ("Dana", "Prepare the deployment checklist before the scheduled maintenance window."),
+            ("Lee", "Confirm the database backup is available before changing the configuration."),
+            ("Alex", scenario == "acknowledgment" ? "확인" : "Send the service owners an update once the deployment has finished.")
         ]
-        let items = bodies.enumerated().map { index, body in
-            makeNotif(title: "Deployment", body: body,
-                      deliveredDate: h.clock.now().addingTimeInterval(Double(index)), channelId: "101")
+        let items = examples.enumerated().map { index, example in
+            makeNotif(title: "Deployment", body: example.1,
+                      deliveredDate: h.clock.now().addingTimeInterval(Double(index)), channelId: "101",
+                      kind: .group, sender: example.0)
         }
         func requests(_ effects: [BoardEffect]) -> [String] {
             effects.compactMap { if case let .requestCardSummary(_, fingerprint) = $0 { return fingerprint }; return nil }
@@ -706,8 +716,8 @@ struct BoardEngineTests {
         }
         engine.setDisplayMode(.banner)
         if scenario == "unrelated banner" {
-            let unrelated = makeNotif(title: "Other room", body: "Dana: Unrelated note",
-                                      deliveredDate: h.clock.now(), channelId: "202")
+            let unrelated = makeNotif(title: "Other room", body: "Unrelated note",
+                                      deliveredDate: h.clock.now(), channelId: "202", kind: .group, sender: "Dana")
             try #require(presented(engine.show(unrelated)) == [unrelated.id])
             let effects = engine.dismissBanner(notificationId: unrelated.id)
             #expect(!effects.contains(.cancelCardSummary(cardId: cardID)))
@@ -767,8 +777,8 @@ struct BoardEngineTests {
         let title = "Shared room title"
         let mode: DisplayMode = scenario == "different room banner" ? .banner : .dedicatedBoard
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
-        let existing = makeNotif(title: title, body: "Dana: Earlier note",
-                                 deliveredDate: h.clock.now(), channelId: "101")
+        let existing = makeNotif(title: title, body: "Earlier note",
+                                 deliveredDate: h.clock.now(), channelId: "101", kind: .group, sender: "Dana")
         h.engine.show(existing)
         let cardID = try #require(h.engine.snapshot.cards.first?.id)
         h.engine.snoozeCard(cardId: cardID, duration: 600)
@@ -776,8 +786,9 @@ struct BoardEngineTests {
         try #require(h.engine.snapshot.snoozedCards.map(\.card.id) == [cardID])
 
         let incomingRoom = scenario == "same room" ? "101" : "202"
-        let incoming = makeNotif(title: title, body: "Lee: A different note",
-                                 deliveredDate: h.clock.now().addingTimeInterval(1), channelId: incomingRoom)
+        let incoming = makeNotif(title: title, body: "A different note",
+                                 deliveredDate: h.clock.now().addingTimeInterval(1), channelId: incomingRoom,
+                                 kind: .group, sender: "Lee")
         let effects = h.engine.show(incoming)
 
         if scenario == "same room" {
@@ -800,11 +811,11 @@ struct BoardEngineTests {
         ))
         let engine = h.engine
         let start = h.clock.now()
-        func reply(_ sequence: Int64, body: String) -> DoorayNotification {
+        func reply(_ sequence: Int64, body: String, mediaKind: MediaKind? = nil) -> DoorayNotification {
             DoorayNotification(
                 title: "Example room", subtitle: nil, body: body,
                 deliveredDate: start.addingTimeInterval(TimeInterval(sequence)), isTest: false,
-                channelId: "201", channelSeq: sequence
+                channelId: "201", channelSeq: sequence, mediaKind: mediaKind
             )
         }
         func visible() -> [DoorayNotification] {
@@ -812,7 +823,7 @@ struct BoardEngineTests {
         }
 
         let a = reply(1, body: "Earlier reply")
-        let b = reply(2, body: "[사진]")
+        let b = reply(2, body: "[사진]", mediaKind: .photo)
         engine.showBatch([a, b], bypassFilter: false)
         let card = try #require(engine.snapshot.cards.first)
         if pinned { engine.togglePin(cardId: card.id) }
@@ -921,8 +932,8 @@ struct BoardEngineTests {
     func arrivalRestoresPinnedSnoozedBannerOnlyWithBoardCapacity(fullBoard: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, toastDuration: 0))
         let engine = h.engine
-        var first = makeNotif(title: "Example Room", body: "Sender: Earlier note",
-                              deliveredDate: h.clock.now(), channelId: "201")
+        var first = makeNotif(title: "Example Room", body: "Earlier note",
+                              deliveredDate: h.clock.now(), channelId: "201", kind: .group, sender: "Sender")
         first.roomReadAccountGeneration = 0
         first.channelSeq = 5
         engine.show(first)
@@ -933,8 +944,8 @@ struct BoardEngineTests {
         let pins = try fillPinnedBoard(engine, now: h.clock.now(), count: fullBoard ? 30 : 29)
         engine.setDisplayMode(.banner)
         h.clock.advance(by: 1)
-        var receipt = makeNotif(title: first.title, body: "Sender: Later note", deliveredDate: h.clock.now(),
-                                channelId: "201", channelSeq: 6)
+        var receipt = makeNotif(title: first.title, body: "Later note", deliveredDate: h.clock.now(),
+                                channelId: "201", channelSeq: 6, kind: .group, sender: "Sender")
         receipt.roomReadAccountGeneration = 0
 
         let effects = engine.show(receipt)
@@ -978,14 +989,14 @@ struct BoardEngineTests {
         )
         let h = makeHarness(settings: settings)
         let initial = h.clock.now()
-        let old = makeNotif(title: "Example", body: "Sender: Old",
-                            deliveredDate: initial, channelId: "201")
+        let old = makeNotif(title: "Example", body: "Old",
+                            deliveredDate: initial, channelId: "201", kind: .group, sender: "Sender")
         h.engine.show(old)
         h.clock.advance(by: 10 * 60)
         let freshCount = scenario == .visibleOnly ? 7 : 8
         let fresh = (1...freshCount).map { index in
-            makeNotif(title: old.title, body: "Sender: Fresh \(index)",
-                      deliveredDate: h.clock.now(), channelId: old.channelId)
+            makeNotif(title: old.title, body: "Fresh \(index)",
+                      deliveredDate: h.clock.now(), channelId: old.channelId, kind: .group, sender: "Sender")
         }
         h.engine.showBatch(fresh)
         let before = try #require(h.engine.snapshot.cards.first)
@@ -1026,11 +1037,12 @@ struct BoardEngineTests {
         let initial = h.clock.now()
         let siblingCount = scenario == .visibleOnly ? 7 : 8
         let siblings = (1...siblingCount).map { index in
-            makeNotif(title: "Example", body: "Sender: Message \(index)",
-                      deliveredDate: initial.addingTimeInterval(Double(index)), channelId: "201")
+            makeNotif(title: "Example", body: "Message \(index)",
+                      deliveredDate: initial.addingTimeInterval(Double(index)), channelId: "201",
+                      kind: .group, sender: "Sender")
         }
         let target = makeNotif(title: "Example", body: "사진을 보냈습니다.",
-                               deliveredDate: initial.addingTimeInterval(20), channelId: "201")
+                               deliveredDate: initial.addingTimeInterval(20), channelId: "201", mediaKind: .photo)
         let delivery = h.engine.showBatch(siblings + [target])
         try #require(delivery.contains(.requestAttachmentEnrichment(notification: target, channelId: "201")))
         if scenario == .replay {
@@ -1057,8 +1069,9 @@ struct BoardEngineTests {
     @Test func partialRoomReadPreservesNewerOverflowAfterReplay() throws {
         let h = makeHarness()
         let items = (1...9).map { index in
-            makeNotif(title: "Example", body: "Sender: Message \(index)",
-                      deliveredDate: h.clock.now().addingTimeInterval(Double(index)), channelId: "201", account: 0)
+            makeNotif(title: "Example", body: "Message \(index)",
+                      deliveredDate: h.clock.now().addingTimeInterval(Double(index)), channelId: "201", account: 0,
+                      kind: .group, sender: "Sender")
         }
         h.engine.showBatch(items)
         h.engine.replayNotification(id: items[0].id)
@@ -1080,8 +1093,10 @@ struct BoardEngineTests {
     func bannerRecallOnlyShowsDisappearedAlerts(dismissOlder: Bool, hideStack: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let time = h.clock.now()
-        let older = makeNotif(title: "Older", body: "Sender: first", deliveredDate: time, channelId: "100")
-        let newer = makeNotif(title: "Newer", body: "Sender: second", deliveredDate: time.addingTimeInterval(1), channelId: "200")
+        let older = makeNotif(title: "Older", body: "first", deliveredDate: time, channelId: "100",
+                              kind: .group, sender: "Sender")
+        let newer = makeNotif(title: "Newer", body: "second", deliveredDate: time.addingTimeInterval(1), channelId: "200",
+                              kind: .group, sender: "Sender")
         h.engine.showBatch([older, newer])
         if dismissOlder {
             h.engine.dismissBanner(notificationId: older.id)
@@ -1108,8 +1123,10 @@ struct BoardEngineTests {
     @Test func recentVisibilityFollowsThePresentedBanners() throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let now = h.clock.now()
-        let older = makeNotif(title: "Older", body: "Sender: first", deliveredDate: now, channelId: "100")
-        let newer = makeNotif(title: "Newer", body: "Sender: second", deliveredDate: now.addingTimeInterval(1), channelId: "200")
+        let older = makeNotif(title: "Older", body: "first", deliveredDate: now, channelId: "100",
+                              kind: .group, sender: "Sender")
+        let newer = makeNotif(title: "Newer", body: "second", deliveredDate: now.addingTimeInterval(1), channelId: "200",
+                              kind: .group, sender: "Sender")
         h.engine.show(older)
         h.engine.dismissBanner(notificationId: older.id)
         h.engine.show(newer)
@@ -1136,8 +1153,9 @@ struct BoardEngineTests {
         let cardID = try #require(h.engine.snapshot.cards.first?.id)
         _ = h.engine.setDisplayMode(.banner)
         if !retainDM { _ = h.engine.dismissCard(cardId: cardID) }
-        let group = makeNotif(title: "일반방", body: "박리드: 새 알림",
-                              deliveredDate: now.addingTimeInterval(1), channelId: "2022")
+        let group = makeNotif(title: "일반방", body: "새 알림",
+                              deliveredDate: now.addingTimeInterval(1), channelId: "2022",
+                              kind: .group, sender: "박리드")
         h.engine.show(group)
         try #require(h.engine.bannerNotifications.map(\.priority) == [.group])
         try #require(h.engine.snapshot.cards.map(\.highestPriority) == (retainDM ? [.dm] : []))
@@ -1180,8 +1198,9 @@ struct BoardEngineTests {
         let engine = h.engine
         let attachment = NotificationAttachment(title: "Report", text: nil,
                                   titleLink: "https://example.invalid/report", colorHex: nil)
-        let message = makeNotif(title: "Example", body: "Sender: Report",
-                                deliveredDate: h.clock.now(), channelId: "123", attachment: attachment)
+        let message = makeNotif(title: "Example", body: "Report",
+                                deliveredDate: h.clock.now(), channelId: "123", attachment: attachment,
+                                kind: .group, sender: "Sender")
         engine.show(message)
         engine.snoozeCard(cardId: message.id, duration: 60)
         let snoozedID = try #require(engine.snapshot.snoozedCards.first?.id)
@@ -1204,7 +1223,8 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .dmAndMentionOnly,
                                                        includeChannelMention: false, mentionKeywords: []))
         let item = makeNotif(title: "Mina", body: body, deliveredDate: h.clock.now())
-        let group = makeNotif(title: "Release Room", body: "Alex: \(body)", deliveredDate: h.clock.now())
+        let group = makeNotif(title: "Release Room", body: body, deliveredDate: h.clock.now(),
+                              kind: .group, sender: "Alex")
         #expect(group.sender == "Alex")
         #expect(group.cleanBody == body)
         #expect(group.priority == .group)
@@ -1288,37 +1308,23 @@ struct BoardEngineTests {
     }
 
     @Test(arguments: DisplayMode.allCases, [FilterMode.humanOnly, .priorityAll])
-    func pausedCatchUpHonorsBroadcastFilter(mode: DisplayMode, filter: FilterMode) throws {
-        try checkPausedCatchUpBroadcast(mode: mode, filter: filter, sameBroadcast: true)
-        try checkPausedCatchUpBroadcast(mode: mode, filter: filter, sameBroadcast: false)
-    }
-
-    private func checkPausedCatchUpBroadcast(mode: DisplayMode, filter: FilterMode, sameBroadcast: Bool) throws {
+    func pausedCatchUpHonorsExplicitKindFilter(mode: DisplayMode, filter: FilterMode) {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: filter, isPaused: true))
-        let first = makeNotif(
-            title: "Room A", body: "커스텀알람", deliveredDate: h.clock.now(), channelId: "9101"
-        )
-        _ = h.engine.show(first)
-        try #require(h.engine.snapshot.pausedArrivalCount == 1)
-        h.clock.advance(by: 2)
-        let second = makeNotif(
-            title: "Room B", body: sameBroadcast ? first.body : "별도알람",
-            deliveredDate: h.clock.now(), channelId: "9102"
-        )
-        _ = h.engine.show(second)
-        let firstPriority = h.engine.snapshot.recentNotifications.first { $0.id == first.id }?.priority
-        try #require(firstPriority == (sameBroadcast ? .bot : .dm))
-        let excluded = sameBroadcast && filter == .humanOnly
-        #expect(h.engine.snapshot.pausedArrivalCount == (excluded ? 0 : 2))
-        _ = h.store.update { $0.isPaused = false }
+        let human = makeNotif(title: "Room A", body: "커스텀알람", deliveredDate: h.clock.now(),
+                              channelId: "9101", kind: .group)
+        let bot = makeNotif(title: "Room B", body: human.body, deliveredDate: h.clock.now(),
+                            channelId: "9102", kind: .bot)
+        h.engine.showBatch([human, bot])
+        let expected = filter == .humanOnly ? [human] : [human, bot]
+        #expect(h.engine.snapshot.pausedArrivalCount == expected.count)
+        h.store.update { $0.isPaused = false }
 
-        let effects = h.engine.openPausedArrivals()
-        let shown = mode == .banner ? effects.compactMap {
-            if case .showBanner(let item) = $0 { return item }
-            return nil
-        } : h.engine.snapshot.cards.flatMap(\.messages)
-        #expect(shown.map(\.title).sorted() == (excluded ? [] : ["Room A", "Room B"]))
-        #expect(shown.allSatisfy { $0.priority == (sameBroadcast ? .bot : .dm) })
+        h.engine.openPausedArrivals()
+        let shown = visibleRows(h.engine, mode)
+        #expect(shown.count == expected.count)
+        for item in expected {
+            #expect(shown.first(where: { $0.id == item.id })?.priority == item.priority)
+        }
         #expect(h.engine.snapshot.pausedArrivalCount == 0)
     }
 
@@ -1329,7 +1335,7 @@ struct BoardEngineTests {
         let reply = NotificationClassifier.makeNotification(
             title: "\(thread.parentRoom) | \(thread.topic)", subtitle: nil, body: "I reviewed the draft.",
             deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId, rule: MentionRule(),
-            explicitSender: "Alex", inferSenderFromBody: false, thread: thread, channelSeq: 3
+            explicitSender: "Alex", thread: thread, channelSeq: 3
         )
 
         let effects = h.engine.show(reply)
@@ -1342,163 +1348,19 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.recentNotifications.first?.priority == .group)
     }
 
-    @Test(arguments: DisplayMode.allCases, [false, true])
-    func humanOnlyPrunesReclassifiedBroadcast(mode: DisplayMode, paused: Bool) {
+    @Test("Identical human messages in different rooms keep their explicit kind",
+          arguments: DisplayMode.allCases)
+    func identicalHumanMessagesStayHuman(mode: DisplayMode) {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .humanOnly))
-        let first = makeNotif(
-            title: "일반채널A", body: "커스텀알람", deliveredDate: h.clock.now(), channelId: "9101"
-        )
-        let firstEffects = h.engine.show(first)
-        if mode == .banner {
-            #expect(presented(firstEffects) == [first.id])
+        let messages = ["9101", "9102"].map {
+            DoorayNotification(title: "Status", subtitle: nil, body: "커스텀알람", priority: .group,
+                               deliveredDate: h.clock.now(), isTest: false, channelId: $0)
         }
-        #expect(h.engine.visibleCount == 1)
-        _ = h.store.update { $0.isPaused = paused }
-        h.clock.advance(by: 2)
-        let second = makeNotif(
-            title: "일반채널B", body: "커스텀알람", deliveredDate: h.clock.now(), channelId: "9102"
-        )
+        h.engine.showBatch(messages)
 
-        let presentation = h.engine.show(second)
-        #expect(h.engine.snapshot.recentNotifications.first { $0.id == first.id }?.priority == .bot)
-        #expect(h.engine.snapshot.pausedArrivalCount == 0)
-        #expect(h.engine.visibleCount == 0)
-
-        if mode == .dedicatedBoard {
-            let renderedTitles = presentation.compactMap { effect -> [String]? in
-                if case let .renderBoard(snapshot) = effect { return snapshot.cards.map(\.title) }
-                return nil
-            }.last
-            #expect(renderedTitles == [])
-        } else {
-            #expect(presentation.contains(.dismissBanner(first.id)))
-            #expect(presented(presentation).isEmpty)
-        }
-    }
-
-    @Test("Cross-room broadcast evidence expires after five elapsed minutes",
-          arguments: [-3600.0, 0.0, 3600.0], [300.0, 301.0])
-    func broadcastEvidenceUsesElapsedTime(wallAdjustment: TimeInterval, elapsed: TimeInterval) {
-        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .humanOnly))
-        let first = makeNotif(title: "Room A", body: "커스텀알람",
-                              deliveredDate: h.clock.now(), channelId: "9101")
-        _ = h.engine.show(first)
-        #expect(h.engine.snapshot.cards.flatMap(\.messages).map(\.id) == [first.id])
-
-        h.clock.advance(by: elapsed)
-        h.clock.set(h.clock.now().addingTimeInterval(wallAdjustment))
-        let second = makeNotif(title: "Room B", body: first.body,
-                               deliveredDate: h.clock.now(), channelId: "9102")
-        _ = h.engine.show(second)
-
-        let matchesBroadcast = elapsed == 300
-        let shown = Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.id))
-        #expect(shown == (matchesBroadcast ? [] : [first.id, second.id]))
-    }
-
-    @Test("Explicit replay does not extend cross-room broadcast evidence",
-          arguments: DisplayMode.allCases, [300.0, 301.0])
-    func replayDoesNotRefreshBroadcastEvidence(mode: DisplayMode, elapsed: TimeInterval) throws {
-        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .humanOnly))
-        func reply(channelId: String, parentChannelId: String, room: String) -> DoorayNotification {
-            let thread = ThreadIdentity(channelId: channelId, parentChannelId: parentChannelId,
-                                        parentRoom: room, topic: "Review")
-            var item = NotificationClassifier.makeNotification(
-                title: "\(room) | \(thread.topic)", subtitle: nil, body: "커스텀알람",
-                deliveredDate: h.clock.now(), isTest: false, channelId: channelId, rule: MentionRule(),
-                inferSenderFromBody: false, thread: thread, channelSeq: 3
-            )
-            item.tenantHost = "tenant.example"
-            item.accountDiscriminator = String(repeating: "a", count: 64)
-            return item
-        }
-        func visibleIDs() -> Set<UUID> {
-            if mode == .banner { return Set(h.engine.bannerNotifications.map(\.id)) }
-            return Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.id))
-        }
-
-        let first = reply(channelId: "9101", parentChannelId: "9100", room: "Room A")
-        h.engine.show(first)
-        try #require(visibleIDs() == [first.id])
-        h.engine.dismissVisible()
-        try #require(visibleIDs().isEmpty)
-
-        h.clock.advance(by: elapsed)
-        let replayEffects = h.engine.replayNotification(id: first.id)
-        try #require(visibleIDs() == [first.id])
-        if mode == .banner { #expect(presented(replayEffects) == [first.id]) }
-
-        let second = reply(channelId: "9201", parentChannelId: "9200", room: "Room B")
-        let effects = h.engine.show(second)
-        let matchesBroadcast = elapsed == 300
-        #expect(visibleIDs() == (matchesBroadcast ? [] : [first.id, second.id]))
-        if mode == .banner {
-            #expect(presented(effects) == (matchesBroadcast ? [] : [second.id]))
-            #expect(effects.contains(.dismissBanner(first.id)) == matchesBroadcast)
-        }
-    }
-
-    @Test("The same text teaches a broadcast only when it arrives in two rooms", arguments: DisplayMode.allCases, [false, true])
-    func broadcastLearningRequiresDistinctRooms(mode: DisplayMode, distinctRoom: Bool) throws {
-        let resolver = StubDeepLinkResolver(apiHost: "alpha.example")
-        let h = makeHarness(
-            settings: SettingsSnapshot(displayMode: mode, filterMode: .humanOnly),
-            deepLinkResolver: resolver
-        )
-        let title = "일반채널A"
-        let body = "커스텀알람"
-        var first = makeNotif(title: title, body: body, deliveredDate: h.clock.now(), channelId: "9101")
-        first.tenantHost = resolver.apiHost
-        first.accountDiscriminator = String(repeating: "a", count: 64)
-        h.engine.show(first, bypassFilter: false)
-        try #require(h.engine.visibleCount == 1)
-        try #require(h.engine.snapshot.recentNotifications.first?.priority == .dm)
-
-        h.clock.advance(by: 2)
-        var second = makeNotif(title: title, body: body, deliveredDate: h.clock.now(),
-                               channelId: distinctRoom ? "9102" : "9101")
-        second.tenantHost = resolver.apiHost
-        second.accountDiscriminator = first.accountDiscriminator
-        let effects = h.engine.show(second, bypassFilter: false)
-        let expectedPriority: PriorityTier = distinctRoom ? .bot : .dm
-        let expectedVisibleIDs: Set<UUID> = distinctRoom ? [] : [first.id, second.id]
-        #expect(h.engine.snapshot.recentNotifications.first(where: { $0.id == first.id })?.priority == expectedPriority)
-        if mode == .banner {
-            #expect(presented(effects) == (distinctRoom ? [] : [second.id]))
-            #expect(effects.contains(.dismissBanner(first.id)) == distinctRoom)
-            #expect(Set(h.engine.bannerNotifications.map(\.id)) == expectedVisibleIDs)
-        } else {
-            #expect(Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.id)) == expectedVisibleIDs)
-        }
-    }
-
-    @Test(arguments: [false, true])
-    func vipBannerBroadcastDowngradeUpdatesWithoutReplay(stackHidden: Bool) throws {
-        let room = "Deploy room"
-        let h = makeHarness(settings: SettingsSnapshot(
-            displayMode: .banner, filterMode: .humanOnly, vipChannelIds: ["9101"]
-        ))
-        let first = makeNotif(title: room, body: "커스텀알람",
-                              deliveredDate: h.clock.now(), channelId: "9101")
-        h.engine.show(first)
-        try #require(h.engine.bannerNotifications.map(\.priority) == [.dm])
-        if stackHidden { h.engine.setBannerStackHidden(true) }
-
-        h.clock.advance(by: 2)
-        let second = makeNotif(title: "Build room", body: first.cleanBody,
-                               deliveredDate: h.clock.now(), channelId: "9102")
-        let effects = h.engine.show(second)
-        #expect(h.engine.bannerNotifications.map(\.id) == [first.id])
-        #expect(h.engine.bannerNotifications.map(\.priority) == [.bot])
-        let updates = effects.compactMap { effect -> DoorayNotification? in
-            if case let .updateBanner(message) = effect { return message }
-            return nil
-        }
-        #expect(updates.map(\.id) == (stackHidden ? [] : [first.id]))
-        #expect(updates.map(\.priority) == (stackHidden ? [] : [.bot]))
-        #expect(presented(effects).isEmpty)
-        #expect(!effects.contains(.dismissBanner(first.id)))
-        #expect(h.engine.snapshot.isBannerStackHidden == stackHidden)
+        #expect(h.engine.visibleCount == 2)
+        #expect(Set(h.engine.snapshot.recentNotifications.map(\.id)) == Set(messages.map(\.id)))
+        #expect(h.engine.snapshot.recentNotifications.allSatisfy { $0.priority == .group })
     }
 
     @Test("Threads that share a title keep their own cards and reads")
@@ -1541,41 +1403,35 @@ struct BoardEngineTests {
     }
 
     @Test(arguments: [false, true])
-    func snoozedBroadcastDowngradeHonorsHumanFilterAtWake(isVIP: Bool) throws {
-        let room = "Deploy room"
+    func snoozedBotHonorsHumanFilterChange(isVIP: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(
-            displayMode: .dedicatedBoard, filterMode: .humanOnly, vipChannelIds: isVIP ? ["9101"] : []
+            displayMode: .dedicatedBoard, filterMode: .priorityAll, vipChannelIds: isVIP ? ["9101"] : []
         ))
         let engine = h.engine
-        let now = h.clock.now()
-        let first = makeNotif(title: room, body: "커스텀알람", deliveredDate: now, channelId: "9101")
-        let second = makeNotif(title: "Build room", body: first.cleanBody,
-                               deliveredDate: now.addingTimeInterval(1), channelId: "9102")
-
-        engine.show(first)
+        let item = makeNotif(title: "Deploy room", body: "커스텀알람", deliveredDate: h.clock.now(),
+                             channelId: "9101", kind: .bot)
+        engine.show(item)
         let card = try #require(engine.snapshot.cards.first)
-        try #require(card.highestPriority == .dm)
+        try #require(card.highestPriority == .bot)
         engine.snoozeCard(cardId: card.id, duration: 60)
-        try #require(engine.snapshot.snoozedCards.first?.card.messages.map(\.id) == [first.id])
+        try #require(engine.snapshot.snoozedCards.first?.card.messages.map(\.id) == [item.id])
 
-        engine.show(second)
-        try #require(engine.snapshot.recentNotifications.first { $0.id == first.id }?.priority == .bot)
-        try #require(engine.snapshot.cards.isEmpty)
-
+        h.store.update { $0.filterMode = .humanOnly }
+        engine.applyFilterChanges()
         h.scheduler.advance(by: 60)
         #expect(engine.snapshot.snoozedCards.isEmpty)
         let visible = engine.snapshot.cards.flatMap(\.messages)
-        let expectedIDs = isVIP ? [first.id] : []
-        #expect(visible.map(\.id) == expectedIDs, "Visible priorities: \(visible.map(\.priority))")
+        #expect(visible.map(\.id) == (isVIP ? [item.id] : []))
+        #expect(visible.map(\.priority) == (isVIP ? [.bot] : []))
     }
 
     @Test(arguments: DisplayMode.allCases)
     func mutingOneRoomLeavesSameTitleSnoozesIntact(mode: DisplayMode) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
-        let first = makeNotif(title: "Shift handover", body: "Alex: Pending",
-                              deliveredDate: h.clock.now(), channelId: "9001")
-        let second = makeNotif(title: first.title, body: "Blair: Done",
-                               deliveredDate: h.clock.now(), channelId: "9002")
+        let first = makeNotif(title: "Shift handover", body: "Pending",
+                              deliveredDate: h.clock.now(), channelId: "9001", kind: .group, sender: "Alex")
+        let second = makeNotif(title: first.title, body: "Done",
+                               deliveredDate: h.clock.now(), channelId: "9002", kind: .group, sender: "Blair")
         h.engine.showBatch([first, second])
         let firstCardId = try #require(mode == .banner ? first.id : h.engine.snapshot.cards.first {
             $0.channelId == first.channelId
@@ -1601,7 +1457,8 @@ struct BoardEngineTests {
     @Test(arguments: [false, true])
     func temporaryMuteUndoPreservesPhotoPreview(completesWhileMuted: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
-        let item = makeNotif(title: "테스트", body: "사진을 보냈습니다.", deliveredDate: h.clock.now(), channelId: "123")
+        let item = makeNotif(title: "테스트", body: "사진을 보냈습니다.", deliveredDate: h.clock.now(), channelId: "123",
+                             mediaKind: .photo)
         let preview = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: Data([1]))
         try #require(h.engine.show(item).contains(.requestAttachmentEnrichment(notification: item, channelId: "123")))
 
@@ -1625,7 +1482,8 @@ struct BoardEngineTests {
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
     func dismissedPhotoPreviewIsAvailableOnExplicitRestore(mode: DisplayMode) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
-        let item = makeNotif(title: "테스트", body: "사진을 보냈습니다.", deliveredDate: h.clock.now(), channelId: "123")
+        let item = makeNotif(title: "테스트", body: "사진을 보냈습니다.", deliveredDate: h.clock.now(), channelId: "123",
+                             mediaKind: .photo)
         let preview = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: Data([1]))
         try #require(h.engine.show(item).contains(.requestAttachmentEnrichment(notification: item, channelId: "123")))
 
@@ -1654,7 +1512,8 @@ struct BoardEngineTests {
     @Test("A picture is attached only when it names the room of its message", arguments: [true, false])
     func pausedArrivalAcceptsPictureOnlyForItsRoom(wrongRoom: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll, isPaused: true))
-        let item = makeNotif(title: "Example", body: "Sender: 사진을 보냈습니다.", deliveredDate: h.clock.now(), channelId: "456")
+        let item = makeNotif(title: "Example", body: "사진을 보냈습니다.", deliveredDate: h.clock.now(), channelId: "456",
+                             kind: .group, sender: "Sender", mediaKind: .photo)
         try #require(h.engine.show(item).contains(.requestAttachmentEnrichment(notification: item, channelId: "456")))
         try #require(h.engine.snapshot.pausedArrivalCount == 1 && h.engine.snapshot.cards.isEmpty)
 
@@ -1683,8 +1542,9 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .dmAndMentionOnly,
                                                        mentionKeywords: rule.keywords, isPaused: paused))
         let engine = h.engine
-        var item = makeNotif(title: "Example", body: "Sender: 사진을 보냈습니다.",
-                             deliveredDate: h.clock.now(), channelId: "123", rule: rule, channelSeq: 7)
+        var item = makeNotif(title: "Example", body: "사진을 보냈습니다.",
+                             deliveredDate: h.clock.now(), channelId: "123", rule: rule, channelSeq: 7,
+                             kind: .group, sender: "Sender", mediaKind: .photo)
         item.roomReadAccountGeneration = 0
         if alreadyRead {
             engine.markRoomsRead([RoomReadReceipt(channelId: "123", through: 7)], tenantHost: nil, accountGeneration: 0)
@@ -1719,8 +1579,9 @@ struct BoardEngineTests {
         let engine = h.engine
         let old = NotificationAttachment(title: "승인 검토", text: "승인 요청",
                                          titleLink: "https://example.com/approve", colorHex: nil)
-        let item = makeNotif(title: "Example", body: "Sender: 배포 상태",
-                             deliveredDate: h.clock.now(), channelId: "123", attachment: old)
+        let item = makeNotif(title: "Example", body: "배포 상태",
+                             deliveredDate: h.clock.now(), channelId: "123", attachment: old,
+                             kind: .group, sender: "Sender")
         engine.show(item)
         let revision = NotificationAttachment(title: "취소 검토", text: "취소 요청",
                                               titleLink: "https://example.com/cancel", colorHex: nil)
@@ -1745,7 +1606,7 @@ struct BoardEngineTests {
         let reply = NotificationClassifier.makeNotification(
             title: "개발팀 | 운영", subtitle: nil, body: "배포 결과를 공유합니다.",
             deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId,
-            rule: MentionRule(), explicitSender: "김개발", inferSenderFromBody: false, thread: thread, channelSeq: 2
+            rule: MentionRule(), explicitSender: "김개발", thread: thread, channelSeq: 2
         )
         if reason == "read" { h.engine.markThreadRead(channelId: thread.channelId, through: 2) }
         if reason == "partiallyRead" { h.engine.markThreadRead(channelId: thread.channelId, through: 1) }
@@ -1756,11 +1617,12 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.recentNotifications.map(\.id) == (isShown || reason == "read" ? [reply.id] : []))
     }
 
-    @Test(arguments: ["스티커를 전송했습니다.", "이테스트: 이미지를 전송했습니다.", "사진을 보냈습니다."])
-    func mediaEnrichmentUpdatesVisibleNotification(body: String) {
+    @Test(arguments: [(MediaKind.sticker, "스티커를 전송했습니다."), (.photo, "사진을 보냈습니다.")])
+    func mediaEnrichmentUpdatesVisibleNotification(mediaKind: MediaKind, body: String) {
         for mode in [DisplayMode.dedicatedBoard, .banner] {
             let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
-            let item = makeNotif(title: "테스트", body: body, deliveredDate: h.clock.now(), channelId: "123")
+            let item = makeNotif(title: "테스트", body: body, deliveredDate: h.clock.now(), channelId: "123",
+                                 kind: .group, sender: "이테스트", mediaKind: mediaKind)
             let effects = h.engine.show(item)
             #expect(effects.contains(.requestAttachmentEnrichment(notification: item, channelId: "123")))
             let preview = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: Data([1]))
@@ -1783,8 +1645,9 @@ struct BoardEngineTests {
         var ids: [UUID] = []
         for link in links {
             let item = makeNotif(
-                title: "Grafana Alerts", body: "Grafana: [FIRING:1] Alert", deliveredDate: h.clock.now(), channelId: "123",
-                attachment: NotificationAttachment(title: "Incident", text: "Investigate", titleLink: link, colorHex: nil)
+                title: "Grafana Alerts", body: "[FIRING:1] Alert", deliveredDate: h.clock.now(), channelId: "123",
+                attachment: NotificationAttachment(title: "Incident", text: "Investigate", titleLink: link, colorHex: nil),
+                kind: .bot, sender: "Grafana"
             )
             try #require(item.priority == .bot)
             h.engine.show(item)
@@ -1803,8 +1666,9 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, enableOnDeviceSummary: true))
         let items = (1...3).map { index in
             makeNotif(title: "Example",
-                      body: substantive ? "Sender: Compare report \(index)" : "Sender: 스티커를 보냈습니다.",
-                      deliveredDate: h.clock.now().addingTimeInterval(Double(index)), channelId: "123")
+                      body: substantive ? "Compare report \(index)" : "스티커를 보냈습니다.",
+                      deliveredDate: h.clock.now().addingTimeInterval(Double(index)), channelId: "123",
+                      kind: .group, sender: "Sender", mediaKind: substantive ? nil : .sticker)
         }
         try #require(items.allSatisfy { ($0.mediaKind == .sticker) == !substantive })
         let effects = h.engine.showBatch(items)
@@ -1818,8 +1682,8 @@ struct BoardEngineTests {
     @Test(arguments: ["free slot", "dismiss", "read", "manual", "early manual", "mode", "lock", "pause"])
     func snoozedBotWakeAtCapacity(trigger: String) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
-        let bot = makeNotif(title: "Grafana Alerts", body: "Grafana: [FIRING:1] Alert",
-                            deliveredDate: h.clock.now(), channelId: "123")
+        let bot = makeNotif(title: "Grafana Alerts", body: "[FIRING:1] Alert",
+                            deliveredDate: h.clock.now(), channelId: "123", kind: .bot, sender: "Grafana")
         try #require(bot.priority == .bot)
         h.engine.show(bot)
         h.engine.snoozeCard(cardId: bot.id, duration: 60)
@@ -1892,8 +1756,9 @@ struct BoardEngineTests {
         let engine = h.engine
         let rule = MentionRule(keywords: ["@담당"])
         func message(_ id: Int64) -> DoorayNotification {
-            makeNotif(title: "Room \(id)", body: "Sender: @담당 Notice",
-                      deliveredDate: h.clock.now(), channelId: String(id), rule: rule)
+            makeNotif(title: "Room \(id)", body: "@담당 Notice",
+                      deliveredDate: h.clock.now(), channelId: String(id), rule: rule,
+                      kind: .group, sender: "Sender")
         }
         let lockedArrival = message(1)
         engine.setScreenLocked(true)
@@ -1913,7 +1778,7 @@ struct BoardEngineTests {
     func lockedPictureArrivalPreservesBannerSnooze(unlockAfterDeadline: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@Demo"]))
         let item = makeNotif(title: "Dooray! News", body: "사진을 보냈습니다.",
-                             deliveredDate: h.clock.now(), channelId: "1")
+                             deliveredDate: h.clock.now(), channelId: "1", kind: .bot, mediaKind: .photo)
         let delivery = h.engine.show(item)
         try #require(delivery.contains(.requestAttachmentEnrichment(notification: item, channelId: "1")))
         h.engine.snoozeCard(cardId: item.id, duration: 60)
@@ -1953,8 +1818,8 @@ struct BoardEngineTests {
     func wakeAllKeepsOverflowInSnooze(hidden: Bool, overdue: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let items = (1...5).map { index in
-            makeNotif(title: "Grafana Alerts \(index)", body: "Grafana: [FIRING:1] Alert",
-                      deliveredDate: h.clock.now(), channelId: String(index))
+            makeNotif(title: "Grafana Alerts \(index)", body: "[FIRING:1] Alert",
+                      deliveredDate: h.clock.now(), channelId: String(index), kind: .bot, sender: "Grafana")
         }
         for (index, item) in items.enumerated() {
             h.engine.show(item)
@@ -2018,8 +1883,8 @@ struct BoardEngineTests {
     @Test
     func blockedSnoozeDoesNotDelayLaterWake() throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
-        let bot = makeNotif(title: "Grafana Alerts", body: "Grafana: [FIRING:1] Alert",
-                            deliveredDate: h.clock.now(), channelId: "123")
+        let bot = makeNotif(title: "Grafana Alerts", body: "[FIRING:1] Alert",
+                            deliveredDate: h.clock.now(), channelId: "123", kind: .bot, sender: "Grafana")
         let later = makeNotif(title: "Later", body: "Direct message",
                               deliveredDate: h.clock.now(), channelId: "124")
         try #require(bot.priority == .bot && later.priority == .dm)
@@ -2077,8 +1942,9 @@ struct BoardEngineTests {
     func muteUndoRetriesWhenPinnedBoardOpens(temporary: Bool, stateBeforeOpening: String) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
         let engine = h.engine
-        let item = makeNotif(title: "Muted room", body: "Sender: Pending work",
-                             deliveredDate: h.clock.now(), channelId: "1", account: 0)
+        let item = makeNotif(title: "Muted room", body: "Pending work",
+                             deliveredDate: h.clock.now(), channelId: "1", account: 0,
+                             kind: .group, sender: "Sender")
         engine.show(item)
         let card = try #require(engine.snapshot.cards.first)
         let target = try #require(engine.roomMuteTarget(for: item))
@@ -2111,8 +1977,8 @@ struct BoardEngineTests {
     @Test func overdueSnoozeDoesNotDisplaceMuteUndoFromSameOpening() throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
         let engine = h.engine
-        let muted = makeNotif(title: "Muted room", body: "Sender: An ordinary message",
-                              deliveredDate: h.clock.now(), channelId: "1")
+        let muted = makeNotif(title: "Muted room", body: "An ordinary message",
+                              deliveredDate: h.clock.now(), channelId: "1", kind: .group, sender: "Sender")
         let snoozed = makeNotif(title: "Deferred", body: "Direct message",
                                 deliveredDate: h.clock.now(), channelId: "2")
         engine.show(muted)
@@ -2139,8 +2005,8 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
         let engine = h.engine
         let now = h.clock.now()
-        let due = makeNotif(title: "Grafana Alerts", body: "Grafana: [FIRING:1] Alert",
-                            deliveredDate: now, channelId: "1001")
+        let due = makeNotif(title: "Grafana Alerts", body: "[FIRING:1] Alert",
+                            deliveredDate: now, channelId: "1001", kind: .bot, sender: "Grafana")
         let future = makeNotif(title: "Later", body: "Later reminder",
                                deliveredDate: now, channelId: "1002")
         try #require(due.priority == .bot)
@@ -2205,8 +2071,9 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, mentionKeywords: ["@김개발"]))
         let engine = h.engine
         let now = h.clock.now()
-        let deferred = makeNotif(title: "Deferred | Topic", body: "Sender: Earlier note",
-                                 deliveredDate: now.addingTimeInterval(-10), channelId: "1")
+        let deferred = makeNotif(title: "Deferred | Topic", body: "Earlier note",
+                                 deliveredDate: now.addingTimeInterval(-10), channelId: "1",
+                                 kind: .group, sender: "Sender")
         try #require(deferred.priority == .group)
         engine.show(deferred)
         let deferredID = try #require(engine.snapshot.cards.first?.id)
@@ -2215,8 +2082,9 @@ struct BoardEngineTests {
             _ = engine.muteRoom(muteTarget)
         } else {
             engine.snoozeCard(cardId: deferredID, duration: 60)
-            let strongerDeferred = makeNotif(title: "Another deferred | Topic", body: "Sender: Later note",
-                                             deliveredDate: now.addingTimeInterval(-5), channelId: "3")
+            let strongerDeferred = makeNotif(title: "Another deferred | Topic", body: "Later note",
+                                             deliveredDate: now.addingTimeInterval(-5), channelId: "3",
+                                             kind: .group, sender: "Sender")
             try #require(strongerDeferred.priority == .group)
             engine.show(strongerDeferred)
             engine.snoozeCard(cardId: try #require(engine.snapshot.cards.first?.id), duration: 61)
@@ -2227,14 +2095,14 @@ struct BoardEngineTests {
         let pins = try fillPinnedBoard(engine, now: now, count: 29)
         let thread = ThreadIdentity(channelId: "2", parentRoom: "Room", topic: "Topic")
         func reply(_ seq: Int64, body: String, date: Date) -> DoorayNotification {
-            var item = makeNotif(title: "Room | Topic", body: body, deliveredDate: date, channelId: thread.channelId)
+            var item = makeNotif(title: "Room | Topic", body: body, deliveredDate: date, channelId: thread.channelId,
+                                 kind: .group, sender: "Sender")
             item.thread = thread
             item.channelSeq = seq
             return item
         }
-        var read = reply(1, body: change == .dropsLatestDate ? "Sender: Read this" : "Sender: @김개발 Read this",
-                         date: now)
-        var survivor = reply(2, body: change == .retainsMention ? "Sender: @김개발 Keep this" : "Sender: Keep this",
+        var read = reply(1, body: change == .dropsLatestDate ? "Read this" : "@김개발 Read this", date: now)
+        var survivor = reply(2, body: change == .retainsMention ? "@김개발 Keep this" : "Keep this",
                              date: now.addingTimeInterval(-20))
         if !isThread {
             read.thread = nil
@@ -2284,8 +2152,8 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@김개발"]))
         let engine = h.engine
         let now = h.clock.now()
-        let deferred = makeNotif(title: "Deferred | Topic", body: "Sender: Earlier note",
-                                 deliveredDate: now, channelId: "101")
+        let deferred = makeNotif(title: "Deferred | Topic", body: "Earlier note",
+                                 deliveredDate: now, channelId: "101", kind: .group, sender: "Sender")
         try #require(deferred.priority == .group)
         engine.show(deferred)
         engine.snoozeCard(cardId: deferred.id, duration: 60)
@@ -2293,13 +2161,14 @@ struct BoardEngineTests {
 
         let thread = ThreadIdentity(channelId: "102", parentRoom: "Room", topic: "Topic")
         func reply(_ seq: Int64, body: String) -> DoorayNotification {
-            var item = makeNotif(title: "Room | Topic", body: body, deliveredDate: now, channelId: thread.channelId)
+            var item = makeNotif(title: "Room | Topic", body: body, deliveredDate: now, channelId: thread.channelId,
+                                 kind: .group, sender: "Sender")
             item.thread = thread
             item.channelSeq = seq
             return item
         }
-        let read = reply(1, body: "Sender: @김개발 Read this")
-        let survivor = reply(2, body: retainsMention ? "Sender: @김개발 Keep this" : "Sender: Keep this")
+        let read = reply(1, body: "@김개발 Read this")
+        let survivor = reply(2, body: retainsMention ? "@김개발 Keep this" : "Keep this")
         let otherGroups = (3...5).map { index in
             makeNotif(title: "Person \(index)", body: "Direct message \(index)",
                       deliveredDate: now, channelId: String(index))
@@ -2325,12 +2194,14 @@ struct BoardEngineTests {
         let title = "Room | Topic"
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
         let engine = h.engine
-        let deferred = makeNotif(title: "Deferred", body: "Sender: Earlier note",
-                                 deliveredDate: h.clock.now().addingTimeInterval(-10), channelId: "1")
+        let deferred = makeNotif(title: "Deferred", body: "Earlier note",
+                                 deliveredDate: h.clock.now().addingTimeInterval(-10), channelId: "1",
+                                 kind: .group, sender: "Sender")
         engine.show(deferred)
         engine.snoozeCard(cardId: try #require(engine.snapshot.cards.first?.id), duration: 60)
         let pinned = try fillPinnedBoard(engine, now: h.clock.now(), count: 29)
-        let late = makeNotif(title: title, body: "Sender: Photo", deliveredDate: h.clock.now(), channelId: "2")
+        let late = makeNotif(title: title, body: "Photo", deliveredDate: h.clock.now(), channelId: "2",
+                             kind: .group, sender: "Sender")
         engine.muteRoom(.conversation("3"))
         engine.show(late)
         try #require(engine.snapshot.cards.count == 30)
@@ -2353,7 +2224,7 @@ struct BoardEngineTests {
 
     enum BoardRankCorrection: CaseIterable {
         case keywordFilter, mentionRule, vipRule
-        case threadConfirmation, roomMute, autoExpiry, learnedBroadcast, batchReplacement
+        case threadConfirmation, roomMute, autoExpiry
     }
 
     @Test(arguments: BoardRankCorrection.allCases, [false, true])
@@ -2367,8 +2238,8 @@ struct BoardEngineTests {
         let engine = h.engine
         let now = h.clock.now()
         let deferred = makeNotif(title: change == .autoExpiry ? "Deferred" : "Deferred | Topic",
-                                 body: change == .autoExpiry ? "Earlier note" : "Sender: Earlier note",
-                                 deliveredDate: now.addingTimeInterval(-10), channelId: "1")
+                                 body: "Earlier note", deliveredDate: now.addingTimeInterval(-10), channelId: "1",
+                                 kind: change == .autoExpiry ? .dm : .group)
         try #require(deferred.priority == (change == .autoExpiry ? .dm : .group))
         engine.show(deferred)
         let deferredID = try #require(engine.snapshot.cards.first?.id)
@@ -2381,30 +2252,21 @@ struct BoardEngineTests {
 
         let pins = try fillPinnedBoard(engine, now: now, count: 29)
         let old = makeNotif(title: change == .autoExpiry ? "Resident" : title,
-                            body: change == .autoExpiry ? "Surviving message" : "Sender: Surviving message",
-                            deliveredDate: now.addingTimeInterval(-20), channelId: "2")
+                            body: "Surviving message", deliveredDate: now.addingTimeInterval(-20), channelId: "2",
+                            kind: change == .autoExpiry ? .dm : .group)
         try #require(old.priority == (change == .autoExpiry ? .dm : .group))
         let laterBody: String
         switch change {
-        case .mentionRule: laterBody = "Sender: @김개발 Read this"
-        case .keywordFilter: laterBody = "Sender: private marker"
-        case .threadConfirmation: laterBody = "Sender: Ordinary reply"
-        case .learnedBroadcast, .batchReplacement: laterBody = "커스텀알람"
-        default: laterBody = "Sender: Later message"
+        case .mentionRule: laterBody = "@김개발 Read this"
+        case .keywordFilter: laterBody = "private marker"
+        case .threadConfirmation: laterBody = "Ordinary reply"
+        default: laterBody = "Later message"
         }
-        let losesPriorityOrVIP = [.vipRule, .mentionRule, .threadConfirmation,
-                                 .learnedBroadcast, .batchReplacement].contains(change)
-        let isBroadcast = change == .learnedBroadcast || change == .batchReplacement
-        var later = makeNotif(title: isBroadcast ? "Resident" : title, body: laterBody,
+        let losesPriorityOrVIP = [.vipRule, .mentionRule, .threadConfirmation].contains(change)
+        let later = makeNotif(title: title, body: laterBody,
                               deliveredDate: losesPriorityOrVIP ? now.addingTimeInterval(-15) : now,
-                              channelId: "2")
-        if change == .threadConfirmation {
-            // Thread identity supersedes the earlier direct-opponent evidence, not the delivered body.
-            later.hasVerifiedDirectOpponent = true
-            later.priority = NotificationClassifier.priority(for: later, rule: h.store.load().mentionRule)
-            try #require(later.priority == .dm)
-        }
-        if isBroadcast { try #require(later.priority == .dm) }
+                              channelId: "2", kind: change == .threadConfirmation ? .dm : .group)
+        if change == .threadConfirmation { try #require(later.priority == .dm) }
         if change == .autoExpiry { try #require(later.priority == .group) }
         engine.showBatch([old, later])
         let resident = try #require(engine.snapshot.cards.first { !$0.isPinned })
@@ -2435,23 +2297,6 @@ struct BoardEngineTests {
         case .autoExpiry:
             h.clock.set(now.addingTimeInterval(1_801))
             effects = engine.pruneExpiredNotifications()
-        case .learnedBroadcast, .batchReplacement:
-            let broadcast = makeNotif(title: "Another room", body: laterBody, deliveredDate: now, channelId: "3")
-            if change == .batchReplacement {
-                let replacement = makeNotif(title: "New | Topic", body: "Sender: A new note",
-                                            deliveredDate: now, channelId: "4")
-                effects = engine.showBatch([broadcast, replacement])
-                let active = engine.snapshot.cards.filter { !$0.isPinned }
-                #expect(active.flatMap(\.messages).map(\.id) == [replacement.id])
-                #expect(Set(engine.snapshot.cards.filter(\.isPinned).map(\.id)) == pins)
-                #expect(engine.snapshot.snoozedCards.count == (muteUndo ? 0 : 1))
-                #expect(effects.last == .renderBoard(engine.snapshot))
-                #expect(h.scheduler.pendingCount == 0)
-                engine.dismissCard(cardId: try #require(active.first?.id))
-                #expect(Set(engine.snapshot.cards.map(\.id)) == pins.union([deferredID]))
-                return
-            }
-            effects = engine.show(broadcast)
         }
         #expect(Set(engine.snapshot.cards.map(\.id)) == pins.union([deferredID]))
         let restored = engine.snapshot.cards.first { $0.id == deferredID }
@@ -2466,8 +2311,9 @@ struct BoardEngineTests {
     func wakeOnPinnedBoardRetainsSnoozeUntilRoomOpens(action: String) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, mentionKeywords: ["@Demo"]))
         let engine = h.engine
-        let item = makeNotif(title: "Deferred", body: "Photo: 사진을 보냈습니다.",
-                             deliveredDate: h.clock.now(), channelId: "1")
+        let item = makeNotif(title: "Deferred", body: "사진을 보냈습니다.",
+                             deliveredDate: h.clock.now(), channelId: "1",
+                             kind: .group, sender: "Photo", mediaKind: .photo)
         engine.show(item)
         let id = try #require(engine.snapshot.cards.first?.id)
         engine.snoozeCard(cardId: id, duration: 60)
@@ -2487,8 +2333,9 @@ struct BoardEngineTests {
             #expect(result.applied)
             #expect(engine.snapshot.snoozedCards.first?.card.messages.first?.attachment == attachment)
         case "new delivery":
-            let later = makeNotif(title: item.title, body: "Sender: Another message",
-                                  deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "1")
+            let later = makeNotif(title: item.title, body: "Another message",
+                                  deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "1",
+                                  kind: .group, sender: "Sender")
             engine.show(later)
         default: return
         }
@@ -2520,7 +2367,8 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
         let engine = h.engine
         let item = makeNotif(title: "Grafana Alerts",
-                             body: "Grafana: [FIRING:1] Alert", deliveredDate: h.clock.now(), channelId: "1")
+                             body: "[FIRING:1] Alert", deliveredDate: h.clock.now(), channelId: "1",
+                             kind: .bot, sender: "Grafana")
         let future = makeNotif(title: "Later", body: "Direct message",
                                deliveredDate: h.clock.now(), channelId: "2")
         try #require(item.priority == .bot)
@@ -2540,8 +2388,9 @@ struct BoardEngineTests {
             residents = (3...6).map { index in
                 let isBot = state == "eviction" && index == 3
                 return makeNotif(title: isBot ? "Grafana Other" : "Person \(index)",
-                                 body: isBot ? "Grafana: [FIRING:2] Other" : "Direct message \(index)",
-                                 deliveredDate: h.clock.now(), channelId: String(index))
+                                 body: isBot ? "[FIRING:2] Other" : "Direct message \(index)",
+                                 deliveredDate: h.clock.now(), channelId: String(index),
+                                 kind: isBot ? .bot : .dm, sender: isBot ? "Grafana" : nil)
             }
             engine.setDisplayMode(.banner)
             engine.showBatch(residents)
@@ -2600,8 +2449,9 @@ struct BoardEngineTests {
         ))
         let engine = h.engine
         let existingPins = try fillPinnedBoard(engine, now: h.clock.now(), count: 29)
-        let item = makeNotif(title: "Deferred", body: "Sender: 사진을 보냈습니다.",
-                             deliveredDate: h.clock.now(), channelId: "1")
+        let item = makeNotif(title: "Deferred", body: "사진을 보냈습니다.",
+                             deliveredDate: h.clock.now(), channelId: "1",
+                             kind: .group, sender: "Sender", mediaKind: .photo)
         try #require(item.priority == .group)
         try #require(engine.show(item).contains(.requestAttachmentEnrichment(notification: item, channelId: "1")))
         let original = try #require(engine.snapshot.cards.first { $0.messages.contains { $0.id == item.id } })
@@ -2609,8 +2459,8 @@ struct BoardEngineTests {
         engine.snoozeCard(cardId: original.id, duration: 60)
         let snooze = try #require(engine.snapshot.snoozedCards.first)
         try #require(snooze.card.isPinned && snooze.card.id == original.id)
-        let last = makeNotif(title: "Last pin", body: "Sender: Last message",
-                             deliveredDate: h.clock.now(), channelId: "130")
+        let last = makeNotif(title: "Last pin", body: "Last message",
+                             deliveredDate: h.clock.now(), channelId: "130", kind: .group, sender: "Sender")
         engine.show(last)
         let lastCard = try #require(engine.snapshot.cards.first { $0.messages.contains { $0.id == last.id } })
         engine.togglePin(cardId: lastCard.id)
@@ -2652,8 +2502,8 @@ struct BoardEngineTests {
     func pinnedBannerWakeProtectsFullBoard(wake: BannerWake) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
         let engine = h.engine
-        let item = makeNotif(title: "Deferred", body: "Sender: @김개발 please review",
-                             deliveredDate: h.clock.now(), channelId: "1")
+        let item = makeNotif(title: "Deferred", body: "@김개발 please review",
+                             deliveredDate: h.clock.now(), channelId: "1", kind: .group, sender: "Sender")
         try #require(item.priority == .mention)
         engine.show(item)
         let original = try #require(engine.snapshot.cards.first)
@@ -2692,8 +2542,8 @@ struct BoardEngineTests {
     func incomingBannerWakeKeepsOriginalPin(fullBoard: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
         let engine = h.engine
-        let older = makeNotif(title: "Deferred", body: "Sender: @김개발 please review",
-                              deliveredDate: h.clock.now(), channelId: "1")
+        let older = makeNotif(title: "Deferred", body: "@김개발 please review",
+                              deliveredDate: h.clock.now(), channelId: "1", kind: .group, sender: "Sender")
         engine.show(older)
         let original = try #require(engine.snapshot.cards.first)
         engine.togglePin(cardId: original.id)
@@ -2702,8 +2552,9 @@ struct BoardEngineTests {
         let pins = try fillPinnedBoard(engine, now: h.clock.now(), count: fullBoard ? 30 : 29)
         engine.setDisplayMode(.banner)
         h.clock.advance(by: 1)
-        let newer = makeNotif(title: older.title, body: "Sender: Follow-up",
-                              deliveredDate: h.clock.now(), channelId: older.channelId)
+        let newer = makeNotif(title: older.title, body: "Follow-up",
+                              deliveredDate: h.clock.now(), channelId: older.channelId,
+                              kind: .group, sender: "Sender")
         let effects = engine.show(newer)
 
         var remainingPins = pins
@@ -2733,8 +2584,8 @@ struct BoardEngineTests {
     @Test func resnoozingWokenPinnedBannerKeepsPinButDismissUndoDoesNotRepin() throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
         let engine = h.engine
-        let item = makeNotif(title: "Deferred", body: "Sender: Earlier message",
-                             deliveredDate: h.clock.now(), channelId: "1")
+        let item = makeNotif(title: "Deferred", body: "Earlier message",
+                             deliveredDate: h.clock.now(), channelId: "1", kind: .group, sender: "Sender")
         engine.show(item)
         let original = try #require(engine.snapshot.cards.first)
         engine.togglePin(cardId: original.id)
@@ -2772,8 +2623,9 @@ struct BoardEngineTests {
     @Test func undoMergesIntoPinnedConversationEvenAtCapacity() throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
         let engine = h.engine
-        let item = makeNotif(title: "Pinned 101", body: "Sender: Earlier message",
-                             deliveredDate: h.clock.now().addingTimeInterval(-1), channelId: "101", account: 0)
+        let item = makeNotif(title: "Pinned 101", body: "Earlier message",
+                             deliveredDate: h.clock.now().addingTimeInterval(-1), channelId: "101", account: 0,
+                             kind: .group, sender: "Sender")
         engine.show(item)
         let previous = try #require(engine.snapshot.cards.first)
         engine.dismissCard(cardId: previous.id)
@@ -2845,7 +2697,7 @@ struct BoardEngineTests {
         let now = h.clock.now()
         let bots = (101...130).map { index in
             makeNotif(title: "Dooray! News", body: "Bot \(index)",
-                      deliveredDate: now.addingTimeInterval(Double(index)), channelId: String(index))
+                      deliveredDate: now.addingTimeInterval(Double(index)), channelId: String(index), kind: .bot)
         }
         engine.showBatch(bots)
         let residents = engine.snapshot.cards
@@ -2855,7 +2707,7 @@ struct BoardEngineTests {
         let dm = makeNotif(title: "Person", body: "Direct message",
                            deliveredDate: now, channelId: "1")
         let laterBot = makeNotif(title: "Dooray! News", body: "Later bot",
-                                 deliveredDate: now.addingTimeInterval(140), channelId: "2")
+                                 deliveredDate: now.addingTimeInterval(140), channelId: "2", kind: .bot)
         try #require(dm.priority == .dm && laterBot.priority == .bot)
 
         engine.setDisplayMode(.banner)
@@ -2886,8 +2738,9 @@ struct BoardEngineTests {
         let engine = h.engine
         let pins = try fillPinnedBoard(engine, now: h.clock.now())
         let matching = try #require(engine.snapshot.cards.first { $0.channelId == "101" })
-        let sameRoom = makeNotif(title: matching.title, body: "Sender: Follow-up",
-                                 deliveredDate: h.clock.now().addingTimeInterval(1), channelId: matching.channelId, account: 0)
+        let sameRoom = makeNotif(title: matching.title, body: "Follow-up",
+                                 deliveredDate: h.clock.now().addingTimeInterval(1), channelId: matching.channelId, account: 0,
+                                 kind: .group, sender: "Sender")
         let waiting = makeNotif(title: "Waiting", body: "Direct message",
                                 deliveredDate: h.clock.now(), channelId: "2")
         let unrelated = makeNotif(title: "Unrelated", body: "Direct message",
@@ -2958,8 +2811,9 @@ struct BoardEngineTests {
 
     private func fillPinnedBoard(_ engine: BoardEngine, now: Date, count: Int = 30) throws -> Set<UUID> {
         for index in 101..<(101 + count) {
-            let item = makeNotif(title: "Pinned \(index)", body: "Sender: Message \(index)",
-                                 deliveredDate: now, channelId: String(index), account: 0)
+            let item = makeNotif(title: "Pinned \(index)", body: "Message \(index)",
+                                 deliveredDate: now, channelId: String(index), account: 0,
+                                 kind: .group, sender: "Sender")
             engine.show(item)
             let card = try #require(engine.snapshot.cards.first { $0.messages.contains { $0.id == item.id } })
             engine.togglePin(cardId: card.id)
@@ -3012,7 +2866,10 @@ struct BoardEngineTests {
         rule: MentionRule = MentionRule(keywords: ["@김개발"]),
         channelSeq: Int64? = nil,
         // The server reports reads per account, so a fixture that `readRoom` retires names its account.
-        account: UInt64? = nil
+        account: UInt64? = nil,
+        kind: MessageKind = .dm,
+        sender: String? = nil,
+        mediaKind: MediaKind? = nil
     ) -> DoorayNotification {
         var item = NotificationClassifier.makeNotification(
             id: id,
@@ -3024,7 +2881,10 @@ struct BoardEngineTests {
             channelId: channelId ?? (isTest ? nil : FixtureRoom.id(titled: title)),
             attachment: attachment,
             rule: rule,
-            channelSeq: channelSeq ?? (isTest ? nil : FixtureRoom.nextSequence())
+            explicitSender: sender,
+            channelSeq: channelSeq ?? (isTest ? nil : FixtureRoom.nextSequence()),
+            messageKind: kind,
+            mediaKind: mediaKind, botSenderID: kind == .bot ? "777" : nil
         )
         item.roomReadAccountGeneration = account
         return item
@@ -3046,8 +2906,9 @@ struct BoardEngineTests {
         let engine = h.engine
         let now = h.clock.now()
         let older = (1...2).map { index in
-            makeNotif(title: "Example", body: "Sender: Message \(index)",
-                      deliveredDate: now.addingTimeInterval(Double(index)), channelId: "123")
+            makeNotif(title: "Example", body: "Message \(index)",
+                      deliveredDate: now.addingTimeInterval(Double(index)), channelId: "123",
+                      kind: .group, sender: "Sender")
         }
         engine.showBatch(older)
         engine.snoozeCard(cardId: older[1].id, duration: 60)
@@ -3060,8 +2921,9 @@ struct BoardEngineTests {
         }
         try #require(engine.visibleCount == 4)
 
-        let mention = makeNotif(title: "Example", body: "Sender: @김개발 check",
-                                deliveredDate: now.addingTimeInterval(7), channelId: "123")
+        let mention = makeNotif(title: "Example", body: "@김개발 check",
+                                deliveredDate: now.addingTimeInterval(7), channelId: "123",
+                                kind: .group, sender: "Sender")
         try #require(mention.priority == .mention)
         engine.show(mention)
 
@@ -3077,8 +2939,9 @@ struct BoardEngineTests {
         let now = h.clock.now()
         func bot(_ number: Int) -> DoorayNotification {
             makeNotif(title: "Grafana Alerts",
-                      body: "Grafana: [FIRING:1] Alert \(number)",
-                      deliveredDate: now.addingTimeInterval(Double(number)), channelId: "123")
+                      body: "[FIRING:1] Alert \(number)",
+                      deliveredDate: now.addingTimeInterval(Double(number)), channelId: "123",
+                      kind: .bot, sender: "Grafana")
         }
         let older = [bot(1), bot(2)]
         let incoming = bot(7)
@@ -3115,14 +2978,16 @@ struct BoardEngineTests {
     func testNotificationsGroupById(mode: DisplayMode) {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
         let now = h.clock.now()
-        let first = makeNotif(title: "Weekly Updates", body: "Alex: Schedule posted",
-                              deliveredDate: now, isTest: true, channelId: "901")
-        let second = makeNotif(title: "Renamed", body: "Blair: Notes published",
-                               deliveredDate: now.addingTimeInterval(1), isTest: true, channelId: "901")
-        let other = makeNotif(title: first.title, body: "Blair: Notes published",
-                              deliveredDate: now.addingTimeInterval(2), isTest: true)
-        let server = makeNotif(title: first.title, body: "Dana: Real message",
-                               deliveredDate: now.addingTimeInterval(3), channelId: "901")
+        let first = makeNotif(title: "Weekly Updates", body: "Schedule posted",
+                              deliveredDate: now, isTest: true, channelId: "901", kind: .group, sender: "Alex")
+        let second = makeNotif(title: "Renamed", body: "Notes published",
+                               deliveredDate: now.addingTimeInterval(1), isTest: true, channelId: "901",
+                               kind: .group, sender: "Blair")
+        let other = makeNotif(title: first.title, body: "Notes published",
+                              deliveredDate: now.addingTimeInterval(2), isTest: true, kind: .group, sender: "Blair")
+        let server = makeNotif(title: first.title, body: "Real message",
+                               deliveredDate: now.addingTimeInterval(3), channelId: "901",
+                               kind: .group, sender: "Dana")
         h.engine.showBatch([first, second, other], bypassFilter: true)
         h.engine.show(server)
 
@@ -3194,8 +3059,8 @@ struct BoardEngineTests {
     func pausedReplayLeavesOnlyUnselectedCatchUp(mode: DisplayMode, hidden: Bool) throws {
         for action in ["all", "individual", "latest"] {
             let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
-            let seed = makeNotif(title: "Seed room", body: "Alex: Earlier notice",
-                                 deliveredDate: h.clock.now(), channelId: "101")
+            let seed = makeNotif(title: "Seed room", body: "Earlier notice",
+                                 deliveredDate: h.clock.now(), channelId: "101", kind: .group, sender: "Alex")
             h.engine.show(seed)
             if hidden {
                 if mode == .banner {
@@ -3208,10 +3073,12 @@ struct BoardEngineTests {
             }
 
             h.store.update { $0.isPaused = true }
-            let older = makeNotif(title: "Older room", body: "Blair: First paused notice",
-                                  deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "202")
-            let newer = makeNotif(title: "Newer room", body: "Dana: Second paused notice",
-                                  deliveredDate: h.clock.now().addingTimeInterval(2), channelId: "303")
+            let older = makeNotif(title: "Older room", body: "First paused notice",
+                                  deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "202",
+                                  kind: .group, sender: "Blair")
+            let newer = makeNotif(title: "Newer room", body: "Second paused notice",
+                                  deliveredDate: h.clock.now().addingTimeInterval(2), channelId: "303",
+                                  kind: .group, sender: "Dana")
             h.engine.showBatch([older, newer])
             try #require(h.engine.snapshot.pausedArrivalCount == 2)
             h.store.update { $0.isPaused = false }
@@ -3251,8 +3118,9 @@ struct BoardEngineTests {
     func pausedBoardReplayReservesRowsPerEligibleRoom(pausedCount: Int, separateRoom: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, isPaused: true))
         func note(_ index: Int, room: String = "101") -> DoorayNotification {
-            makeNotif(title: "Room \(room)", body: "Alex: Message \(index)",
-                      deliveredDate: h.clock.now().addingTimeInterval(Double(index)), channelId: room)
+            makeNotif(title: "Room \(room)", body: "Message \(index)",
+                      deliveredDate: h.clock.now().addingTimeInterval(Double(index)), channelId: room,
+                      kind: .group, sender: "Alex")
         }
 
         let paused = (1...pausedCount).map { note($0) }
@@ -3309,8 +3177,9 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, isPaused: true))
         let now = h.clock.now()
         let notes = (1...51).map { i in
-            makeNotif(title: "Room", body: "Alex: Message \(i)",
-                      deliveredDate: now.addingTimeInterval(Double(i)), channelId: "101")
+            makeNotif(title: "Room", body: "Message \(i)",
+                      deliveredDate: now.addingTimeInterval(Double(i)), channelId: "101",
+                      kind: .group, sender: "Alex")
         }
         h.engine.showBatch(notes)
         #expect(h.engine.snapshot.pausedArrivalCount == 50)
@@ -3336,8 +3205,9 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let e = h.engine
         func note(_ id: Int64, room: String? = nil, test: Bool = false) -> DoorayNotification {
-            makeNotif(title: room ?? "Room \(id)", body: "예시: 알림 \(id)", deliveredDate: h.clock.now(),
-                      isTest: test, channelId: room ?? String(id), account: test ? nil : 0)
+            makeNotif(title: room ?? "Room \(id)", body: "알림 \(id)", deliveredDate: h.clock.now(),
+                      isTest: test, channelId: room ?? String(id), account: test ? nil : 0,
+                      kind: .group, sender: "예시")
         }
         #expect(e.setBannerStackHidden(true).isEmpty)
         let a = note(1), b = note(2)
@@ -3401,10 +3271,10 @@ struct BoardEngineTests {
 
     @Test func wrappedServerBodySurvivesReclassification() throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
-        let wrapped = #"{"type":0,"text":"Sender: 확인했습니다."}"#
+        let wrapped = #"{"type":0,"text":"확인했습니다."}"#
         let server = NotificationClassifier.makeNotification(
-            title: "Example | Topic", subtitle: nil, body: "Sender: 확인했습니다.", deliveredDate: h.clock.now(),
-            isTest: false, channelId: "123", rule: MentionRule(),
+            title: "Example | Topic", subtitle: nil, body: "확인했습니다.", deliveredDate: h.clock.now(),
+            isTest: false, channelId: "123", rule: MentionRule(), explicitSender: "Sender",
             thread: ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic"),
             channelSeq: 3, originalBody: wrapped
         )
@@ -3422,8 +3292,8 @@ struct BoardEngineTests {
         let typed = #"{"type":0,"text":"예시 요청"}"#
         let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
         if !late { h.engine.confirmThreads([thread]) }
-        h.engine.show(makeNotif(title: "Example | Topic", body: "Sender: " + typed,
-                                deliveredDate: h.clock.now(), channelId: "123"))
+        h.engine.show(makeNotif(title: "Example | Topic", body: typed,
+                                deliveredDate: h.clock.now(), channelId: "123", kind: .group, sender: "Sender"))
         if late { h.engine.confirmThreads([thread]) }
         #expect(h.engine.snapshot.recentNotifications.map(\.thread) == [thread])
         #expect(h.engine.snapshot.recentNotifications.map(\.cleanBody) == [typed])
@@ -3434,14 +3304,14 @@ struct BoardEngineTests {
 
     private func serverRoomMessage(
         _ body: String, seq: Int64 = 12, title: String = "배포 알림", sender: String = "홍길동", at date: Date,
-        isDirect: Bool = false, mentionsMember: Bool = false, attachment: NotificationAttachment? = nil
+        kind: MessageKind = .group, mentionsMember: Bool = false, attachment: NotificationAttachment? = nil,
+        mediaKind: MediaKind? = nil
     ) -> DoorayNotification {
         var item = NotificationClassifier.makeNotification(
             title: title, subtitle: nil, body: body, deliveredDate: date, isTest: false, channelId: "101",
-            attachment: attachment, rule: MentionRule(), explicitSender: sender, inferSenderFromBody: false,
-            channelSeq: seq
+            attachment: attachment, rule: MentionRule(), explicitSender: sender, channelSeq: seq,
+            messageKind: kind, mediaKind: mediaKind, botSenderID: kind == .bot ? "777" : nil
         )
-        item.hasVerifiedDirectOpponent = isDirect
         item.hasDirectMemberMention = mentionsMember
         item.queuedMentionClassification = .init(rule: MentionRule())
         item.roomReadAccountGeneration = 0
@@ -3454,7 +3324,8 @@ struct BoardEngineTests {
             title: message.title, subtitle: message.subtitle, body: message.body, sender: message.sender,
             cleanBody: message.cleanBody, priority: message.priority, deliveredDate: message.deliveredDate,
             isTest: false, channelId: message.channelId, attachment: message.attachment, thread: message.thread,
-            channelSeq: message.channelSeq
+            channelSeq: message.channelSeq, messageKind: message.messageKind, mediaKind: message.mediaKind,
+            botSenderID: message.botSenderID
         )
         copy.tenantHost = message.tenantHost
         copy.roomReadAccountGeneration = message.roomReadAccountGeneration
@@ -3489,19 +3360,21 @@ struct BoardEngineTests {
         #expect(presented(effects).isEmpty && !effects.contains(.playHighPrioritySound))
     }
 
-    @Test("A repeated bot message keeps one receipt per server message when they are delivered again", arguments: DisplayMode.allCases)
-    func foldedServerRoomMessagesCountRedeliveryOnce(mode: DisplayMode) {
+    @Test("Repeated bot messages fold on the board within five minutes and never duplicate on redelivery",
+          arguments: DisplayMode.allCases, [300.0, 301.0])
+    func foldedServerRoomMessagesCountRedeliveryOnce(mode: DisplayMode, interval: TimeInterval) {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
-        let first = serverRoomMessage("서버 점검 중", seq: 12, title: "Deploy Alerts", sender: "Deploy Bot", at: h.clock.now())
-        let second = serverRoomMessage("서버 점검 중", seq: 13, title: "Deploy Alerts", sender: "Deploy Bot",
-                                       at: h.clock.now().addingTimeInterval(20))
-        h.engine.showBatch([first])
-        h.clock.advance(by: 20)
-        h.engine.showBatch([second])
-        let count = visibleRows(h.engine, mode).reduce(0) { $0 + $1.repeatCount }
+        let first = serverRoomMessage("서버 점검 중", seq: 12, at: h.clock.now(), kind: .bot)
+        h.engine.show(first)
+        h.clock.advance(by: interval)
+        let second = serverRoomMessage(first.body, seq: 13, at: h.clock.now(), kind: .bot)
+        h.engine.show(second)
+        let expectedCounts = mode == .dedicatedBoard && interval == 300 ? [2] : [1, 1]
+        #expect(visibleRows(h.engine, mode).map(\.repeatCount) == expectedCounts)
+
         h.clock.advance(by: 5)
         let effects = h.engine.showBatch([redelivered(first), redelivered(second)])
-        #expect(visibleRows(h.engine, mode).reduce(0) { $0 + $1.repeatCount } == count)
+        #expect(visibleRows(h.engine, mode).map(\.repeatCount) == expectedCounts)
         #expect(presented(effects).isEmpty)
     }
 
@@ -3530,7 +3403,7 @@ struct BoardEngineTests {
             return h.engine.snapshot.recentNotifications.first?.priority
         }
         #expect(priority { serverRoomMessage("확인했습니다", at: $0) } == .group)
-        #expect(priority { serverRoomMessage("확인했습니다", title: "홍길동", at: $0, isDirect: true) } == .dm)
+        #expect(priority { serverRoomMessage("확인했습니다", title: "홍길동", at: $0, kind: .dm) } == .dm)
         #expect(priority { serverRoomMessage("@동명이인 확인", at: $0, mentionsMember: true) } == .mention)
         #expect(priority { serverRoomMessage("@김개발 확인", at: $0) } == .mention)
         let attachment = NotificationAttachment(title: nil, text: "@김개발 확인", titleLink: nil, colorHex: nil)
@@ -3540,13 +3413,16 @@ struct BoardEngineTests {
     @Test("A server message asks for a preview image but not for attachments it already carries",
           arguments: DisplayMode.allCases, [false, true])
     func serverRoomMessageEnrichment(mode: DisplayMode, isPaused: Bool) {
-        func requests(_ body: String, sender: String) -> Int {
+        func requests(mediaKind: MediaKind?, attachment: NotificationAttachment? = nil) -> Int {
             let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, isPaused: isPaused))
-            let item = serverRoomMessage(body, title: "Deploy Alerts", sender: sender, at: h.clock.now())
+            let item = serverRoomMessage("[사진] example.png", at: h.clock.now(),
+                                         attachment: attachment, mediaKind: mediaKind)
             return h.engine.showBatch([item]).filter { if case .requestAttachmentEnrichment = $0 { return true }; return false }.count
         }
-        #expect(requests("배포 완료", sender: "Deploy Bot") == 0)
-        #expect(requests("[사진] example.png", sender: "홍길동") == 1 || isPaused)
+        #expect(requests(mediaKind: nil) == 0)
+        #expect(requests(mediaKind: .photo) == 1)
+        let preview = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: Data([1]))
+        #expect(requests(mediaKind: .photo, attachment: preview) == 0)
     }
 
     @Test("While paused, a message delivered twice waits as one arrival", arguments: DisplayMode.allCases)
@@ -3575,8 +3451,9 @@ struct BoardEngineTests {
         ]
         var expectedIDs: [UUID] = []
         for (index, example) in examples.enumerated() {
-            let note = makeNotif(title: "Team room \(index)", body: "Sender: \(example.body)",
-                                 deliveredDate: h.clock.now(), channelId: "\(index + 100)", rule: settings.mentionRule)
+            let note = makeNotif(title: "Team room \(index)", body: example.body,
+                                 deliveredDate: h.clock.now(), channelId: "\(index + 100)", rule: settings.mentionRule,
+                                 kind: .group, sender: "Sender")
             #expect(note.priority == example.priority)
             let effects = h.engine.show(note)
             if mode == .banner {
@@ -3596,11 +3473,10 @@ struct BoardEngineTests {
     ])
     func fencesAreRemovedFromTheDisplayBody(text: String, display: String) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
-        let raw = "예시: " + text
-        h.engine.show(makeNotif(title: "개발 | 공유", body: raw,
-                                deliveredDate: h.clock.now(), channelId: "123"))
+        h.engine.show(makeNotif(title: "개발 | 공유", body: text,
+                                deliveredDate: h.clock.now(), channelId: "123", kind: .group, sender: "예시"))
         let shown = try #require(h.engine.snapshot.cards.first?.messages.first)
-        #expect(shown.body == raw)
+        #expect(shown.body == text)
         #expect(shown.cleanBody == display)
     }
 
@@ -3679,8 +3555,10 @@ struct BoardEngineTests {
         let h = makeHarness()
         let now = h.clock.now()
         let dmNotif = makeNotif(title: "이디자인", body: "DM 확인 부탁해요", deliveredDate: now.addingTimeInterval(-30), channelId: "1001")
-        let groupNotif = makeNotif(title: "백엔드 채널", body: "최백엔드: PR 머지 완료", deliveredDate: now.addingTimeInterval(-20), channelId: "1002")
-        let botNotif = makeNotif(title: "Dooray! News", body: "Comment", deliveredDate: now.addingTimeInterval(-10), channelId: nil)
+        let groupNotif = makeNotif(title: "백엔드 채널", body: "PR 머지 완료", deliveredDate: now.addingTimeInterval(-20), channelId: "1002",
+                                   kind: .group, sender: "최백엔드")
+        let botNotif = makeNotif(title: "Dooray! News", body: "Comment", deliveredDate: now.addingTimeInterval(-10), channelId: nil,
+                                 kind: .bot)
 
         let effects = h.engine.showBatch([botNotif, groupNotif, dmNotif], bypassFilter: false)
         #expect(h.engine.snapshot.cards.count == 3)
@@ -3709,7 +3587,8 @@ struct BoardEngineTests {
             displayMode: .dedicatedBoard, vipChannelIds: isVIP ? ["333"] : []
         ))
         let engine = h.engine
-        let bot = makeNotif(title: room, body: "Comment", deliveredDate: h.clock.now(), channelId: "333")
+        let bot = makeNotif(title: room, body: "Comment", deliveredDate: h.clock.now(), channelId: "333",
+                            kind: .bot)
 
         engine.show(bot)
         let card = try #require(engine.snapshot.cards.first)
@@ -3730,8 +3609,10 @@ struct BoardEngineTests {
         let h = makeHarness()
         let now = h.clock.now()
         let dmNotif = makeNotif(title: "이디자인", body: "DM 확인", deliveredDate: now.addingTimeInterval(-30), channelId: "1001")
-        let groupNotif = makeNotif(title: "백엔드 채널", body: "최백엔드: PR 머지 완료", deliveredDate: now.addingTimeInterval(-20), channelId: "1002")
-        let botNotif = makeNotif(title: "Dooray! News", body: "Comment", deliveredDate: now.addingTimeInterval(-10), channelId: nil)
+        let groupNotif = makeNotif(title: "백엔드 채널", body: "PR 머지 완료", deliveredDate: now.addingTimeInterval(-20), channelId: "1002",
+                                   kind: .group, sender: "최백엔드")
+        let botNotif = makeNotif(title: "Dooray! News", body: "Comment", deliveredDate: now.addingTimeInterval(-10), channelId: nil,
+                                 kind: .bot)
         h.engine.showBatch([botNotif, groupNotif, dmNotif], bypassFilter: false)
 
         let botCardId = h.engine.snapshot.cards.first(where: { $0.title == "Dooray! News" })!.id
@@ -3747,7 +3628,8 @@ struct BoardEngineTests {
         let h = makeHarness()
         let now = h.clock.now()
         let dmNotif = makeNotif(title: "이디자인", body: "DM", deliveredDate: now, channelId: "1001")
-        let groupNotif = makeNotif(title: "백엔드 채널", body: "최백엔드: PR 머지 완료", deliveredDate: now, channelId: "1002")
+        let groupNotif = makeNotif(title: "백엔드 채널", body: "PR 머지 완료", deliveredDate: now, channelId: "1002",
+                                   kind: .group, sender: "최백엔드")
         h.engine.showBatch([dmNotif, groupNotif], bypassFilter: false)
 
         let beId = h.engine.snapshot.cards.first(where: { $0.title == "백엔드 채널" })!.id
@@ -3763,8 +3645,10 @@ struct BoardEngineTests {
     func duplicateSnoozeMergeAndReadSync() {
         let h = makeHarness()
         let now = h.clock.now()
-        let group2a = makeNotif(title: "모바일팀", body: "김모바일: 첫 메시지", deliveredDate: now.addingTimeInterval(-10), channelId: "2002", account: 0)
-        let group2b = makeNotif(title: "모바일팀", body: "김모바일: 두번째 메시지", deliveredDate: now, channelId: "2002", account: 0)
+        let group2a = makeNotif(title: "모바일팀", body: "첫 메시지", deliveredDate: now.addingTimeInterval(-10), channelId: "2002", account: 0,
+                                kind: .group, sender: "김모바일")
+        let group2b = makeNotif(title: "모바일팀", body: "두번째 메시지", deliveredDate: now, channelId: "2002", account: 0,
+                                kind: .group, sender: "김모바일")
 
         h.engine.showBatch([group2a], bypassFilter: false)
         let group2aId = h.engine.snapshot.cards.first(where: { $0.channelId == "2002" })!.id
@@ -3792,8 +3676,10 @@ struct BoardEngineTests {
     func incomingMessageWakesSnoozedAndPreservesMessages() {
         let h = makeHarness()
         let now = h.clock.now()
-        let group3a = makeNotif(title: "QA팀", body: "최QA: 기존 알림", deliveredDate: now.addingTimeInterval(-15), channelId: "2004")
-        let group3b = makeNotif(title: "QA팀", body: "최QA: 신규 알림", deliveredDate: now, channelId: "2004")
+        let group3a = makeNotif(title: "QA팀", body: "기존 알림", deliveredDate: now.addingTimeInterval(-15), channelId: "2004",
+                                kind: .group, sender: "최QA")
+        let group3b = makeNotif(title: "QA팀", body: "신규 알림", deliveredDate: now, channelId: "2004",
+                                kind: .group, sender: "최QA")
 
         h.engine.showBatch([group3a], bypassFilter: false)
         let qaId = h.engine.snapshot.cards.first(where: { $0.channelId == "2004" })!.id
@@ -3825,7 +3711,8 @@ struct BoardEngineTests {
         let now = h.clock.now()
         let httpAtt = NotificationAttachment(title: "t", text: nil, titleLink: "https://example.dooray.com/task/1", colorHex: "#6a7dd0")
         let unreadDM = makeNotif(title: "김리뷰", body: "PR 확인 부탁해요", deliveredDate: now, channelId: "5001", account: 0)
-        let unreadNews = makeNotif(title: "Dooray! News", body: "Comment", deliveredDate: now.addingTimeInterval(-5), channelId: "5002", attachment: httpAtt)
+        let unreadNews = makeNotif(title: "Dooray! News", body: "Comment", deliveredDate: now.addingTimeInterval(-5), channelId: "5002", attachment: httpAtt,
+                                   kind: .bot)
 
         h.engine.showBatch([unreadDM, unreadNews], bypassFilter: false)
         #expect(h.engine.snapshot.cards.count == 2)
@@ -3883,8 +3770,9 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let items = (1...9).map { sequence in
             makeNotif(
-                title: "Demo", body: "Sender: Notice \(sequence)",
-                deliveredDate: h.clock.now().addingTimeInterval(Double(sequence)), channelId: "201"
+                title: "Demo", body: "Notice \(sequence)",
+                deliveredDate: h.clock.now().addingTimeInterval(Double(sequence)), channelId: "201",
+                kind: .group, sender: "Sender"
             )
         }
 
@@ -3917,7 +3805,8 @@ struct BoardEngineTests {
     @Test("FakeScheduler deterministically wakes snoozed card when time advances")
     func deterministicSnoozeWakeWithFakeScheduler() {
         let h = makeHarness()
-        let notif = makeNotif(title: "인프라팀", body: "김인프라: 점검 시작", deliveredDate: h.clock.now(), channelId: "4001")
+        let notif = makeNotif(title: "인프라팀", body: "점검 시작", deliveredDate: h.clock.now(), channelId: "4001",
+                              kind: .group, sender: "김인프라")
         h.engine.show(notif)
         let cardId = h.engine.snapshot.cards.first!.id
 
@@ -3952,7 +3841,8 @@ struct BoardEngineTests {
         var alreadyRead = makeNotif(title: "읽은방", body: "지연알림", deliveredDate: now, channelId: "102", channelSeq: 5)
         alreadyRead.roomReadAccountGeneration = 0
         h.engine.markRoomsRead([RoomReadReceipt(channelId: "102", through: 5)], tenantHost: nil, accountGeneration: 0)
-        let photo = makeNotif(title: "사진방", body: "박사진: 사진을 보냈습니다.", deliveredDate: now, channelId: "9001")
+        let photo = makeNotif(title: "사진방", body: "사진을 보냈습니다.", deliveredDate: now, channelId: "9001",
+                              kind: .group, sender: "박사진", mediaKind: .photo)
 
         let effects = h.engine.showBatch([dm, dm, hidden, alreadyRead, photo], bypassFilter: false)
         #expect(h.engine.snapshot.cards.count == 2)
@@ -4017,7 +3907,8 @@ struct BoardEngineTests {
             )
         )
         let t0 = h.clock.now()
-        let oldGroup = makeNotif(title: "일반방", body: "박리드: 오래된 메시지", deliveredDate: t0, channelId: "11")
+        let oldGroup = makeNotif(title: "일반방", body: "오래된 메시지", deliveredDate: t0, channelId: "11",
+                                 kind: .group, sender: "박리드")
         let oldDM = makeNotif(title: "이디자인", body: "오래된 DM", deliveredDate: t0, channelId: "12")
         h.engine.showBatch([oldGroup, oldDM], bypassFilter: false)
 
@@ -4039,9 +3930,9 @@ struct BoardEngineTests {
         let now = h.clock.now()
         let items = (1...9).map { index in
             makeNotif(title: "Example",
-                      body: index == mentionIndex ? "Sender: @Alex Decision needed" : "Sender: Update \(index)",
+                      body: index == mentionIndex ? "@Alex Decision needed" : "Update \(index)",
                       deliveredDate: now.addingTimeInterval(Double(index)), channelId: "123",
-                      rule: MentionRule(keywords: ["@Alex"]))
+                      rule: MentionRule(keywords: ["@Alex"]), kind: .group, sender: "Sender")
         }
         let important = items[mentionIndex - 1]
         try #require(important.priority == .mention)
@@ -4061,7 +3952,8 @@ struct BoardEngineTests {
     func replayLatestPreservesAttachmentAndMention() {
         let h = makeHarness()
         let att = NotificationAttachment(title: "태스크", text: "@김개발 확인", titleLink: "https://example.dooray.com/1", colorHex: "#6a7dd0")
-        let bot = makeNotif(title: "Dooray! News", body: "Comment", deliveredDate: h.clock.now(), channelId: "8888", attachment: att, account: 0)
+        let bot = makeNotif(title: "Dooray! News", body: "Comment", deliveredDate: h.clock.now(), channelId: "8888", attachment: att, account: 0,
+                            kind: .bot)
         h.engine.show(bot)
 
         readRoom(h.engine, "8888")
@@ -4077,7 +3969,8 @@ struct BoardEngineTests {
     func remainingStateTransitions() {
         let h = makeHarness(settings: SettingsSnapshot(mentionKeywords: []))
         let now = h.clock.now()
-        let msg = makeNotif(title: "알림방", body: "홍길동: @김개발 확인", deliveredDate: now, channelId: "7001", rule: MentionRule())
+        let msg = makeNotif(title: "알림방", body: "@김개발 확인", deliveredDate: now, channelId: "7001", rule: MentionRule(),
+                            kind: .group, sender: "홍길동")
         let testMsg = makeNotif(title: "테스트", body: "테스트 본문", deliveredDate: now, isTest: true, channelId: "7002")
         h.engine.showBatch([msg, testMsg], bypassFilter: false)
         #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "7001" })?.highestPriority == .group)
@@ -4150,8 +4043,10 @@ struct BoardEngineTests {
     func renamedRoomSharesCardAndWakeAll() {
         let h = makeHarness()
         let now = h.clock.now()
-        let before = makeNotif(title: "개편전이름", body: "박리드: 기존", deliveredDate: now.addingTimeInterval(-10), channelId: "6001")
-        let after = makeNotif(title: "개편후이름", body: "박리드: 신규", deliveredDate: now, channelId: "6001")
+        let before = makeNotif(title: "개편전이름", body: "기존", deliveredDate: now.addingTimeInterval(-10), channelId: "6001",
+                               kind: .group, sender: "박리드")
+        let after = makeNotif(title: "개편후이름", body: "신규", deliveredDate: now, channelId: "6001",
+                              kind: .group, sender: "박리드")
         h.engine.showBatch([before, after], bypassFilter: false)
         #expect(h.engine.snapshot.cards.map(\.title) == ["개편후이름"])
         #expect(h.engine.snapshot.cards.first?.messages.count == 2)
@@ -4181,7 +4076,8 @@ struct BoardEngineTests {
             workspace: workspace
         )
         let now = h.clock.now()
-        let bot = makeNotif(title: "GitHub Actions", body: "GitHub Bot: build ok", deliveredDate: now, channelId: "7100")
+        let bot = makeNotif(title: "GitHub Actions", body: "build ok", deliveredDate: now, channelId: "7100",
+                            kind: .bot, sender: "GitHub Bot")
         let dm = makeNotif(title: "이디자인", body: "확인 부탁해요", deliveredDate: now.addingTimeInterval(1), channelId: "7200")
         let batchEffects = h.engine.showBatch([bot, dm], bypassFilter: false)
         #expect(batchEffects.contains(.showBanner(bot)))
@@ -4214,7 +4110,8 @@ struct BoardEngineTests {
                 playSoundOnHighPriority: true
             )
         )
-        let notif = makeNotif(title: "일반방", body: "박리드: 리마인드", deliveredDate: h.clock.now(), channelId: "901")
+        let notif = makeNotif(title: "일반방", body: "리마인드", deliveredDate: h.clock.now(), channelId: "901",
+                              kind: .group, sender: "박리드")
         h.engine.show(notif)
 
         // Switch to board temporarily so we have a board card to snooze, then switch back to banner
@@ -4278,7 +4175,8 @@ struct BoardEngineTests {
             settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: [])
         )
         let now = h.clock.now()
-        let b1 = makeNotif(title: "일반방1", body: "박리드: 일반 메시지 @김개발", deliveredDate: now, channelId: "c1", rule: MentionRule(), account: 0)
+        let b1 = makeNotif(title: "일반방1", body: "일반 메시지 @김개발", deliveredDate: now, channelId: "c1", rule: MentionRule(), account: 0,
+                           kind: .group, sender: "박리드")
         let b2 = makeNotif(title: "이디자인", body: "DM 메시지", deliveredDate: now.addingTimeInterval(1), channelId: "c2", rule: MentionRule())
         _ = h.engine.showBatch([b1, b2], bypassFilter: false)
         #expect(h.engine.visibleCount == 2)
@@ -4334,7 +4232,7 @@ struct BoardEngineTests {
         #expect(CardSummaryPolicy.shouldSummarize(threeMsgCard))
 
         let longBody = String(repeating: "가", count: 130)
-        let longMsg = makeNotif(title: "장문 공지", body: longBody, deliveredDate: now, channelId: "sum2")
+        let longMsg = makeNotif(title: "장문 공지", body: longBody, deliveredDate: now, channelId: "sum2", kind: .group)
         let longCard = ChannelCard(channelId: "sum2", title: "장문 공지", messages: [longMsg])
         #expect(CardSummaryPolicy.shouldSummarize(longCard))
 
@@ -4444,129 +4342,6 @@ struct BoardEngineTests {
         }))
     }
 
-    @Test("Learned non-DM channel memory downgrades custom bots in multi-sender/bot rooms without poisoning 1:1 DMs")
-    func learnedNonDMChannelMemoryAndAttachmentBots() {
-        let h = makeHarness()
-        let now = h.clock.now()
-
-        // 1. Generically-named room learns group identity once 2 distinct senders appear
-        let m1 = makeNotif(title: "프로젝트 알파", body: "김개발: 안녕하세요", deliveredDate: now, channelId: "9100")
-        let m2 = makeNotif(title: "프로젝트 알파", body: "박리드: 확인", deliveredDate: now.addingTimeInterval(1), channelId: "9100")
-        h.engine.showBatch([m1, m2], bypassFilter: false)
-
-        let customBotNoKeyword = makeNotif(title: "프로젝트 알파", body: "Release Helper", deliveredDate: now.addingTimeInterval(2), channelId: "9100")
-        h.engine.show(customBotNoKeyword)
-        let alphaCard = h.engine.snapshot.cards.first(where: { $0.channelId == "9100" })
-        #expect(alphaCard?.messages.first(where: { $0.id == customBotNoKeyword.id })?.priority == .group)
-
-        // 2. 1:1 DM with a single quoted sender prefix is NOT poisoned into a group room
-        let dmQuote = makeNotif(title: "이디자인", body: "박리드: 이렇게?", deliveredDate: now.addingTimeInterval(3), channelId: "9200")
-        h.engine.show(dmQuote)
-        let dmFollowup = makeNotif(title: "이디자인", body: "네 맞아요", deliveredDate: now.addingTimeInterval(4), channelId: "9200")
-        h.engine.show(dmFollowup)
-        let dmCard = h.engine.snapshot.cards.first(where: { $0.channelId == "9200" })
-        #expect(dmCard?.messages.first(where: { $0.id == dmFollowup.id })?.priority == .dm)
-
-        // 3. Room that received a .bot notification downgrades subsequent no-colon non-keyword message to .group
-        let botFirst = makeNotif(title: "운영 현황", body: "Alert Monitor", deliveredDate: now.addingTimeInterval(5), channelId: "9300")
-        h.engine.show(botFirst)
-        #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "9300" })?.highestPriority == .bot)
-        let customAfterBot = makeNotif(title: "운영 현황", body: "Custom Reporter", deliveredDate: now.addingTimeInterval(6), channelId: "9300")
-        h.engine.show(customAfterBot)
-        let opsCard = h.engine.snapshot.cards.first(where: { $0.channelId == "9300" })
-        #expect(opsCard?.messages.first(where: { $0.id == customAfterBot.id })?.priority == .group)
-
-        // 4. A senderless message that carries an attachment is a bot's, not a DM
-        let richAtt = NotificationAttachment(title: "리포트 요약", text: "상태 정상", titleLink: "https://example.dooray.com/report/1", colorHex: "#6a7dd0")
-        let plain = makeNotif(title: "신규 룸", body: "Custom Feed", deliveredDate: now.addingTimeInterval(7), channelId: "9400")
-        let withAttachment = makeNotif(title: "신규 피드", body: "Status Feed", deliveredDate: now.addingTimeInterval(8),
-                                       channelId: "9500", attachment: richAtt)
-        h.engine.showBatch([plain, withAttachment])
-        #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "9400" })?.highestPriority == .dm)
-        #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "9500" })?.highestPriority == .bot)
-    }
-
-    @Test("Learned bot room identity does not hide a DM from another account",
-          arguments: [DisplayMode.dedicatedBoard, .banner], [true, false])
-    func learnedBotRoomIsAccountScoped(mode: DisplayMode, sameHost: Bool) throws {
-        var settings = SettingsSnapshot(displayMode: mode)
-        settings.filterMode = .dmAndMentionOnly
-        let h = makeHarness(settings: settings)
-        let now = h.clock.now()
-        let title = "이디자인"
-        var bot = makeNotif(title: title, body: "Alert Monitor", deliveredDate: now, channelId: "9300")
-        bot.tenantHost = "alpha.example"
-        bot.accountDiscriminator = String(repeating: "a", count: 64)
-        try #require(bot.priority == .bot)
-        h.engine.show(bot)
-
-        let channelId = bot.channelId
-        func isDisplayed(_ notification: DoorayNotification) -> Bool {
-            let effects = h.engine.show(notification)
-            return mode == .banner ? presented(effects).contains(notification.id) :
-                h.engine.snapshot.cards.contains { $0.messages.contains { $0.id == notification.id } }
-        }
-
-        var sameAccount = makeNotif(title: "Renamed", body: "다시 볼게요",
-                                    deliveredDate: now.addingTimeInterval(1), channelId: channelId)
-        sameAccount.tenantHost = bot.tenantHost
-        sameAccount.accountDiscriminator = bot.accountDiscriminator
-        var otherAccount = makeNotif(title: title, body: "네 맞아요",
-                                     deliveredDate: now.addingTimeInterval(2), channelId: channelId)
-        otherAccount.tenantHost = sameHost ? bot.tenantHost : "beta.example"
-        otherAccount.accountDiscriminator = String(repeating: "b", count: 64)
-        try #require(sameAccount.priority == .dm && otherAccount.priority == .dm)
-        #expect(isDisplayed(sameAccount) == false)
-        #expect(isDisplayed(otherAccount))
-    }
-
-    @Test("Different tenants' senders do not establish a shared group room")
-    func senderBasedRoomLearningIsTenantScoped() throws {
-        var settings = SettingsSnapshot(displayMode: .dedicatedBoard)
-        settings.filterMode = .dmAndMentionOnly
-        let h = makeHarness(settings: settings)
-        let now = h.clock.now()
-        let title = "이디자인"
-        let channelId = "9300"
-        var first = makeNotif(title: title, body: "김개발: 회의 시작", deliveredDate: now, channelId: channelId)
-        first.tenantHost = "alpha.example"
-        first.accountDiscriminator = String(repeating: "a", count: 64)
-        var second = makeNotif(title: title, body: "박리드: 일정 변경", deliveredDate: now.addingTimeInterval(1),
-                               channelId: channelId)
-        second.tenantHost = "beta.example"
-        second.accountDiscriminator = String(repeating: "b", count: 64)
-        try #require(first.sender != nil && second.sender != nil && first.sender != second.sender)
-        h.engine.showBatch([first, second], bypassFilter: false)
-
-        var dm = makeNotif(title: title, body: "네 맞아요", deliveredDate: now.addingTimeInterval(2),
-                           channelId: channelId)
-        dm.tenantHost = second.tenantHost
-        dm.accountDiscriminator = second.accountDiscriminator
-        try #require(dm.priority == .dm)
-        h.engine.show(dm)
-        #expect(h.engine.snapshot.cards.flatMap(\.messages).contains { $0.id == dm.id && $0.priority == .dm })
-    }
-
-    @Test("Identical standalone text in different tenants is not a cross-room broadcast")
-    func broadcastLearningIsTenantScoped() throws {
-        var settings = SettingsSnapshot(displayMode: .dedicatedBoard)
-        settings.filterMode = .dmAndMentionOnly
-        let h = makeHarness(settings: settings)
-        let now = h.clock.now()
-        let body = "커스텀알람"
-        var first = makeNotif(title: "첫 대화", body: body, deliveredDate: now, channelId: "9300")
-        first.tenantHost = "alpha.example"
-        first.accountDiscriminator = String(repeating: "a", count: 64)
-        var second = makeNotif(title: "다른 대화", body: body, deliveredDate: now.addingTimeInterval(1), channelId: "9400")
-        second.tenantHost = "beta.example"
-        second.accountDiscriminator = String(repeating: "b", count: 64)
-        try #require(first.priority == .dm && second.priority == .dm)
-        h.engine.show(first)
-        h.engine.show(second)
-        let displayedDMs = h.engine.snapshot.cards.flatMap(\.messages).filter { $0.priority == .dm }.map(\.id)
-        #expect(Set(displayedDMs) == Set([first.id, second.id]))
-    }
-
     @Test("A bot room does not hide a DM from another room with the same title",
           arguments: [DisplayMode.dedicatedBoard, .banner])
     func sameTitleBotRoomDoesNotHideDM(mode: DisplayMode) {
@@ -4575,7 +4350,7 @@ struct BoardEngineTests {
         let h = makeHarness(settings: settings)
         let now = h.clock.now()
         let title = "이디자인"
-        let bot = makeNotif(title: title, body: "Alert Monitor", deliveredDate: now, channelId: "9300")
+        let bot = makeNotif(title: title, body: "Alert Monitor", deliveredDate: now, channelId: "9300", kind: .bot)
         #expect(bot.priority == .bot)
         h.engine.show(bot)
 
@@ -4591,9 +4366,10 @@ struct BoardEngineTests {
                 .filter { $0.id == notification.id }.map(\.priority)
         }
 
-        let sameRoom = makeNotif(title: title, body: "알겠습니다", deliveredDate: now.addingTimeInterval(1), channelId: "9300")
+        let sameRoom = makeNotif(title: title, body: "알겠습니다", deliveredDate: now.addingTimeInterval(1),
+                                 channelId: "9300", kind: .group)
         let dm = makeNotif(title: title, body: "네 맞아요", deliveredDate: now.addingTimeInterval(3), channelId: "9200")
-        #expect([sameRoom.priority, dm.priority] == [.dm, .dm])
+        #expect([sameRoom.priority, dm.priority] == [.group, .dm])
         #expect(displayedPriorities(for: sameRoom).isEmpty)
         #expect(displayedPriorities(for: dm) == [.dm])
     }
@@ -4603,10 +4379,12 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
         let channelId = "400"
         let now = h.clock.now()
-        let first = makeNotif(title: "Monitoring", body: "Grafana: 사진을 보냈습니다.",
-                              deliveredDate: now, channelId: channelId)
+        let first = makeNotif(title: "Monitoring", body: "사진을 보냈습니다.",
+                              deliveredDate: now, channelId: channelId,
+                              kind: .bot, sender: "Grafana", mediaKind: .photo)
         let second = makeNotif(title: first.title, body: first.body,
-                               deliveredDate: now.addingTimeInterval(30), channelId: channelId)
+                               deliveredDate: now.addingTimeInterval(30), channelId: channelId,
+                               kind: .bot, sender: "Grafana", mediaKind: .photo)
         for photo in [first, second] {
             try #require(photo.sender == "Grafana" && photo.priority == .bot && photo.mediaKind == .photo)
         }
@@ -4635,7 +4413,7 @@ struct BoardEngineTests {
             DoorayNotification(
                 title: "Builds | Deploy", subtitle: nil, body: "Build completed.", sender: "GitHub Bot", priority: .bot,
                 deliveredDate: h.clock.now().addingTimeInterval(seconds), isTest: false,
-                channelId: thread.channelId, thread: thread, channelSeq: seq
+                channelId: thread.channelId, thread: thread, channelSeq: seq, botSenderID: "777"
             )
         }
         let first = reply(4, after: 0)
@@ -4675,13 +4453,15 @@ struct BoardEngineTests {
         let engine = h.engine
         let now = h.clock.now()
         let burst = (0...256).map { index in
-            makeNotif(title: "Builds", body: "GitHub Bot: Build completed.",
-                      deliveredDate: now.addingTimeInterval(Double(index)), channelId: "400", account: 0)
+            makeNotif(title: "Builds", body: "Build completed.",
+                      deliveredDate: now.addingTimeInterval(Double(index)), channelId: "400", account: 0,
+                      kind: .bot, sender: "GitHub Bot")
         }
         engine.showBatch(burst, bypassFilter: false)
         engine.showBatch((1...10).map { index in
-            makeNotif(title: "Builds", body: "Alex: Deployment step \(index)",
-                      deliveredDate: now.addingTimeInterval(Double(index + 270)), channelId: "400", account: 0)
+            makeNotif(title: "Builds", body: "Deployment step \(index)",
+                      deliveredDate: now.addingTimeInterval(Double(index + 270)), channelId: "400", account: 0,
+                      kind: .group, sender: "Alex")
         }, bypassFilter: false)
         let before = try #require(engine.snapshot.cards.first)
         try #require(before.retainedMessages.last?.repeatCount == 256 && before.overflowMessageCount == 3)
@@ -4695,11 +4475,11 @@ struct BoardEngineTests {
     func partialRoomReadKeepsOnlyNewerBotReceipt(folded: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
         let now = h.clock.now()
-        let old = makeNotif(title: "Grafana Alerts", body: "Grafana: [FIRING:1] High CPU Usage on api-node-01",
-                            deliveredDate: now, channelId: "400", account: 0)
-        let newerBody = folded ? old.body : "Grafana: [FIRING:1] High memory usage on api-node-01"
-        let newer = makeNotif(title: old.title, body: newerBody,
-                              deliveredDate: now.addingTimeInterval(30), channelId: old.channelId, account: 0)
+        let old = makeNotif(title: "Grafana Alerts", body: "[FIRING:1] High CPU Usage on api-node-01",
+                            deliveredDate: now, channelId: "400", account: 0, kind: .bot, sender: "Grafana")
+        let newerBody = folded ? old.body : "[FIRING:1] High memory usage on api-node-01"
+        let newer = makeNotif(title: old.title, body: newerBody, deliveredDate: now.addingTimeInterval(30),
+                              channelId: old.channelId, account: 0, kind: .bot, sender: "Grafana")
         h.engine.show(old)
         h.engine.show(newer)
         let before = try #require(h.engine.snapshot.cards.first?.messages)
@@ -4859,9 +4639,11 @@ struct BoardEngineTests {
     }
 
     private func snoozeFoldedBotBurst(_ engine: BoardEngine, now: Date) throws -> (DoorayNotification, DoorayNotification) {
-        let older = makeNotif(title: "Grafana Alerts", body: "Grafana: [FIRING:1] High CPU Usage on api-node-01",
-                              deliveredDate: now.addingTimeInterval(-30), channelId: "400", account: 0)
-        let newer = makeNotif(title: older.title, body: older.body, deliveredDate: now, channelId: older.channelId, account: 0)
+        let older = makeNotif(title: "Grafana Alerts", body: "[FIRING:1] High CPU Usage on api-node-01",
+                              deliveredDate: now.addingTimeInterval(-30), channelId: "400", account: 0,
+                              kind: .bot, sender: "Grafana")
+        let newer = makeNotif(title: older.title, body: older.body, deliveredDate: now,
+                              channelId: older.channelId, account: 0, kind: .bot, sender: "Grafana")
         engine.show(older)
         engine.show(newer)
         let card = try #require(engine.snapshot.cards.first)
@@ -4910,8 +4692,9 @@ struct BoardEngineTests {
         let alerts = (0..<3).map { i in
             makeNotif(
                 title: "Grafana Alerts",
-                body: "Grafana: [FIRING:1] High CPU Usage on api-node-01",
-                deliveredDate: now.addingTimeInterval(TimeInterval(i * 30)), channelId: "400"
+                body: "[FIRING:1] High CPU Usage on api-node-01",
+                deliveredDate: now.addingTimeInterval(TimeInterval(i * 30)), channelId: "400",
+                kind: .bot, sender: "Grafana"
             )
         }
         for alert in [alerts[0], alerts[2], alerts[1]] { h.engine.show(alert) }
@@ -4947,9 +4730,12 @@ struct BoardEngineTests {
         // 1. Dedicated board: Room A (A1), Room B (B1, B2), Room C (C1)
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, autoExpireOption: .minutes30))
         let t0 = h.clock.now()
-        let a1 = makeNotif(title: "방 A", body: "김개발: A1", deliveredDate: t0, channelId: "chA")
-        let b1 = makeNotif(title: "방 B", body: "김개발: B1", deliveredDate: t0.addingTimeInterval(10), channelId: "chB")
-        let b2 = makeNotif(title: "방 B", body: "박리드: B2", deliveredDate: t0.addingTimeInterval(20), channelId: "chB")
+        let a1 = makeNotif(title: "방 A", body: "A1", deliveredDate: t0, channelId: "chA",
+                           kind: .group, sender: "김개발")
+        let b1 = makeNotif(title: "방 B", body: "B1", deliveredDate: t0.addingTimeInterval(10), channelId: "chB",
+                           kind: .group, sender: "김개발")
+        let b2 = makeNotif(title: "방 B", body: "B2", deliveredDate: t0.addingTimeInterval(20), channelId: "chB",
+                           kind: .group, sender: "박리드")
         let c1 = makeNotif(title: "방 C", body: "이디자인", deliveredDate: t0.addingTimeInterval(30), channelId: "chC")
         h.engine.showBatch([a1, b1, b2, c1], bypassFilter: false)
         h.engine.markAllRead(includeTest: false)
@@ -4980,9 +4766,12 @@ struct BoardEngineTests {
 
         // 2. Banner mode cursor steps sequentially through [C1, B1, A1] and resets on new arrival
         let hb = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
-        let ba = makeNotif(title: "배너 A", body: "김개발: 1", deliveredDate: t0, channelId: "bA")
-        let bb = makeNotif(title: "배너 B", body: "김개발: 2", deliveredDate: t0.addingTimeInterval(1), channelId: "bB")
-        let bc = makeNotif(title: "배너 C", body: "김개발: 3", deliveredDate: t0.addingTimeInterval(2), channelId: "bC")
+        let ba = makeNotif(title: "배너 A", body: "1", deliveredDate: t0, channelId: "bA",
+                           kind: .group, sender: "김개발")
+        let bb = makeNotif(title: "배너 B", body: "2", deliveredDate: t0.addingTimeInterval(1), channelId: "bB",
+                           kind: .group, sender: "김개발")
+        let bc = makeNotif(title: "배너 C", body: "3", deliveredDate: t0.addingTimeInterval(2), channelId: "bC",
+                           kind: .group, sender: "김개발")
         hb.engine.showBatch([ba, bb, bc], bypassFilter: false)
         hb.engine.dismissVisible()
 
@@ -4998,7 +4787,8 @@ struct BoardEngineTests {
         #expect(r3.contains(.showBanner(ba)))
         hb.engine.dismissVisible()
 
-        let bd = makeNotif(title: "배너 D", body: "김개발: 4", deliveredDate: t0.addingTimeInterval(3), channelId: "bD")
+        let bd = makeNotif(title: "배너 D", body: "4", deliveredDate: t0.addingTimeInterval(3), channelId: "bD",
+                           kind: .group, sender: "김개발")
         hb.engine.show(bd)
         hb.engine.dismissVisible()
         let r4 = hb.engine.replayLatest()
@@ -5006,9 +4796,12 @@ struct BoardEngineTests {
 
         // 3. Cold-start fallback candidates step sequentially and deduplicate
         let hCold = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
-        let n1 = makeNotif(title: "콜드 1", body: "김개발: 1", deliveredDate: t0, channelId: "c1")
-        let n2 = makeNotif(title: "콜드 2", body: "김개발: 2", deliveredDate: t0.addingTimeInterval(1), channelId: "c2")
-        let n3 = makeNotif(title: "콜드 3", body: "김개발: 3", deliveredDate: t0.addingTimeInterval(2), channelId: "c3")
+        let n1 = makeNotif(title: "콜드 1", body: "1", deliveredDate: t0, channelId: "c1",
+                           kind: .group, sender: "김개발")
+        let n2 = makeNotif(title: "콜드 2", body: "2", deliveredDate: t0.addingTimeInterval(1), channelId: "c2",
+                           kind: .group, sender: "김개발")
+        let n3 = makeNotif(title: "콜드 3", body: "3", deliveredDate: t0.addingTimeInterval(2), channelId: "c3",
+                           kind: .group, sender: "김개발")
         hCold.engine.replayLatest(fallbackCandidates: [n3, n2, n1])
         #expect(hCold.engine.snapshot.cards.map(\.channelId) == ["c3"])
         hCold.engine.replayLatest(fallbackCandidates: [n3, n2, n1])
@@ -5018,10 +4811,12 @@ struct BoardEngineTests {
 
         // 4. A message that was read before it arrived is still captured in recentNotifications, whereas muted rooms are excluded
         let hReadSkip = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, hiddenChannelIds: ["7002"]))
-        var skippedRead = makeNotif(title: "스킵된방", body: "박리드: 놓친 메시지", deliveredDate: t0, channelId: "7001", channelSeq: 3)
+        var skippedRead = makeNotif(title: "스킵된방", body: "놓친 메시지", deliveredDate: t0, channelId: "7001", channelSeq: 3,
+                                    kind: .group, sender: "박리드")
         skippedRead.roomReadAccountGeneration = 0
         hReadSkip.engine.markRoomsRead([RoomReadReceipt(channelId: "7001", through: 3)], tenantHost: nil, accountGeneration: 0)
-        let mutedNotif = makeNotif(title: "숨긴방", body: "박리드: 숨김", deliveredDate: t0.addingTimeInterval(1), channelId: "7002")
+        let mutedNotif = makeNotif(title: "숨긴방", body: "숨김", deliveredDate: t0.addingTimeInterval(1), channelId: "7002",
+                                   kind: .group, sender: "박리드")
         hReadSkip.engine.showBatch([skippedRead, mutedNotif], bypassFilter: false)
         #expect(hReadSkip.engine.snapshot.cards.isEmpty)
         #expect(hReadSkip.engine.snapshot.recentNotifications.map(\.id) == [skippedRead.id])
@@ -5036,7 +4831,8 @@ struct BoardEngineTests {
         let hSel = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, mentionKeywords: ["@김개발"], autoExpireOption: .minutes30, isBoardHidden: true))
         let oldDelivered = hSel.clock.now().addingTimeInterval(-3600)
         let att = NotificationAttachment(title: "이슈 #1", text: "@김개발 확인", titleLink: "https://example.dooray.com/1", colorHex: "#6a7dd0")
-        let botOld = makeNotif(title: "Dooray! News", body: "Comment", deliveredDate: oldDelivered, channelId: "8888", attachment: att, account: 0)
+        let botOld = makeNotif(title: "Dooray! News", body: "Comment", deliveredDate: oldDelivered, channelId: "8888", attachment: att, account: 0,
+                               kind: .bot)
         hSel.engine.show(botOld)
         readRoom(hSel.engine, "8888")
         #expect(hSel.engine.snapshot.cards.isEmpty)
@@ -5051,7 +4847,8 @@ struct BoardEngineTests {
         // 6. replayAllDisappeared restores up to maxCount disappeared rooms at once, and critical memory pressure trims to 5
         let hAll = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
         for i in 1...7 {
-            let item = makeNotif(title: "방-\(i)", body: "김개발: \(i)", deliveredDate: t0.addingTimeInterval(Double(i)), channelId: "all-\(i)")
+            let item = makeNotif(title: "방-\(i)", body: "\(i)", deliveredDate: t0.addingTimeInterval(Double(i)), channelId: "all-\(i)",
+                                 kind: .group, sender: "김개발")
             hAll.engine.show(item)
         }
         hAll.engine.markAllRead(includeTest: false)
@@ -5129,7 +4926,8 @@ struct BoardEngineTests {
     func step1SummaryAndStateInvariants() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         // 1. Fingerprint changes when title-only attachment is added
-        let baseMsg = makeNotif(title: "Dooray! News", body: String(repeating: "가", count: 130), deliveredDate: now, channelId: "fp-ch")
+        let baseMsg = makeNotif(title: "Dooray! News", body: String(repeating: "가", count: 130), deliveredDate: now, channelId: "fp-ch",
+                                kind: .bot)
         let cardWithoutAtt = ChannelCard(channelId: "fp-ch", title: "Dooray! News", messages: [baseMsg])
         var msgWithTitleAtt = baseMsg
         msgWithTitleAtt.attachment = NotificationAttachment(title: "업무 제목 #1", text: nil, titleLink: nil, colorHex: nil)
@@ -5150,26 +4948,10 @@ struct BoardEngineTests {
         let unrelated = makeNotif(title: "이디자인", body: "짧은 인사", deliveredDate: now.addingTimeInterval(1), channelId: "other-ch")
         let nextEffects = hHidden.engine.show(unrelated)
         #expect(!nextEffects.contains(where: { if case .requestCardSummary = $0 { return true }; return false }))
-
-        // 5. Cross-room broadcast custom webhook downgrades first card from .dm -> .bot and learns non-DM
-        let hBroadcast = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
-        let hook1 = makeNotif(title: "일반채널A", body: "커스텀알람", deliveredDate: now, channelId: "9101")
-        _ = hBroadcast.engine.show(hook1)
-        #expect(hBroadcast.engine.snapshot.cards.first?.highestPriority == .dm)
-
-        let hook2 = makeNotif(title: "일반채널B", body: "커스텀알람", deliveredDate: now.addingTimeInterval(2), channelId: "9102")
-        _ = hBroadcast.engine.show(hook2)
-        #expect(hBroadcast.engine.snapshot.cards.count == 2)
-        #expect(hBroadcast.engine.snapshot.cards.allSatisfy { $0.highestPriority == .bot })
-        // Learned non-DM ensures follow-up message in 일반채널A without sender stays .group (not .dm)
-        let followUp = makeNotif(title: "일반채널A", body: "다들 확인 부탁", deliveredDate: now.addingTimeInterval(10), channelId: "9101")
-        _ = hBroadcast.engine.show(followUp)
-        let cardA = hBroadcast.engine.snapshot.cards.first { $0.channelId == "9101" }
-        #expect(cardA?.highestPriority == .group)
     }
 
     @Test(arguments: DisplayMode.allCases, [false, true])
-    func replayedHistoryDoesNotTeachBotClassification(displayMode: DisplayMode, activeTenant: Bool) throws {
+    func replayedHistoryKeepsExplicitKind(displayMode: DisplayMode, activeTenant: Bool) throws {
         let resolver = StubDeepLinkResolver(apiHost: "beta.example")
         let h = makeHarness(
             settings: SettingsSnapshot(displayMode: displayMode, filterMode: .humanOnly),
@@ -5203,9 +4985,12 @@ struct BoardEngineTests {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
 
         // 1. Ack-only messages (확인, 넵, 👍) do not trigger AI summary on 3 short ack messages
-        let ack1 = makeNotif(title: "팀방", body: "김개발: 확인", deliveredDate: now, channelId: "ack-ch")
-        let ack2 = makeNotif(title: "팀방", body: "박리드: 넵", deliveredDate: now.addingTimeInterval(1), channelId: "ack-ch")
-        let ack3 = makeNotif(title: "팀방", body: "이디자인: 👍", deliveredDate: now.addingTimeInterval(2), channelId: "ack-ch")
+        let ack1 = makeNotif(title: "팀방", body: "확인", deliveredDate: now, channelId: "ack-ch",
+                             kind: .group, sender: "김개발")
+        let ack2 = makeNotif(title: "팀방", body: "넵", deliveredDate: now.addingTimeInterval(1), channelId: "ack-ch",
+                             kind: .group, sender: "박리드")
+        let ack3 = makeNotif(title: "팀방", body: "👍", deliveredDate: now.addingTimeInterval(2), channelId: "ack-ch",
+                             kind: .group, sender: "이디자인")
         let ackCard = ChannelCard(channelId: "ack-ch", title: "팀방", messages: [ack3, ack2, ack1])
         #expect(CardSummaryPolicy.isTrivialAcknowledgment("확인"))
         #expect(CardSummaryPolicy.isTrivialAcknowledgment("👍"))
@@ -5220,7 +5005,8 @@ struct BoardEngineTests {
         // 3. Dismissing or snoozing card with active/in-flight summary emits .cancelCardSummary(cardId:)
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
         let longText = String(repeating: "가", count: 130)
-        let m1 = makeNotif(title: "요약방1", body: "김개발: \(longText)", deliveredDate: now, channelId: "sum-c1")
+        let m1 = makeNotif(title: "요약방1", body: longText, deliveredDate: now, channelId: "sum-c1",
+                           kind: .group, sender: "김개발")
         let m2 = makeNotif(title: "김개발", body: "DM 메시지", deliveredDate: now.addingTimeInterval(1), channelId: "dm-c2", rule: MentionRule())
         _ = h.engine.showBatch([m1, m2], bypassFilter: false)
         let sumCard = h.engine.snapshot.cards.first { $0.channelId == "sum-c1" }!
@@ -5246,11 +5032,11 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let engine = h.engine
         let mentions = (1...4).map { index in
-            makeNotif(title: "Room \(index)", body: "예시: @김개발 확인",
-                      deliveredDate: h.clock.now(), channelId: String(index))
+            makeNotif(title: "Room \(index)", body: "@김개발 확인",
+                      deliveredDate: h.clock.now(), channelId: String(index), kind: .group, sender: "예시")
         }
         let bot = makeNotif(title: "Dooray! News", body: "새 소식",
-                            deliveredDate: h.clock.now(), channelId: "5")
+                            deliveredDate: h.clock.now(), channelId: "5", kind: .bot)
         engine.showBatch(mentions)
         if hidden { engine.setBannerStackHidden(true) }
 
@@ -5264,10 +5050,10 @@ struct BoardEngineTests {
         if !hidden { #expect(replay.contains(.dismissBanner(mentions[0].id))) }
         #expect(engine.bannerNotifications.map(\.id) == Array(mentions.dropFirst()).map(\.id) + [bot.id])
 
-        let group = makeNotif(title: "Another", body: "예시: 새 소식",
-                              deliveredDate: h.clock.now(), channelId: "6")
+        let group = makeNotif(title: "Another", body: "새 소식",
+                              deliveredDate: h.clock.now(), channelId: "6", kind: .group, sender: "예시")
         let promoted = makeNotif(title: bot.title, body: "@김개발 확인",
-                                 deliveredDate: h.clock.now(), channelId: bot.channelId)
+                                 deliveredDate: h.clock.now(), channelId: bot.channelId, kind: .bot)
         // The temporary group evicts the bot before its room reappears as a mention.
         #expect(presented(engine.showBatch([group, promoted])) == [promoted.id])
         #expect(engine.bannerNotifications.map(\.id) == Array(mentions.dropFirst()).map(\.id) + [promoted.id])
@@ -5276,15 +5062,15 @@ struct BoardEngineTests {
     @Test func wakingMixedPriorityBannerPreservesItsWholeGroup() {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let engine = h.engine
-        let group = makeNotif(title: "Mixed", body: "예시: 예고",
-                              deliveredDate: h.clock.now(), channelId: "1")
-        let mention = makeNotif(title: "Mixed", body: "예시: @김개발 확인",
-                                deliveredDate: h.clock.now(), channelId: "1")
+        let group = makeNotif(title: "Mixed", body: "예고",
+                              deliveredDate: h.clock.now(), channelId: "1", kind: .group, sender: "예시")
+        let mention = makeNotif(title: "Mixed", body: "@김개발 확인",
+                                deliveredDate: h.clock.now(), channelId: "1", kind: .group, sender: "예시")
         engine.showBatch([group, mention])
         engine.snoozeCard(cardId: mention.id, duration: 60)
         let others = (3...6).map { index in
-            makeNotif(title: "Room \(index)", body: "예시: @김개발 확인",
-                      deliveredDate: h.clock.now(), channelId: String(index))
+            makeNotif(title: "Room \(index)", body: "@김개발 확인",
+                      deliveredDate: h.clock.now(), channelId: String(index), kind: .group, sender: "예시")
         }
         engine.showBatch(others)
         h.clock.advance(by: 60)
@@ -5300,10 +5086,14 @@ struct BoardEngineTests {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let p1 = makeNotif(title: "이디자인", body: "중요 DM", deliveredDate: now, channelId: "b-p1", rule: MentionRule())
-        let bot1 = makeNotif(title: "Dooray! News", body: "봇 1", deliveredDate: now.addingTimeInterval(1), channelId: "b-bot1")
-        let bot2 = makeNotif(title: "Dooray! News", body: "봇 2", deliveredDate: now.addingTimeInterval(2), channelId: "b-bot2")
-        let grp1 = makeNotif(title: "일반방", body: "김개발: 안녕", deliveredDate: now.addingTimeInterval(3), channelId: "b-grp1")
-        let grp2 = makeNotif(title: "일반방2", body: "박리드: 확인", deliveredDate: now.addingTimeInterval(4), channelId: "b-grp2")
+        let bot1 = makeNotif(title: "Dooray! News", body: "봇 1", deliveredDate: now.addingTimeInterval(1), channelId: "b-bot1",
+                             kind: .bot)
+        let bot2 = makeNotif(title: "Dooray! News", body: "봇 2", deliveredDate: now.addingTimeInterval(2), channelId: "b-bot2",
+                             kind: .bot)
+        let grp1 = makeNotif(title: "일반방", body: "안녕", deliveredDate: now.addingTimeInterval(3), channelId: "b-grp1",
+                             kind: .group, sender: "김개발")
+        let grp2 = makeNotif(title: "일반방2", body: "확인", deliveredDate: now.addingTimeInterval(4), channelId: "b-grp2",
+                             kind: .group, sender: "박리드")
 
         _ = h.engine.showBatch([p1, bot1, bot2, grp1, grp2], bypassFilter: false)
         // Visible banners cap at 4, and P1 must survive while oldest .bot (bot1) is evicted first
@@ -5317,16 +5107,17 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.snoozedCards.count == 1)
     }
 
-    @Test("Milestone 1: hideChannel clears dismissedHistory, markCardsSummarizing batches render, transient summary fails do not blacklist, and non-DM cache evicts gradually")
+    @Test("Muting clears dismissal history; summary updates batch rendering and retry transient failures")
     func milestone1EngineCorrectnessAndBatching() {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
 
         // 1. hideChannel removes matching cards from dismissedHistory so Undo never resurrects muted rooms
         let nMute = makeNotif(
             title: "조용히할방",
-            body: "김개발: 테스트",
+            body: "테스트",
             deliveredDate: h.clock.now(),
-            channelId: "8901"
+            channelId: "8901",
+            kind: .group, sender: "김개발"
         )
         _ = h.engine.show(nMute)
         let cardToDismiss = h.engine.snapshot.cards.first!
@@ -5339,9 +5130,10 @@ struct BoardEngineTests {
         let makeLongMsg: (TimeInterval, String, String) -> DoorayNotification = { offset, title, chId in
             makeNotif(
                 title: title,
-                body: "박리드: " + String(repeating: "긴 업무 보고 내용입니다. ", count: 12),
+                body: String(repeating: "긴 업무 보고 내용입니다. ", count: 12),
                 deliveredDate: h.clock.now().addingTimeInterval(offset),
-                channelId: chId
+                channelId: chId,
+                kind: .group, sender: "박리드"
             )
         }
         let showEffects = h.engine.showBatch([
@@ -5384,31 +5176,6 @@ struct BoardEngineTests {
             return nil
         }
         #expect(!cancelledIds.isEmpty)
-
-        // 5. Known non-DM cache trims FIFO gradually instead of wiping all 500 entries
-        for i in 0..<520 {
-            let bot = makeNotif(
-                title: "알람방-\(i)",
-                body: "Deploy Bot: ok",
-                deliveredDate: h.clock.now(),
-                channelId: "\(9500 + i)"
-            )
-            _ = h.engine.show(bot)
-        }
-        let laterProbe = makeNotif(
-            title: "알람방-519",
-            body: "서버 정상 복구",
-            deliveredDate: h.clock.now(),
-            channelId: "10019"
-        )
-        let probeEffects = h.engine.show(laterProbe)
-        let renderedCard = probeEffects.compactMap { eff -> ChannelCard? in
-            if case .renderBoard(let snap) = eff {
-                return snap.cards.first(where: { $0.channelId == "10019" })
-            }
-            return nil
-        }.first
-        #expect(renderedCard?.highestPriority != .dm)
     }
 
     @Test("Milestone 2: humanOnly filter, temporary room mute + expiry, paused catch-up recording, and summary actionTag")
@@ -5416,8 +5183,10 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .humanOnly, enableOnDeviceSummary: true))
 
         // 1. humanOnly filters out .bot while keeping .group, .dm, .mention
-        let botMsg = makeNotif(title: "CI Alerts", body: "GitHub Bot: passed", deliveredDate: h.clock.now(), channelId: "ch-bot")
-        let grpMsg = makeNotif(title: "개발팀", body: "박리드: 배포 완료", deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "8001")
+        let botMsg = makeNotif(title: "CI Alerts", body: "passed", deliveredDate: h.clock.now(), channelId: "ch-bot",
+                               kind: .bot, sender: "GitHub Bot")
+        let grpMsg = makeNotif(title: "개발팀", body: "배포 완료", deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "8001",
+                               kind: .group, sender: "박리드")
         let dmMsg = makeNotif(title: "이디자인", body: "잠시 확인 부탁", deliveredDate: h.clock.now().addingTimeInterval(2), channelId: "ch-dm")
         _ = h.engine.showBatch([botMsg, grpMsg, dmMsg])
         #expect(h.engine.snapshot.cards.map(\.title) == ["이디자인", "개발팀"])
@@ -5425,20 +5194,23 @@ struct BoardEngineTests {
         // 2. Temporary mute removes card & blocks arrivals until expiry
         h.engine.muteRoom(.conversation("8001"), duration: 3600)
         #expect(h.engine.snapshot.cards.map(\.title) == ["이디자인"])
-        let mutedArrival = makeNotif(title: "개발팀", body: "박리드: 추가 알림", deliveredDate: h.clock.now().addingTimeInterval(5), channelId: "8001")
+        let mutedArrival = makeNotif(title: "개발팀", body: "추가 알림", deliveredDate: h.clock.now().addingTimeInterval(5), channelId: "8001",
+                                     kind: .group, sender: "박리드")
         _ = h.engine.show(mutedArrival)
         #expect(h.engine.snapshot.cards.map(\.title) == ["이디자인"])
 
         h.clock.advance(by: 3601)
         _ = h.engine.pruneExpiredNotifications()
         #expect(h.store.load().mutedUntilByChannelId.isEmpty)
-        let unmutedArrival = makeNotif(title: "개발팀", body: "박리드: 다시 알림", deliveredDate: h.clock.now(), channelId: "8001")
+        let unmutedArrival = makeNotif(title: "개발팀", body: "다시 알림", deliveredDate: h.clock.now(), channelId: "8001",
+                                       kind: .group, sender: "박리드")
         _ = h.engine.show(unmutedArrival)
         #expect(h.engine.snapshot.cards.contains(where: { $0.title == "개발팀" }))
 
         // 3. Paused state records non-muted notifications in recentNotifications & increments pausedArrivalCount
         _ = h.store.update { $0.isPaused = true }
-        let pausedMsg = makeNotif(title: "긴급방", body: "김개발: 장애 발생", deliveredDate: h.clock.now().addingTimeInterval(10), channelId: "ch-p")
+        let pausedMsg = makeNotif(title: "긴급방", body: "장애 발생", deliveredDate: h.clock.now().addingTimeInterval(10), channelId: "ch-p",
+                                  kind: .group, sender: "김개발")
         let pausedEffects = h.engine.show(pausedMsg)
         #expect(pausedEffects.isEmpty)
         #expect(h.engine.snapshot.pausedArrivalCount == 1)
@@ -5446,8 +5218,9 @@ struct BoardEngineTests {
 
         // 4. summaryActionTag is stored & sanitized onto ChannelCard
         _ = h.store.update { $0.isPaused = false }
-        let longBody = "김개발: " + String(repeating: "API 응답 지연 원인 분석 및 핫픽스 배포 승인 요청드립니다. ", count: 5)
-        let longNotif = makeNotif(title: "장애대응방", body: longBody, deliveredDate: h.clock.now().addingTimeInterval(20), channelId: "ch-sum")
+        let longBody = String(repeating: "API 응답 지연 원인 분석 및 핫픽스 배포 승인 요청드립니다. ", count: 5)
+        let longNotif = makeNotif(title: "장애대응방", body: longBody, deliveredDate: h.clock.now().addingTimeInterval(20),
+                                  channelId: "ch-sum", kind: .group, sender: "김개발")
         let sumEffects = h.engine.show(longNotif)
         let req = sumEffects.compactMap { eff -> (UUID, String)? in
             if case .requestCardSummary(let c, let fp) = eff { return (c.id, fp) }
@@ -5471,8 +5244,10 @@ struct BoardEngineTests {
 
         // 1. Paused arrivals are tracked by ID, pruned on read/hide, and replayed via openPausedArrivals
         _ = h.store.update { $0.isPaused = true }
-        let msgA = makeNotif(title: "알림방A", body: "김개발: 안건 공유", deliveredDate: h.clock.now(), channelId: "ch-a", account: 0)
-        let msgB = makeNotif(title: "알림방B", body: "박리드: 검토 요청", deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "ch-b")
+        let msgA = makeNotif(title: "알림방A", body: "안건 공유", deliveredDate: h.clock.now(), channelId: "ch-a", account: 0,
+                             kind: .group, sender: "김개발")
+        let msgB = makeNotif(title: "알림방B", body: "검토 요청", deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "ch-b",
+                             kind: .group, sender: "박리드")
         _ = h.engine.showBatch([msgA, msgB])
         #expect(h.engine.snapshot.pausedArrivalCount == 2)
         #expect(h.engine.snapshot.cards.isEmpty)
@@ -5492,7 +5267,8 @@ struct BoardEngineTests {
 
         // Banner mode openPausedArrivals emits .showBanner
         _ = h.store.update { $0.displayMode = .banner; $0.isPaused = true }
-        let msgC = makeNotif(title: "배너방", body: "이디자인: 확인", deliveredDate: h.clock.now().addingTimeInterval(2), channelId: "ch-c")
+        let msgC = makeNotif(title: "배너방", body: "확인", deliveredDate: h.clock.now().addingTimeInterval(2), channelId: "ch-c",
+                             kind: .group, sender: "이디자인")
         _ = h.engine.show(msgC)
         #expect(h.engine.snapshot.pausedArrivalCount == 1)
         _ = h.store.update { $0.isPaused = false }
@@ -5505,8 +5281,9 @@ struct BoardEngineTests {
 
         // 2. Undo a permanent or temporary room rule and restore the matching card.
         _ = h.store.update { $0.displayMode = .dedicatedBoard }
-        let prefixedMsg = makeNotif(title: "[TENANT] 개발팀", body: "김개발: PR 리뷰",
-                                    deliveredDate: h.clock.now().addingTimeInterval(3), channelId: "8002")
+        let prefixedMsg = makeNotif(title: "[TENANT] 개발팀", body: "PR 리뷰",
+                                    deliveredDate: h.clock.now().addingTimeInterval(3), channelId: "8002",
+                                    kind: .group, sender: "김개발")
         _ = h.engine.show(prefixedMsg)
         let target = RoomMuteTarget.conversation("8002")
         for temporary in [false, true] {
@@ -5517,17 +5294,20 @@ struct BoardEngineTests {
             #expect(h.engine.snapshot.cards.flatMap(\.messages).contains { $0.id == prefixedMsg.id })
         }
 
-        // 3. Broadcast-bot downgrade in humanOnly filter keeps valid human card summary requests intact
+        // 3. Filtering explicit bots keeps valid human card summary requests intact.
         _ = h.store.update { $0.filterMode = .humanOnly }
         let longHuman = makeNotif(
             title: "휴먼긴방",
-            body: "김개발: " + String(repeating: "배포 일정 조율 및 QA 테스트 확인 요청합니다. ", count: 5),
+            body: String(repeating: "배포 일정 조율 및 QA 테스트 확인 요청합니다. ", count: 5),
             deliveredDate: h.clock.now().addingTimeInterval(4),
-            channelId: "ch-human"
+            channelId: "ch-human",
+            kind: .group, sender: "김개발"
         )
-        let firstHook = makeNotif(title: "웹훅방", body: "시스템 알림: 빌드 시작", deliveredDate: h.clock.now().addingTimeInterval(5), channelId: "ch-hook")
+        let firstHook = makeNotif(title: "웹훅방", body: "빌드 시작", deliveredDate: h.clock.now().addingTimeInterval(5), channelId: "ch-hook",
+                                  kind: .bot, sender: "시스템 알림")
         _ = h.engine.show(firstHook)
-        let secondHook = makeNotif(title: "웹훅방", body: "시스템 알림: 빌드 성공", deliveredDate: h.clock.now().addingTimeInterval(6), channelId: "ch-hook")
+        let secondHook = makeNotif(title: "웹훅방", body: "빌드 성공", deliveredDate: h.clock.now().addingTimeInterval(6), channelId: "ch-hook",
+                                   kind: .bot, sender: "시스템 알림")
         let mixedEffects = h.engine.showBatch([secondHook, longHuman])
         #expect(mixedEffects.contains(where: {
             if case .requestCardSummary(let card, _) = $0 { return card.channelId == "ch-human" }
@@ -5536,9 +5316,9 @@ struct BoardEngineTests {
 
         // 4. Fingerprint includes bot/human priority, sanitizeActionTag rejects placeholders, dismissCard cancels summary
         let botMsg = NotificationClassifier.makeNotification(
-            title: "봇카드", subtitle: nil, body: "GitHub: " + String(repeating: "deploy log ", count: 12),
+            title: "봇카드", subtitle: nil, body: String(repeating: "deploy log ", count: 12),
             deliveredDate: h.clock.now().addingTimeInterval(7), isTest: false, channelId: "ch-fp", rule: MentionRule(),
-            channelSeq: 1
+            explicitSender: "GitHub", channelSeq: 1, messageKind: .bot
         )
         var groupMsg = botMsg
         groupMsg = DoorayNotification(
@@ -5570,7 +5350,7 @@ struct BoardEngineTests {
         let reply = NotificationClassifier.makeNotification(
             title: "\(parent) | Rollout", subtitle: nil, body: "Ready to deploy.",
             deliveredDate: history.clock.now(), isTest: false, channelId: thread.channelId,
-            rule: MentionRule(), explicitSender: "Sam", inferSenderFromBody: false,
+            rule: MentionRule(), explicitSender: "Sam",
             thread: thread, channelSeq: 42
         )
         let fallback = [reply]
@@ -5594,9 +5374,10 @@ struct BoardEngineTests {
         let osItems = (1...20).map { index in
             makeNotif(
                 title: "일반방 \(index)",
-                body: "김개발: 메시지 \(index)",
+                body: "메시지 \(index)",
                 deliveredDate: base.addingTimeInterval(Double(index * 10)),
-                channelId: "room-\(index)"
+                channelId: "room-\(index)",
+                kind: .group, sender: "김개발"
             )
         }
         let reply = NotificationClassifier.makeNotification(
@@ -5631,9 +5412,10 @@ struct BoardEngineTests {
             twentyRooms.append(
                 makeNotif(
                     title: "일반방 \(idx)",
-                    body: "김개발: 메시지 \(idx)",
+                    body: "메시지 \(idx)",
                     deliveredDate: base.addingTimeInterval(Double(idx * 10)),
-                    channelId: "room-\(idx)"
+                    channelId: "room-\(idx)",
+                    kind: .group, sender: "김개발"
                 )
             )
         }
@@ -5727,7 +5509,8 @@ struct BoardEngineTests {
             settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@김개발"])
         )
         let n1 = makeNotif(title: "이디자인", body: "DM 배너", deliveredDate: h.clock.now(), channelId: "1011")
-        let n2 = makeNotif(title: "일반방", body: "박리드: 일반 배너", deliveredDate: h.clock.now().addingTimeInterval(5), channelId: "1012")
+        let n2 = makeNotif(title: "일반방", body: "일반 배너", deliveredDate: h.clock.now().addingTimeInterval(5), channelId: "1012",
+                           kind: .group, sender: "박리드")
         h.engine.showBatch([n1, n2], bypassFilter: false)
         #expect(h.engine.visibleCount == 2)
 
@@ -5818,7 +5601,8 @@ struct BoardEngineTests {
         let h = makeHarness(
             settings: SettingsSnapshot(displayMode: .dedicatedBoard, doorayMemberId: "123456", useDeepLinkOnCardClick: true)
         )
-        let msg = makeNotif(title: "플랫폼팀", body: "박리드: 확인", deliveredDate: h.clock.now(), channelId: "3031")
+        let msg = makeNotif(title: "플랫폼팀", body: "확인", deliveredDate: h.clock.now(), channelId: "3031",
+                            kind: .group, sender: "박리드")
         h.engine.show(msg)
 
         // 1) Board message ID (distinct from ChannelCard.id)
@@ -5868,8 +5652,10 @@ struct BoardEngineTests {
     @Test func bannerDismissalKeepsAnotherRoomWhenTitlesOverlap() throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let now = h.clock.now()
-        let roomA = makeNotif(title: "[A] Ops", body: "Bob: Second", deliveredDate: now.addingTimeInterval(1), channelId: "101")
-        let roomB = makeNotif(title: "[B] Ops", body: "Carol: Third", deliveredDate: now.addingTimeInterval(2), channelId: "102")
+        let roomA = makeNotif(title: "[A] Ops", body: "Second", deliveredDate: now.addingTimeInterval(1), channelId: "101",
+                              kind: .group, sender: "Bob")
+        let roomB = makeNotif(title: "[B] Ops", body: "Third", deliveredDate: now.addingTimeInterval(2), channelId: "102",
+                              kind: .group, sender: "Carol")
         h.engine.show(roomA)
         h.engine.show(roomB)
         try #require(h.engine.visibleCount == 2)
@@ -5884,11 +5670,15 @@ struct BoardEngineTests {
     func bannerConversationsCoalesce() {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@김개발"]))
         let now = h.clock.now()
-        let t1 = makeNotif(title: Self.threadTitle, body: "이원경: 조금만 더 찾아볼게요", deliveredDate: now)
-        let t2 = makeNotif(title: Self.threadTitle, body: "이원경: 지금 껐는데 아직 안되네요", deliveredDate: now.addingTimeInterval(1))
-        let room = makeNotif(title: "질문방", body: "신우영: 기안", deliveredDate: now.addingTimeInterval(2), channelId: "ch-room")
+        let t1 = makeNotif(title: Self.threadTitle, body: "조금만 더 찾아볼게요", deliveredDate: now,
+                           kind: .group, sender: "이원경")
+        let t2 = makeNotif(title: Self.threadTitle, body: "지금 껐는데 아직 안되네요", deliveredDate: now.addingTimeInterval(1),
+                           kind: .group, sender: "이원경")
+        let room = makeNotif(title: "질문방", body: "기안", deliveredDate: now.addingTimeInterval(2), channelId: "ch-room",
+                             kind: .group, sender: "신우영")
         _ = h.engine.showBatch([t1, t2], bypassFilter: false)
-        let late = makeNotif(title: Self.threadTitle, body: "이원경: 좋습니당", deliveredDate: now.addingTimeInterval(19))
+        let late = makeNotif(title: Self.threadTitle, body: "좋습니당", deliveredDate: now.addingTimeInterval(19),
+                             kind: .group, sender: "이원경")
         #expect(presented(h.engine.show(late)) == [late.id])
         #expect(h.engine.visibleCount == 1)
         _ = h.engine.show(room)
@@ -5896,9 +5686,11 @@ struct BoardEngineTests {
 
         // Filling the remaining slots with other rooms and adding to an existing conversation never evicts it.
         for idx in 0..<2 {
-            _ = h.engine.show(makeNotif(title: "다른방 \(idx)", body: "김: 안녕", deliveredDate: now.addingTimeInterval(30), channelId: "ch-\(idx)"))
+            _ = h.engine.show(makeNotif(title: "다른방 \(idx)", body: "안녕", deliveredDate: now.addingTimeInterval(30), channelId: "ch-\(idx)",
+                                        kind: .group, sender: "김"))
         }
-        _ = h.engine.show(makeNotif(title: "질문방", body: "신우영: 추가", deliveredDate: now.addingTimeInterval(40), channelId: "ch-room"))
+        _ = h.engine.show(makeNotif(title: "질문방", body: "추가", deliveredDate: now.addingTimeInterval(40), channelId: "ch-room",
+                                    kind: .group, sender: "신우영"))
         #expect(h.engine.visibleCount == 4)
         #expect(dismissedBannerIds(h.engine.dismissBanner(notificationId: room.id)).count == 1)
         #expect(h.engine.visibleCount == 3)
@@ -5915,15 +5707,16 @@ struct BoardEngineTests {
         let preview = Data([1, 2, 3])
         let items = (1...count).map { index -> DoorayNotification in
             var item = makeNotif(
-                title: "Review room", body: "Sender: Message \(index)",
+                title: "Review room", body: "Message \(index)",
                 deliveredDate: now.addingTimeInterval(Double(index - count)), channelId: "101",
-                attachment: NotificationAttachment(title: nil, text: text, titleLink: nil, colorHex: nil, previewData: preview)
+                attachment: NotificationAttachment(title: nil, text: text, titleLink: nil, colorHex: nil, previewData: preview),
+                kind: .group, sender: "Sender"
             )
             item.channelSeq = Int64(index)
             return item
         }
-        let unrelated = makeNotif(title: "Review room", body: "Sender: Other room",
-                                  deliveredDate: now, channelId: "102")
+        let unrelated = makeNotif(title: "Review room", body: "Other room",
+                                  deliveredDate: now, channelId: "102", kind: .group, sender: "Sender")
         let arrivals = engine.showBatch(items + [unrelated], bypassFilter: false)
         try #require(Set(presented(arrivals)) == Set((items + [unrelated]).map(\.id)))
         try #require(engine.visibleCount == 2)
@@ -5963,10 +5756,12 @@ struct BoardEngineTests {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         func threadBurst() -> [DoorayNotification] {
             (0..<3).map { idx in
-                makeNotif(title: Self.threadTitle, body: "이원경: 메시지 \(idx)", deliveredDate: now.addingTimeInterval(Double(idx)), channelId: "thread-1", account: 0)
+                makeNotif(title: Self.threadTitle, body: "메시지 \(idx)", deliveredDate: now.addingTimeInterval(Double(idx)), channelId: "thread-1", account: 0,
+                          kind: .group, sender: "이원경")
             }
         }
-        let room = makeNotif(title: "질문방", body: "신우영: 기안", deliveredDate: now, channelId: "ch-room")
+        let room = makeNotif(title: "질문방", body: "기안", deliveredDate: now, channelId: "ch-room",
+                             kind: .group, sender: "신우영")
 
         let dismissHarness = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let dismissBurst = threadBurst()
@@ -6005,8 +5800,10 @@ struct BoardEngineTests {
     func snoozingCoalescedBannerUsesLatestTitle() throws {
         let h1 = makeHarness(settings: SettingsSnapshot(displayMode: .banner, filterMode: .priorityAll))
         let now = h1.clock.now()
-        let b1 = makeNotif(title: "Old Title", body: "김: 첫 번째", deliveredDate: now, channelId: "100")
-        let b2 = makeNotif(title: "New Title", body: "박: 두 번째", deliveredDate: now.addingTimeInterval(5), channelId: "100")
+        let b1 = makeNotif(title: "Old Title", body: "첫 번째", deliveredDate: now, channelId: "100",
+                           kind: .group, sender: "김")
+        let b2 = makeNotif(title: "New Title", body: "두 번째", deliveredDate: now.addingTimeInterval(5), channelId: "100",
+                           kind: .group, sender: "박")
         _ = h1.engine.showBatch([b1, b2], bypassFilter: false)
         _ = h1.engine.snoozeCard(cardId: b1.id, duration: 600)
         let snoozed1 = try #require(h1.engine.snapshot.snoozedCards.first?.card)
@@ -6018,7 +5815,8 @@ struct BoardEngineTests {
     func hiddenBannerStackSuppressesUpdateBanner() {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, filterMode: .priorityAll))
         let now = h.clock.now()
-        let knownBanner = makeNotif(title: "확인방", body: "박: 첨부", deliveredDate: now.addingTimeInterval(1), channelId: "202")
+        let knownBanner = makeNotif(title: "확인방", body: "첨부", deliveredDate: now.addingTimeInterval(1), channelId: "202",
+                                    kind: .group, sender: "박")
         _ = h.engine.showBatch([knownBanner], bypassFilter: false)
         _ = h.engine.setBannerStackHidden(true)
 

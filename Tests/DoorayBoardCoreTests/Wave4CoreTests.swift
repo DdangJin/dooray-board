@@ -140,7 +140,9 @@ struct Wave4CoreTests {
             channelId: "3000",
             attachment: att,
             rule: MentionRule(keywords: ["@alice"]),
-            channelSeq: 1
+            explicitSender: "김철수",
+            channelSeq: 1,
+            messageKind: .dm
         )
         #expect(dmWithAtt.priority == .dm)
 
@@ -500,7 +502,7 @@ struct Wave4CoreTests {
                 deliveredDate: h.clock.now().addingTimeInterval(TimeInterval(i * 30)),
                 isTest: false,
                 channelId: "400",
-                channelSeq: Int64(i + 1)
+                channelSeq: Int64(i + 1), botSenderID: "777"
             )
             h.engine.show(bot)
         }

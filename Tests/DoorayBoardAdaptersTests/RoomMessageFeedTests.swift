@@ -22,13 +22,71 @@ struct RoomMessageFeedTests {
         #expect(message.tenantHost == Harness.host && message.roomReadAccountGeneration == 1)
         #expect(message.roomRuleKey == RoomMuteTarget.accountKey("101", accountDiscriminator: Harness.account(for: 1)))
         #expect(message.tenantDiscriminator == DoorayDeepLinkResolver.tenantDiscriminator(for: Harness.host))
-        #expect(message.priority == .group && !message.hasVerifiedDirectOpponent)
+        #expect(message.priority == .group && message.messageKind == .group)
         #expect(h.logger.messages.contains { $0.contains("event=detected") && $0.contains("channelId=101 seq=5 source=server") })
 
         // The socket may repeat an event.
         h.send(.message(channelId: "101", seq: 5))
         h.advance(by: 1)
         #expect(h.shown.elements.count == 1)
+    }
+
+    @Test("Room title and message text do not classify a person as a bot or media")
+    func literalRoomMessage() throws {
+        let h = Harness()
+        h.fetcher.names.value = ["7": "Reporter"]
+        h.fetcher.directory.value = [h.room("101", title: "Dooray! News")]
+        h.send(.connected)
+        h.post(h.entry(5, text: "[스티커]"))
+        h.advance(by: 1)
+
+        let message = try #require(h.shown.elements.first)
+        #expect(message.priority == .group)
+        #expect(message.mediaKind == nil)
+        #expect(message.sender == "Reporter" && message.cleanBody == "[스티커]")
+    }
+
+    @Test("Server row and room types decide the base kind even when the sender has a human name")
+    func serverKinds() throws {
+        let h = Harness()
+        h.fetcher.names.value = ["7": "Member", "77": "Automation App"]
+        h.fetcher.directory.value = [
+            h.room("101", kind: .direct), h.room("102", kind: .bot),
+            h.room("103", kind: .directBot), h.room("104", kind: .directNotice),
+        ]
+        h.send(.connected)
+        h.post(h.entry(5, type: 6, sender: "77", mentions: [Harness.viewer]))
+        h.post(h.entry(6, type: 2, sender: "77"))
+        h.post(h.entry(7))
+        for channelID in ["102", "103", "104"] { h.post(h.entry(5, room: channelID)) }
+        h.advance(by: 1)
+
+        let mentioned = try #require(h.shown.elements.first { $0.channelId == "101" && $0.channelSeq == 5 })
+        #expect(mentioned.messageKind == .bot && mentioned.priority == .mention && mentioned.sender == "Automation App")
+        let typedBot = try #require(h.shown.elements.first { $0.channelId == "101" && $0.channelSeq == 6 })
+        #expect(typedBot.messageKind == .bot && typedBot.priority == .bot)
+        let direct = try #require(h.shown.elements.first { $0.channelId == "101" && $0.channelSeq == 7 })
+        #expect(direct.messageKind == .dm && direct.priority == .dm)
+        for channelID in ["102", "103", "104"] {
+            let automated = try #require(h.shown.elements.first { $0.channelId == channelID })
+            #expect(automated.priority == .bot && automated.messageKind == .bot)
+        }
+    }
+
+    @Test("Unclassified messages settle without showing or blocking later messages")
+    func unsupportedKinds() {
+        let h = Harness()
+        h.fetcher.names.value = ["7": "Member"]
+        h.fetcher.directory.value = [h.room("101"), h.room("102", kind: .other)]
+        h.send(.connected)
+        h.post(h.entry(5, room: "102", mentions: [Harness.viewer]))
+        h.post(h.entry(5, type: 97, mentions: [Harness.viewer]))
+        h.post(h.entry(6, type: -1))
+        h.post(h.entry(7))
+        h.advance(by: 1)
+        #expect(h.shown.elements.map(\.channelSeq) == [7])
+        #expect(h.logger.messages.contains { $0.contains("event=unsupportedRoomKind count=1") })
+        #expect(!h.fetcher.logRequests.elements.contains("102"))
     }
 
     @Test("Messages of a silent room are ruled out without reading them")
@@ -89,7 +147,7 @@ struct RoomMessageFeedTests {
         #expect(titles == ["201": "홍길동", "202": "김개발, 홍길동", "203": "홍길동 외 2명", "204": "이름 없는 대화방"])
 
         let direct = try #require(h.shown.elements.first { $0.channelId == "201" })
-        #expect(direct.priority == .dm && direct.hasVerifiedDirectOpponent && direct.sender == "홍길동")
+        #expect(direct.priority == .dm && direct.messageKind == .dm && direct.sender == "홍길동")
     }
 
     @Test("A mention of the viewer is recognized by member ID, not by name")
@@ -112,7 +170,7 @@ struct RoomMessageFeedTests {
         #expect(h.shown.elements.isEmpty)
         h.advance(by: 0.1)
         let message = try #require(h.shown.elements.first)
-        // Without a sender, the text alone would look like a direct message.
+        // Name resolution doesn't determine the room's kind.
         #expect(message.sender == (isFoundLater ? "이영희" : nil) && message.priority == .group)
         #expect(h.fetcher.nameRequests.elements.count == 2)
     }

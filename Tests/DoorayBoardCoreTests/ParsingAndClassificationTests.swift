@@ -4,6 +4,17 @@ import Testing
 
 @Suite("Parsing, Classification, DeepLink & Snooze")
 struct ParsingAndClassificationTests {
+    @Test("A room name, sender name and colon in prose are not sender or bot evidence")
+    func noTextualIdentity() {
+        let message = NotificationClassifier.makeNotification(
+            title: "Dooray! News", subtitle: nil, body: "Grafana: literal",
+            deliveredDate: .distantPast, isTest: false, channelId: "101", rule: MentionRule()
+        )
+        #expect(message.priority == .group)
+        #expect(message.sender == nil)
+        #expect(message.cleanBody == "Grafana: literal")
+        #expect(ChannelTitleFormatter.displayTitle("A | B", hidingThreadTopic: true) == "A | B")
+    }
     // MARK: - §1.1 Text Normalization & MessageParser
 
     @Test("DoorayTextNormalizer strips mention markdown links cleanly")
@@ -12,97 +23,34 @@ struct ParsingAndClassificationTests {
         #expect(norm == "확인 부탁 @김개발")
     }
 
-    @Test("MessageParser extracts Dooray! bot sender with exclamation mark and trims body")
-    func parseDoorayBotSender() {
-        let parsed = MessageParser.parse(body: "Dooray! 업무: 새 댓글이 등록되었습니다")
-        #expect(parsed.sender == "Dooray! 업무")
-        #expect(parsed.cleanBody == "새 댓글이 등록되었습니다")
+    @Test(arguments: ["김개발: 확인", "DEV/OPS: 14:00", "Dooray! 업무: 보고", "```key: value```", "Alex `nickname: test`", "TODO: 작업"])
+    func literalPrefixes(body: String) {
+        #expect(MessageParser.cleanBodyPreservingPrefix(body) == body)
     }
 
-    @Test("MessageParser rejects prose Re:, TODO:, and clock prefixes as senders")
-    func rejectProseAndTimestampSenders() {
-        let proseParse = MessageParser.parse(body: "Re: 내일 일정 공유합니다")
-        #expect(proseParse.sender == nil)
+    @Test("Code fences preserve literal text while prose mentions are normalized")
+    func preservedCode() {
+        let body = "  [@팀](dooray://1/members/2)\r\n```\r\n  [@팀](dooray://1/members/2)\r\n```\r\n[사진] report.png"
+        #expect(MessageParser.cleanBodyPreservingPrefix(body) == "@팀\n  [@팀](dooray://1/members/2)\n[사진] report.png")
+    }
 
-        let todoParse = MessageParser.parse(body: "TODO: 배포 체크리스트 확인")
-        #expect(todoParse.sender == nil)
-
-        let timeParse = MessageParser.parse(body: "14:00: 회의 시작합니다")
-        #expect(timeParse.sender == nil)
-
-        for prefix in ["시간", "장소", "제목", "오류", "원인", "결과", "일정", "내용", "링크", "문의"] {
-            let parsed = MessageParser.parse(body: "\(prefix): 확인 부탁드립니다")
-            #expect(parsed.sender == nil)
+    @Test(arguments: [(MessageKind.dm, PriorityTier.dm), (.group, .group), (.bot, .bot)])
+    func explicitKindSurvivesPresentation(kind: MessageKind, priority: PriorityTier) {
+        for title in ["Dooray! News", "개발방 | 주제", "Alex"] {
+            for sender in [nil, "Grafana", "김개발"] as [String?] {
+                let message = NotificationClassifier.makeNotification(
+                    title: title, subtitle: nil, body: "GitHub Bot", deliveredDate: .distantPast,
+                    isTest: false, rule: MentionRule(), explicitSender: sender, messageKind: kind
+                )
+                #expect(message.priority == priority)
+                #expect(message.sender == sender)
+                let mentioned = NotificationClassifier.makeNotification(
+                    title: title, subtitle: nil, body: "@팀", deliveredDate: .distantPast,
+                    isTest: false, rule: MentionRule(keywords: ["@팀"]), explicitSender: sender, messageKind: kind
+                )
+                #expect(mentioned.messageKind == kind && mentioned.priority == .mention)
+            }
         }
-    }
-
-    @Test("MessageParser extracts human sender before markdown code fence and strips fence markers")
-    func parseCodeFenceMessage() {
-        let fenceParse = MessageParser.parse(body: "박리드: ```swift\nlet x = 1\n```")
-        #expect(fenceParse.sender == "박리드")
-        #expect(fenceParse.cleanBody == "let x = 1")
-    }
-
-    @Test("MessageParser keeps an introduction before an upload line in the body",
-          arguments: ["Intro\nAlex: [사진] a.png", "Intro\nAlex: [사진] a.png\nCaption"])
-    func uploadLineAfterIntroductionIsBody(body: String) {
-        let parsed = MessageParser.parse(body: body)
-        #expect(parsed.sender == nil)
-        #expect(parsed.cleanBody == body)
-    }
-
-    @Test("MessageParser extracts only the first-line sender and keeps later body lines")
-    func firstLineSenderAndUploadControls() {
-        let prose = MessageParser.parse(body: "Intro\nAlex: Plain text\nCaption")
-        #expect(prose.sender == nil)
-        #expect(prose.cleanBody == "Intro\nAlex: Plain text\nCaption")
-
-        let group = MessageParser.parse(body: "Alex: Intro\nSam: [사진] a.png\nCaption")
-        #expect(group.sender == "Alex")
-        #expect(group.cleanBody == "Intro\nSam: [사진] a.png\nCaption")
-
-        let namedUpload = MessageParser.parse(body: "Alex: [사진] a  b.png ")
-        #expect(namedUpload.sender == "Alex")
-        #expect(namedUpload.cleanBody == "[사진] a  b.png ")
-    }
-
-    // MARK: - §1.2 Priority Classification & MentionHighlighter
-
-    @Test("NotificationClassifier classifies bot, dm, group, and keyword-promoted mention")
-    func priorityClassification() {
-        let botParse = MessageParser.parse(body: "Dooray! 업무: 새 댓글이 등록되었습니다")
-        #expect(
-            NotificationClassifier.classify(
-                title: "Dooray! 업무",
-                rawBody: botParse.cleanBody,
-                parsedSender: botParse.sender,
-                rule: MentionRule()
-            ) == .bot
-        )
-        #expect(
-            NotificationClassifier.classify(
-                title: "이디자인",
-                rawBody: "잠시 통화 가능하신가요?",
-                parsedSender: nil,
-                rule: MentionRule()
-            ) == .dm
-        )
-        #expect(
-            NotificationClassifier.classify(
-                title: "장애 알람방",
-                rawBody: "확인했습니다",
-                parsedSender: "박리드",
-                rule: MentionRule()
-            ) == .group
-        )
-        #expect(
-            NotificationClassifier.classify(
-                title: "Dooray! News",
-                rawBody: "댓글에 @김개발 멘션",
-                parsedSender: nil,
-                rule: MentionRule(keywords: ["@김개발"])
-            ) == .mention
-        )
     }
 
     @Test("MentionHighlighter respects Unicode scalar boundaries for @All/@Channel")
@@ -128,13 +76,13 @@ struct ParsingAndClassificationTests {
         let notif = NotificationClassifier.makeNotification(
             title: "Dooray! News",
             subtitle: nil,
-            body: "Dooray! 업무: [@김개발](dooray://1/members/2) 확인",
+            body: "[@김개발](dooray://1/members/2) 확인",
             deliveredDate: Date(timeIntervalSince1970: 1_796_173_200),
             isTest: false,
             channelId: "1234",
             attachment: att,
             rule: MentionRule(keywords: ["@김개발"]),
-            channelSeq: 1
+            explicitSender: "Dooray! 업무", channelSeq: 1, messageKind: .bot
         )
         #expect(notif.sender == "Dooray! 업무")
         #expect(notif.cleanBody == "@김개발 확인")
@@ -149,7 +97,7 @@ struct ParsingAndClassificationTests {
             channelId: "1234",
             attachment: att,
             rule: MentionRule(keywords: ["@김개발"]),
-            channelSeq: 2
+            channelSeq: 2, messageKind: .bot
         )
         #expect(botWithMentionOnlyInAttachment.priority == .mention)
     }
@@ -227,148 +175,6 @@ struct ParsingAndClassificationTests {
         #expect(sunOpts.first?.title == "월요일 오전 9시 (내일 09:00)")
     }
 
-    @Test("MessageParser allows internal slash in sender names while rejecting paths, URLs, and dates; classifier avoids false DM")
-    func slashSendersGroupSystemMessagesAndDoorayBotTitles() {
-        // Internal '/' in sender prefix -> group chat, NOT DM
-        let devOpsParsed = MessageParser.parse(body: "DEV/OPS: 정기 점검이 완료되었습니다")
-        #expect(devOpsParsed.sender == "DEV/OPS")
-        #expect(devOpsParsed.cleanBody == "정기 점검이 완료되었습니다")
-        #expect(
-            NotificationClassifier.classify(
-                title: "DEV/OPS",
-                rawBody: devOpsParsed.cleanBody,
-                parsedSender: devOpsParsed.sender,
-                rule: MentionRule()
-            ) == .group
-        )
-
-        let deptParsed = MessageParser.parse(body: "김개발/플랫폼팀: 배포 완료했습니다")
-        #expect(deptParsed.sender == "김개발/플랫폼팀")
-        #expect(deptParsed.cleanBody == "배포 완료했습니다")
-        #expect(
-            NotificationClassifier.classify(
-                title: "플랫폼팀",
-                rawBody: deptParsed.cleanBody,
-                parsedSender: deptParsed.sender,
-                rule: MentionRule()
-            ) == .group
-        )
-
-        let cicdParsed = MessageParser.parse(body: "CI/CD: 파이프라인 완료")
-        #expect(cicdParsed.sender == "CI/CD")
-        #expect(
-            NotificationClassifier.classify(
-                title: "릴리즈방",
-                rawBody: cicdParsed.cleanBody,
-                parsedSender: cicdParsed.sender,
-                rule: MentionRule()
-            ) == .group
-        )
-
-        // Reject invalid slash prefixes
-        #expect(MessageParser.parse(body: "/usr/bin: not found").sender == nil)
-        #expect(MessageParser.parse(body: "https://example.dooray.com: 443").sender == nil)
-        #expect(MessageParser.parse(body: "ftp://host: ok").sender == nil)
-        #expect(MessageParser.parse(body: "12/06: 회의 일정").sender == nil)
-        #expect(MessageParser.parse(body: "2026/12/06: 배포").sender == nil)
-        #expect(MessageParser.parse(body: "foo/: bar").sender == nil)
-
-        // Group room Korean system events without sender prefix -> .group
-        #expect(
-            NotificationClassifier.classify(
-                title: "플랫폼 개발방",
-                rawBody: "김개발님이 대화방에 입장했습니다",
-                parsedSender: nil,
-                rule: MentionRule()
-            ) == .group
-        )
-        #expect(
-            NotificationClassifier.classify(
-                title: "플랫폼 개발방",
-                rawBody: "박리드님이 이디자인님을 초대했습니다",
-                parsedSender: nil,
-                rule: MentionRule()
-            ) == .group
-        )
-
-        // Dooray! bot titles without sender prefix -> .bot
-        #expect(
-            NotificationClassifier.classify(
-                title: "Dooray! 업무",
-                rawBody: "새 댓글이 등록되었습니다",
-                parsedSender: nil,
-                rule: MentionRule()
-            ) == .bot
-        )
-        #expect(
-            NotificationClassifier.classify(
-                title: "Dooray! 메일",
-                rawBody: "새 메일이 도착했습니다",
-                parsedSender: nil,
-                rule: MentionRule()
-            ) == .bot
-        )
-
-        // Real 1:1 DM stays .dm
-        #expect(
-            NotificationClassifier.classify(
-                title: "이디자인",
-                rawBody: "잠시 통화 가능하신가요?",
-                parsedSender: nil,
-                rule: MentionRule()
-            ) == .dm
-        )
-    }
-
-    @Test
-    func firstLineInlineCodeWithColonIsNotASender() {
-        let body = "```key: value```"
-        let parsed = MessageParser.parse(body: body)
-        #expect(parsed.sender == nil)
-        #expect(parsed.cleanBody == body)
-    }
-
-    @Test
-    func firstLineInlineCodeKeepsRealSenderPrefix() {
-        let body = "```key: value```"
-        let parsed = MessageParser.parse(body: "김개발: \(body)")
-        #expect(parsed.sender == "김개발")
-        #expect(parsed.cleanBody == body)
-    }
-
-    @Test(arguments: ["Alex ``nickname``", "Alex ``nickname`", "Alex `nickname"])
-    func codeOutsideSenderColonKeepsPrefix(prefix: String) {
-        let parsed = MessageParser.parse(body: "\(prefix): message\n` on the next line")
-        #expect(parsed.sender == prefix)
-        #expect(parsed.cleanBody == "message\n` on the next line")
-    }
-
-    @Test("Tenant bot titles are recognized and inline backticks are preserved")
-    func tenantBotsAndInlineBackticks() {
-        // Multi-tenant bot title classifies as .bot (not .dm)
-        #expect(
-            NotificationClassifier.classify(
-                title: "[ACME] Dooray! News",
-                rawBody: "새 공지가 등록되었습니다",
-                parsedSender: nil,
-                rule: MentionRule()
-            ) == .bot
-        )
-
-        // Inline triple-backtick code is NOT stripped as a code fence delimiter
-        let inlineCode = MessageParser.parse(body: "김개발: ```SELECT *``` @이디자인 확인 부탁")
-        #expect(inlineCode.sender == "김개발")
-        #expect(inlineCode.cleanBody == "```SELECT *``` @이디자인 확인 부탁")
-        #expect(
-            NotificationClassifier.classify(
-                title: "개발방",
-                rawBody: inlineCode.cleanBody,
-                parsedSender: inlineCode.sender,
-                rule: MentionRule(keywords: ["@이디자인"])
-            ) == .mention
-        )
-    }
-
     @Test("SwipeTriagePolicy evaluates horizontal swipes, snooze availability, vertical guard, and clamps visual offset")
     func swipeTriagePolicyEvaluation() {
         #expect(SwipeTriagePolicy.evaluate(accumulatedDeltaX: 80, accumulatedDeltaY: 10, allowSnooze: true) == .dismiss)
@@ -381,184 +187,17 @@ struct ParsingAndClassificationTests {
         #expect(SwipeTriagePolicy.clampedVisualOffset(for: -200, maxOffset: 24) == -24)
     }
 
-    @Test("Standalone bot-sender bodies, group room/thread titles, and expanded group system events avoid false DM")
-    func standaloneBotBodyGroupRoomTitleAndSystemEvents() {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        // 1. Attachment-only bot body with no ": " -> .bot
-        for botBody in ["Alert Monitor", "Deploy Bot", "GitHub Actions", "Grafana", "장애 알림봇", "일정 알리미"] {
-            let notif = NotificationClassifier.makeNotification(
-                title: "운영 현황 (플랫폼실)",
-                subtitle: nil,
-                body: botBody,
-                deliveredDate: now,
-                isTest: false,
-                channelId: "9001",
-                rule: MentionRule(),
-                channelSeq: 1
-            )
-            #expect(notif.priority == .bot, "Expected .bot for body '\(botBody)'")
-        }
-
-        // 2. False-positive guards: real 1:1 DMs stay .dm
-        let realDMs: [(String, String)] = [
-            ("이디자인", "잠시 통화 가능하신가요?"),
-            ("김개발", "monitor 확인해주세요"),
-            ("김개발", "github 링크 보냈어요"),
-            ("김개발", "alert 떴는데 확인해줘"),
-            ("김개발", "monitor"),
-            ("김개발", "github"),
-            ("김개발", "alert"),
-            ("김개발", "robot"),
-            ("[ACME] 이디자인", "확인 부탁드려요"),
-            ("김개발 (플랫폼팀)", "점심 같이 드실래요?"),
-        ]
-        for (title, body) in realDMs {
-            let notif = NotificationClassifier.makeNotification(
-                title: title,
-                subtitle: nil,
-                body: body,
-                deliveredDate: now,
-                isTest: false,
-                channelId: "9002",
-                rule: MentionRule(),
-                channelSeq: 1
-            )
-            #expect(notif.priority == .dm, "Expected .dm for title='\(title)' body='\(body)'")
-        }
-
-        // 3. Group room / thread titles without sender prefix -> .group (not .dm)
-        let groupTitles: [(String, String)] = [
-            ("[팀] 백엔드 운영", "공유드립니다"),
-            ("배포방 | 릴리즈 스레드", "확인 완료"),
-            ("플랫폼 운영 대화방", "공지 확인"),
-            ("백엔드 채널", "공유"),
-        ]
-        for (title, body) in groupTitles {
-            let notif = NotificationClassifier.makeNotification(
-                title: title,
-                subtitle: nil,
-                body: body,
-                deliveredDate: now,
-                isTest: false,
-                channelId: "9003",
-                rule: MentionRule(),
-                channelSeq: 1
-            )
-            #expect(notif.priority == .group, "Expected .group for title='\(title)' body='\(body)'")
-        }
-
-        // 4. Expanded Korean group system events without sender prefix -> .group
-        for sysBody in ["김개발님이 나갔습니다", "공지를 등록했습니다", "투표가 종료되었습니다"] {
-            let notif = NotificationClassifier.makeNotification(
-                title: "프로젝트 알파",
-                subtitle: nil,
-                body: sysBody,
-                deliveredDate: now,
-                isTest: false,
-                channelId: "9004",
-                rule: MentionRule(),
-                channelSeq: 1
-            )
-            #expect(notif.priority == .group, "Expected .group for system body='\(sysBody)'")
-        }
-
-        // 5. Bot sender prefixes with monitor / 봇 / 알리미 -> .bot
-        for botMsg in ["API Monitor: 헬스체크 실패", "배포 알림봇: 완료"] {
-            let parsed = MessageParser.parse(body: botMsg)
-            #expect(
-                NotificationClassifier.classify(
-                    title: "서비스 알람",
-                    rawBody: parsed.cleanBody,
-                    parsedSender: parsed.sender,
-                    rule: MentionRule()
-                ) == .bot
-            )
-        }
-
-        // 6. Step 1: Human names containing "bot"/"hook" (Abbot, Talbot) and Korean [팀명] 홍길동 1:1 DM stay non-bot / DM
-        #expect(!NotificationClassifier.isBotLike(title: "플랫폼방", parsedSender: "Abbot", rawBody: "확인했습니다"))
-        #expect(!NotificationClassifier.isBotLike(title: "플랫폼방", parsedSender: "Talbot", rawBody: "확인했습니다"))
-        #expect(
-            NotificationClassifier.classify(
-                title: "[플랫폼팀] 홍길동",
-                rawBody: "점심 같이 드실래요?",
-                parsedSender: nil,
-                rule: MentionRule()
-            ) == .dm
-        )
-
-        // 7. Step 1: Structured cadence/webhook bodies & multi-word topic/tech group titles avoid false DM
-        for webhookBody in ["Daily-리포트", "Weekly_Summary", "Deploy-Prod", "Release-Alert"] {
-            let webhookNotif = NotificationClassifier.makeNotification(
-                title: "AI 업무 공유",
-                subtitle: nil,
-                body: webhookBody,
-                deliveredDate: now,
-                isTest: false,
-                channelId: "9005",
-                rule: MentionRule(),
-                channelSeq: 1
-            )
-            #expect(webhookNotif.priority == .bot, "Expected .bot for webhook body '\(webhookBody)'")
-        }
-
-        // An unknown hyphenated body in a group room stays a group message
-        let customWebhook = NotificationClassifier.makeNotification(
-            title: "플랫폼운영센터 AI 운영환...",
-            subtitle: nil,
-            body: "커스텀-웹훅",
-            deliveredDate: now,
-            isTest: false,
-            channelId: "9006",
-            rule: MentionRule(),
-            channelSeq: 1
-        )
-        #expect(customWebhook.priority == .group)
-
-        for groupRoom in ["플랫폼운영센터 AI 운영환...", "클라우드 인프라 운영 현황", "AI 업무 공유"] {
-            let groupNotif = NotificationClassifier.makeNotification(
-                title: groupRoom,
-                subtitle: nil,
-                body: "짧은 안내",
-                deliveredDate: now,
-                isTest: false,
-                channelId: "9007",
-                rule: MentionRule(),
-                channelSeq: 1
-            )
-            #expect(groupNotif.priority == .group, "Expected .group for title '\(groupRoom)'")
-        }
-
-        // Real 2-word English/Korean 1:1 DMs stay .dm
-        for (dmTitle, dmBody) in [("Alice Park", "확인"), ("김개발 (플랫폼팀)", "넵"), ("[플랫폼팀] 홍길동", "잠시 통화 가능할까요?")] {
-            let dmNotif = NotificationClassifier.makeNotification(
-                title: dmTitle,
-                subtitle: nil,
-                body: dmBody,
-                deliveredDate: now,
-                isTest: false,
-                channelId: "9008",
-                rule: MentionRule(),
-                channelSeq: 1
-            )
-            #expect(dmNotif.priority == .dm, "Expected .dm for '\(dmTitle)' / '\(dmBody)'")
-        }
-    }
-
-    @Test("Only a picture or sticker that is still missing is fetched for a message", arguments: [
-        ("사진을 보냈습니다.", true), ("[사진] a.png", true), ("[스티커]", true),
-        ("[파일] report.pdf", false), ("Grafana", false), ("확인했습니다", false),
-    ])
-    func onlyMissingPicturesAreFetched(body: String, fetched: Bool) {
+    @Test("Only explicit media requests previews", arguments: [nil, MediaKind.photo, .sticker])
+    func onlyMissingPicturesAreFetched(kind: MediaKind?) {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         func message(seq: Int64? = 7, isTest: Bool = false, attachment: NotificationAttachment? = nil) -> DoorayNotification {
             NotificationClassifier.makeNotification(
-                title: "운영 현황", subtitle: nil, body: body, deliveredDate: now, isTest: isTest,
+                title: "운영 현황", subtitle: nil, body: "[사진] a.png", deliveredDate: now, isTest: isTest,
                 channelId: "9001", attachment: attachment, rule: MentionRule(), explicitSender: "김개발",
-                inferSenderFromBody: false, channelSeq: seq
+                channelSeq: seq, mediaKind: kind
             )
         }
-        #expect(NotificationClassifier.shouldEnrich(message()) == fetched)
+        #expect(NotificationClassifier.shouldEnrich(message()) == (kind != nil))
         // The picture is looked up by its sequence.
         #expect(!NotificationClassifier.shouldEnrich(message(seq: nil)))
         #expect(!NotificationClassifier.shouldEnrich(message(isTest: true)))
@@ -566,79 +205,15 @@ struct ParsingAndClassificationTests {
         #expect(!NotificationClassifier.shouldEnrich(message(attachment: preview)))
     }
 
-    @Test("Thread replies inside monitoring/alert rooms classify as .group/.mention unless bot-authored")
-    func threadRepliesInsideAlertRoomClassifyAsHumanGroup() {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-
-        let parentRoomAlert = NotificationClassifier.makeNotification(
-            title: "Monitor Alerts",
-            subtitle: nil,
-            body: "CPU threshold exceeded",
-            deliveredDate: now,
-            isTest: false,
-            channelId: "9100",
-            rule: MentionRule(),
-            channelSeq: 1
+    @Test("A parent name may itself contain separators")
+    func explicitThreadParent() {
+        let thread = ThreadIdentity(channelId: "2", parentChannelId: "1", parentRoom: "A | B", topic: "C")
+        #expect(ChannelTitleFormatter.displayTitle("A | B | C", hidingThreadTopic: true, thread: thread) == "A | B")
+        let reply = NotificationClassifier.makeNotification(
+            title: "Alerts", subtitle: nil, body: "Grafana: restart", deliveredDate: .distantPast,
+            isTest: false, rule: MentionRule(), thread: thread, messageKind: .dm
         )
-        #expect(parentRoomAlert.priority == .bot)
-        let identity = ThreadIdentity(channelId: "9101", parentChannelId: "9100", parentRoom: "Monitor Alerts", topic: "CPU check error")
-        #expect(NotificationClassifier.classify(
-            title: "Monitor Alerts | CPU check error", rawBody: "확인", parsedSender: nil, rule: MentionRule()
-        ) == .bot)
-
-        let threadHumanReply = NotificationClassifier.makeNotification(
-            title: "Monitor Alerts | CPU check error",
-            subtitle: nil,
-            body: "RE: 정정된 메모리 읽기 에러 1건",
-            deliveredDate: now,
-            isTest: false,
-            channelId: "9101",
-            rule: MentionRule(),
-            thread: identity,
-            channelSeq: 1
-        )
-        #expect(threadHumanReply.priority == .group)
-
-        let threadMentionReply = NotificationClassifier.makeNotification(
-            title: "Monitor Alerts | CPU check error",
-            subtitle: nil,
-            body: "@김개발 확인 부탁드립니다",
-            deliveredDate: now,
-            isTest: false,
-            channelId: "9101",
-            rule: MentionRule(keywords: ["@김개발"]),
-            thread: identity,
-            channelSeq: 2
-        )
-        #expect(threadMentionReply.priority == .mention)
-
-        let threadBotReply = NotificationClassifier.makeNotification(
-            title: "Monitor Alerts | CPU check error",
-            subtitle: nil,
-            body: "GitHub Bot: failed",
-            deliveredDate: now,
-            isTest: false,
-            channelId: "9101",
-            rule: MentionRule(),
-            thread: identity,
-            channelSeq: 3
-        )
-        #expect(threadBotReply.priority == .bot)
-    }
-
-    @Test(arguments: [
-        ("Dooray! Test | Review", "Dooray! Task" as String?, "Update posted", true, PriorityTier.bot),
-        ("Dooray! Test | Review", nil, "GitHub Bot", true, .bot),
-        ("Dooray! Test", "Alex", "Update posted", false, .bot),
-        ("[TENANT] Dooray! News", nil, "Update posted", false, .bot),
-        ("Weekly Updates", "Alex", "Update posted", false, .group),
-    ])
-    func threadTitleExceptionPreservesBotEvidence(
-        title: String, sender: String?, body: String, isThread: Bool, expected: PriorityTier
-    ) {
-        #expect(NotificationClassifier.classify(
-            title: title, rawBody: body, parsedSender: sender, rule: MentionRule(), isThread: isThread
-        ) == expected)
+        #expect(reply.messageKind == .group && reply.priority == .group)
     }
 
     @Test("Conversation IDs separate rooms and the parser preserves explicit senders")

@@ -59,11 +59,6 @@ package enum ServerLogContent {
         return row
     }
 
-    /// Every wording of an app message. Messenger announces it in its own language, which may not be the Mac's.
-    package static func translations(of row: [String: Any]) -> [String] {
-        (row["texts"] as? [String: Any])?.values.compactMap { $0 as? String }.filter { !$0.isEmpty } ?? []
-    }
-
     /// A link preview updates the row as well, but only the sender's own edit sets this flag.
     package static func isEdited(_ row: [String: Any]) -> Bool { integer(row["flags"]) == 2 }
 
@@ -76,19 +71,6 @@ package enum ServerLogContent {
     package static func integer(_ value: Any?) -> Int? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
         return number as? Int
-    }
-
-    /// For thread titles, which carry a system record without a row type.
-    package static func isChannelEvent(_ text: String?) -> Bool {
-        guard let text, text.first(where: { !$0.isWhitespace }) == "{", let record = object(text),
-              let kind = record["type"] as? String, let payload = record[kind] as? [String: Any],
-              let host = payload["host"] else { return false }
-        if kind == "createChannel" { return true }
-        if kind == "joinMember" { return payload["members"] is [Any] }
-        guard kind.hasSuffix("Member") || kind.hasSuffix("Channel") else { return false }
-        if let id = host as? String { return DeepLinkValidator.isStrictAsciiDigits(id) }
-        guard let id = host as? NSNumber, CFGetTypeID(id) != CFBooleanGetTypeID() else { return false }
-        return DeepLinkValidator.isStrictAsciiDigits(id.stringValue)
     }
 
     private static func object(_ text: String) -> [String: Any]? {
@@ -111,56 +93,23 @@ public enum DoorayTextNormalizer {
 }
 
 public enum MessageParser {
-    private static let nonSenderPrefixes: Set<String> = [
-        "re", "fwd", "fw", "todo", "note", "info", "warn", "warning", "error", "http", "https", "url",
-        "pr", "fyi", "fix", "status", "notice", "update",
-        "참고", "결론", "요약", "질문", "알림", "공지", "안내", "확인", "요청", "공유", "이슈", "주의",
-        "시간", "장소", "제목", "오류", "원인", "결과", "일정", "내용", "링크", "문의",
-        "작업", "일시", "배포", "에러", "답변", "상태",
-    ]
-
-    private static let disallowedSenderChars = CharacterSet(charactersIn: "?!,;\"'\t[]")
-    private static let disallowedDoorayBotSenderChars = CharacterSet(charactersIn: "?,;\"'\t[]")
-    private static let leadingDisallowedSenderChars = CharacterSet.decimalDigits.union(CharacterSet(charactersIn: "-•@#*[>/`"))
-    private static let digitsAndColonsChars = CharacterSet(charactersIn: "0123456789:")
-
-    public static func parse(body: String) -> (sender: String?, cleanBody: String) {
-        parse(body: body, extractLeadingSender: true)
-    }
-
     public static func cleanBodyPreservingPrefix(_ body: String) -> String {
-        parse(body: body, extractLeadingSender: false).cleanBody
-    }
-
-    private static func parse(body: String, extractLeadingSender: Bool) -> (sender: String?, cleanBody: String) {
-        // An upload label wraps a filename, not prose: whitespace and mention-like text are literal.
-        if DoorayNotification.hasUploadName(body) { return (nil, body) }
-        if extractLeadingSender, let colon = body.range(of: ": "),
-           DoorayNotification.hasUploadName(body[colon.upperBound...]),
-           !body[..<colon.lowerBound].contains(where: \.isNewline),
-           let prefix = extractSenderPrefix(from: body) {
-            return (prefix.sender, prefix.remainder)
-        }
-        let rawLines = body
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .components(separatedBy: "\n")
-        return cleanLines(rawLines, extractLeadingSender: extractLeadingSender, keepFences: false,
-                          normalizeProse: DoorayTextNormalizer.normalizeMentions)
+        let lines = body.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        return cleanLines(lines, keepFences: false, normalizeProse: DoorayTextNormalizer.normalizeMentions)
     }
 
     /// Server log entries keep delimiters until they are turned into notifications. This keeps
     /// literal code from being normalized as prose when the display body is generated.
     package static func prepareServerLogText(_ body: String, normalizeMentions: (String) -> String) -> String {
         let rawLines = body.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        return cleanLines(rawLines, extractLeadingSender: false, keepFences: true) {
+        return cleanLines(rawLines, keepFences: true) {
             normalizeMentions($0).replacingOccurrences(of: "\t", with: " ")
-        }.cleanBody
+        }
     }
 
     private static func cleanLines(
-        _ rawLines: [String], extractLeadingSender: Bool, keepFences: Bool, normalizeProse: (String) -> String
-    ) -> (sender: String?, cleanBody: String) {
-        var sender: String?
+        _ rawLines: [String], keepFences: Bool, normalizeProse: (String) -> String
+    ) -> String {
         var bodyLines: [String] = []
         var openCode: (start: Int, delimiter: Substring)?
         var hasCode = false
@@ -175,12 +124,7 @@ public enum MessageParser {
             openCode = nil
         }
 
-        for (index, rawLine) in rawLines.enumerated() {
-            var line = rawLine
-            if extractLeadingSender, index == 0, let extracted = extractSenderPrefix(from: line) {
-                sender = extracted.sender
-                line = extracted.remainder
-            }
+        for line in rawLines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if let code = openCode {
                 if trimmed[...] == code.delimiter {
@@ -211,54 +155,7 @@ public enum MessageParser {
             }
         }
         if let code = openCode { finishCode(at: code.start) }
-        return (sender, bodyLines.joined(separator: "\n"))
-    }
-
-    private static func extractSenderPrefix(from firstLine: String) -> (sender: String, remainder: String)? {
-        guard let colonRange = firstLine.range(of: ": ") else { return nil }
-        let candidate = String(firstLine[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespaces)
-        guard !candidate.isEmpty, candidate.count <= 30 else { return nil }
-        if let firstScalar = candidate.unicodeScalars.first {
-            if leadingDisallowedSenderChars.contains(firstScalar) {
-                return nil
-            }
-        }
-        let lower = candidate.lowercased()
-        let disallowedSet = lower.hasPrefix("dooray!") ? disallowedDoorayBotSenderChars : disallowedSenderChars
-        if candidate.unicodeScalars.contains(where: { disallowedSet.contains($0) }) {
-            return nil
-        }
-        if lower.contains("http") || candidate.contains("//") || candidate.hasSuffix("/") || nonSenderPrefixes.contains(lower) {
-            return nil
-        }
-        // Avoid clock timestamps like "14:00: ..."
-        if candidate.unicodeScalars.allSatisfy({ digitsAndColonsChars.contains($0) }) {
-            return nil
-        }
-        if candidate.contains("`"), inlineCodeContainsDelimiter(in: firstLine, at: colonRange.lowerBound) {
-            return nil
-        }
-        let remainder = String(firstLine[colonRange.upperBound...])
-        return (candidate, remainder)
-    }
-
-    private static func inlineCodeContainsDelimiter(in line: String, at colon: String.Index) -> Bool {
-        // Only runs in the short sender candidate can open a span across the colon.
-        var remaining = line.prefix { !$0.isNewline }
-        while let start = remaining.firstIndex(of: "`"), start < colon {
-            let opening = remaining[start...].prefix { $0 == "`" }
-            remaining = remaining[opening.endIndex...]
-            var search = remaining
-            while let end = search.firstIndex(of: "`") {
-                let closing = search[end...].prefix { $0 == "`" }
-                search = search[closing.endIndex...]
-                guard closing == opening else { continue }
-                if end > colon { return true }
-                remaining = search
-                break
-            }
-        }
-        return false
+        return bodyLines.joined(separator: "\n")
     }
 }
 
@@ -407,320 +304,8 @@ public extension SettingsSnapshot {
 }
 
 public enum NotificationClassifier {
-    private static let pureBotTitles: Set<String> = [
-        "Dooray! News",
-    ]
-
-    private static let botSenderKeywords: [String] = [
-        "dooray!",
-        "watchdog",
-        "webhook",
-        "github",
-        "gitlab",
-        "jenkins",
-        "grafana",
-        "sentry",
-        "datadog",
-        "pagerduty",
-        "prometheus",
-        "alertmanager",
-        "monitor",
-        "monitoring",
-        "notifier",
-        "argocd",
-        "kibana",
-        "zabbix",
-        "opsgenie",
-        "sonarqube",
-    ]
-
-    private static let standaloneBotTokens: Set<String> = [
-        "bot", "monitor", "monitoring", "watchdog", "webhook", "hook",
-        "alert", "alarm", "notify", "notifier",
-        "github", "gitlab", "jenkins", "grafana", "sentry", "datadog",
-        "pagerduty", "prometheus", "alertmanager", "argocd", "kibana",
-        "zabbix", "opsgenie", "sonarqube",
-    ]
-
-    private static let nonBotSuffixWords: Set<String> = [
-        "robot", "reboot", "about", "abbot", "talbot",
-    ]
-
-    private static let webhookPrefixTokens: Set<String> = [
-        "daily", "weekly", "monthly", "hourly", "cron", "batch", "digest",
-        "scheduler", "deploy", "release", "pipeline", "healthcheck",
-        "ci", "cd", "sync", "auto", "report", "status", "summary",
-    ]
-
-    private static let webhookSuffixTokens: Set<String> = [
-        "report", "digest", "summary", "check", "sync", "cron", "job", "pipeline",
-        "리포트", "요약", "체크", "알림", "알람", "배치",
-    ]
-
-    private static let webhookDelimiterChars = CharacterSet(charactersIn: "-_ \t")
-    private static let titleTokenDelimiters = CharacterSet(charactersIn: " \t-_/[]( )")
-    private static let standaloneBotTokenDelimiters = CharacterSet(charactersIn: " \t-_/( )")
-    private static let conversationalPunctuation = CharacterSet(charactersIn: "?~,;\"'…。")
-
-    private static let groupRoomTopicMarkers: [String] = [
-        "센터", "운영환경", "운영", "본부", "스터디", "프로젝트",
-        "위원회", "협의체", "현황", "리포트", "브리핑", "점검", "장애", "공지",
-    ]
-
-    private static let groupRoomTechTokens: Set<String> = [
-        "ai", "qa", "sre", "devops", "tf", "tft",
-    ]
-
-    private static let dmShortAckWords: Set<String> = [
-        "확인", "넵", "네", "예", "ㅇㅋ", "ok", "okay", "yes", "no",
-        "감사", "고맙", "알겠", "안녕", "점심", "수고", "죄송", "잠시만",
-    ]
-
-    private static let groupSystemMarkers: [String] = [
-        "님이 대화방에 ",
-        "님이 대화방에서 ",
-        "님을 초대했습니다",
-        "님이 초대되었습니다",
-        "대화방 이름을 변경",
-        "님이 나갔습니다",
-        "님이 퇴장했습니다",
-        "님이 입장했습니다",
-        "대화방 공지를 등록",
-        "공지를 등록했습니다",
-        "투표를 생성했습니다",
-        "투표가 종료되었습니다",
-        "대화방 설명을 변경",
-    ]
-
-    private static let groupRoomMarkers: [String] = [
-        "대화방", "알림방", "알람방", "공지방", "배포방", "대응방",
-        "운영방", "개발방", "작업방", "단체방", "단톡방", "프로젝트방",
-    ]
-
-    private static let koreanConversationalEndings: [String] = [
-        "ㅋㅋ", "ㅎㅎ", "ㅠㅠ",
-        "요", "다", "까", "죠", "네", "지", "야", "어", "아", "해", "줘", "함", "됨", "임", "음",
-    ]
-
     public static func containsMentionKeyword(in text: String, rule: MentionRule) -> Bool {
         MentionHighlighter.containsMatch(in: text, rule: rule)
-    }
-
-    public static func isBotLike(title: String, parsedSender: String?, rawBody: String? = nil, isThread: Bool = false) -> Bool {
-        let strippedTitle = ChannelTitleMatcher.strippingMultiTenantPrefix(title)
-        if pureBotTitles.contains(title) || pureBotTitles.contains(strippedTitle)
-            || (!isThread && strippedTitle.lowercased().hasPrefix("dooray!")) {
-            return true
-        }
-        if let sender = parsedSender {
-            let lowerSender = sender.lowercased()
-            if botSenderKeywords.contains(where: { lowerSender == $0 || lowerSender.contains($0) }) {
-                return true
-            }
-            if lowerSender.contains("봇") || lowerSender.contains("알리미")
-                || lowerSender.contains("alarm") || lowerSender.contains("alert")
-                || lowerSender.contains("notify") {
-                return true
-            }
-            let senderTokens = lowerSender
-                .components(separatedBy: standaloneBotTokenDelimiters)
-                .filter { !$0.isEmpty }
-            return senderTokens.contains { token in
-                if token == "bot" || token == "hook" || token == "webhook" {
-                    return true
-                }
-                if token.count >= 4 && token.hasSuffix("bot") && !nonBotSuffixWords.contains(token) {
-                    return true
-                }
-                return false
-            }
-        }
-        if let rawBody, isStandaloneBotSenderBody(rawBody) {
-            return true
-        }
-        // A confirmed reply in an alert room does not inherit the title-based BOT heuristic.
-        if isThread { return false }
-        let lowerTitle = strippedTitle.lowercased()
-        if lowerTitle.contains("alert") || lowerTitle.contains("alarm") || lowerTitle.contains("watchdog")
-            || lowerTitle.contains("monitoring") || lowerTitle.contains("webhook")
-            || lowerTitle.contains("모니터링") || lowerTitle.contains("알림봇") || lowerTitle.contains("알람봇")
-            || lowerTitle.hasSuffix(" bot") {
-            return true
-        }
-        let titleTokens = lowerTitle
-            .components(separatedBy: titleTokenDelimiters)
-            .filter { !$0.isEmpty }
-        return titleTokens.contains { $0 == "monitor" || $0 == "bot" || $0 == "봇" }
-    }
-
-    private static func isStandaloneBotSenderBody(_ rawBody: String) -> Bool {
-        let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              !trimmed.contains("\n"),
-              !trimmed.contains("\r"),
-              trimmed.count <= 36 else {
-            return false
-        }
-
-        let words = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-        guard (1...4).contains(words.count) else { return false }
-
-        let lower = trimmed.lowercased()
-        if trimmed.unicodeScalars.contains(where: { conversationalPunctuation.contains($0) }) {
-            return false
-        }
-        if trimmed.contains("!") && !lower.hasPrefix("dooray!") {
-            return false
-        }
-        if koreanConversationalEndings.contains(where: { lower.hasSuffix($0) }) {
-            return false
-        }
-        if lower.hasPrefix("dooray!") {
-            return true
-        }
-
-        if trimmed.contains("-") || trimmed.contains("_") {
-            let delimTokens = lower
-                .components(separatedBy: webhookDelimiterChars)
-                .filter { !$0.isEmpty }
-            if let first = delimTokens.first, webhookPrefixTokens.contains(first) {
-                return true
-            }
-            if let last = delimTokens.last, webhookSuffixTokens.contains(last) {
-                return true
-            }
-        }
-
-        // Single all-lowercase pure ASCII word (e.g. "monitor", "github", "alert") is usually casual DM text.
-        if words.count == 1 && trimmed.unicodeScalars.allSatisfy({ $0.value >= 97 && $0.value <= 122 }) {
-            return false
-        }
-
-        let tokens = lower
-            .components(separatedBy: standaloneBotTokenDelimiters)
-            .filter { !$0.isEmpty }
-        return tokens.contains { token in
-            if standaloneBotTokens.contains(token) {
-                return true
-            }
-            if token.hasSuffix("봇") || token.hasSuffix("알리미") {
-                return true
-            }
-            if token.count >= 4 && token.hasSuffix("bot") && !nonBotSuffixWords.contains(token) {
-                return true
-            }
-            return false
-        }
-    }
-
-    public static func classify(
-        title: String,
-        rawBody: String,
-        parsedSender: String?,
-        rule: MentionRule,
-        isThread: Bool = false
-    ) -> PriorityTier {
-        if containsMentionKeyword(in: rawBody, rule: rule) {
-            return .mention
-        }
-        return classifyWithoutMention(title: title, rawBody: rawBody, parsedSender: parsedSender, isThread: isThread)
-    }
-
-    private static func classifyWithoutMention(
-        title: String, rawBody: String, parsedSender: String?, isThread: Bool
-    ) -> PriorityTier {
-        // Pure bot feeds, bot senders, or attachment-only standalone bot sender bodies.
-        if isBotLike(title: title, parsedSender: parsedSender, rawBody: rawBody, isThread: isThread) {
-            return .bot
-        }
-
-        // Human messages: sender prefix, group system event, or group room/thread -> group; otherwise DM.
-        if isThread || parsedSender != nil || isGroupSystemMessage(rawBody) || isGroupRoomTitle(title) {
-            return .group
-        }
-        return .dm
-    }
-
-    public static func isGroupSystemMessage(_ body: String) -> Bool {
-        groupSystemMarkers.contains { body.contains($0) }
-    }
-
-    private static func isGroupRoomTitle(_ title: String) -> Bool {
-        let stripped = ChannelTitleMatcher.strippingMultiTenantPrefix(title)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !stripped.isEmpty else { return false }
-
-        if stripped.contains(" | ") { return true }
-        var analysisTitle = stripped
-        if stripped.hasPrefix("["), let closeIdx = stripped.range(of: "] ") {
-            let afterBracket = stripped[closeIdx.upperBound...].trimmingCharacters(in: .whitespaces)
-            // Treat "[팀] 백엔드 운영" as a group room while keeping "[플랫폼팀] 홍길동" 1:1 DMs as DM.
-            if afterBracket.contains(" ") || afterBracket.count > 5 {
-                return true
-            }
-            analysisTitle = String(afterBracket)
-        }
-        if let parenRange = analysisTitle.range(of: " (", options: .backwards), analysisTitle.hasSuffix(")") {
-            analysisTitle = String(analysisTitle[..<parenRange.lowerBound])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let words = analysisTitle.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-        if words.count >= 3 {
-            return true
-        }
-        if words.count >= 2 {
-            let lowerAnalysis = analysisTitle.lowercased()
-            if groupRoomTopicMarkers.contains(where: { lowerAnalysis.contains($0) }) {
-                return true
-            }
-            if words.contains(where: { groupRoomTechTokens.contains($0.lowercased()) }) {
-                return true
-            }
-        }
-        if groupRoomMarkers.contains(where: { stripped.contains($0) }) {
-            return true
-        }
-        if stripped.count > 2 && (stripped.hasSuffix("채널") || stripped.contains(" 채널")) {
-            return true
-        }
-        return false
-    }
-
-    private static func hasNonConversationalSingleLineShape(_ trimmed: String, maxLength: Int) -> Bool {
-        guard trimmed.count >= 2,
-              trimmed.count <= maxLength,
-              !trimmed.contains("\n"),
-              !trimmed.contains("\r") else {
-            return false
-        }
-        let words = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-        guard (1...4).contains(words.count) else { return false }
-        if trimmed.unicodeScalars.contains(where: { conversationalPunctuation.contains($0) }) {
-            return false
-        }
-        if trimmed.hasSuffix(".") {
-            return false
-        }
-        let lower = trimmed.lowercased()
-        if trimmed.contains("!") && !lower.hasPrefix("dooray!") {
-            return false
-        }
-        if koreanConversationalEndings.contains(where: { lower.hasSuffix($0) }) {
-            return false
-        }
-        if dmShortAckWords.contains(lower) {
-            return false
-        }
-        return true
-    }
-
-    public static func isStandaloneWebhookBroadcastCandidate(_ rawBody: String) -> Bool {
-        let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 3,
-              hasNonConversationalSingleLineShape(trimmed, maxLength: 40) else {
-            return false
-        }
-        return true
     }
 
     public static func makeNotification(
@@ -734,27 +319,19 @@ public enum NotificationClassifier {
         attachment: NotificationAttachment? = nil,
         rule: MentionRule,
         explicitSender: String? = nil,
-        inferSenderFromBody: Bool = true,
         thread: ThreadIdentity? = nil,
         channelSeq: Int64? = nil,
-        originalBody: String? = nil
+        originalBody: String? = nil,
+        messageKind: MessageKind = .group,
+        mediaKind: MediaKind? = nil,
+        botSenderID: String? = nil
     ) -> DoorayNotification {
         let trimmedSender = explicitSender?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let resolvedSender: String?
-        let resolvedCleanBody: String
-        if inferSenderFromBody && trimmedSender.isEmpty {
-            let parsed = MessageParser.parse(body: body)
-            resolvedSender = parsed.sender
-            resolvedCleanBody = parsed.cleanBody
-        } else {
-            resolvedSender = trimmedSender.isEmpty ? nil : trimmedSender
-            resolvedCleanBody = MessageParser.cleanBodyPreservingPrefix(body)
-        }
         var result = DoorayNotification(
             id: id, title: title, subtitle: subtitle, body: originalBody ?? body,
-            sender: resolvedSender, cleanBody: resolvedCleanBody, deliveredDate: deliveredDate,
-            isTest: isTest, channelId: channelId, attachment: attachment, thread: thread,
-            channelSeq: channelSeq
+            sender: trimmedSender.isEmpty ? nil : trimmedSender, cleanBody: MessageParser.cleanBodyPreservingPrefix(body),
+            deliveredDate: deliveredDate, isTest: isTest, channelId: channelId, attachment: attachment, thread: thread,
+            channelSeq: channelSeq, messageKind: messageKind, mediaKind: mediaKind, botSenderID: botSenderID
         )
         result.priority = priority(for: result, rule: rule)
         return result
@@ -769,15 +346,7 @@ public enum NotificationClassifier {
     static func priority(for item: DoorayNotification, rule: MentionRule) -> PriorityTier {
         if item.hasDirectMemberMention || containsMentionKeyword(in: item.cleanBody, rule: rule)
             || attachmentMentionsUser(item.attachment, rule: rule) { return .mention }
-        if item.isVerifiedDirectMessage { return .dm }
-        let base = classifyWithoutMention(
-            title: item.title, rawBody: item.cleanBody, parsedSender: item.sender, isThread: item.isThread
-        )
-        // Reapplying mention rules must not turn a learned standalone broadcast into a DM or group.
-        if item.sender == nil, item.mediaKind == nil,
-           (item.hasLearnedStandaloneBroadcast || item.priority == .bot || (base == .dm && item.attachment != nil)),
-           isStandaloneWebhookBroadcastCandidate(item.cleanBody) { return .bot }
-        return base
+        return item.isThread && item.messageKind == .dm ? .group : item.messageKind.priority
     }
 
     /// Whether the message shows a picture that still has to be downloaded.
@@ -922,7 +491,7 @@ public enum ContextualSnoozeHelper {
 
 // MARK: - Channel & Thread Title Formatting
 
-public enum ChannelTitleMatcher {
+public enum ChannelTitleFormatter {
     public static func normalize(_ title: String) -> String {
         var result = ""
         result.reserveCapacity(title.count)
@@ -944,47 +513,11 @@ public enum ChannelTitleMatcher {
         return result
     }
 
-    public static func strippingMultiTenantPrefix(_ title: String) -> String {
-        stripTenantInfo(from: title).stripped
-    }
-
-    public static func stripTenantInfo(from title: String) -> (stripped: String, hadPrefix: Bool) {
-        guard title.hasPrefix("["),
-              let closeBracket = title.range(of: "] ") else {
-            return (title, false)
-        }
-        let tag = title[title.index(after: title.startIndex)..<closeBracket.lowerBound]
-        guard !tag.isEmpty, tag.count <= 24 else { return (title, false) }
-        let isTenantTag = tag.unicodeScalars.allSatisfy { scalar in
-            let v = scalar.value
-            return (v >= 65 && v <= 90)    // A-Z
-                || (v >= 48 && v <= 57)   // 0-9
-                || v == 45                // -
-                || v == 95                // _
-        }
-        guard isTenantTag else { return (title, false) }
-        return (String(title[closeBracket.upperBound...]), true)
-    }
-
-    /// The topic may contain the whole multi-line root message.
-    public static func splitThreadTitle(_ title: String) -> (parentRoom: String, threadTopic: String)? {
-        guard let pipeRange = title.range(of: " | ") else { return nil }
-        let parent = String(title[..<pipeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !parent.isEmpty else { return nil }
-        let topic = collapseWhitespace(String(title[pipeRange.upperBound...]))
-        return (parentRoom: parent, threadTopic: topic.isEmpty ? "글타래" : topic)
-    }
-
-    public static func parentRoomTitle(fromThreadTitle title: String) -> String? {
-        splitThreadTitle(title)?.parentRoom
-    }
-
-    /// Single-line form for labels, never a storage or lookup key. In privacy mode, mask an
-    /// unconfirmed title conservatively without treating the separator as proof of a thread.
+    /// A separator in an ordinary room name is literal, even when masking content.
     public static func displayTitle(
         _ title: String, hidingThreadTopic: Bool = false, thread: ThreadIdentity? = nil
     ) -> String {
-        if hidingThreadTopic, let parent = thread?.parentRoom ?? parentRoomTitle(fromThreadTitle: title) {
+        if hidingThreadTopic, let parent = thread?.parentRoom {
             return collapseWhitespace(parent)
         }
         return collapseWhitespace(title)
@@ -992,11 +525,9 @@ public enum ChannelTitleMatcher {
 
     /// Topic snippet length of thread titles built from the thread feed.
     public static let threadFeedTopicSnippetLength = 60
-    /// Appended to a cut feed snippet so a complete topic of the same length is never mistaken for a cut one.
     public static let threadFeedTruncationMarker = "…"
 
     public static func collapseWhitespace(_ text: String) -> String {
         text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
     }
-
 }

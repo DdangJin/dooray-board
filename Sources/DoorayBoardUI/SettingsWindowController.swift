@@ -1346,7 +1346,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         let storedKeys = settings.hiddenChannelIds.union(settings.vipChannelIds).union(activeMutes.keys)
         let options = state.roomRuleOptions
         let titles = settings.masksNotificationContent ? [:] : Dictionary(
-            options.map { ($0.key, ChannelTitleMatcher.displayTitle($0.title)) },
+            options.map { ($0.key, ChannelTitleFormatter.displayTitle($0.title)) },
             uniquingKeysWith: { first, _ in first }
         )
 

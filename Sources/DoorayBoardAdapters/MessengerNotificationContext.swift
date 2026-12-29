@@ -76,7 +76,7 @@ extension MessengerNotificationRule.ContentVisibility {
 extension MessengerNotificationRule.Message {
     init(_ entry: DoorayChannelLogEntry, viewerId: String?) {
         self.init(
-            isOwn: viewerId != nil && entry.senderId == viewerId, isSystem: entry.type == 1, isReasoning: entry.isReasoning,
+            isOwn: viewerId != nil && entry.senderId == viewerId, isSystem: entry.isSystemEvent, isReasoning: entry.isReasoning,
             hasContent: !entry.displayText.isEmpty || entry.attachment != nil,
             mentionsViewer: viewerId.map(entry.mentionedMemberIds.contains) == true
         )

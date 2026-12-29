@@ -1107,11 +1107,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         duration: TimeInterval = 4.0,
         customAction: @escaping () -> Void
     ) {
-        let visibleTitle = ChannelTitleMatcher.displayTitle(title)
-        let maskedTitle = ChannelTitleMatcher.displayTitle(
-            thread?.parentRoom ?? title,
-            hidingThreadTopic: thread == nil
-        )
+        let visibleTitle = ChannelTitleFormatter.displayTitle(title)
+        let maskedTitle = ConversationLabel.title(title, thread: thread, masked: true)
         showUndoToast(
             message: "'\(visibleTitle)' \(action)",
             maskedMessage: maskedTitle == visibleTitle ? nil : "'\(maskedTitle)' \(action)",

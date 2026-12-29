@@ -1305,10 +1305,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         persistentHeaderRow?.spacing = canExpand ? 3 : 6
         let threadParts = notification.threadComponents
         if let titleLabel = persistentTitleLabel {
-            titleLabel.stringValue = ChannelTitleMatcher.displayTitle(
-                threadParts?.parentRoom ?? notification.title,
-                hidingThreadTopic: threadParts == nil && settings.masksNotificationContent
-            )
+            titleLabel.stringValue = ChannelTitleFormatter.displayTitle(threadParts?.parentRoom ?? notification.title)
             titleLabel.font = NSFont.systemFont(ofSize: round(14 * mult), weight: .semibold)
         }
         if let countBox = persistentCountBox, let countLbl = persistentCountLabel {

@@ -791,9 +791,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let source = nonempty(rawTitle) ?? rootMessageText ?? ""
         let collapsed = source.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard !collapsed.isEmpty else { return nil }
-        let limit = ChannelTitleMatcher.threadFeedTopicSnippetLength
+        let limit = ChannelTitleFormatter.threadFeedTopicSnippetLength
         if collapsed.count > limit {
-            return collapsed.prefix(limit).trimmingCharacters(in: .whitespaces) + ChannelTitleMatcher.threadFeedTruncationMarker
+            return collapsed.prefix(limit).trimmingCharacters(in: .whitespaces) + ChannelTitleFormatter.threadFeedTruncationMarker
         }
         return collapsed
     }
@@ -1199,6 +1199,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private func shouldDeliverLocked(_ candidate: PendingReplyCandidate, rule: MentionRule?) -> Bool {
         let entry = candidate.entry
+        // Wire parsers count unsupported kinds without message identifiers.
+        guard entry.hasKnownMessageType || entry.isSystemEvent else { return false }
         let reason: String?
         if feedThreads[entry.channelId]?.incarnation != candidate.incarnation {
             reason = "untracked"
@@ -1343,6 +1345,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             now: entry.sentAt, calendar: calendar.calendar
         )
         if let suppression { return suppression.rawValue }
+        if !entry.hasKnownMessageType { return "unsupportedLogType" }
         if message.mentionsViewer { return nil }
         if entry.isBotMessage, let rule,
            !NotificationClassifier.containsMentionKeyword(in: entry.displayText, rule: rule),

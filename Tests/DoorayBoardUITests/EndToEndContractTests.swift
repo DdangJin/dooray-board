@@ -99,7 +99,8 @@ final class EndToEndContractTests: XCTestCase {
                 body: "Status changed \(alert)", sender: "Example Bot", priority: .bot,
                 deliveredDate: now.addingTimeInterval(Double(receipt * 10)),
                 isTest: false, channelId: "202",
-                attachment: NotificationAttachment(title: "Status", text: "Example alert", titleLink: nil, colorHex: nil), channelSeq: Int64(receipt)
+                attachment: NotificationAttachment(title: "Status", text: "Example alert", titleLink: nil, colorHex: nil),
+                channelSeq: Int64(receipt), botSenderID: "777"
             ))
         }
 
@@ -723,11 +724,11 @@ final class EndToEndContractTests: XCTestCase {
             let message = NotificationClassifier.makeNotification(
                 title: title,
                 subtitle: nil,
-                body: "개발자: @테스트 배포 확인",
+                body: "@테스트 배포 확인",
                 deliveredDate: h.clock.now(),
                 isTest: false,
                 channelId: thread.channelId,
-                rule: h.settings.load().mentionRule, channelSeq: 801
+                rule: h.settings.load().mentionRule, explicitSender: "개발자", channelSeq: 801
             )
             h.roomFeed.deliver([message])
             let original = try XCTUnwrap(h.engine.snapshot.cards.first)
@@ -746,11 +747,11 @@ final class EndToEndContractTests: XCTestCase {
             let other = NotificationClassifier.makeNotification(
                 title: title,
                 subtitle: nil,
-                body: "개발자: @테스트 배포 확인",
+                body: "@테스트 배포 확인",
                 deliveredDate: message.deliveredDate.addingTimeInterval(1),
                 isTest: false,
                 channelId: "806",
-                rule: h.settings.load().mentionRule, channelSeq: 802
+                rule: h.settings.load().mentionRule, explicitSender: "개발자", channelSeq: 802
             )
             h.roomFeed.deliver([other])
             let distinct = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == other.channelId })
@@ -1431,11 +1432,11 @@ final class EndToEndContractTests: XCTestCase {
         let message = NotificationClassifier.makeNotification(
             title: title,
             subtitle: nil,
-            body: "개발자: 배포 확인",
+            body: "배포 확인",
             deliveredDate: h.clock.now(),
             isTest: false,
             channelId: thread.channelId,
-            rule: MentionRule(), channelSeq: 810
+            rule: MentionRule(), explicitSender: "개발자", channelSeq: 810
         )
         h.roomFeed.deliver([message])
         let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
@@ -1454,7 +1455,7 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertEqual(recent.first?.thread, thread)
     }
 
-    func testTitleOnlyBannerMasksInPrivacyModeWithoutBadgeAndClosesOnParentMuteConfirmation() throws {
+    func testPipeTitleStaysLiteralUntilConfirmedThreadClosesOnParentMute() throws {
         let thread = ThreadIdentity(channelId: "811", parentChannelId: "810", parentRoom: "개발팀", topic: "운영")
         let title = "개발팀 | 운영"
         let h = makeHarness(initialSettings: SettingsSnapshot(
@@ -1467,11 +1468,11 @@ final class EndToEndContractTests: XCTestCase {
         let message = NotificationClassifier.makeNotification(
             title: title,
             subtitle: nil,
-            body: "개발자: 배포 확인",
+            body: "배포 확인",
             deliveredDate: h.clock.now(),
             isTest: false,
             channelId: thread.channelId,
-            rule: MentionRule(), channelSeq: 811
+            rule: MentionRule(), explicitSender: "개발자", channelSeq: 811
         )
         h.roomFeed.deliver([message])
         let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
@@ -1480,9 +1481,9 @@ final class EndToEndContractTests: XCTestCase {
 
         h.coordinator.togglePrivacyMode()
         let protectedBanner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
-        XCTAssertFalse(protectedBanner.titleTextForTesting?.contains(thread.topic) ?? true)
+        XCTAssertEqual(protectedBanner.titleTextForTesting, title)
         XCTAssertFalse(protectedBanner.isThreadBadgeVisibleForTesting)
-        XCTAssertFalse(DefaultBannerPresenter.accessibilitySummary(for: message, privacyModeEnabled: true).contains(thread.topic))
+        XCTAssertTrue(DefaultBannerPresenter.accessibilitySummary(for: message, privacyModeEnabled: true).contains(title))
 
         h.threadReplyWatcher.onThreadsConfirmed?([thread], nil, nil)
         XCTAssertEqual(h.overlay.activeBannerCount, 0)

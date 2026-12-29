@@ -19,25 +19,21 @@ enum ServerMessageFactory {
     static func notification(
         for entry: DoorayChannelLogEntry, title: String, thread: ThreadIdentity?, isDirect: Bool,
         viewerId: String?, sender: String?, mentionRule: MentionRule, scope: Scope,
-        visibility: MessengerNotificationRule.ContentVisibility = .everything
+        visibility: MessengerNotificationRule.ContentVisibility = .everything, isBotRoom: Bool = false
     ) -> DoorayNotification {
         let isHidden = visibility != .everything
         let hidesNames = visibility == .nothing
         let body = isHidden ? (thread == nil ? hiddenMessage : hiddenReply) : entry.displayText
+        let kind: MessageKind = isBotRoom || entry.isBotMessage ? .bot : (isDirect && thread == nil ? .dm : .group)
         var notification = NotificationClassifier.makeNotification(
             title: hidesNames ? hiddenTitle : title, subtitle: nil, body: body, deliveredDate: entry.sentAt, isTest: false,
             channelId: entry.channelId, attachment: isHidden ? nil : entry.attachment, rule: mentionRule,
-            explicitSender: hidesNames ? nil : sender, inferSenderFromBody: false,
+            explicitSender: hidesNames ? nil : sender,
             thread: hidesNames ? thread.map(withoutNames) : thread, channelSeq: entry.seq,
-            originalBody: isHidden ? nil : entry.rawText
+            originalBody: isHidden ? nil : entry.rawText, messageKind: kind,
+            mediaKind: isHidden ? nil : entry.mediaKind, botSenderID: isHidden ? nil : entry.senderId
         )
-        if isDirect {
-            notification.hasVerifiedDirectOpponent = true
-            if notification.priority != .mention { notification.priority = .dm }
-        } else if notification.priority == .dm {
-            // The classifier takes a message without a sender for a direct one, but the server names the room's kind.
-            notification.priority = entry.isBotMessage ? .bot : .group
-        }
+        if !isHidden, entry.fileName != nil, entry.text.isEmpty { notification.cleanBody = body }
         if let viewerId, entry.mentionedMemberIds.contains(viewerId) {
             notification.hasDirectMemberMention = true
             notification.priority = .mention

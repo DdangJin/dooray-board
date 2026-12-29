@@ -399,11 +399,11 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         let normalMsg = NotificationClassifier.makeNotification(
             title: "개발팀 | 운영",
             subtitle: nil,
-            body: "김개발: 안녕하세요",
+            body: "안녕하세요",
             deliveredDate: now,
             isTest: false,
             channelId: "5001001",
-            rule: MentionRule(), channelSeq: 1
+            rule: MentionRule(), explicitSender: "김개발", channelSeq: 1
         )
         let normalCard = ChannelCard(channelId: "5001001", title: normalMsg.title, messages: [normalMsg])
 
@@ -466,7 +466,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         XCTAssertTrue(unmaskedRoomVO.contains("개발팀 | 운영"))
         XCTAssertFalse(unmaskedRoomVO.contains("글타래"))
         let maskedRoomVO = DefaultBoardPresenter.cardAccessibilitySummary(for: normalCard, privacyModeEnabled: true)
-        XCTAssertFalse(maskedRoomVO.contains("운영"))
+        XCTAssertTrue(maskedRoomVO.contains("개발팀 | 운영"))
         XCTAssertFalse(maskedRoomVO.contains("글타래"))
 
         var confirmedMsg = normalMsg
@@ -505,8 +505,8 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         XCTAssertTrue(normalBannerPanel.accessibilitySummaryForTesting?.contains("개발팀 | 운영") == true)
         normalBannerPanel.updateSettings(SettingsSnapshot(displayMode: .banner, privacyModeEnabled: true))
         XCTAssertFalse(normalBannerPanel.isThreadBadgeVisibleForTesting)
-        XCTAssertEqual(normalBannerPanel.titleTextForTesting, "개발팀")
-        XCTAssertFalse(normalBannerPanel.accessibilitySummaryForTesting?.contains("운영") ?? true)
+        XCTAssertEqual(normalBannerPanel.titleTextForTesting, "개발팀 | 운영")
+        XCTAssertTrue(normalBannerPanel.accessibilitySummaryForTesting?.contains("개발팀 | 운영") == true)
         normalBannerPanel.update(with: confirmedMsg, settings: bannerSettings)
         XCTAssertTrue(normalBannerPanel.isThreadBadgeVisibleForTesting)
         XCTAssertEqual(normalBannerPanel.subtitleTextForTesting, "글타래 · 운영")
@@ -514,6 +514,14 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         let bannerSummary = DefaultBannerPresenter.accessibilitySummary(for: threadMsg)
         XCTAssertTrue(bannerSummary.contains("글타래"))
         XCTAssertTrue(bannerSummary.contains("박리드: 굿"))
+
+        bannerPanel.updateSettings(SettingsSnapshot(displayMode: .banner, privacyModeEnabled: true))
+        XCTAssertEqual(bannerPanel.titleTextForTesting, thread.parentRoom)
+        XCTAssertFalse(bannerPanel.subtitleTextForTesting?.contains(thread.topic) ?? false)
+        XCTAssertFalse(bannerPanel.accessibilitySummaryForTesting?.contains(thread.topic) ?? true)
+        XCTAssertFalse(DefaultBoardPresenter.cardAccessibilitySummary(
+            for: threadCard, privacyModeEnabled: true
+        ).contains(thread.topic))
     }
 
     func testSettingsKeywordSaveButtonsHaveDistinctVoiceOverLabels() {

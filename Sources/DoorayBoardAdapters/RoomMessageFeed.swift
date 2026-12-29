@@ -60,6 +60,7 @@ final class RoomMessageFeed {
     private var discardsMissed = false
     private var recent: [DoorayNotification] = []
     private var needsRecentHistory = true
+    private var unknownRoomMessageCount: UInt64 = 0
 
     init(
         fetcher: any RoomDirectoryFetching, clock: any ClockPort, calendar: any CalendarPort, scheduler: any SchedulerPort,
@@ -132,6 +133,15 @@ final class RoomMessageFeed {
             return
         }
         guard seq > readThrough[channelId] ?? 0 else { return settle(seq, in: channelId) }
+        guard room.kind != .other else {
+            unknownRoomMessageCount &+= 1
+            if unknownRoomMessageCount.nonzeroBitCount == 1 {
+                logger?.log("read-sync", "unsupportedRoomKind", level: .warning, fields: [
+                    "count": .number(unknownRoomMessageCount),
+                ])
+            }
+            return settle(seq, in: channelId)
+        }
         // Most traffic is in silent rooms, and the settings alone rule it out without a request.
         // Only the text shows whether a message mentions the viewer, so that condition has to wait for it.
         guard suppression(of: .init(mentionsViewer: true), in: room, at: receivedAt) == nil else { return settle(seq, in: channelId) }
@@ -168,7 +178,7 @@ final class RoomMessageFeed {
 
     /// Neither a mention nor the time of day changes this.
     private func isSilent(_ room: DoorayRoomSummary) -> Bool {
-        room.notification == .off || account?.desktopNotifications == .off
+        room.kind == .other || room.notification == .off || account?.desktopNotifications == .off
     }
 
     private func suppression(
@@ -210,7 +220,7 @@ final class RoomMessageFeed {
     /// The messages of a room that Messenger would announce. The others are settled.
     private func announced(_ entries: [DoorayChannelLogEntry], in room: DoorayRoomSummary) -> [DoorayChannelLogEntry] {
         entries.filter { entry in
-            entry.seq > readThrough[room.channelId] ?? 0
+            entry.hasKnownMessageType && entry.seq > readThrough[room.channelId] ?? 0
                 && suppression(of: .init(entry, viewerId: room.viewerId), in: room, at: entry.sentAt) == nil
         }
     }
@@ -283,7 +293,8 @@ final class RoomMessageFeed {
             let sender = entry.senderName(resolving: names)
             var notification = ServerMessageFactory.notification(
                 for: entry, title: title(of: room, sender: sender, names: names), thread: nil, isDirect: room.isDirect,
-                viewerId: room.viewerId, sender: sender, mentionRule: rule, scope: messageScope, visibility: visibility
+                viewerId: room.viewerId, sender: sender, mentionRule: rule, scope: messageScope, visibility: visibility,
+                isBotRoom: room.kind.isAutomated
             )
             notification.queuedMentionClassification = .init(rule: rule)
             return notification
@@ -442,7 +453,7 @@ final class RoomMessageFeed {
                 defer { feed.loadRecentHistory(of: channels.dropFirst()) }
                 guard let room = feed.rooms[channelId], let page else { return }
                 let past = page.entries.filter { entry in
-                    entry.channelId == channelId && entry.seq <= room.seq ?? 0
+                    entry.hasKnownMessageType && entry.channelId == channelId && entry.seq <= room.seq ?? 0
                         && feed.suppression(of: .init(entry, viewerId: room.viewerId), in: room, at: entry.sentAt) == nil
                 }
                 guard !past.isEmpty else { return }

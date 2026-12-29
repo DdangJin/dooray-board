@@ -109,7 +109,7 @@ final class BoardMediaTests: XCTestCase {
             DedicatedBoardPanel.setBackgroundCursorEnablerForTesting(nil)
         }
 
-        var card = makeCard(body: stickerPlaceholder, previewData: try animatedGIF())
+        var card = makeCard(body: stickerPlaceholder, mediaKind: .sticker, previewData: try animatedGIF())
         card.isSummarizing = true
         coordinator.apply([.renderBoard(BoardSnapshot(cards: [card], displayMode: .dedicatedBoard))])
         let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
@@ -162,7 +162,7 @@ final class BoardMediaTests: XCTestCase {
     }
 
     func testLatePreviewReplacesPlaceholderAndInvalidatesOnReplacementAndRemoval() throws {
-        var card = makeCard(body: photoPlaceholder)
+        var card = makeCard(body: photoPlaceholder, mediaKind: .photo)
         let view = makeView(card, size: NSSize(width: 284, height: 186), dense: true)
         XCTAssertTrue(hasVisibleText(photoPlaceholder, in: view))
         XCTAssertTrue(subviews(BoardMediaPreviewView.self, in: view).isEmpty)
@@ -199,7 +199,7 @@ final class BoardMediaTests: XCTestCase {
     }
 
     func testPrivacyRemovesStickerFromBitmapAndAccessibilityAndCanRestoreIt() throws {
-        let card = makeCard(body: stickerPlaceholder, previewData: try previewPNG(width: 100, height: 100, color: .magenta))
+        let card = makeCard(body: stickerPlaceholder, mediaKind: .sticker, previewData: try previewPNG(width: 100, height: 100, color: .magenta))
         let view = makeView(card, size: NSSize(width: 380, height: 230), dense: false)
         XCTAssertTrue(containsMediaColor(in: try render(view), magenta: true))
         XCTAssertFalse(hasVisibleText(stickerPlaceholder, in: view))
@@ -216,8 +216,8 @@ final class BoardMediaTests: XCTestCase {
     }
 
     func testStickerAndPhotoRenderWithoutReplacingOrdinaryText() throws {
-        let sticker = makeCard(body: stickerPlaceholder, previewData: try previewPNG(width: 100, height: 100, color: .magenta))
-        let photo = makeCard(body: photoPlaceholder, previewData: try previewPNG(width: 240, height: 110, color: .green))
+        let sticker = makeCard(body: stickerPlaceholder, mediaKind: .sticker, previewData: try previewPNG(width: 100, height: 100, color: .magenta))
+        let photo = makeCard(body: photoPlaceholder, mediaKind: .photo, previewData: try previewPNG(width: 240, height: 110, color: .green))
         var conversation = photo
         conversation.messages.append(contentsOf: makeCard(body: "Sample caption").messages)
         let photoView = makeView(conversation, size: NSSize(width: 456, height: 280), dense: false)
@@ -250,11 +250,12 @@ final class BoardMediaTests: XCTestCase {
         XCTAssertTrue(containsMediaColor(in: try render(photoView), magenta: false))
     }
 
-    private func makeCard(body: String, previewData: Data? = nil) -> ChannelCard {
+    private func makeCard(body: String, mediaKind: MediaKind? = nil, previewData: Data? = nil) -> ChannelCard {
         ChannelCard(channelId: "sample", title: "Sample conversation", messages: [
             DoorayNotification(
                 title: "Sample conversation", subtitle: nil, body: body, sender: "Sample sender",
-                deliveredDate: now, isTest: false, channelId: "sample", attachment: previewData.map(attachment), channelSeq: 1
+                deliveredDate: now, isTest: false, channelId: "sample", attachment: previewData.map(attachment),
+                channelSeq: 1, mediaKind: mediaKind
             ),
         ])
     }

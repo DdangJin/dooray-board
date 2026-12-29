@@ -869,9 +869,12 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertFalse(board.isClockTimerRunningForTesting)
     }
 
-    func testOpenRoomUndoToastMasksOnEveryPrivacyUpdateAndKeepsOriginalTarget() {
-        let title = "개발팀 | 운영 안건"
-        let note = DoorayNotification(title: title, subtitle: nil, body: "메시지", deliveredDate: Date(timeIntervalSince1970: 1_800_000_000), isTest: false, channelId: "874", channelSeq: 1)
+    func testOpenThreadUndoToastMasksOnEveryPrivacyUpdateAndKeepsOriginalTarget() {
+        let thread = ThreadIdentity(channelId: "874", parentRoom: "개발팀", topic: "운영 안건")
+        let title = "\(thread.parentRoom) | \(thread.topic)"
+        let note = DoorayNotification(title: title, subtitle: nil, body: "메시지",
+                                      deliveredDate: Date(timeIntervalSince1970: 1_800_000_000), isTest: false,
+                                      channelId: thread.channelId, thread: thread, channelSeq: 1)
         let card = ChannelCard(channelId: "874", title: title, messages: [note])
         let snapshot = BoardSnapshot(cards: [card])
         let open = SettingsSnapshot()
@@ -2458,11 +2461,11 @@ final class BannerAndBoardUITests: XCTestCase {
             msgs.append(NotificationClassifier.makeNotification(
                 title: "스펙방",
                 subtitle: nil,
-                body: "김개발: 메시지 라인 \(i) 상세 내용입니다",
+                body: "메시지 라인 \(i) 상세 내용입니다",
                 deliveredDate: now.addingTimeInterval(Double(i)),
                 isTest: false,
                 channelId: "ch-m9",
-                rule: MentionRule(), channelSeq: Int64(700 + i)
+                rule: MentionRule(), explicitSender: "김개발", channelSeq: Int64(700 + i)
             ))
         }
         var card = ChannelCard(channelId: "ch-m9", title: "스펙방", messages: Array(msgs.reversed()))
@@ -2530,11 +2533,11 @@ final class BannerAndBoardUITests: XCTestCase {
             let msg = NotificationClassifier.makeNotification(
                 title: "방\(i)",
                 subtitle: nil,
-                body: i == 1 ? "@김개발 멘션 확인" : "박리드: 일반 알림 \(i)",
+                body: i == 1 ? "@김개발 멘션 확인" : "일반 알림 \(i)",
                 deliveredDate: now.addingTimeInterval(Double(i)),
                 isTest: false,
                 channelId: "ch-\(i)",
-                rule: MentionRule(keywords: ["@김개발"]), channelSeq: Int64(800 + i)
+                rule: MentionRule(keywords: ["@김개발"]), explicitSender: "박리드", channelSeq: Int64(800 + i)
             )
             manyCards.append(ChannelCard(channelId: "ch-\(i)", title: "방\(i)", messages: [msg]))
         }
@@ -2543,8 +2546,9 @@ final class BannerAndBoardUITests: XCTestCase {
             title: "방1",
             messages: manyCards[0].messages + [
                 NotificationClassifier.makeNotification(
-                    title: "방1", subtitle: nil, body: "김개발: 두번째",
-                    deliveredDate: now.addingTimeInterval(20), isTest: false, channelId: "ch-1", rule: MentionRule(), channelSeq: 899
+                    title: "방1", subtitle: nil, body: "두번째",
+                    deliveredDate: now.addingTimeInterval(20), isTest: false, channelId: "ch-1",
+                    rule: MentionRule(), explicitSender: "김개발", channelSeq: 899
                 ),
             ]
         )
@@ -2948,7 +2952,8 @@ final class BannerAndBoardUITests: XCTestCase {
         let photo = DoorayNotification(title: "Room", subtitle: nil, body: "[사진]",
                                        deliveredDate: Date(timeIntervalSince1970: 2), isTest: false, channelId: "294",
                                        attachment: NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil,
-                                                                          previewData: Data(base64Encoded: BannerMediaTests.photo)), channelSeq: 2)
+                                                                          previewData: Data(base64Encoded: BannerMediaTests.photo)),
+                                       channelSeq: 2, mediaKind: .photo)
         let panel = BannerPanel(notification: first)
         defer { panel.close() }
         panel.coalesce(photo)
@@ -3272,6 +3277,13 @@ final class BannerAndBoardUITests: XCTestCase {
         var maskedState = quickState
         maskedState.settings.privacyModeEnabled = true
         quickPanel.update(state: maskedState)
+        let literalTitle = multiLineTitle.split(whereSeparator: \.isNewline).joined(separator: " ")
+        XCTAssertEqual(quickPanel.highPriorityRowLabelsListForTesting, [literalTitle])
+        XCTAssertEqual(quickPanel.recentDrawerRowLabelsListForTesting, [literalTitle])
+
+        var maskedThreadState = confirmedState
+        maskedThreadState.settings.privacyModeEnabled = true
+        quickPanel.update(state: maskedThreadState)
         XCTAssertEqual(quickPanel.highPriorityRowLabelsListForTesting, [parent])
         XCTAssertEqual(quickPanel.recentDrawerRowLabelsListForTesting, [parent])
     }

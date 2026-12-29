@@ -622,9 +622,8 @@ struct ThreadAndParityContractTests {
         #expect(h.engine.snapshot.cards.isEmpty)
     }
 
-    @Test("Banner-mode broadcast-bot downgrade preserves VIP rooms; a paused arrival is recorded without effects")
+    @Test("A VIP bot room bypasses the human-only banner filter; paused arrivals have no presentation effects")
     func remainingCoreEdgeCasesParity() {
-        // 1. Broadcast-bot downgrade in .banner mode honors VIP
         let h = makeHarness(settings: SettingsSnapshot(
             displayMode: .banner,
             filterMode: .humanOnly,
@@ -636,7 +635,7 @@ struct ThreadAndParityContractTests {
             body: "[배포] v1.0 완료",
             sender: nil,
             cleanBody: "[배포] v1.0 완료",
-            priority: .dm,
+            priority: .bot,
             deliveredDate: now,
             channelId: "500"
         )
@@ -645,7 +644,7 @@ struct ThreadAndParityContractTests {
             body: "[경고] 디스크 90%",
             sender: nil,
             cleanBody: "[경고] 디스크 90%",
-            priority: .dm,
+            priority: .bot,
             deliveredDate: now.addingTimeInterval(1),
             channelId: "500"
         )
@@ -683,7 +682,7 @@ struct ThreadAndParityContractTests {
         static var osBanner: String { String(decoding: Array(osFull.utf16.prefix(128)), as: UTF16.self) }
         static var feedSnippet: String {
             let collapsed = rootText.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
-            return "\(parent) | \(collapsed.prefix(ChannelTitleMatcher.threadFeedTopicSnippetLength))\(ChannelTitleMatcher.threadFeedTruncationMarker)"
+            return "\(parent) | \(collapsed.prefix(ChannelTitleFormatter.threadFeedTopicSnippetLength))\(ChannelTitleFormatter.threadFeedTruncationMarker)"
         }
         static let sibling = "개발팀 공지방 | ★☆긴급 점검 안내☆★ 어제 작업 결과 공유드립니다"
         static let parentChannelId = "100100"
@@ -717,10 +716,9 @@ struct ThreadAndParityContractTests {
     @Test("The message parser preserves the contents of fenced JSON")
     func parserPreservesFencedJSONContent() {
         let json = #"{"type":0,"text":"[@팀](dooray://123/members/45)"}"#
-        let parsed = MessageParser.parse(body: "예시: ```json\n{\n  \"text\": \(json)\n}\n```\n[@팀](dooray://123/members/45)")
-        #expect(parsed.sender == "예시")
-        #expect(parsed.cleanBody == "{\n  \"text\": \(json)\n}\n@팀")
-        #expect(MessageParser.parse(body: "예시: [@팀](dooray://123/members/45)").cleanBody == "@팀")
+        let body = MessageParser.cleanBodyPreservingPrefix("```json\n{\n  \"text\": \(json)\n}\n```\n[@팀](dooray://123/members/45)")
+        #expect(body == "{\n  \"text\": \(json)\n}\n@팀")
+        #expect(MessageParser.cleanBodyPreservingPrefix("예시: [@팀](dooray://123/members/45)") == "예시: @팀")
     }
 
     @Test("A thread banner opens its thread, and reading the thread dismisses it")
@@ -818,10 +816,14 @@ struct ThreadAndParityContractTests {
     @Test("Thread topic and display title of a multi-line thread title are single-line; parent stays as-is")
     func multiLineThreadTitleDisplaysOnOneLine() {
         let collapsedRoot = ThreadTitles.rootText.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        #expect(ChannelTitleMatcher.displayTitle(ThreadTitles.osFull) == "\(ThreadTitles.parent) | \(collapsedRoot)")
-        #expect(ChannelTitleMatcher.displayTitle(ThreadTitles.osFull, hidingThreadTopic: true) == ThreadTitles.parent)
-        #expect(ChannelTitleMatcher.displayTitle("  일반 대화방 ", hidingThreadTopic: true) == "일반 대화방")
-        #expect(!ChannelTitleMatcher.displayTitle(ThreadTitles.osBanner).contains("\n"))
+        let thread = ThreadIdentity(channelId: ThreadTitles.threadChannelId,
+                                    parentRoom: ThreadTitles.parent, topic: ThreadTitles.rootText)
+        let fullTitle = "\(ThreadTitles.parent) | \(collapsedRoot)"
+        #expect(ChannelTitleFormatter.displayTitle(ThreadTitles.osFull) == fullTitle)
+        #expect(ChannelTitleFormatter.displayTitle(ThreadTitles.osFull, hidingThreadTopic: true) == fullTitle)
+        #expect(ChannelTitleFormatter.displayTitle(ThreadTitles.osFull, hidingThreadTopic: true, thread: thread) == ThreadTitles.parent)
+        #expect(ChannelTitleFormatter.displayTitle("  일반 대화방 ", hidingThreadTopic: true) == "일반 대화방")
+        #expect(!ChannelTitleFormatter.displayTitle(ThreadTitles.osBanner).contains("\n"))
     }
 
     @Test("A room rule applies even when a thread's title contains newlines")

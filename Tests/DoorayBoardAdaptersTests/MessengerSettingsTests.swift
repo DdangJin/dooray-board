@@ -48,7 +48,7 @@ struct MessengerSettingsTests {
         ]
         let rooms = try #require(DoorayRoomSummary.decode(Data(#"{"result":{"contents":[\#(rows.joined(separator: ","))]}}"#.utf8)))
         #expect(rooms.map(\.notification) == [.on, .off, .on, .off, .off, .off, .on, .on])
-        #expect(rooms.map(\.kind) == [.group, .group, .group, .direct, .direct, .me, .bot, .other])
+        #expect(rooms.map(\.kind) == [.group, .group, .group, .direct, .directBot, .me, .bot, .other])
         #expect(rooms.map(\.memberIds) == [nil, nil, ["42", "7", "8"], nil, nil, nil, nil, nil])
         #expect(rooms.allSatisfy { $0.viewerId == "42" })
         // A directBot's opponent is not a member whose name the server can look up.

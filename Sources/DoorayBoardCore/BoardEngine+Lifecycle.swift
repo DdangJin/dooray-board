@@ -689,8 +689,6 @@ extension BoardEngine {
             clearSummaryFailuresLocked()
             let liveCardIds = Set(_snapshot.cards.map(\.id))
             autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveCardIds.contains($0.key) }
-            observedSendersByChannelKey.removeAll()
-            observedSendersChannelKeyOrder.removeAll()
         }
         guard summaryDisplayChanged else { return [] }
         let settings = settingsStore.load()

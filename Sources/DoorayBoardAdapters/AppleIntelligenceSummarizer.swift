@@ -293,9 +293,10 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
     }
 
     public static func buildPrompt(for card: ChannelCard, compact: Bool) -> String {
-        buildPrompt(title: card.title, messages: CardSummaryPolicy.promptMessages(for: card),
-                    compact: compact, isBotCard: card.highestPriority == .bot,
-                    includeCompactAttachments: CardSummaryPolicy.includesCompactAttachments(card))
+        let messages = CardSummaryPolicy.promptMessages(for: card)
+        return buildPrompt(title: card.title, messages: messages,
+                           compact: compact, isBotCard: CardSummaryPolicy.isBotSummary(messages),
+                           includeCompactAttachments: CardSummaryPolicy.includesCompactAttachments(card))
     }
 
     private static func buildPrompt(
@@ -307,7 +308,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
 
         var lines: [String] = ["대화방: \(CardSummaryPolicy.sanitizeForPrompt(title))", "메시지:"]
         for msg in window.reversed() {
-            let sender = CardSummaryPolicy.promptSender(msg.sender, isBotCard: isBotCard)
+            let sender = CardSummaryPolicy.promptSender(msg)
             let rawBody = CardSummaryPolicy.sanitizeForPrompt(msg.currentBody)
             let clippedBody = rawBody.count > maxBodyChars ? String(rawBody.prefix(maxBodyChars - 1)) + "…" : rawBody
             var entry = "- \(sender): \(clippedBody)"
@@ -526,7 +527,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         let fingerprint = next.fingerprint
         let priority = next.priority
         let includeCompactAttachments = next.includeCompactAttachments
-        let isBotAlert = priority == .bot
+        let isBotAlert = CardSummaryPolicy.isBotSummary(card.messages)
         let first = !hasStartedInference
         hasStartedInference = true
         let takenStandby = (!isBotAlert && custom == nil && structured == nil) ? takeStandbySessionLocked() : nil

@@ -7,7 +7,7 @@ extension BannerPanel {
               let latest = displayMessages.last, !latest.isTest else { return nil }
         var messages: [DoorayNotification] = []
         for message in displayMessages.reversed() where !message.isTest {
-            let body = message.hasMediaPlaceholder ? nil : Self.summaryText(message.currentBody, isCaption: message.isCaptionedPhoto)
+            let body = message.hasMediaPlaceholder ? nil : Self.summaryText(message.currentBody)
             let title = Self.summaryText(message.attachment?.title)
             let text = Self.summaryText(message.attachment?.text)
             guard body != nil || title != nil || text != nil else { continue }
@@ -18,7 +18,8 @@ extension BannerPanel {
                 id: message.id, title: CardSummaryPolicy.sanitizeForPrompt(message.title),
                 subtitle: nil, body: body ?? "", sender: message.sender.map(CardSummaryPolicy.sanitizeForPrompt),
                 priority: message.priority, deliveredDate: message.deliveredDate, isTest: false,
-                channelId: message.channelId, attachment: attachment, repeatCount: message.repeatCount
+                channelId: message.channelId, attachment: attachment, repeatCount: message.repeatCount,
+                messageKind: message.messageKind, mediaKind: message.mediaKind
             )
             input.isCaptionedPhoto = message.isCaptionedPhoto
             if message.revision?.isDeleted == true { input.revision = MessageRevision(isDeleted: true) }
@@ -50,11 +51,10 @@ extension BannerPanel {
         }
     }
 
-    private static func summaryText(_ raw: String?, isCaption: Bool = false) -> String? {
+    private static func summaryText(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let text = CardSummaryPolicy.sanitizeForPrompt(raw)
-        guard !CardSummaryPolicy.isLinkOnlyPromptText(text), isCaption || MediaKind(body: text) == nil,
-              !CardSummaryPolicy.isTrivialAcknowledgment(text) else { return nil }
+        guard !CardSummaryPolicy.isLinkOnlyPromptText(text), !CardSummaryPolicy.isTrivialAcknowledgment(text) else { return nil }
         return text
     }
 }

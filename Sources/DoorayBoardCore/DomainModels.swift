@@ -155,20 +155,21 @@ public struct NotificationAttachment: Equatable, Sendable {
     }
 }
 
-public enum MediaKind: Sendable {
-    case sticker, photo
+/// A mention changes presentation priority, never the server's classification.
+public enum MessageKind: Equatable, Sendable {
+    case dm, group, bot
 
-    public init?(body: String) {
-        switch body {
-        case "스티커를 전송했습니다.", "스티커를 보냈습니다.", "[스티커]":
-            self = .sticker
-        case "이미지를 전송했습니다.", "사진을 전송했습니다.", "이미지를 보냈습니다.", "사진을 보냈습니다.", "[사진]":
-            self = .photo
-        default:
-            guard body.hasPrefix("[사진] ") else { return nil }
-            self = .photo
+    var priority: PriorityTier {
+        switch self {
+        case .dm: .dm
+        case .group: .group
+        case .bot: .bot
         }
     }
+}
+
+public enum MediaKind: Sendable {
+    case sticker, photo
 }
 
 public struct ThreadIdentity: Equatable, Sendable {
@@ -239,9 +240,9 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public var cleanBody: String
     /// Set when the message was edited or deleted after delivery.
     public var revision: MessageRevision?
-    // A learned broadcast survives a mention override but does not apply to replacement text.
-    private var learnedStandaloneBroadcastBody: String?
-    var hasLearnedStandaloneBroadcast: Bool { learnedStandaloneBroadcastBody == cleanBody }
+    public let messageKind: MessageKind
+    /// Only visible bot messages with a known author may share a repeat row.
+    package let botSenderID: String?
     public var priority: PriorityTier
     // Live adapter metadata, consumed before filtering; never retained in history.
     package struct QueuedMentionClassification: Equatable, Sendable {
@@ -260,9 +261,6 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public var attachment: NotificationAttachment?
     // Only the authenticated match is kept; never the member ID.
     package var hasDirectMemberMention = false
-    // Evidence for channelId, independent of the current mention-based priority.
-    package var hasVerifiedDirectOpponent = false
-    var isVerifiedDirectMessage: Bool { hasVerifiedDirectOpponent && !isThread }
     public var repeatCount: Int
     // A folded row keeps its individual receipts, including the first delivery.
     // Its public ID remains a stable row identifier even after a partial read.
@@ -280,8 +278,8 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     package var accountDiscriminator: String?
 
     package var isCaptionedPhoto = false
-    package var hasMediaPlaceholder: Bool { !isCaptionedPhoto && MediaKind(body: cleanBody) != nil }
-    public var mediaKind: MediaKind? { isCaptionedPhoto ? .photo : MediaKind(body: cleanBody) }
+    package var hasMediaPlaceholder: Bool { !isCaptionedPhoto && mediaKind != nil }
+    public var mediaKind: MediaKind?
 
     public var threadComponents: (parentRoom: String, threadTopic: String)? {
         thread.map { ($0.parentRoom, $0.topic) }
@@ -303,7 +301,10 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
         attachment: NotificationAttachment? = nil,
         repeatCount: Int = 1,
         thread: ThreadIdentity? = nil,
-        channelSeq: Int64? = nil
+        channelSeq: Int64? = nil,
+        messageKind: MessageKind? = nil,
+        mediaKind: MediaKind? = nil,
+        botSenderID: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -311,7 +312,11 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
         self.body = body
         self.sender = sender
         self.cleanBody = cleanBody ?? body
-        self.priority = priority
+        let kind = messageKind ?? (priority == .bot ? .bot : priority == .dm ? .dm : .group)
+        self.messageKind = thread != nil && kind == .dm ? .group : kind
+        self.mediaKind = mediaKind
+        self.botSenderID = kind == .bot && DeepLinkValidator.isStrictAsciiDigits(botSenderID) ? botSenderID : nil
+        self.priority = priority == .mention ? .mention : self.messageKind.priority
         self.deliveredDate = deliveredDate
         self.isTest = isTest
         self.channelId = channelId
@@ -336,16 +341,6 @@ extension DoorayNotification {
         isTest == other.isTest && tenantHost == other.tenantHost
             && roomReadAccountGeneration == other.roomReadAccountGeneration
             && accountDiscriminator == other.accountDiscriminator
-    }
-
-    @discardableResult
-    mutating func learnStandaloneBroadcast(matching body: String) -> Bool {
-        guard sender == nil,
-              cleanBody == body || cleanBody.trimmingCharacters(in: .whitespacesAndNewlines) == body else { return false }
-        learnedStandaloneBroadcastBody = cleanBody
-        guard priority == .dm || priority == .group else { return false }
-        priority = .bot
-        return true
     }
 
     mutating func foldBotRepeat(_ incoming: Self, receiptLimit: Int) {
@@ -473,22 +468,14 @@ extension DoorayNotification {
         var result = self
         if let revision = other.replayReadRevision { result.replayReadRevision = max(replayReadRevision ?? revision, revision) }
         result.sender = sender ?? other.sender
-        if result.cleanBody == other.learnedStandaloneBroadcastBody {
-            result.learnedStandaloneBroadcastBody = other.learnedStandaloneBroadcastBody
-        }
         result.subtitle = subtitle ?? other.subtitle
-        result.priority = min(priority, other.priority)
         result.hasDirectMemberMention = hasDirectMemberMention || other.hasDirectMemberMention
-        result.hasVerifiedDirectOpponent = hasVerifiedDirectOpponent || other.hasVerifiedDirectOpponent
         result.attachment = attachment ?? other.attachment
         result.repeatCount = max(repeatCount, other.repeatCount)
         if thread == nil || (thread?.parentChannelId == nil && other.thread?.parentChannelId != nil) {
             result.thread = other.thread
         }
-        if result.hasDirectMemberMention || result.isVerifiedDirectMessage || result.priority == .mention
-            || NotificationClassifier.attachmentMentionsUser(result.attachment, rule: rule) {
-            result.priority = NotificationClassifier.priority(for: result, rule: rule)
-        }
+        result.priority = NotificationClassifier.priority(for: result, rule: rule)
         return result
     }
 
@@ -550,10 +537,6 @@ extension DoorayNotification {
         guard !isTest, hasSameConversationScope(as: other), let seq = channelSeq, seq > 0, seq == other.channelSeq,
               let channelId = conversationChannelId else { return false }
         return channelId == other.conversationChannelId
-    }
-
-    static func hasUploadName(_ body: some StringProtocol) -> Bool {
-        body.hasPrefix("[사진] ") || body.hasPrefix("[파일] ")
     }
 }
 

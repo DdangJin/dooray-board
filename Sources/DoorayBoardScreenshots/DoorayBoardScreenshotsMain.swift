@@ -99,12 +99,13 @@ struct DoorayBoardScreenshotsMain {
                 NotificationClassifier.makeNotification(
                     title: "프로덕션 배포 · 릴리즈",
                     subtitle: nil,
-                    body: "박리드: @김개발 오늘 15:00 배포 게이트 확인 부탁드립니다.",
+                    body: "@김개발 오늘 15:00 배포 게이트 확인 부탁드립니다.",
                     deliveredDate: now.addingTimeInterval(-95),
                     isTest: false,
                     channelId: "101",
                     attachment: mentionAtt,
-                    rule: rule
+                    rule: rule,
+                    explicitSender: "박리드"
                 ),
             ],
             isPinned: true,
@@ -123,7 +124,9 @@ struct DoorayBoardScreenshotsMain {
                     deliveredDate: now.addingTimeInterval(-240),
                     isTest: false,
                     channelId: "102",
-                    rule: rule
+                    rule: rule,
+                    explicitSender: "이디자인",
+                    messageKind: .dm
                 ),
             ]
         )
@@ -132,11 +135,12 @@ struct DoorayBoardScreenshotsMain {
         var editedReply = NotificationClassifier.makeNotification(
             title: boardThreadTitle,
             subtitle: nil,
-            body: "최인프라: 캐시 워밍업 배치 14:10에 자동 실행 예약했습니다.",
+            body: "캐시 워밍업 배치 14:10에 자동 실행 예약했습니다.",
             deliveredDate: now.addingTimeInterval(-780),
             isTest: false,
             channelId: boardThread.channelId,
             rule: rule,
+            explicitSender: "최인프라",
             thread: boardThread
         )
         editedReply.revision = MessageRevision(editedText: "캐시 워밍업 배치 14:20에 자동 실행 예약했습니다.")
@@ -147,22 +151,24 @@ struct DoorayBoardScreenshotsMain {
                 NotificationClassifier.makeNotification(
                     title: boardThreadTitle,
                     subtitle: nil,
-                    body: "정서버: p99 레이턴시 18ms -> 7ms 로 안정화 확인됐습니다.",
+                    body: "p99 레이턴시 18ms -> 7ms 로 안정화 확인됐습니다.",
                     deliveredDate: now.addingTimeInterval(-420),
                     isTest: false,
                     channelId: boardThread.channelId,
                     rule: rule,
+                    explicitSender: "정서버",
                     thread: boardThread
                 ),
                 editedReply,
                 NotificationClassifier.makeNotification(
                     title: boardThreadTitle,
                     subtitle: nil,
-                    body: "김개발: Redis 커넥션 풀 상한 64로 조정 반영했습니다.",
+                    body: "Redis 커넥션 풀 상한 64로 조정 반영했습니다.",
                     deliveredDate: now.addingTimeInterval(-1020),
                     isTest: false,
                     channelId: boardThread.channelId,
                     rule: rule,
+                    explicitSender: "김개발",
                     thread: boardThread
                 ),
             ],
@@ -172,11 +178,12 @@ struct DoorayBoardScreenshotsMain {
         var coalescedMonitorMsg = NotificationClassifier.makeNotification(
             title: "개발팀 | 운영",
             subtitle: nil,
-            body: "한QA: 내일 오전 스터디 발표 자료 링크 공유드립니다.",
+            body: "내일 오전 스터디 발표 자료 링크 공유드립니다.",
             deliveredDate: now.addingTimeInterval(-4200),
             isTest: false,
             channelId: "104",
-            rule: rule
+            rule: rule,
+            explicitSender: "한QA"
         )
         coalescedMonitorMsg.repeatCount = 2
         let multiDecayed = ChannelCard(
@@ -191,11 +198,13 @@ struct DoorayBoardScreenshotsMain {
                 NotificationClassifier.makeNotification(
                     title: "Dooray! News",
                     subtitle: nil,
-                    body: "Dooray! 업무: 2026년 하반기 보안 점검 일정 안내",
+                    body: "2026년 하반기 보안 점검 일정 안내",
                     deliveredDate: now.addingTimeInterval(-300),
                     isTest: false,
                     channelId: "105",
-                    rule: rule
+                    rule: rule,
+                    explicitSender: "Dooray! 업무",
+                    messageKind: .bot
                 ),
             ]
         )
@@ -206,11 +215,13 @@ struct DoorayBoardScreenshotsMain {
                 NotificationClassifier.makeNotification(
                     title: "GitHub Actions",
                     subtitle: nil,
-                    body: "GitHub Bot: main #482 build & Swift regression tests passed",
+                    body: "main #482 build & Swift regression tests passed",
                     deliveredDate: now.addingTimeInterval(-520),
                     isTest: false,
                     channelId: "106",
-                    rule: rule
+                    rule: rule,
+                    explicitSender: "GitHub Bot",
+                    messageKind: .bot
                 ),
             ]
         )
@@ -260,7 +271,8 @@ struct DoorayBoardScreenshotsMain {
                     isTest: false,
                     channelId: "201",
                     attachment: doorayNewsAtt,
-                    rule: rule
+                    rule: rule,
+                    messageKind: .bot
                 ),
             ]
         )
@@ -278,12 +290,14 @@ struct DoorayBoardScreenshotsMain {
                 NotificationClassifier.makeNotification(
                     title: "Monitoring Alerts",
                     subtitle: nil,
-                    body: "Grafana Bot: Alert firing",
+                    body: "Alert firing",
                     deliveredDate: now.addingTimeInterval(-190),
                     isTest: false,
                     channelId: "202",
                     attachment: monitorAtt,
-                    rule: rule
+                    rule: rule,
+                    explicitSender: "Grafana Bot",
+                    messageKind: .bot
                 ),
             ],
             isPinned: true
@@ -295,11 +309,13 @@ struct DoorayBoardScreenshotsMain {
                 NotificationClassifier.makeNotification(
                     title: "GitHub Actions",
                     subtitle: nil,
-                    body: "GitHub Bot: release-v\(AppConstants.appVersion) checks passed",
+                    body: "release-v\(AppConstants.appVersion) checks passed",
                     deliveredDate: now.addingTimeInterval(-310),
                     isTest: false,
                     channelId: "203",
-                    rule: rule
+                    rule: rule,
+                    explicitSender: "GitHub Bot",
+                    messageKind: .bot
                 ),
             ]
         )
@@ -325,21 +341,23 @@ struct DoorayBoardScreenshotsMain {
                 NotificationClassifier.makeNotification(
                     title: "프로덕션 배포 · 릴리즈",
                     subtitle: nil,
-                    body: "박리드: @김개발 카나리 트래픽 20% 에러율 0.00% 확인했습니다. 전체 전환 진행할까요?",
+                    body: "@김개발 카나리 트래픽 20% 에러율 0.00% 확인했습니다. 전체 전환 진행할까요?",
                     deliveredDate: now.addingTimeInterval(-45),
                     isTest: false,
                     channelId: "301",
                     attachment: mentionAtt,
-                    rule: rule
+                    rule: rule,
+                    explicitSender: "박리드"
                 ),
                 NotificationClassifier.makeNotification(
                     title: "프로덕션 배포 · 릴리즈",
                     subtitle: nil,
-                    body: "이모바일: iOS / macOS 클라이언트 릴리즈 노트 초안 공유 완료했습니다.",
+                    body: "iOS / macOS 클라이언트 릴리즈 노트 초안 공유 완료했습니다.",
                     deliveredDate: now.addingTimeInterval(-420),
                     isTest: false,
                     channelId: "301",
-                    rule: rule
+                    rule: rule,
+                    explicitSender: "이모바일"
                 ),
             ],
             summaryText: "카나리 20% 에러율 0.00% 확인, 전체 트래픽 전환 승인 대기",
@@ -389,11 +407,12 @@ struct DoorayBoardScreenshotsMain {
         let threadNotification = NotificationClassifier.makeNotification(
             title: "\(bannerThread.parentRoom) | \(bannerThread.topic)",
             subtitle: nil,
-            body: "이데브옵스: 전환 후 오류가 없는 것을 확인했습니다.",
+            body: "전환 후 오류가 없는 것을 확인했습니다.",
             deliveredDate: now.addingTimeInterval(-48),
             isTest: false,
             channelId: bannerThread.channelId,
             rule: rule,
+            explicitSender: "이데브옵스",
             thread: bannerThread
         )
         func panel(_ notification: DoorayNotification) -> BannerPanel {
@@ -404,18 +423,18 @@ struct DoorayBoardScreenshotsMain {
             )
         }
         let messages = [
-            "박기획: 오늘 오후 회의 시간을 바꿔야 합니다.",
-            "박기획: 오후 3시는 어떠세요?",
-            "이개발: 3시부터 가능합니다.",
-            "최디자인: 저도 그 시간에 참석할게요.",
-            "박기획: 그럼 오후 3시에 만나요.",
-            "박기획: 장소는 그대로 2층 회의실입니다.",
+            (sender: "박기획", body: "오늘 오후 회의 시간을 바꿔야 합니다."),
+            (sender: "박기획", body: "오후 3시는 어떠세요?"),
+            (sender: "이개발", body: "3시부터 가능합니다."),
+            (sender: "최디자인", body: "저도 그 시간에 참석할게요."),
+            (sender: "박기획", body: "그럼 오후 3시에 만나요."),
+            (sender: "박기획", body: "장소는 그대로 2층 회의실입니다."),
         ]
         func meeting(_ index: Int) -> DoorayNotification {
             NotificationClassifier.makeNotification(
-                title: "제품 회의", subtitle: nil, body: messages[index],
+                title: "제품 회의", subtitle: nil, body: messages[index].body,
                 deliveredDate: now.addingTimeInterval(Double(index - messages.count) * 20),
-                isTest: false, channelId: "410", rule: rule
+                isTest: false, channelId: "410", rule: rule, explicitSender: messages[index].sender
             )
         }
         let group = panel(meeting(0))
@@ -424,9 +443,9 @@ struct DoorayBoardScreenshotsMain {
 
         let mention = NotificationClassifier.makeNotification(
             title: "서비스 배포", subtitle: nil,
-            body: "박리드: @김개발 15시 배포 전 점검 부탁해요.",
+            body: "@김개발 15시 배포 전 점검 부탁해요.",
             deliveredDate: now.addingTimeInterval(-12), isTest: false, channelId: "101",
-            attachment: mentionAtt, rule: rule
+            attachment: mentionAtt, rule: rule, explicitSender: "박리드"
         )
         let panels = [group, panel(mention), panel(threadNotification)]
         defer { panels.forEach { $0.close() } }

@@ -16,6 +16,14 @@ final class BannerPanelRegionTests: XCTestCase {
             }
         }
 
+        var kind: MediaKind? {
+            switch self {
+            case .none: nil
+            case .photo: .photo
+            case .sticker: .sticker
+            }
+        }
+
         @MainActor var png: String? {
             switch self {
             case .none: nil
@@ -418,6 +426,7 @@ final class BannerPanelRegionTests: XCTestCase {
         for index in 2...6 { panel.coalesce(message(index, body: text)) }
         let link = try XCTUnwrap(URL(string: "https://example.com/attachment"))
         var item = message(7, body: media.body)
+        item.mediaKind = media.kind
         let previewData = try media.png.map { try XCTUnwrap(Data(base64Encoded: $0)) }
         item.attachment = NotificationAttachment(title: "Example attachment", text: nil, titleLink: link.absoluteString,
                                                  colorHex: nil, previewData: previewData)

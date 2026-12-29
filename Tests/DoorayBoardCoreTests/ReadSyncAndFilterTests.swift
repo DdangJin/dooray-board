@@ -30,9 +30,9 @@ struct ReadSyncAndFilterTests {
             displayMode: .dedicatedBoard, filterMode: .priorityAll, mentionKeywords: initialKeywords
         ))
         let item = NotificationClassifier.makeNotification(
-            title: "Release room", subtitle: nil, body: "Sender: Review \(keyword)",
-            deliveredDate: now, isTest: false, channelId: "101", attachment: nil,
-            rule: MentionRule(keywords: initialKeywords), channelSeq: 1
+            title: "Release room", subtitle: nil, body: "Review \(keyword)",
+            deliveredDate: now, isTest: false, channelId: "101",
+            rule: MentionRule(keywords: initialKeywords), explicitSender: "Sender", channelSeq: 1
         )
         engine.show(item)
         try #require(engine.snapshot.cards.first?.highestPriority == (removeKeyword ? .mention : .group))
@@ -58,7 +58,7 @@ struct ReadSyncAndFilterTests {
     @Test("A picture downloaded while its card is away is there when the card returns", arguments: AwayPath.allCases)
     func pictureDownloadedWhileCardIsAway(path: AwayPath) throws {
         let (engine, store) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
-        let candidate = message(1, body: "사진을 보냈습니다.")
+        let candidate = message(1, body: "사진을 보냈습니다.", mediaKind: .photo)
         let sibling = message(2, body: "Deployment finished")
         let shown = engine.showBatch([candidate, sibling], bypassFilter: false)
         try #require(shown.contains(.requestAttachmentEnrichment(notification: candidate, channelId: "101")))
@@ -192,13 +192,14 @@ struct ReadSyncAndFilterTests {
         seq: Int64? = nil,
         thread: ThreadIdentity? = nil,
         priority: PriorityTier = .group,
-        body: String? = nil
+        body: String? = nil,
+        mediaKind: MediaKind? = nil
     ) -> DoorayNotification {
         var item = DoorayNotification(
             title: title ?? room, subtitle: nil,
             body: body ?? "기록 \(n)", priority: priority,
             deliveredDate: now.addingTimeInterval(TimeInterval(n)), isTest: false,
-            channelId: channelId, thread: thread, channelSeq: seq ?? n
+            channelId: channelId, thread: thread, channelSeq: seq ?? n, mediaKind: mediaKind
         )
         item.tenantHost = Self.host
         item.roomReadAccountGeneration = 1
@@ -457,7 +458,7 @@ struct ReadSyncAndFilterTests {
                 title: room, subtitle: nil, body: body,
                 deliveredDate: now.addingTimeInterval(TimeInterval(seq)), isTest: false,
                 channelId: thread.channelId, rule: settings.mentionRule, explicitSender: "DeployBot",
-                inferSenderFromBody: false, thread: thread, channelSeq: seq, originalBody: body
+                thread: thread, channelSeq: seq, originalBody: body, messageKind: .bot, botSenderID: "777"
             )
             item.tenantHost = Self.host
             item.roomReadAccountGeneration = 1
@@ -524,8 +525,8 @@ struct ReadSyncAndFilterTests {
     @Test func pictureForAReadReplyDoesNotBringItBack() {
         let (engine, _) = makeEngine()
         let thread = ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영")
-        let old = message(1, seq: 5, thread: thread, body: "사진을 보냈습니다.")
-        let new = message(2, seq: 6, thread: thread, body: "사진을 보냈습니다.")
+        let old = message(1, seq: 5, thread: thread, body: "사진을 보냈습니다.", mediaKind: .photo)
+        let new = message(2, seq: 6, thread: thread, body: "사진을 보냈습니다.", mediaKind: .photo)
         let shown = engine.showBatch([old, new], bypassFilter: false)
         #expect(shown.contains(.requestAttachmentEnrichment(notification: old, channelId: "101")))
         #expect(shown.contains(.requestAttachmentEnrichment(notification: new, channelId: "101")))

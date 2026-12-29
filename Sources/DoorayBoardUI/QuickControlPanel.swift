@@ -1294,10 +1294,10 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     private static func conversationTitle(_ title: String, thread: ThreadIdentity?, masked: Bool) -> String {
         guard let thread else {
-            return ChannelTitleMatcher.displayTitle(title, hidingThreadTopic: masked)
+            return ChannelTitleFormatter.displayTitle(title)
         }
-        let parent = ChannelTitleMatcher.displayTitle(thread.parentRoom)
-        return masked ? parent : "\(parent) · \(ChannelTitleMatcher.displayTitle(thread.topic))"
+        let parent = ChannelTitleFormatter.displayTitle(thread.parentRoom)
+        return masked ? parent : "\(parent) · \(ChannelTitleFormatter.displayTitle(thread.topic))"
     }
 
     private func buildToggleGrid(state: QuickControlState, isPaused: Bool, increaseContrast: Bool) -> NSView {

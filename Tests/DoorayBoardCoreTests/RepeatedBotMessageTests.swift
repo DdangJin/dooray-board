@@ -19,7 +19,7 @@ struct RepeatedBotMessageTests {
     private func alert(_ seq: Int64, after seconds: TimeInterval? = nil, body: String = "디스크 사용량 90% 초과") -> DoorayNotification {
         var item = DoorayNotification(
             title: "서버 알람", subtitle: nil, body: body, sender: "알람봇", priority: .bot,
-            deliveredDate: now.addingTimeInterval(seconds ?? Double(seq)), isTest: false, channelId: "101", channelSeq: seq
+            deliveredDate: now.addingTimeInterval(seconds ?? Double(seq)), isTest: false, channelId: "101", channelSeq: seq, botSenderID: "777"
         )
         item.tenantHost = Self.host
         item.roomReadAccountGeneration = 1

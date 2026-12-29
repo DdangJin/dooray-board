@@ -56,7 +56,7 @@ struct AccessibilityStatusIconFixture {
         app.engine.updateConnectionStatus(.connected)
         let message = DoorayNotification(title: "Fixture room", subtitle: nil,
             body: "@fixture", cleanBody: "@fixture", priority: .mention, deliveredDate: Date(),
-            isTest: true, channelId: "fixture-room")
+            isTest: true, channelId: "fixture-room", messageKind: .group)
         app.engine.show(message, bypassFilter: true)
         app.updateStatusIcon()
         let originalImage = button.image!

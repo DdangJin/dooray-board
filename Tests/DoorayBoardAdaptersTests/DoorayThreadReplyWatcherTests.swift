@@ -321,7 +321,7 @@ struct DoorayThreadReplyWatcherTests {
                             "content": [
                                 "type": "thread", "channelId": threadId, "parentChannelId": "32520001", "parentChannelLogId": "9",
                                 "memberId": "3507001", "members": ["3507001", "999888"],
-                                "title": isBaseline ? "장애 확인 스레드" : #"{"type":"joinMember","joinMember":{"host":"1","members":["2"]}}"#,
+                                "title": isBaseline ? "장애 확인 스레드" : "",
                                 "seq": isBaseline ? 1 : 5, "readSeq": 1, "updatedAt": isBaseline ? sent1Ms : sent2Ms,
                             ],
                             "references": [

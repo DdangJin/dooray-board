@@ -920,7 +920,7 @@ struct RoomReadSynchronizerTests {
         }
     }
 
-    @Test("An app message is read in the user's language, and keeps every text Messenger could announce it with")
+    @Test("An app message is read in the user's language without losing its app identity")
     func translatedAppMessage() async throws {
         let at = FakeClock().now()
         let texts = ["en": "Kim wrote the report.", "ja": "Kimがレポートを作成しました。", "ko": "Kim 님이 보고서를 작성하였습니다."]
@@ -932,14 +932,13 @@ struct RoomReadSynchronizerTests {
             """
         let entry = try #require(try await decodedLogPages(["201": [row]])["201"]?.entries.first)
         #expect(entry.text == texts["ko"])
+        #expect(entry.isBotMessage && entry.unnamedSenderId == "777")
         #expect(entry.attachment?.title == "보고서" && entry.attachment?.text == "완료한 일: 배포")
         // Without a usable translation the default text stays.
         for languages in [["fr-FR"], ["zh-Hans"], []] {
             let page = try #require(try await decodedLogPages(["201": [row]], languages: languages)["201"])
             #expect(page.entries.first?.text == texts["en"])
         }
-
-        #expect(Set(entry.translations + [entry.text]) == Set(texts.values))
     }
 
     @Test("A queued room result cannot adopt a different confirmed account on the same host")

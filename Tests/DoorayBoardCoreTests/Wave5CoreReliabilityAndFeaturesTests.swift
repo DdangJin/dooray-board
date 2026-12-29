@@ -36,8 +36,9 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         ))
         let now = h.clock.now()
         let photo = DoorayNotification(
-            title: "업무", subtitle: nil, body: "김개발: [사진] a.png", sender: "김개발", cleanBody: "[사진] a.png",
-            priority: .group, deliveredDate: now, isTest: false, channelId: "801", channelSeq: 1
+            title: "업무", subtitle: nil, body: "[사진] a.png", sender: "김개발",
+            priority: .group, deliveredDate: now, isTest: false, channelId: "801", channelSeq: 1,
+            mediaKind: .photo
         )
         let later = DoorayNotification(
             title: "업무", subtitle: nil, body: "김개발: 확인 부탁해요.", sender: "김개발", cleanBody: "확인 부탁해요.",
@@ -118,7 +119,8 @@ struct Wave5CoreReliabilityAndFeaturesTests {
             deliveredDate: now,
             isTest: false,
             channelId: "90001",
-            channelSeq: 1
+            channelSeq: 1,
+            mediaKind: .photo
         )
         let u2 = DoorayNotification(
             title: "Grafana",
@@ -129,7 +131,8 @@ struct Wave5CoreReliabilityAndFeaturesTests {
             deliveredDate: now.addingTimeInterval(5),
             isTest: false,
             channelId: "90001",
-            channelSeq: 2
+            channelSeq: 2,
+            mediaKind: .photo
         )
         let pictureEffects = h.engine.showBatch([u1, u2], bypassFilter: false)
         #expect(h.engine.snapshot.cards.first?.messages.count == 2)
@@ -149,7 +152,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
             isTest: false,
             channelId: "90002",
             attachment: NotificationAttachment(title: "CPU Alert", text: "db-01 98%", titleLink: nil, colorHex: nil),
-            channelSeq: 1
+            channelSeq: 1, botSenderID: "777"
         )
         let e2 = DoorayNotification(
             title: "Sentry",
@@ -161,7 +164,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
             isTest: false,
             channelId: "90002",
             attachment: NotificationAttachment(title: "CPU Alert", text: "app-03 95%", titleLink: nil, colorHex: nil),
-            channelSeq: 2
+            channelSeq: 2, botSenderID: "777"
         )
         _ = h.engine.showBatch([e1, e2], bypassFilter: false)
         let sentryCard = h.engine.snapshot.cards.first { $0.channelId == "90002" }
@@ -179,7 +182,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
             isTest: false,
             channelId: "90003",
             attachment: NotificationAttachment(title: "CI #100", text: "ok", titleLink: nil, colorHex: nil),
-            channelSeq: 1
+            channelSeq: 1, botSenderID: "777"
         )
         let dup2 = DoorayNotification(
             title: "GitHub Actions",
@@ -192,7 +195,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
             isTest: false,
             channelId: "90003",
             attachment: NotificationAttachment(title: "CI #100", text: "ok", titleLink: nil, colorHex: nil),
-            channelSeq: 2
+            channelSeq: 2, botSenderID: "777"
         )
         _ = h.engine.showBatch([dup1], bypassFilter: false)
         _ = h.engine.showBatch([dup2], bypassFilter: false)
@@ -201,7 +204,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         #expect(ciCard?.messages.first?.repeatCount == 2)
     }
 
-    @Test("Dedicated paused catch-up buffer preserves >20 arrivals, updates count, respects broadcast filters, and computes digest")
+    @Test("Dedicated paused catch-up buffer preserves >20 arrivals, updates count, and computes digest")
     func dedicatedPausedBufferAndCatchUpDigest() {
         let h = makeTestEngine(initialSettings: SettingsSnapshot(filterMode: .humanOnly, isPaused: true))
         let now = h.clock.now()
@@ -273,9 +276,10 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         let alerts = [original, revised].enumerated().map { index, attachment in
             NotificationClassifier.makeNotification(
                 title: "Grafana Alerts", subtitle: nil,
-                body: "Grafana: [FIRING:1] High CPU Usage",
+                body: "[FIRING:1] High CPU Usage",
                 deliveredDate: now.addingTimeInterval(TimeInterval(index * 10)), isTest: false,
-                channelId: "802", attachment: attachment, rule: MentionRule(), channelSeq: Int64(index + 1)
+                channelId: "802", attachment: attachment, rule: MentionRule(), explicitSender: "Grafana",
+                channelSeq: Int64(index + 1), messageKind: .bot, botSenderID: "777"
             )
         }
         try #require(alerts.allSatisfy { $0.priority == .bot })
@@ -406,7 +410,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "8888" })?.isVIP == true)
     }
 
-    @Test("MentionHighlighter boundary, MessageParser DM labels, mutedKeywords, Custom Quiet Hours & AccessibilityMotionInput")
+    @Test("Mention boundaries, muted keywords, custom quiet hours and accessibility motion policy")
     func parsingMutedKeywordsAndCustomQuietHours() {
         // 1. MentionHighlighter ASCII boundary vs Korean suffix
         let rule = MentionRule(keywords: ["@dev", "@홍길동"], includeChannelMention: false)
@@ -415,15 +419,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         #expect(MentionHighlighter.containsMatch(in: "안녕하세요 @dev 확인", rule: rule))
         #expect(MentionHighlighter.containsMatch(in: "@홍길동님 부탁드립니다", rule: rule))
 
-        // 2. MessageParser preserves 1:1 DMs starting with task/status/fyi labels
-        let dm1 = MessageParser.parse(body: "작업: 데이터베이스 마이그레이션")
-        #expect(dm1.sender == nil)
-        let dm2 = MessageParser.parse(body: "fyi: check latest build")
-        #expect(dm2.sender == nil)
-        let grp = MessageParser.parse(body: "김개발: 확인했습니다")
-        #expect(grp.sender == "김개발")
-
-        // 3. mutedKeywords suppresses noisy non-VIP/non-mention alerts, keeps VIP & @멘션
+        // Muted keywords suppress ordinary alerts, but keep VIP messages and mentions.
         let h = makeTestEngine(
             initialSettings: SettingsSnapshot(
                 mentionKeywords: ["@김개발"],

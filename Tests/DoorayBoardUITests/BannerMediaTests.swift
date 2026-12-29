@@ -15,7 +15,7 @@ final class BannerMediaTests: XCTestCase {
     func testPhotoCollapseRoundTrip() async throws {
         let first = makeNotification(body: "이전")
         let second = makeNotification(body: "다음", rec: 2)
-        var photo = makeNotification(body: "[사진]", rec: 3)
+        var photo = makeNotification(body: "[사진]", rec: 3, mediaKind: .photo)
         let panel = BannerPanel(notification: first)
         let control = BannerPanel(notification: first)
         defer { panel.close(); control.close() }
@@ -47,7 +47,7 @@ final class BannerMediaTests: XCTestCase {
     }
 
     func testLatePhotoPreviewFitsBannerAndPreservesSpokenBody() throws {
-        var notification = makeNotification(body: "[사진]")
+        var notification = makeNotification(body: "[사진]", mediaKind: .photo)
         let panel = BannerPanel(notification: notification, settings: SettingsSnapshot(fontScalePercent: 160))
         defer { panel.close() }
         let initialHeight = panel.cardSize.height
@@ -81,7 +81,7 @@ final class BannerMediaTests: XCTestCase {
         let thread = ThreadIdentity(channelId: "demo-media", parentRoom: "Example room", topic: "Draft")
         var older = makeNotification(body: "An earlier reply", sender: "Another sender")
         older.thread = thread
-        var photo = makeNotification(body: caption, sender: sender, rec: 2)
+        var photo = makeNotification(body: caption, sender: sender, rec: 2, mediaKind: .photo)
         photo.thread = thread
         photo.isCaptionedPhoto = true
         let data = try XCTUnwrap(Data(base64Encoded: Self.photo))
@@ -126,7 +126,7 @@ final class BannerMediaTests: XCTestCase {
     }
 
     func testPrivacyClearsExistingImageAndInvalidDataKeepsFallback() throws {
-        var notification = makeNotification(body: "스티커를 보냈습니다", sender: "테스트 사용자")
+        var notification = makeNotification(body: "스티커를 보냈습니다", sender: "테스트 사용자", mediaKind: .sticker)
         notification.attachment = mediaAttachment(try XCTUnwrap(Data(base64Encoded: Self.sticker)))
         var settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0)
         let panel = BannerPanel(notification: notification, settings: settings)
@@ -161,7 +161,7 @@ final class BannerMediaTests: XCTestCase {
 
     func testContextAndSummarySurviveStickerWithoutChangingTimer() throws {
         let text = makeNotification(body: "일정 변경", sender: "기획")
-        var sticker = makeNotification(body: "[스티커]", sender: "개발", rec: 2)
+        var sticker = makeNotification(body: "[스티커]", sender: "개발", rec: 2, mediaKind: .sticker)
         let panel = BannerPanel(notification: text)
         defer { panel.close() }
         panel.coalesce(sticker)
@@ -194,13 +194,13 @@ final class BannerMediaTests: XCTestCase {
     }
 
     func testGroupedPhotoResizesDecodedPreviewWithoutDuplicatingMediaText() throws {
-        var photo = makeNotification(body: "[사진]", rec: 2)
+        var photo = makeNotification(body: "[사진]", rec: 2, mediaKind: .photo)
         photo.attachment = mediaAttachment(try XCTUnwrap(Data(base64Encoded: Self.photo)))
         let panel = BannerPanel(notification: photo)
         defer { panel.close() }
         let preview = try XCTUnwrap(findPreview(in: try XCTUnwrap(panel.contentView)))
         let image = try XCTUnwrap(preview.image)
-        let older = makeNotification(body: "[스티커]")
+        let older = makeNotification(body: "[스티커]", mediaKind: .sticker)
         panel.coalesce(older)
         XCTAssertNil(panel.contextText)
         XCTAssertTrue(preview.image === image)
@@ -211,8 +211,8 @@ final class BannerMediaTests: XCTestCase {
     }
 
     func testOlderPreviewDoesNotReplaceNewerCoalescedMessage() throws {
-        var older = makeNotification(body: "[사진]")
-        var newer = makeNotification(body: "[스티커]", rec: 2)
+        var older = makeNotification(body: "[사진]", mediaKind: .photo)
+        var newer = makeNotification(body: "[스티커]", rec: 2, mediaKind: .sticker)
         newer.attachment = mediaAttachment(try XCTUnwrap(Data(base64Encoded: Self.sticker)))
         let panel = BannerPanel(notification: older, motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) })
         defer { panel.close() }
@@ -234,7 +234,7 @@ final class BannerMediaTests: XCTestCase {
     }
 
     func testLatePreviewDoesNotOpenMissingBanner() throws {
-        var notification = makeNotification(body: "[사진]")
+        var notification = makeNotification(body: "[사진]", mediaKind: .photo)
         notification.attachment = mediaAttachment(try XCTUnwrap(Data(base64Encoded: Self.photo)))
         var displayLookups = 0
         let overlay = OverlayCoordinator(displaysProvider: {
@@ -255,7 +255,7 @@ final class BannerMediaTests: XCTestCase {
         NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: data)
     }
 
-    private func makeNotification(body: String, sender: String? = nil, rec: Int64 = 1) -> DoorayNotification {
+    private func makeNotification(body: String, sender: String? = nil, rec: Int64 = 1, mediaKind: MediaKind? = nil) -> DoorayNotification {
         DoorayNotification(
             title: "예제 대화방",
             subtitle: nil,
@@ -263,7 +263,7 @@ final class BannerMediaTests: XCTestCase {
             sender: sender,
             deliveredDate: Date(timeIntervalSince1970: 1_800_000_000 + Double(rec)),
             isTest: false,
-            channelId: "demo-media", channelSeq: rec
+            channelId: "demo-media", channelSeq: rec, mediaKind: mediaKind
         )
     }
 }

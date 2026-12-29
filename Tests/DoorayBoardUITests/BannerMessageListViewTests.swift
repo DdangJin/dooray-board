@@ -159,8 +159,10 @@ final class BannerMessageListViewTests: XCTestCase {
         var messages = makeMessages(count: 3)
         messages[0].cleanBody = String(repeating: "Original text without clipping. ", count: 20)
         messages[1].cleanBody = "[사진]"
+        messages[1].mediaKind = .photo
         messages[1].attachment = NotificationAttachment(title: "Synthetic attachment", text: "Full attachment text", titleLink: nil, colorHex: nil, previewData: png)
         messages[2].cleanBody = "[스티커]"
+        messages[2].mediaKind = .sticker
         messages[2].attachment = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: Data([0]))
         update(list, messages, width: 190, fontScale: 1.6)
 

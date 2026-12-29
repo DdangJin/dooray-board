@@ -90,7 +90,7 @@ final class IntegrationWiringTests: XCTestCase {
             deliveredDate: now,
             isTest: false,
             channelId: "1001",
-            rule: rule, channelSeq: 1
+            rule: rule, explicitSender: "이디자인", channelSeq: 1, messageKind: .dm
         )
         var bot = NotificationClassifier.makeNotification(
             title: "Dooray! News",
@@ -99,7 +99,7 @@ final class IntegrationWiringTests: XCTestCase {
             deliveredDate: now.addingTimeInterval(-5),
             isTest: false,
             channelId: "1002",
-            rule: rule, channelSeq: 2
+            rule: rule, channelSeq: 2, messageKind: .bot
         )
         bot.roomReadAccountGeneration = 1
 
@@ -238,10 +238,13 @@ final class IntegrationWiringTests: XCTestCase {
             overlay?.apply(engine.dismissBanner(notificationId: note.id))
         }
 
-        func note(_ id: Int64, room: String, _ body: String, priority: PriorityTier = .dm) -> DoorayNotification {
+        func note(
+            _ id: Int64, room: String, _ body: String, priority: PriorityTier = .dm,
+            messageKind: MessageKind? = nil, mediaKind: MediaKind? = nil
+        ) -> DoorayNotification {
             var note = DoorayNotification(title: "Room \(room)", subtitle: nil, body: body,
                                           cleanBody: body, priority: priority, deliveredDate: clock.now(),
-                                          isTest: false, channelId: room, channelSeq: id)
+                                          isTest: false, channelId: room, channelSeq: id, messageKind: messageKind, mediaKind: mediaKind)
             note.roomReadAccountGeneration = 1
             return note
         }
@@ -264,7 +267,7 @@ final class IntegrationWiringTests: XCTestCase {
 
         let a = note(1, room: "101", "First message")
         let nextA = note(2, room: "101", "Second message")
-        let b = note(3, room: "102", "[사진]", priority: .mention)
+        let b = note(3, room: "102", "[사진]", priority: .mention, messageKind: .dm, mediaKind: .photo)
         let initialEffects = engine.showBatch([a, nextA, b])
         XCTAssertEqual(enrichmentRequests(initialEffects), [b.id])
         overlay.apply(initialEffects)
@@ -344,7 +347,7 @@ final class IntegrationWiringTests: XCTestCase {
 
         clock.current = now.addingTimeInterval(8)
         clock.elapsedTime = .seconds(8)
-        let c = note(6, room: "106", "[스티커]")
+        let c = note(6, room: "106", "[스티커]", mediaKind: .sticker)
         let restoreEffects = engine.show(c)
         let restoredIDs = shown(restoreEffects)
         XCTAssertEqual(restoredIDs.count, 2)
@@ -1300,7 +1303,7 @@ final class IntegrationWiringTests: XCTestCase {
             isTest: false,
             channelId: "1009",
             attachment: NotificationAttachment(title: "태스크 #77", text: "내용", titleLink: link.absoluteString, colorHex: "#6a7dd0"),
-            rule: settings.load().mentionRule, channelSeq: 10
+            rule: settings.load().mentionRule, channelSeq: 10, messageKind: .bot
         )
         coordinator.apply(engine.showBatch([banner], bypassFilter: false))
         XCTAssertEqual(engine.visibleCount, 1)

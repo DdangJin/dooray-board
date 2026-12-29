@@ -14,11 +14,22 @@ public enum RoomSyncSignal: Equatable, Sendable {
 
 public struct DoorayRoomSummary: Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
-        case direct, group, bot, me, other
+        case direct, group, bot, directBot, directNotice, me, other
+
+        var isAutomated: Bool {
+            switch self {
+            case .bot, .directBot, .directNotice: true
+            default: false
+            }
+        }
+
+        var isDirect: Bool { self == .direct || self == .directBot || self == .directNotice }
 
         init(wireType: String) {
             switch wireType {
-            case "direct", "directBot", "directNotice": self = .direct
+            case "direct": self = .direct
+            case "directBot": self = .directBot
+            case "directNotice": self = .directNotice
             case "private": self = .group
             case "bot": self = .bot
             case "me": self = .me
@@ -41,7 +52,7 @@ public struct DoorayRoomSummary: Equatable, Sendable {
     public let unreadCount: Int64?
     public let updatedAt: Date
 
-    public var isDirect: Bool { kind == .direct }
+    public var isDirect: Bool { kind.isDirect }
 
     public init(
         channelId: String, kind: Kind = .group, title: String? = nil, opponentId: String? = nil,
@@ -102,7 +113,7 @@ public struct DoorayRoomSummary: Equatable, Sendable {
             init(from decoder: any Decoder) throws {
                 let row = try decoder.container(keyedBy: CodingKeys.self)
                 channelId = try row.decode(String.self, forKey: .channelId)
-                type = try row.decode(String.self, forKey: .type)
+                type = (try? row.decode(String.self, forKey: .type)) ?? ""
                 title = try row.decodeIfPresent(String.self, forKey: .title)
                 opponentId = try row.decodeIfPresent(String.self, forKey: .opponentId)
                 seq = try row.decodeIfPresent(Int64.self, forKey: .seq)
@@ -113,7 +124,7 @@ public struct DoorayRoomSummary: Equatable, Sendable {
                 memberId = try? row.decode(String.self, forKey: .memberId)
                 notification = (try? row.decode([Preference].self, forKey: .preferences))?
                     .first { $0.category == "notification" }?.value?.notification
-                let isNamedAfterMembers = title?.isEmpty != false && Kind(wireType: type) != .direct
+                let isNamedAfterMembers = title?.isEmpty != false && !Kind(wireType: type).isDirect
                 let members = isNamedAfterMembers ? try? row.decode([String].self, forKey: .members) : nil
                 memberIds = members.flatMap { $0.count <= maxNamedMembers ? $0 : nil }
             }
@@ -782,7 +793,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
         // `seq` also counts entries that never become unread, so a read room can still trail it.
         let through = [room.readSeq, known, room.unreadCount == 0 ? room.seq : nil].compactMap(\.self).max()
         return ServerRoom(
-            title: room.isDirect ? room.opponentId.flatMap { names[$0] } : room.title, updatedAt: room.updatedAt,
+            title: room.kind == .direct ? room.opponentId.flatMap { names[$0] } : room.title, updatedAt: room.updatedAt,
             receipt: RoomReadReceipt(channelId: room.channelId, through: through)
         )
     }

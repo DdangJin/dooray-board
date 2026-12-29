@@ -158,7 +158,7 @@ public enum CardSummaryPolicy {
             let range = NSRange(working.startIndex..<working.endIndex, in: working)
             working = imgRegex.stringByReplacingMatches(in: working, options: [], range: range, withTemplate: " ")
         }
-        return ChannelTitleMatcher.normalize(working)
+        return ChannelTitleFormatter.normalize(working)
     }
 
     package static func isLinkOnlyPromptText(_ text: String) -> Bool {
@@ -183,12 +183,16 @@ public enum CardSummaryPolicy {
         return urlRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
     }
 
-    package static func promptSender(_ sender: String?, isBotCard: Bool) -> String {
-        if let sender {
+    package static func promptSender(_ message: DoorayNotification) -> String {
+        if let sender = message.sender {
             let sanitized = sanitizeForPrompt(sender)
             if !sanitized.isEmpty { return sanitized }
         }
-        return isBotCard ? "봇" : "참여자"
+        return message.messageKind == .bot ? "봇" : "참여자"
+    }
+
+    package static func isBotSummary(_ messages: [DoorayNotification]) -> Bool {
+        !messages.isEmpty && messages.allSatisfy { $0.messageKind == .bot }
     }
 
     package static let compactPromptMessageLimit = 3
@@ -221,7 +225,7 @@ public enum CardSummaryPolicy {
 
     public static func fingerprint(for card: ChannelCard) -> String {
         let recent = promptMessages(for: card)
-        let isBotCard = card.highestPriority == .bot
+        let isBotCard = isBotSummary(recent)
 
         var hasher = Hasher()
         hasher.combine(sanitizeForPrompt(card.title))
@@ -233,7 +237,7 @@ public enum CardSummaryPolicy {
             let mention = message.priority == .mention
             let indicatesIssue = !mention && promptBodyIndicatesIssue(body)
             hasher.combine(message.id)
-            hasher.combine(promptSender(message.sender, isBotCard: isBotCard))
+            hasher.combine(promptSender(message))
             // The 120-character compact body is determined by the 220-character full body.
             hasher.combine(promptExcerpt(body, limit: 220))
             hasher.combine(max(1, message.repeatCount))

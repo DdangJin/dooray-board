@@ -108,42 +108,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var undoRequested = false
     }
     var mutedCardRestoreBuffer: [MutedCardRecovery] = []
-    struct LearnedRoomKey: Hashable {
-        let tenantHost: String?
-        let accountGeneration: UInt64?
-        let accountDiscriminator: String?
-        let channelId: String
-
-        init?(_ item: DoorayNotification) {
-            // Learning requires two actual room identities, not two labels for the same delivery.
-            guard let id = item.verifiedMuteChannelId,
-                  item.accountDiscriminator != nil || (item.tenantHost == nil && item.tenantDiscriminator == nil)
-            else { return nil }
-            tenantHost = item.tenantHost
-            accountGeneration = item.roomReadAccountGeneration
-            accountDiscriminator = item.accountDiscriminator
-            channelId = id
-        }
-
-        func sharesAccount(with other: Self) -> Bool {
-            tenantHost == other.tenantHost
-                && accountGeneration == other.accountGeneration
-                && accountDiscriminator == other.accountDiscriminator
-        }
-    }
-
-    struct StandaloneBodyObservation {
-        let body: String
-        let channelKey: LearnedRoomKey
-        let observedAt: Duration
-        let notificationId: UUID
-    }
-
-    var knownNonDMChannelIds: Set<LearnedRoomKey> = []
-    var knownNonDMChannelIdOrder: [LearnedRoomKey] = []
-    var observedSendersByChannelKey: [LearnedRoomKey: Set<String>] = [:]
-    var observedSendersChannelKeyOrder: [LearnedRoomKey] = []
-    var recentStandaloneBodies: [StandaloneBodyObservation] = []
     struct RecentRoomRule {
         let option: RoomRuleOption
         let tenantHost: String?
@@ -456,23 +420,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         if !bypassFilter && settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
             var recordedCount = 0
             var pausedEnrichmentRequests: [(DoorayNotification, String)] = []
-            var dummyBanners: [DoorayNotification] = []
-            var dummyDirty = false
             var pausedEffects: [BoardEffect] = []
             for raw in notifications {
                 guard let accepted = raw.acceptingQueuedMentionClassification(rule: mentionRule) else { continue }
-                var item = applyingConfirmedThreadLocked(accepted, settings: settings)
+                let item = applyingConfirmedThreadLocked(accepted, settings: settings)
                 recordRecentRoomRuleLocked(item)
                 if origin != .replay, isRepeatedDeliveryLocked(item, settings: settings) { continue }
-                recordChannelTypeObservationLocked(item)
-                item = applyLearnedNonDMClassificationLocked(item)
-                detectAndLearnBroadcastBotLocked(
-                    &item,
-                    origin: origin,
-                    updatedBannerNotifications: &dummyBanners,
-                    boardDirty: &dummyDirty,
-                    effects: &pausedEffects
-                )
                 if settings.isChannelMuted(item, at: now) {
                     logDecisionLocked("app", "filtered", item: item, reason: "mutedChannel")
                     continue
@@ -513,19 +466,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             for (reqItem, chId) in pausedEnrichmentRequests {
                 pausedEffects.append(.requestAttachmentEnrichment(notification: reqItem, channelId: chId))
             }
-            if dummyDirty || !dummyBanners.isEmpty {
-                pausedEffects += pruneStateForFilterLocked()
-                sortAndCapCardsLocked(effects: &pausedEffects)
-                pausedEffects.append(.notifyActiveCountChanged(visibleCountLocked))
-                if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
-                    syncSummaryAndAppendRequestsLocked(settings: settings, to: &pausedEffects)
-                    pausedEffects.append(.renderBoard(_snapshot))
-                } else if !_snapshot.isScreenLocked && !_snapshot.isBannerStackHidden {
-                    for item in dummyBanners where bannerNotifications.contains(where: { $0.id == item.id }) {
-                        pausedEffects.append(.updateBanner(item))
-                    }
-                }
-            }
             finishBoardBatch(to: &pausedEffects)
             return pausedEffects
         }
@@ -548,25 +488,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var anyHighPriority = false
         var hasNonTestHighPriority = false
         var snoozeWakeTargets: [UUID: UUID] = [:]
-        var boardDirty = false
         var enrichmentRequests: [(DoorayNotification, String)] = []
-        var updatedBannerNotifications: [DoorayNotification] = []
 
         for raw in notifications {
             guard let accepted = raw.acceptingQueuedMentionClassification(rule: mentionRule) else { continue }
-            var item = applyingConfirmedThreadLocked(accepted, settings: settings)
+            let item = applyingConfirmedThreadLocked(accepted, settings: settings)
             recordRecentRoomRuleLocked(item)
             if origin != .replay, isRepeatedDeliveryLocked(item, settings: settings) { continue }
-            recordChannelTypeObservationLocked(item)
-            item = applyLearnedNonDMClassificationLocked(item)
-            detectAndLearnBroadcastBotLocked(
-                &item,
-                origin: origin,
-                updatedBannerNotifications: &updatedBannerNotifications,
-                boardDirty: &boardDirty,
-                effects: &effects
-            )
-
 
             let isVIP = settings.isVIPChannel(item)
             if !bypassFilter {
@@ -637,25 +565,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
 
         guard acceptedCount > 0 else {
-            if boardDirty {
-                if settings.filterMode != .priorityAll {
-                    effects += applyFilterAndRenderLocked()
-                } else {
-                    sortAndCapCardsLocked(effects: &effects)
-                    effects.append(.notifyActiveCountChanged(visibleCountLocked))
-                    if !_snapshot.isScreenLocked && !settings.isBoardHidden {
-                        syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
-                        effects.append(.renderBoard(_snapshot))
-                    }
-                }
-            }
             finishBoardBatch(to: &effects)
             return effects
         }
 
-        if boardDirty && settings.filterMode != .priorityAll {
-            effects.append(contentsOf: pruneStateForFilterLocked())
-        }
         sortAndCapCardsLocked(effects: &effects)
         transferBannersToBoardLocked(settings: settings, replayRowsByCard: replayRowsByCard, to: &effects)
         if !snoozeWakeTargets.isEmpty {
@@ -725,28 +638,16 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var effects: [BoardEffect] = []
         var wokeSnoozed = false
         var hasNonTestHighPriority = false
-        var boardDirty = false
         var enrichmentRequests: [(DoorayNotification, String)] = []
         var presentationEffects: [BoardEffect] = []
         var replayCandidates: [DoorayNotification] = []
         var replayBannerIDs: Set<UUID> = []
-        var updatedBannerNotifications: [DoorayNotification] = []
 
         for raw in notifications {
             guard let accepted = raw.acceptingQueuedMentionClassification(rule: mentionRule) else { continue }
-            var item = keepReplayBatch ? accepted : applyingConfirmedThreadLocked(accepted, settings: settings)
+            let item = keepReplayBatch ? accepted : applyingConfirmedThreadLocked(accepted, settings: settings)
             recordRecentRoomRuleLocked(item)
             if origin != .replay, isRepeatedDeliveryLocked(item, settings: settings) { continue }
-            recordChannelTypeObservationLocked(item)
-            item = applyLearnedNonDMClassificationLocked(item)
-            detectAndLearnBroadcastBotLocked(
-                &item,
-                origin: origin,
-                updatedBannerNotifications: &updatedBannerNotifications,
-                boardDirty: &boardDirty,
-                effects: &effects
-            )
-
 
             let isVIP = settings.isVIPChannel(item)
             if !bypassFilter {
@@ -808,11 +709,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             presentationEffects.append(.showBanner(banner))
         }
 
-        let reclassified = boardDirty || !updatedBannerNotifications.isEmpty
-        var filterEffects: [BoardEffect] = []
-        if reclassified && settings.filterMode != .priorityAll {
-            filterEffects = pruneStateForFilterLocked()
-        }
         if canPresent, keepReplayBatch {
             enforceBannerCapacityLocked(preserving: replayBannerIDs, to: &effects)
         }
@@ -825,21 +721,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for (reqItem, chId) in enrichmentRequests {
             effects.append(.requestAttachmentEnrichment(notification: reqItem, channelId: chId))
         }
-        if !filterEffects.isEmpty {
-            effects += filterEffects
-            effects.append(.notifyActiveCountChanged(visibleCountLocked))
-        }
         guard canPresent else { return effects }
-        if !_snapshot.isBannerStackHidden {
-            for updated in updatedBannerNotifications {
-                guard let current = bannerNotifications.first(where: { $0.id == updated.id }),
-                      !presentationEffects.contains(where: {
-                          if case .showBanner(let item) = $0 { return item.id == updated.id }
-                          return false
-                      }) else { continue }
-                effects.append(.updateBanner(current))
-            }
-        }
         let replayAdmitted: Bool
         if origin == .replay {
             let admitted = commitReplayAdmissionLocked(replayCandidates, mode: .banner)

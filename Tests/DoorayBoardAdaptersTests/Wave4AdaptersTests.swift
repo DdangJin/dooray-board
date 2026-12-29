@@ -629,8 +629,8 @@ struct Wave4AdaptersTests {
             #expect(enricher.cookieSQLiteReadCountForTesting == 1)
 
             // 2. HTTP 401 records rejected-cookie backoff for 60s so 2nd enrich does NOT repeat 401 HTTPS call
-            let n1 = DoorayNotification(title: "Alerts", subtitle: nil, body: "[사진] alert-1.png", deliveredDate: clock.now(), isTest: false, channelId: "7001", channelSeq: 1)
-            let n2 = DoorayNotification(title: "Alerts", subtitle: nil, body: "[사진] alert-2.png", deliveredDate: clock.now(), isTest: false, channelId: "7002", channelSeq: 1)
+            let n1 = DoorayNotification(title: "Alerts", subtitle: nil, body: "[사진] alert-1.png", deliveredDate: clock.now(), isTest: false, channelId: "7001", channelSeq: 1, mediaKind: .photo)
+            let n2 = DoorayNotification(title: "Alerts", subtitle: nil, body: "[사진] alert-2.png", deliveredDate: clock.now(), isTest: false, channelId: "7002", channelSeq: 1, mediaKind: .photo)
 
             await withCheckedContinuation { cont in
                 enricher.enrich(notification: n1, channelId: "7001") { _, _ in cont.resume() }

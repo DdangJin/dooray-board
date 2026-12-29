@@ -156,14 +156,14 @@ struct CoreBaselineTests {
         #expect(room.priority == .group)
         #expect(!settings.isChannelMuted(room, at: now))
         #expect(!settings.isVIPChannel(room))
-        #expect(ChannelTitleMatcher.displayTitle(room.title) == title)
-        #expect(ChannelTitleMatcher.displayTitle(room.title, hidingThreadTopic: true) == "개발팀")
+        #expect(ChannelTitleFormatter.displayTitle(room.title) == title)
+        #expect(ChannelTitleFormatter.displayTitle(room.title, hidingThreadTopic: true) == title)
         #expect(thread.threadComponents?.parentRoom == parent)
         #expect(thread.threadComponents?.threadTopic == topic)
         #expect(settings.isChannelMuted(thread, at: now))
         #expect(settings.isVIPChannel(thread))
         #expect(!settings.hasExplicitVIPRule(thread))
-        #expect(ChannelTitleMatcher.displayTitle(thread.title, hidingThreadTopic: true, thread: identity) == parent)
+        #expect(ChannelTitleFormatter.displayTitle(thread.title, hidingThreadTopic: true, thread: identity) == parent)
 
         let sameThreadNewTitle = DoorayNotification(
             title: "변경된 제목", subtitle: nil, body: "다음 답글",
