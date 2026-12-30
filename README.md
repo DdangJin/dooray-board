@@ -174,8 +174,19 @@ LaunchAgent를 쓰면 앱의 로그인 항목은 따로 켜지 않습니다. 등
 | [`package-dmg.sh`](package-dmg.sh) | Universal(`arm64`+`x86_64`) `.dmg` 및 `SHA256SUMS.txt` 패키징 |
 | [`setup-signing-cert.sh`](setup-signing-cert.sh) | `DoorayBoard Local Signer` 인증서 1회 생성 |
 | [`install-launchagent.sh`](install-launchagent.sh) / [`uninstall.sh`](uninstall.sh) | 사용자 `LaunchAgents` 등록·재시작, 해당 `LaunchAgent`와 `/Applications/DoorayBoard.app` 제거 |
-| [`.github/workflows/`](.github/workflows) | `main` CI에서 테스트와 CPU별 빌드를 병렬 실행합니다. 릴리스는 같은 커밋의 검증된 DMG를 재사용하고, 보관 기간이 지나면 다시 검사하고 빌드합니다. |
+| [`.github/workflows/`](.github/workflows) | `main` CI는 변경 영향을 기준으로 검사합니다. 릴리스는 같은 커밋에서 전체 검사를 통과한 Universal DMG만 재사용합니다. |
 | [`AGENTS.md`](AGENTS.md) | 아키텍처 불변 규칙 및 개발/배포 워크플로 |
+
+**CI 결과 확인**: [Actions → CI](https://github.com/DdangJin/dooray-board/actions/workflows/ci.yml)에서 실행을 열고 **Summary → Collect validation**을 확인하세요.
+검사별 실행·재사용 사유와 원래 통과한 작업 링크가 표시됩니다. README만 고쳐도 버전 일치 여부는 다시 검사하지만 DMG는 생략할 수 있습니다.
+
+```bash
+# 이전 검사 결과를 재사용하지 않고 전체 검사
+GH_HOST=github.com gh workflow run ci.yml -R DdangJin/dooray-board --ref main -f full_validation=true
+
+# 태그를 만들거나 게시하지 않고 Universal DMG와 체크섬 검증
+GH_HOST=github.com gh workflow run release.yml -R DdangJin/dooray-board --ref main -f dry_run=true
+```
 
 </details>
 
