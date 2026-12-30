@@ -53,7 +53,7 @@ collect() {
         Sources/*.swift|Package.swift) required+=' architecture development ' ;;
         build.sh|install-launchagent.sh|launchagent-common.sh|lifecycle-paths.sh|uninstall.sh|setup-signing-cert.sh|signing-identity.sh|package-dmg.sh|bump-version.sh|.github/workflows/release.yml)
             required+=' usage development ' ;;
-        test.sh|test-*.sh|.github/workflows/ci.yml|.github/workflows/validation.yml|check-docs.sh|.githooks/commit-msg)
+        test.sh|test-*.sh|.github/workflows/ci.yml|.github/workflows/validation.yml|check-docs.sh|.githooks/commit-msg|ci/*.py)
             required+=' development ' ;;
     esac
 }

@@ -30,6 +30,11 @@ if [[ $# == 3 && $2 == --with-lifecycle ]]; then
 fi
 
 if (( $# > 0 )); then
+    swift_only=false
+    if [[ $# == 2 && $1 == --swift-only ]]; then
+        swift_only=true
+        shift
+    fi
     case "$#:$1" in
         1:DoorayBoardCoreTests|1:DoorayBoardAdaptersTests|1:DoorayBoardUITests)
             shard=$1
@@ -40,7 +45,7 @@ if (( $# > 0 )); then
             ;;
     esac
 
-    if [[ $shard == DoorayBoardCoreTests ]]; then
+    if [[ $swift_only == false && $shard == DoorayBoardCoreTests ]]; then
         /bin/bash ./test-checks.sh lint
     fi
 
@@ -68,6 +73,7 @@ if (( $# > 0 )); then
         exit 1
     fi
 
+    if [[ $swift_only == true ]]; then exit 0; fi
     case $shard in
         DoorayBoardCoreTests) /bin/bash ./test-checks.sh invariants ;;
         DoorayBoardAdaptersTests) /bin/bash Tests/Fixtures/test-updater-bundle-version.sh ;;

@@ -7,7 +7,7 @@ case ${BASH_SOURCE[0]} in
 esac
 CDPATH= cd -- "${script_path%/*}/"
 source_dir=$PWD
-command -v jq >/dev/null || { echo 'jq is required for the first-push documentation tests.' >&2; exit 1; }
+command -v jq >/dev/null || { echo 'jq is required for the CI workflow tests.' >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 for name in $(git rev-parse --local-env-vars); do unset "$name"; done
@@ -304,20 +304,27 @@ expect 1 ./check-docs.sh --range "$bad_root" "$first_push_tip"
 contains "docs-check: $first_push_commit: missing images"
 rejects "docs-check: $bad_root:"
 
-first_push_step=$tmp/first-push.sh
-awk '
-    /^      - name: Check documentation for each commit$/ { step=1; next }
-    step && /^        run: \|$/ { body=1; next }
-    body && /^          / { print substr($0, 11); next }
-    body && /^$/ { print; next }
-    body { exit }
-' "$source_dir/.github/workflows/ci.yml" > "$first_push_step"
-[[ -s $first_push_step ]] || { echo 'Documentation check workflow shell step missing' >&2; exit 1; }
+extract_ci_step() {
+    awk -v name="$1" '
+        $0 == "      - name: " name { step=1; next }
+        step && /^        run: \|$/ { body=1; next }
+        body && /^          / { print substr($0, 11); next }
+        body && /^$/ { print; next }
+        body { exit }
+    ' "$source_dir/.github/workflows/ci.yml" > "$2"
+    [[ -s $2 ]] || { printf 'CI workflow shell step missing: %s\n' "$1" >&2; exit 1; }
+}
+docs_step=$tmp/docs-step.sh
+cancel_step=$tmp/cancel-step.sh
+aggregate_step=$tmp/aggregate-step.sh
+extract_ci_step 'Check documentation for each commit' "$docs_step"
+extract_ci_step 'Cancel verified predecessor' "$cancel_step"
+extract_ci_step 'Require every check' "$aggregate_step"
 zeros=0000000000000000000000000000000000000000
 event=$tmp/first-push-event.json
 check_first_push() {
     EVENT=push BEFORE="$zeros" SHA="$first_push_tip" \
-        GITHUB_EVENT_PATH="$event" bash -eo pipefail "$first_push_step"
+        GITHUB_EVENT_PATH="$event" bash -eo pipefail "$docs_step"
 }
 write_push_event() {
     printf '{"ref":"%s","created":true,"before":"%s","after":"%s","commits":%s%s}\n' \
@@ -361,8 +368,206 @@ expect 2 check_first_push
 contains 'invalid or incomplete first-push commit list'
 write_push_event refs/heads/main "$first_push_tip" "$tip_only"
 expect 2 env EVENT=push BEFORE="$zeros" SHA="$first_push_tip" \
-    GITHUB_EVENT_PATH="$tmp/missing.json" bash -eo pipefail "$first_push_step"
+    GITHUB_EVENT_PATH="$tmp/missing.json" bash -eo pipefail "$docs_step"
 contains 'invalid or incomplete first-push commit list'
+
+expect 0 env EVENT=schedule SHA="$first_push_tip" bash -eo pipefail "$docs_step"
+expect 1 env EVENT=schedule SHA="$first_push_commit" bash -eo pipefail "$docs_step"
+contains "docs-check: $first_push_commit: missing images"
+expect 0 env EVENT=workflow_dispatch SHA="$first_push_tip" bash -eo pipefail "$docs_step"
+expect 2 env EVENT=schedule SHA='' bash -eo pipefail "$docs_step"
+contains 'missing or invalid event SHA'
+expect 1 env EVENT=pull_request PR_BASE="$bad_root" PR_HEAD="$first_push_commit" SHA="$first_push_tip" \
+    bash -eo pipefail "$docs_step"
+contains "docs-check: $first_push_commit: missing images"
+rejects "docs-check: $bad_root:"
+expect 2 env EVENT=pull_request PR_BASE="$bad_root" PR_HEAD='' SHA="$first_push_tip" \
+    bash -eo pipefail "$docs_step"
+contains 'missing or invalid PR_HEAD SHA'
+expect 2 env EVENT=push BEFORE='' SHA="$first_push_tip" bash -eo pipefail "$docs_step"
+contains 'missing or invalid BEFORE SHA'
+expect 2 env EVENT=push FORCED=null BEFORE="$first_push_commit" SHA="$first_push_tip" \
+    bash -eo pipefail "$docs_step"
+contains 'push ancestry metadata is missing'
+
+# Both production steps use only this API double. The cancellation step runs
+# outside any checkout and a write is recorded only for the exact normal POST.
+api_fixture=$tmp/api
+mkdir -p "$api_fixture/bin" "$tmp/no-checkout"
+cat > "$api_fixture/bin/gh" <<'GH'
+#!/bin/bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$API_FIXTURE/calls"
+case "$*" in
+    'api repos/fixture/repo/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100&page=1')
+        [[ $SCENARIO != lookup-failed ]] || exit 1
+        cat "$API_FIXTURE/history"
+        ;;
+    'api repos/fixture/repo/git/ref/heads/main')
+        tip=$SHA
+        if [[ ${SCENARIO-} == main-moved && -e $API_FIXTURE/main-read ]]; then tip=$BEFORE; fi
+        touch "$API_FIXTURE/main-read"
+        jq -n --arg tip "$tip" '{ref:"refs/heads/main",object:{type:"commit",sha:$tip}}'
+        ;;
+    "api repos/fixture/repo/compare/$BEFORE...$SHA")
+        ancestor=$BEFORE
+        if [[ ${SCENARIO-} == wrong-ancestor ]]; then ancestor=$SHA; fi
+        jq -n --arg before "$BEFORE" --arg ancestor "$ancestor" \
+            '{status:"ahead",base_commit:{sha:$before},merge_base_commit:{sha:$ancestor}}'
+        ;;
+    "api repos/fixture/repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$BEFORE&per_page=100 --paginate --slurp")
+        [[ $SCENARIO != lookup-failed ]] || exit 1
+        if [[ ${SCENARIO-} == incomplete ]]; then
+            jq -s '[{total_count:2,workflow_runs:.}]' "$API_FIXTURE/candidate"
+        elif [[ ${SCENARIO-} == ambiguous ]]; then
+            jq '[{total_count:2,workflow_runs:[.,(.id+=2)]}]' "$API_FIXTURE/candidate"
+        else
+            jq -s '[{total_count:1,workflow_runs:.}]' "$API_FIXTURE/candidate"
+        fi
+        ;;
+    'api repos/fixture/repo/git/matching-refs/tags/?per_page=100 --paginate --slurp')
+        case "${SCENARIO-}" in
+            tagged) jq -n --arg sha "$BEFORE" '[[{ref:"refs/tags/v1",object:{type:"commit",sha:$sha}}]]' ;;
+            annotated-tag|unrelated-tag|tag-failed) jq -n --arg sha "$SHA" '[[{ref:"refs/tags/v1",object:{type:"tag",sha:$sha}}]]' ;;
+            *) printf '[[]]\n' ;;
+        esac
+        ;;
+    "api repos/fixture/repo/git/tags/$SHA")
+        [[ $SCENARIO != tag-failed ]] || exit 1
+        target=$BEFORE
+        if [[ $SCENARIO == unrelated-tag ]]; then target=$SHA; fi
+        jq -n --arg sha "$target" '{object:{type:"commit",sha:$sha}}'
+        ;;
+    'api repos/fixture/repo/actions/workflows/release.yml/runs?per_page=100 --paginate --slurp')
+        case "${SCENARIO-}" in
+            release-active) printf '[{"total_count":1,"workflow_runs":[{"id":99,"status":"waiting"}]}]\n' ;;
+            release-failed) exit 1 ;;
+            *) printf '[{"total_count":0,"workflow_runs":[]}]\n' ;;
+        esac
+        ;;
+    'api repos/fixture/repo/actions/runs/41')
+        case "${SCENARIO-}" in
+            race-completed) jq '.status="completed" | .conclusion="success"' "$API_FIXTURE/candidate" ;;
+            race-attempt) jq '.run_attempt=2' "$API_FIXTURE/candidate" ;;
+            *) cat "$API_FIXTURE/candidate" ;;
+        esac
+        ;;
+    'api --method POST --include repos/fixture/repo/actions/runs/41/cancel')
+        printf 'POST\n' >> "$API_FIXTURE/writes"
+        case "${SCENARIO-}" in
+            race-conflict) printf 'HTTP/2 409 Conflict\n'; exit 1 ;;
+            post-failed) printf 'HTTP/2 500 Internal Server Error\n'; exit 1 ;;
+            *) printf 'HTTP/2 202 Accepted\n' ;;
+        esac
+        ;;
+    *) printf 'Unexpected gh invocation: %s\n' "$*" >&2; exit 97 ;;
+esac
+GH
+chmod +x "$api_fixture/bin/gh"
+
+candidate() {
+    jq -n --arg sha "$1" '{
+        id:41, path:".github/workflows/ci.yml", event:"push", head_branch:"main", head_sha:$sha,
+        repository:{id:3}, head_repository:{id:3}, run_number:4, run_attempt:1,
+        status:"in_progress", conclusion:null
+    }'
+}
+docs_push() {
+    env PATH="$api_fixture/bin:$PATH" API_FIXTURE="$api_fixture" SCENARIO="${3-}" \
+        REPO=fixture/repo REPO_ID=3 RUN_NUMBER=5 EVENT=push FORCED="${4:-false}" \
+        BEFORE="$1" SHA="$2" bash -eo pipefail "$docs_step"
+}
+
+# A valid implementation push starts after a successful pre-policy run. Do
+# not recheck that run's old undocumented commit or require a validation ZIP.
+candidate "$bad_root" | jq '{workflow_runs:[(.status="completed" | .conclusion="success")]}' > "$api_fixture/history"
+git read-tree "$bad_root"
+put docs/DEVELOPMENT.md 'Introduce the CI policy'
+first_policy_tip=$(make_commit 'Introduce the CI policy' -p "$bad_root")
+git update-ref HEAD "$first_policy_tip"
+expect 0 docs_push "$bad_root" "$first_policy_tip"
+rejects "docs-check: $bad_root:"
+
+# The last success predates BEFORE: an uncovered, potentially cancelled,
+# intervening commit must still fail, even though the tip alone passes.
+git update-ref HEAD "$first_push_tip"
+expect 1 docs_push "$first_push_commit" "$first_push_tip"
+contains "docs-check: $first_push_commit: missing images"
+rejects "docs-check: $bad_root:"
+expect 1 docs_push "$first_policy_tip" "$first_push_tip" '' true
+contains "docs-check: $first_push_commit: missing images"
+rejects "docs-check: $bad_root:"
+expect 2 docs_push "$root" "$first_push_tip" '' true
+contains 'cannot establish a base for both documentation ranges'
+expect 2 docs_push "$root" "$first_push_tip"
+contains 'push base is not an ancestor'
+expect 2 docs_push "$bad_root" "$first_push_commit"
+contains 'checkout does not match the push tip'
+expect 2 docs_push "$first_push_commit" "$first_push_tip" lookup-failed
+contains 'cannot establish the last documented main ancestor'
+jq '.workflow_runs[0].head_repository.id=9' "$api_fixture/history" > "$tmp/wrong-history"
+mv "$tmp/wrong-history" "$api_fixture/history"
+expect 2 docs_push "$first_push_commit" "$first_push_tip"
+contains 'cannot establish the last documented main ancestor'
+
+cancel_push() (
+    cd "$tmp/no-checkout"
+    rm -f "$api_fixture/main-read" "$api_fixture/writes" "$api_fixture/calls" "$tmp/summary"
+    env PATH="$api_fixture/bin:$PATH" API_FIXTURE="$api_fixture" SCENARIO="${1-}" \
+        GITHUB_STEP_SUMMARY="$tmp/summary" REPO=fixture/repo REPO_ID=3 RUN_ID=42 RUN_NUMBER=5 ATTEMPT="${ATTEMPT:-1}" \
+        FORCED="${FORCED:-false}" CREATED="${CREATED:-false}" DELETED="${DELETED:-false}" \
+        BEFORE="${BEFORE_OVERRIDE:-$first_push_commit}" SHA="$first_push_tip" \
+        bash -eo pipefail "$cancel_step"
+)
+assert_no_cancel() {
+    [[ ! -e $api_fixture/writes ]] || { echo 'Unexpected cancellation request' >&2; cat "$out" >&2; exit 1; }
+}
+candidate "$first_push_commit" > "$api_fixture/candidate"
+expect 0 cancel_push
+contains 'cancellation requested for run 41'
+[[ $(<"$api_fixture/writes") == POST ]]
+[[ $(<"$tmp/summary") == 'Superseded main push: cancellation requested for run 41.' ]]
+expect 0 cancel_push unrelated-tag
+contains 'cancellation requested for run 41'
+[[ $(<"$api_fixture/writes") == POST ]]
+for flag in ATTEMPT=2 FORCED=true CREATED=true DELETED=true "BEFORE_OVERRIDE=$zeros"; do
+    export "${flag?}"
+    expect 0 cancel_push
+    contains 'no cancellation'
+    [[ ! -e $api_fixture/calls ]]
+    unset "${flag%%=*}"
+done
+for scenario in wrong-ancestor lookup-failed incomplete ambiguous tagged annotated-tag tag-failed \
+                release-active release-failed main-moved race-completed race-attempt; do
+    expect 0 cancel_push "$scenario"
+    contains 'no cancellation'
+    assert_no_cancel
+done
+for mutation in '.head_branch="other"' '.head_repository.id=9' '.repository.id=9' \
+                '.path=".github/workflows/other.yml"' '.event="workflow_dispatch"' \
+                '.head_sha="wrong"' '.run_number=5' '.run_attempt=2' '.id=42' '.status="completed"'; do
+    candidate "$first_push_commit" | jq "$mutation" > "$api_fixture/candidate"
+    expect 0 cancel_push
+    contains 'no unique active predecessor'
+    assert_no_cancel
+done
+candidate "$first_push_commit" > "$api_fixture/candidate"
+expect 0 cancel_push race-conflict
+contains 'predecessor changed before cancellation'
+[[ $(<"$api_fixture/writes") == POST ]]
+expect 1 cancel_push post-failed
+contains 'cancellation request failed'
+[[ $(<"$tmp/summary") == 'Superseded main push: cancellation request failed for run 41.' ]]
+[[ $(<"$api_fixture/writes") == POST ]]
+
+results='{"documentation":{"result":"success"},"validation":{"result":"success","outputs":{"coverage":"full"}}}'
+expect 0 env RESULTS="$results" bash -eo pipefail "$aggregate_step"
+expect 0 env RESULTS="$(jq '.validation.outputs.coverage="partial"' <<< "$results")" bash -eo pipefail "$aggregate_step"
+for mutation in '.documentation.result="skipped"' '.validation.result="cancelled"' \
+                'del(.validation.outputs.coverage)' '.validation.outputs.coverage="FULL"' \
+                'del(.documentation)' '.other={result:"success"}'; do
+    expect 1 env RESULTS="$(jq "$mutation" <<< "$results")" bash -eo pipefail "$aggregate_step"
+done
 
 mkdir "$tmp/amend"
 cd "$tmp/amend"

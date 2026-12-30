@@ -23,23 +23,49 @@ SH
 chmod +x "$tmp/bin/sha256sum"
 export PATH="$tmp/bin:$PATH"
 
-selected_group=all selected_command= selected_scenario=
+selected_group=all selected_command= selected_scenario= selected_units= results=
+usage() {
+    printf 'Usage: %s [--units ID[,ID...] | --group {install|distribution|other} | {install-launchagent|uninstall} scenario]\n' "$0" >&2
+    printf 'Unit IDs: launch bundle scanner cli version dmg sign publish updater voiceover\n' >&2
+    exit 2
+}
 if [[ $# == 2 && $1 == --group && ( $2 == install || $2 == distribution || $2 == other ) ]]; then
     selected_group=$2
+elif [[ $# == 2 && $1 == --units ]]; then
+    [[ $2 =~ ^[a-z]+(,[a-z]+)*$ ]] || usage
+    IFS=, read -r -a units <<< "$2"
+    selected_units=,
+    for unit in "${units[@]}"; do
+        case $unit in launch|bundle|scanner|cli|version|dmg|sign|publish|updater|voiceover) ;; *) usage ;; esac
+        [[ $selected_units != *",$unit,"* ]] || usage
+        selected_units="$selected_units$unit,"
+    done
 elif [[ $# == 2 && ( $1 == install-launchagent || $1 == uninstall ) ]]; then
     selected_command=$1 selected_scenario=$2
 elif [[ $# != 0 ]]; then
-    printf 'Usage: %s [--group {install|distribution|other} | {install-launchagent|uninstall} scenario]\n' "$0" >&2
-    exit 2
+    usage
 fi
+selected() {
+    if [[ -n $selected_units ]]; then
+        [[ $selected_units == *",$2,"* ]]
+    else
+        [[ $selected_group == all || $selected_group == "$1" ]]
+    fi
+}
 if [[ -z $selected_command ]]; then
     fixture_jobs=${LIFECYCLE_JOBS-4}
     if [[ $fixture_jobs != [1-8] ]]; then
         echo 'LIFECYCLE_JOBS must be an integer from 1 to 8.' >&2
         exit 2
     fi
-    if [[ $selected_group == all || $selected_group == distribution ]]; then
+    if selected distribution publish; then
         command -v jq >/dev/null || { echo 'jq is required for the release publication tests.' >&2; exit 1; }
+    fi
+    if [[ -n $selected_units && -n ${LIFECYCLE_RESULTS:-} ]]; then
+        results=$LIFECYCLE_RESULTS
+        mkdir -p -- "$results"
+        for unit in "${units[@]}"; do /bin/rm -f -- "$results/$unit.ms"; done
+        mkdir "$tmp/timing"
     fi
 fi
 prepare_launch_fixture() {
@@ -1027,19 +1053,27 @@ wait_fixture() {
         /bin/kill -KILL -- "-$pid" 2>/dev/null || :
         printf 'FAIL %s (status %s)\n' "${fixture_names[index]}" "$status" >&2
         cat "$log" >&2
+        if [[ -n $results ]]; then : > "$tmp/timing/${fixture_units[index]}/failed"; fi
         if (( fixture_status == 0 )); then fixture_status=$status; fi
     else
         cat "$log"
     fi
     remove_fixture "$tmp/fixture-$index"
     /bin/rm -f "$log"
-    unset 'fixture_pids[index]' 'fixture_names[index]'
+    unset 'fixture_pids[index]' 'fixture_names[index]' 'fixture_units[index]'
     fixture_count=$((fixture_count - 1))
 }
 start_fixture() {
-    local name=$1 index=$fixture_next
-    shift
+    local unit=$1 name=$2 index=$fixture_next timing=
+    shift 2
     if (( fixture_count == fixture_jobs )); then wait_fixture; fi
+    if [[ -n $results ]]; then
+        timing="$tmp/timing/$unit"
+        if [[ ! -d $timing ]]; then
+            mkdir "$timing"
+            : > "$timing/start"
+        fi
+    fi
     (
         # Nested fixture jobs stay in this worker's process group.
         set +m
@@ -1049,16 +1083,18 @@ start_fixture() {
         export TMPDIR="$tmp"
         # Production scripts use descriptor 9 for their own directory locks.
         ("$@") 9>&-
+        if [[ -n $timing ]]; then : > "$timing/$index.end"; fi
     ) > "$tmp/fixture-$index.log" 2>&1 &
     fixture_pids[index]=$!
     fixture_names[index]=$name
+    fixture_units[index]=$unit
     fixture_next=$((fixture_next + 1))
     fixture_count=$((fixture_count + 1))
 }
 schedule_fixture() {
     local group=$1
     shift
-    if [[ $selected_group == all || $selected_group == "$group" ]]; then
+    if selected "$group" "$1"; then
         start_fixture "$@"
     fi
 }
@@ -1074,7 +1110,7 @@ run_case() {
         exit 0
     fi
 
-    start_fixture "$1 $2" run_launch_case "$@"
+    start_fixture launch "$1 $2" run_launch_case "$@"
 }
 
 schedule_launch_cases() {
@@ -2449,8 +2485,10 @@ test_tag_verification() {
     cp "$ROOT/docs/"{PARITY_MATRIX.md,USAGE.md} docs/
     cp "$ROOT/Sources/DoorayBoardCore/DomainModels.swift" Sources/DoorayBoardCore/
     version=$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' Sources/DoorayBoardCore/DomainModels.swift)
-    export TAG_NAME="v$version" GITHUB_OUTPUT="$work/workflow-output"
+    export TAG_NAME="v$version" GITHUB_OUTPUT="$work/workflow-output" VERSION_CHECKER="$ROOT/bump-version.sh"
+    version_files=(README.md AGENTS.md docs/PARITY_MATRIX.md docs/USAGE.md Sources/DoorayBoardCore/DomainModels.swift)
     git init -q
+    git add -- "${version_files[@]}" build.sh
     original=$(echo original | git commit-tree "$(git write-tree)")
     git tag "$TAG_NAME" "$original"
     printf 'same version, different commit\n' > marker
@@ -2489,7 +2527,6 @@ test_tag_verification() {
 
     max=9223372036854775807
     overflow=9223372036854775808
-    version_files=(README.md AGENTS.md docs/PARITY_MATRIX.md docs/USAGE.md Sources/DoorayBoardCore/DomainModels.swift)
     failed=0
     for candidate in "$max.$max.$max" "$overflow.0.0" "0.$overflow.0" "0.0.$overflow" "01.15.0"; do
         for file in "${version_files[@]}"; do cp "$ROOT/$file" "$file"; done
@@ -2514,14 +2551,17 @@ test_tag_verification() {
             done
         fi
         TAG_NAME="v$candidate"
-        git tag "$TAG_NAME" "$replacement"
+        git add -- "${version_files[@]}"
+        candidate_sha=$(printf '%s\n' "$candidate" | git commit-tree "$(git write-tree)" -p "$replacement")
+        git update-ref HEAD "$candidate_sha"
+        git tag "$TAG_NAME" "$candidate_sha"
         sync_status=0
         source_status=0
         : > "$GITHUB_OUTPUT"
         ./bump-version.sh --check > "$work/sync-log" 2>&1 || sync_status=$?
-        EVENT_NAME=push EVENT_SHA="$replacement" bash -e "$verify" > "$work/log" 2>&1 || source_status=$?
+        EVENT_NAME=push EVENT_SHA="$candidate_sha" bash -e "$verify" > "$work/log" 2>&1 || source_status=$?
         if [[ "$expected" == pass ]]; then
-            if [[ "$sync_status" == 0 && "$source_status" == 0 && $(<"$GITHUB_OUTPUT") == "sha=$replacement" ]]; then
+            if [[ "$sync_status" == 0 && "$source_status" == 0 && $(<"$GITHUB_OUTPUT") == "sha=$candidate_sha" ]]; then
                 continue
             fi
         elif [[ "$sync_status" != 0 && "$source_status" != 0 && ! -s "$GITHUB_OUTPUT" ]]; then
@@ -3001,68 +3041,82 @@ test_dmg_and_guide() {
     test_release_artifact
 }
 
-if [[ -n $selected_command ]]; then
-    schedule_launch_cases
-    echo "Unknown fixture case: $selected_command $selected_scenario" >&2
-    exit 2
-fi
-
-mkfifo "$tmp/completed"
-exec 9<>"$tmp/completed"
-trap cleanup_fixture_workers EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-set -m
-schedule_fixture other 'Static scanner' test_static_scanner
-schedule_fixture distribution 'DMG publication and release artifact' test_dmg_and_guide
-schedule_fixture distribution 'DMG slice versions' test_slice_versions
-schedule_fixture other 'CLI diagnostics' /bin/bash "$ROOT/Tests/test-cli-diagnostics.sh"
-schedule_fixture install 'Build lifecycle' /bin/bash "$ROOT/test-lifecycle-build.sh"
-schedule_fixture other 'Version bump' test_version_bump
-schedule_fixture distribution 'Tag verification' test_tag_verification
-schedule_fixture distribution 'Signing setup race' /bin/bash "$ROOT/Tests/test-signing-setup-race.sh"
-schedule_fixture distribution 'Signing verification' test_signing_verification
-schedule_fixture install 'Competing launch writers' test_competing_launch_writers
-if [[ $selected_group == all || $selected_group == install ]]; then schedule_launch_cases; fi
-while (( fixture_count > 0 )); do wait_fixture; done
-if (( fixture_status != 0 )); then exit "$fixture_status"; fi
-exec 9>&-
-set +m
-trap - HUP INT TERM
-trap '/bin/rm -rf "$tmp"' EXIT
-if [[ $selected_group != all && $selected_group != distribution ]]; then exit 0; fi
-
 # Publication tests run the workflow shell; no GitHub account or network is used.
-(
+test_release_publication() (
     set -euo pipefail
     work="$tmp/release-publication"
     mkdir -p "$work"/{bin,dist}
     (
         cd "$work"
         cp "$ROOT/test.sh" .
-        printf 'exit "$LIFECYCLE_RESULT"\n' > test-lifecycle.sh
-        printf 'exit 0\n' > test-checks.sh
+        printf 'echo lifecycle >> calls\nexit "$LIFECYCLE_RESULT"\n' > test-lifecycle.sh
+        printf 'echo "$1" >> calls\n' > test-checks.sh
         cat > bin/swift <<'SH'
 #!/bin/bash
-echo 'Test run with 1 test passed'
+echo "$DOORAY_BOARD_TEST_SHARD" >> calls
+echo "Test run with ${SWIFT_TESTS:-1} test passed"
+if [[ $DOORAY_BOARD_TEST_SHARD == DoorayBoardUITests ]]; then
+    echo "Executed ${XCTESTS:-1} test, with 0 failures"
+fi
 exit "$SWIFT_RESULT"
 SH
         chmod +x bin/swift
         export PATH="$work/bin:$PATH"
         for pair in 0:0 0:23 17:0 17:23; do
+            : > calls
             status=0
             SWIFT_RESULT=${pair%:*} LIFECYCLE_RESULT=${pair#*:} \
                 /bin/bash test.sh DoorayBoardCoreTests --with-lifecycle install > pair.log 2>&1 || status=$?
             expected=${pair%:*}
             if [[ $expected == 0 ]]; then expected=${pair#*:}; fi
-            if [[ $status != "$expected" ]]; then
+            if [[ $status != "$expected" ]] || ! grep -Fxq lifecycle calls || ! grep -Fxq DoorayBoardCoreTests calls; then
                 cat pair.log >&2
-                echo "Incorrect paired job status for $pair: $status" >&2
+                echo "Paired job did not run both checks with the expected exit for $pair: $status" >&2
                 exit 1
             fi
         done
         echo 'Paired CI failure propagation: 4 cases passed.'
+
+        for target in DoorayBoardCoreTests DoorayBoardAdaptersTests DoorayBoardUITests; do
+            : > calls
+            SWIFT_RESULT=0 /bin/bash test.sh --swift-only "$target" > swift-only.log 2>&1
+            [[ $(<calls) == "$target" ]]
+        done
+        for counts in 0:1 1:0; do
+            status=0
+            SWIFT_RESULT=0 SWIFT_TESTS=${counts%:*} XCTESTS=${counts#*:} \
+                /bin/bash test.sh --swift-only DoorayBoardUITests > swift-only.log 2>&1 || status=$?
+            [[ $status == 1 ]]
+            grep -Fq 'did not run tests in all expected test runners' swift-only.log
+        done
+        echo 'Swift-only targets and empty-run rejection: 5 cases passed.'
+    )
+    (
+        cd "$work"
+        mkdir -p unit-runner/Tests/Fixtures unit-results
+        cp "$ROOT/test-lifecycle.sh" unit-runner/
+        printf 'echo cli-fixture-failed >&2\nexit 23\n' > unit-runner/Tests/test-cli-diagnostics.sh
+        printf 'echo updater-fixture-completed\n' > unit-runner/Tests/Fixtures/test-updater-bundle-version.sh
+        export LIFECYCLE_RESULTS="$work/unit-results" LIFECYCLE_JOBS=1
+        for invalid in '' ,cli cli, cli,,updater cli,cli unknown $'cli\nupdater'; do
+            status=0
+            /bin/bash unit-runner/test-lifecycle.sh --units "$invalid" > units.log 2>&1 || status=$?
+            [[ $status == 2 ]]
+        done
+        for group in install other distribution; do
+            status=0
+            /bin/bash unit-runner/test-lifecycle.sh --group "$group" --units '' > units.log 2>&1 || status=$?
+            [[ $status == 2 ]]
+        done
+        printf '99\n' > unit-results/cli.ms
+        status=0
+        /bin/bash unit-runner/test-lifecycle.sh --units cli,updater > units.log 2>&1 || status=$?
+        [[ $status == 23 && ! -e unit-results/cli.ms ]]
+        grep -Fxq cli-fixture-failed units.log
+        grep -Fxq updater-fixture-completed units.log
+        [[ $(printf '%s\n' unit-results/*) == unit-results/updater.ms ]]
+        grep -Eq '^[0-9]+$' unit-results/updater.ms
+        echo 'Lifecycle selection: 10 invalid selections and isolated failure reporting passed.'
     )
     extract_step() {
         awk -v step_name="      - name: $1" '
@@ -3085,24 +3139,27 @@ set -eu
 case "$2" in
     */workflows/ci.yml/runs*)
         jq -n --arg sha "$BEFORE" --arg scenario "$scenario" '
-          {workflow_runs:[{id:42,event:"push",path:".github/workflows/ci.yml",head_sha:$sha,
+          {workflow_runs:[{id:42,run_attempt:2,event:"push",path:".github/workflows/ci.yml",head_sha:$sha,
              repository:{id:10},head_repository:{id:10},head_branch:"main",status:"completed",conclusion:"success"}]}
           | if $scenario=="fork" then .workflow_runs[0].head_repository.id=11
             elif $scenario=="failure" then .workflow_runs[0].conclusion="failure"
             elif $scenario=="wrong-parent" then .workflow_runs[0].head_sha="other"
-            elif $scenario=="pr" then .workflow_runs[0].event="pull_request" else . end' ;;
+            elif $scenario=="pr" then .workflow_runs[0].event="pull_request"
+            elif $scenario=="no-attempt" then del(.workflow_runs[0].run_attempt) else . end' ;;
     */runs/42/artifacts*)
-        jq -n --arg name "slice-$BEFORE-$ARCH-$KEY" --arg scenario "$scenario" --arg sha "$BEFORE" '
+        [[ $2 == *"?name=slice-$BEFORE-2-$ARCH-$KEY" ]] || exit 99
+        jq -n --arg name "slice-$BEFORE-2-$ARCH-$KEY" --arg scenario "$scenario" --arg sha "$BEFORE" '
           {total_count:1,artifacts:[{name:$name,id:99,expired:false,digest:("sha256:"+("a"*64)),
-            workflow_run:{id:42,head_sha:$sha,head_repository_id:10,repository_id:10}}]}
+            workflow_run:{id:42,head_sha:$sha,head_branch:"main",head_repository_id:10,repository_id:10}}]}
           | if $scenario=="expired" then .artifacts[0].expired=true
             elif $scenario=="changed-input" then .artifacts[0].name="other"
+            elif $scenario=="old-name" then .artifacts[0].name=($name | sub("-2-"; "-"))
             elif $scenario=="wrong-id" then .artifacts[0].workflow_run.id=41 else . end' ;;
     *) exit 99 ;;
 esac
 SH
         chmod +x bin/gh
-        for scenario in exact fork failure wrong-parent pr expired changed-input wrong-id; do
+        for scenario in exact fork failure wrong-parent pr expired changed-input wrong-id no-attempt old-name; do
             : > "$GITHUB_OUTPUT"
             scenario="$scenario" /bin/bash previous.sh
             if [[ "$scenario" == exact ]]; then
@@ -3111,79 +3168,9 @@ SH
                 [[ ! -s "$GITHUB_OUTPUT" ]]
             fi
         done
-        echo 'Compiled slice provenance: 8 cases passed.'
+        echo 'Compiled slice provenance: 10 cases passed.'
     )
-    extract_step 'Find trusted CI package' > "$work/ci.sh"
-    (
-        cd "$work"
-        export SHA=1111111111111111111111111111111111111111 REPO_ID=10 GITHUB_REPOSITORY=fixture/repo
-        export GITHUB_OUTPUT="$work/ci-output" PATH="$work/bin:$PATH"
-        cat > bin/gh <<'SH'
-#!/bin/bash
-set -euo pipefail
-ci_lookup() {
-            case "$1 $2" in
-                'api repos/fixture/repo/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha='*'&per_page=1')
-                    if [[ $scenario == absent ]]; then echo '{"workflow_runs":[]}'; return; fi
-                    if [[ $scenario == lookup-error ]]; then return 1; fi
-                    jq -n --argjson run "$run_data" '{workflow_runs:[$run]}' ;;
-                'run watch')
-                    [[ $3 == 42 && $scenario == pending ]] || return 1
-                    touch waited ;;
-                'api repos/fixture/repo/actions/runs/42')
-                    [[ -f waited ]] || return 1
-                    printf '%s\n' "$success" ;;
-                "api repos/fixture/repo/actions/runs/42/artifacts?name=dmg-$SHA")
-                    printf '%s\n' "$artifact_data" ;;
-                'api repos/fixture/repo/actions/runs/42/jobs?filter=latest&per_page=100')
-                    printf '%s\n' "$job_data" ;;
-                *) return 99 ;;
-            esac
-}
-ci_lookup "$@"
-SH
-        chmod +x bin/gh
-        success=$(jq -n --arg sha "$SHA" '{id:42,run_attempt:1,event:"push",path:".github/workflows/ci.yml",
-            status:"completed",conclusion:"success",head_sha:$sha,head_branch:"main",repository:{id:10},head_repository:{id:10}}')
-        artifact=$(jq -n --arg sha "$SHA" '{total_count:1,artifacts:[{id:99,name:("dmg-"+$sha),expired:false,size_in_bytes:1,
-            digest:("sha256:"+("a"*64)),workflow_run:{id:42,head_sha:$sha,head_branch:"main",repository_id:10,head_repository_id:10}}]}')
-        jobs=$(jq -n --arg sha "$SHA" '{total_count:1,jobs:[{name:"Build, Test & Static Invariants",run_id:42,
-            head_sha:$sha,run_attempt:1,status:"completed",conclusion:"success"}]}')
-        for scenario in valid pending absent expired missing lookup-error failed cancelled fork pr wrong-sha wrong-branch \
-                        wrong-workflow wrong-run wrong-package skipped old-attempt incomplete; do
-            run_data=$success artifact_data=$artifact job_data=$jobs
-            case $scenario in
-                pending) run_data=$(jq '.status="in_progress" | .conclusion=null' <<< "$success") ;;
-                expired) artifact_data=$(jq '.artifacts[0].expired=true' <<< "$artifact") ;;
-                missing) artifact_data='{"total_count":0,"artifacts":[]}' ;;
-                failed|cancelled) run_data=$(jq --arg c "$scenario" '.conclusion=$c' <<< "$success") ;;
-                fork) run_data=$(jq '.head_repository.id=12' <<< "$success") ;;
-                pr) run_data=$(jq '.event="pull_request"' <<< "$success") ;;
-                wrong-sha) run_data=$(jq '.head_sha="other"' <<< "$success") ;;
-                wrong-branch) run_data=$(jq '.head_branch="other"' <<< "$success") ;;
-                wrong-workflow) run_data=$(jq '.path="other.yml"' <<< "$success") ;;
-                wrong-run) artifact_data=$(jq '.artifacts[0].workflow_run.id=41' <<< "$artifact") ;;
-                wrong-package) artifact_data=$(jq '.artifacts[0].name="other"' <<< "$artifact") ;;
-                skipped) job_data=$(jq '.jobs[0].conclusion="skipped"' <<< "$jobs") ;;
-                old-attempt) run_data=$(jq '.run_attempt=2' <<< "$success") ;;
-                incomplete) job_data=$(jq '.total_count=2' <<< "$jobs") ;;
-            esac
-            : > "$GITHUB_OUTPUT"
-            status=0
-            # A separate shell preserves errexit even when failure is expected.
-            export scenario run_data artifact_data job_data success
-            /bin/bash ci.sh >ci.log 2>&1 || status=$?
-            case $scenario in
-                valid|pending) [[ $status == 0 && $(<"$GITHUB_OUTPUT") == $'run=42\nartifact=99' ]] && continue ;;
-                absent|expired|missing) [[ $status == 0 && ! -s $GITHUB_OUTPUT ]] && continue ;;
-                *) [[ $status != 0 && ! -s $GITHUB_OUTPUT ]] && continue ;;
-            esac
-            echo "Unexpected CI reuse decision: $scenario ($status)" >&2
-            cat ci.log >&2
-            exit 1
-        done
-        echo 'CI reuse: 18 cases passed.'
-    )
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/ci" python3 -m unittest test_trust.ReleaseEvidenceTests
     extract_step 'Verify tag and downloaded package' > "$work/verify.sh"
     extract_step 'Upload GitHub Release assets' > "$work/publish.sh"
     extract_step 'Check Universal DMG size and checksum' > "$work/rehearse.sh"
@@ -3198,27 +3185,64 @@ checks = jobs("validation")
 [release, jobs("ci")].each do |workflow|
   abort "Checks must use the same workflow" unless workflow.fetch("validation")["uses"] == "./.github/workflows/validation.yml"
 end
-matrix = checks.fetch("swift").fetch("strategy").fetch("matrix").fetch("include")
-abort "Missing Swift tests" unless matrix.map { |m| m.fetch("target") }.sort == %w[DoorayBoardAdaptersTests DoorayBoardCoreTests DoorayBoardUITests]
-abort "Missing lifecycle cases" unless matrix.map { |m| m.fetch("group") }.sort == %w[distribution install other]
-{"documentation"=>"./test-docs.sh", "swift"=>'./test.sh "${{ matrix.target }}" --with-lifecycle "${{ matrix.group }}"'}.each do |name, script|
-  job = checks.fetch(name)
-  abort "Optional #{name} checks" if job["continue-on-error"] || job["if"]
-  abort "Missing #{script}" unless job.fetch("steps").any? do |step|
-    step["run"] == script && !step["continue-on-error"] && !step["if"]
-  end
+def expression(value)
+  value.to_s.sub(/\A\s*\$\{\{\s*/, "").sub(/\s*\}\}\s*\z/, "").split.join(" ")
 end
-abort "Missing package build" unless checks.fetch("package")["needs"] == "build"
-abort "Wrong fallback source" unless release.fetch("validation").fetch("with")["sha"] == '${{ needs.verify.outputs.sha }}'
+documentation = checks.fetch("documentation")
+abort "Optional documentation job" if documentation["continue-on-error"] || documentation["if"]
+abort "Missing required documentation checks" unless documentation.fetch("steps").any? do |step|
+  step["run"] == "./test-docs.sh" && !step["continue-on-error"] && !step["if"]
+end
+swift = checks.fetch("swift")
+matrix = swift.fetch("strategy").fetch("matrix").fetch("include")
+expected = [%w[adapters DoorayBoardAdaptersTests], %w[core DoorayBoardCoreTests], %w[ui DoorayBoardUITests]]
+abort "Missing Swift lanes" unless matrix.map { |m| m.values_at("lane", "target") }.sort == expected
+abort "Swift lanes only skip when macOS isn't required" unless !swift["continue-on-error"] &&
+  expression(swift["if"]) == "needs.documentation.outputs.macos == 'true'"
+steps = swift.fetch("steps")
+units = steps.find { |s| s["name"] == "Run units" }
+abort "Missing required unit execution step" unless units && !units["continue-on-error"] &&
+  expression(units["if"]) == "needs.documentation.outputs.legacy != 'true'" &&
+  units.fetch("run").include?('python3 ci/impact.py run --lane "$LANE"')
+legacy = steps.find { |s| s["name"] == "Validate legacy tag" }
+abort "Legacy tags must run both full test scripts" unless legacy && !legacy["continue-on-error"] &&
+  expression(legacy["if"]) == "needs.documentation.outputs.legacy == 'true'" &&
+  legacy.fetch("run").include?("core) ./test.sh ;;") &&
+  legacy.fetch("run").include?("adapters) ./test-lifecycle.sh ;;")
+native = steps.find { |s| s["run"] == "swift build -c release -Xswiftc -warnings-as-errors" }
+abort "Missing native release build on the UI lane" unless native && !native["continue-on-error"] &&
+  expression(native["if"]) == "needs.documentation.outputs.package == 'native' && matrix.lane == 'ui'"
+abort "Missing package build" unless checks.fetch("package")["needs"] == "build" &&
+  expression(checks.fetch("build")["if"]) == "needs.documentation.outputs.package == 'universal'"
+collect = checks.fetch("collect")
+abort "Collect must check all job results even after a failure" unless !collect["continue-on-error"] &&
+  collect.fetch("needs").sort == %w[build documentation package swift] && expression(collect["if"]) == "always()"
+result = collect.fetch("steps").find { |s| s["id"] == "results" }
+abort "Modern validation must collect unit results" unless result && !result["continue-on-error"] &&
+  expression(result["if"]) == "needs.documentation.outputs.legacy != 'true'" &&
+  result.fetch("run").include?("python3 ci/impact.py collect")
+proof = collect.fetch("steps").find { |s| s["name"] == "Full validation proof" }
+abort "Missing full Universal validation proof" unless proof && !proof["continue-on-error"] &&
+  expression(proof["if"]) == "steps.results.outputs.coverage == 'full' && needs.documentation.outputs.package == 'universal'" &&
+  proof.fetch("run").include?("python3 ci/impact.py proof")
+fallback = release.fetch("validation").fetch("with")
+abort "Wrong fallback source or coverage" unless fallback["sha"] == '${{ needs.verify.outputs.sha }}' &&
+  fallback["mode"] == "full" && fallback["make_dmg"] == true
+verified =
+  "needs.verify.result == 'success' && " \
+  "((needs.validation.result == 'success' && needs.validation.outputs.coverage == 'full' && " \
+  "needs.validation.outputs.artifact_id != '') || " \
+  "(needs.validation.result == 'skipped' && needs.verify.outputs.ci_run != '' && " \
+  "needs.verify.outputs.artifact_id != ''))"
+events = {"publish"=>"(github.event_name == 'push' || github.event.inputs.dry_run == 'false')",
+          "rehearse"=>"inputs.dry_run"}
 %w[publish rehearse].each do |name|
   job = release.fetch(name)
   abort "Release must await verification" unless job.fetch("needs").sort == %w[validation verify]
-  guard = job.fetch("if")
-  abort "Release must reject unverified skips" unless guard.include?("needs.verify.result == 'success'") &&
-    guard.include?("needs.validation.result == 'success'") && guard.include?("needs.verify.outputs.ci_run != ''")
+  abort "Release must reject unverified or partial validation" unless
+    expression(job.fetch("if")) == "!cancelled() && #{events.fetch(name)} && #{verified}"
 end
-abort "Dry run must not publish" unless release.fetch("publish")["if"].include?("github.event_name == 'push' || github.event.inputs.dry_run == 'false'")
-abort "Rehearsal must be read-only" unless release.fetch("rehearse")["if"].include?("inputs.dry_run") &&
+abort "Rehearsal must be read-only" unless
   release.select { |_, job| job.dig("permissions", "contents") == "write" }.keys == ["publish"]
 RUBY
 
@@ -3631,3 +3655,58 @@ SH
     [[ "$failed" == 0 ]] || exit 1
     printf 'Release tag publication: 53 cases passed.\n'
 )
+
+if [[ -n $selected_command ]]; then
+    schedule_launch_cases
+    echo "Unknown fixture case: $selected_command $selected_scenario" >&2
+    exit 2
+fi
+
+mkfifo "$tmp/completed"
+exec 9<>"$tmp/completed"
+trap cleanup_fixture_workers EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+set -m
+schedule_fixture other scanner 'Static scanner' test_static_scanner
+schedule_fixture distribution dmg 'DMG publication and release artifact' test_dmg_and_guide
+schedule_fixture distribution dmg 'DMG slice versions' test_slice_versions
+schedule_fixture other cli 'CLI diagnostics' /bin/bash "$ROOT/Tests/test-cli-diagnostics.sh"
+schedule_fixture install bundle 'Build lifecycle' /bin/bash "$ROOT/test-lifecycle-build.sh"
+schedule_fixture other version 'Version bump' test_version_bump
+schedule_fixture distribution version 'Tag verification' test_tag_verification
+schedule_fixture distribution sign 'Signing setup race' /bin/bash "$ROOT/Tests/test-signing-setup-race.sh"
+schedule_fixture distribution sign 'Signing verification' test_signing_verification
+schedule_fixture install launch 'Competing launch writers' test_competing_launch_writers
+if selected install launch; then schedule_launch_cases; fi
+if [[ -n $selected_units ]]; then
+    schedule_fixture other updater 'Updater bundle version' /bin/bash "$ROOT/Tests/Fixtures/test-updater-bundle-version.sh"
+    schedule_fixture distribution voiceover 'VoiceOver focus' /bin/bash "$ROOT/Tests/test-voiceover-focus.sh"
+fi
+while (( fixture_count > 0 )); do wait_fixture; done
+if (( fixture_status == 0 )) || [[ -n $selected_units ]]; then
+    schedule_fixture distribution publish 'Release publication' test_release_publication
+    if (( fixture_count > 0 )); then wait_fixture; fi
+fi
+
+if [[ -n $results ]]; then
+    # Worker markers are timestamped at completion, not when a slot is reaped.
+    # Measure the span across the whole unit without starting a timer process per case.
+    python3 - "$tmp/timing" "$results" "${units[@]}" <<'PY'
+from pathlib import Path
+import sys
+
+timing, results = map(Path, sys.argv[1:3])
+for unit in sys.argv[3:]:
+    markers = timing / unit
+    if (markers / "failed").exists():
+        continue
+    end = max(path.stat().st_mtime_ns for path in markers.glob("*.end"))
+    elapsed_ms = (end - (markers / "start").stat().st_mtime_ns) // 1_000_000
+    if elapsed_ms < 0:
+        sys.exit(f"Clock moved backward during lifecycle unit {unit}")
+    (results / f"{unit}.ms").write_text(f"{elapsed_ms}\n", encoding="ascii")
+PY
+fi
+exit "$fixture_status"

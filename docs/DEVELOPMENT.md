@@ -217,11 +217,29 @@ the check. Report changed paths, exclusions and verification when handing off.
 Install the local hook in each clone with `./check-docs.sh --install`. It refuses
 to overwrite a different hook or replace custom hook configuration; ask the hook
 administrator to chain `./check-docs.sh --commit-msg "$1"` in that case.
-CI and release verification use read-only repository access. All checkouts disable credential persistence; subsequent Git checks use the local history. Only the Release publication job requests `contents: write`.
-`validation.yml` runs documentation checks on Linux. Three macOS jobs each run one Swift suite and one lifecycle group concurrently, leaving two slots for the CPU builds. Either child failing fails its job.
-A push to `main` packages a new Universal DMG. The previous `main` push may supply unsigned slices only from a successful same-repository CI run with matching architecture, source tree, manifest, build scripts, workflow and toolchain. Each downloaded slice still passes the source, file digest and architecture checks before signing. Other CI events build the native release instead.
-Release waits for the latest matching same-repository `main` push in `ci.yml`. It requires the exact commit, a successful run and every job in that attempt, including the aggregate check. Failure or cancellation blocks reuse.
-A missing run or expired/missing package triggers full validation and packaging. The download uses the run and artifact IDs, verifies the archive digest, and checks the DMG name, size and SHA-256 before publication or rehearsal.
+
+#### CI coverage
+
+Every run checks documentation, shell syntax, invariants, images and the selection policy on Linux. In **Collect validation**, open the job summary for each unit's input fingerprint, decision, elapsed time and original job.
+
+| Change or mode | macOS validation | Build |
+|---|---|---|
+| Policy, unknown input, missing evidence or `full_validation=true` | All 13 units | Universal on `main` push; otherwise native |
+| Source or packaging | Affected units and any without valid proof | Universal on `main` push; otherwise native |
+| Tests or version documents only | Affected units, including `version` for README | No package if inputs match and evidence is valid |
+| Other documentation only | None with matching full proof; no new proof issued | None |
+| `compare=true` or daily at 18:17 UTC | Record candidates, execute everything | Native |
+
+- Only successful same-repository `main` pushes supply original results. Reuse requires a matching policy comparison, identical inputs and runner environment, and original results less than 24 hours old. Reuse never renews a result.
+- `full_validation` overrides `compare`. Failed, cancelled or uncertain history disables reuse. A retry executes all units. A comparison run never supplies test results to a push.
+- `ci/inputs.py` owns the file rules and SwiftPM graph. Update it and the fixture tests with manifest changes. Run `python3 -m unittest discover -s ci` and `actionlint .github/workflows/*.yml` locally.
+- To inspect historical candidates, run `python3 ci/impact.py replay --history pushes.json` with a newest-first array of `head_sha` and `conclusion` objects. This neither proves a pass nor measures time saved.
+- Each of three macOS jobs pairs a complete Swift test target with selected shell units. Compile caches never replace a test result. Matching unsigned CPU slices still undergo source, digest and architecture checks before signing.
+- Only **Cancel superseded main push** has `actions: write`. It uses no checkout and checks the immediate predecessor, documentation range, current tip, tags and active releases before requesting cancellation. PR cancellation is confined to the same PR.
+- Checkouts do not retain credentials. Only **Publish verified release** has `contents: write`. Verification and rehearsal are read-only.
+
+Release waits for the latest exact-SHA `main` push. Reuse requires every job to succeed, a fresh **Full validation proof** for all 13 executions, and the same attempt's Universal DMG ID and digest.
+Partial, legacy, absent or expired proof requires fresh full validation and packaging. Failed or cancelled CI and inconsistent provenance block the release.
 CI checks each non-merge commit in the push or PR range, not the combined diff.
 For a new `main` ref, CI checks the push event's commit list against the checked-out tip.
 It rejects an incomplete list or one at the webhook limit instead of scanning inherited history.
@@ -294,7 +312,8 @@ If it reports `Incomplete upload (starter)` for a workflow-owned draft:
 - `BoardEngineTests/deliveryTransitions` crosses delivery order, thread confirmation timing, message kind and display mode with reclassification, snooze, mode changes and read sync. Check the visible item and history after repeated delivery.
 - At capacity, test partial reads with due snoozes and with queued mute undo but no snoozes. Also test weakened survivors after thread confirmation, filter or rule changes, partial room mute and expiry. Changing a survivor's admission rank can restore a waiting card without freeing a slot. Finish admitting new deliveries in the batch before retrying recovery. Keep pinned cards and entries restored by the same attempt; a surviving mention still blocks lower-priority recoveries.
 - Run `./test.sh DoorayBoardCoreTests`, `./test.sh DoorayBoardAdaptersTests` or `./test.sh DoorayBoardUITests` for the corresponding CI job. Each builds its own dependency graph and rejects an empty test run. Core checks lint and invariants; Adapters checks updater installation; UI checks VoiceOver focus.
-  Test builds use `.build/test-shards/<target>`. An exact cache hit for the OS build, architecture, compiler, SDK, manifest, driver, source and test trees skips compilation, never test execution. A miss builds from source. Release jobs do not use this cache.
+  Use `./test.sh --swift-only DoorayBoardCoreTests` to isolate Swift execution and `./test-lifecycle.sh --units launch,bundle` to run only the paired shell checks.
+  Test builds use `.build/test-shards/<target>`. An exact cache hit for the OS build, architecture, compiler, SDK, manifest, driver, source and test trees skips compilation, never test execution. Release binaries use separate build paths.
 - `./test.sh` stages (4/4):
   1. `1/4` Shell script lint (`/bin/bash -n` across scripts, including the signing race fixture)
   2. `2/4` Build products and test bundles together with `swift build --build-tests -Xswiftc -warnings-as-errors`. GitHub Actions skips IDE indexing.

@@ -281,7 +281,7 @@ check_source_safety
 check_tree() {
     local pattern=$1 message=$2 result=0
     grep -rE "$pattern" Sources Tests Package.swift README.md docs AGENTS.md GLOSSARY.md \
-        "${scripts[@]}" .github/workflows >/dev/null || result=$?
+        "${scripts[@]}" .github/workflows ci >/dev/null || result=$?
     case $result in
         1) return 0 ;;
         0) echo "FAIL: $message" >&2 ;;

@@ -8,6 +8,21 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      full_validation:
+        description: Run all validation without reuse
+        type: boolean
+        default: false
+      compare:
+        description: Compute reuse candidates but run all validation
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 18 * * *'
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -21,10 +36,14 @@ jobs:
     with:
       sha: ${{ github.sha }}
       make_dmg: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      mode: ${{ inputs.full_validation && 'full' || (github.event_name == 'schedule' || inputs.compare) && 'compare' || 'auto' }}
 
   documentation:
     name: Documentation per commit
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v6
         with:
@@ -34,7 +53,12 @@ jobs:
       - name: Check documentation for each commit
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REPO_ID: ${{ github.repository_id }}
+          RUN_NUMBER: ${{ github.run_number }}
           EVENT: ${{ github.event_name }}
+          FORCED: ${{ toJSON(github.event.forced) }}
           BEFORE: ${{ github.event.before }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -77,6 +101,54 @@ jobs:
             done <<< "$commits"
             return "$result"
           }
+          successful_ancestor() {
+            local page runs heads head status
+            # A successful pre-policy CI run can bound the documentation
+            # range, but it is not evidence for reusing any validation unit.
+            for (( page=1; page<=10; page++ )); do
+              runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100&page=$page" 2>/dev/null) || return 2
+              heads=$(jq -r --argjson repo "$REPO_ID" --argjson current "$RUN_NUMBER" '
+                if (.workflow_runs | type) != "array" then error("invalid push history") else
+                  .workflow_runs | sort_by(.run_number) | reverse | .[]
+                  | select(.path == ".github/workflows/ci.yml" and .event == "push"
+                           and .head_branch == "main" and .status == "completed" and .conclusion == "success"
+                           and .repository.id == $repo and .head_repository.id == $repo
+                           and (.run_number | type) == "number" and .run_number < $current
+                           and (.head_sha | type == "string" and test("^[0-9a-f]{40}$")))
+                  | .head_sha
+                end
+              ' <<< "$runs") || return 2
+              while IFS= read -r head; do
+                [[ -n $head ]] || continue
+                # An object absent from our full checkout is not its ancestor.
+                git cat-file -e "${head}^{commit}" 2>/dev/null || continue
+                status=0
+                git merge-base --is-ancestor "$head" "$SHA" || status=$?
+                case $status in
+                  0) printf '%s\n' "$head"; return 0 ;;
+                  1) ;;
+                  *) return 2 ;;
+                esac
+              done <<< "$heads"
+              [[ $(jq -r '.workflow_runs | length' <<< "$runs") == 100 ]] || break
+            done
+            return 2
+          }
+          check_main_range() {
+            local verified base
+            [[ $(git rev-parse --verify HEAD) == "$SHA" ]] || fatal 'checkout does not match the push tip'
+            [[ $(git rev-parse --is-shallow-repository) == false ]] || fatal 'full Git history is required'
+            if [[ "$FORCED" == false ]]; then
+              git merge-base --is-ancestor "$BEFORE" "$SHA" || fatal 'push base is not an ancestor of the checkout'
+            fi
+            verified=$(successful_ancestor) || fatal 'cannot establish the last documented main ancestor'
+            # The older ancestor bounds both ranges. For a divergent force
+            # push, a unique common ancestor conservatively bounds both.
+            base=$(git merge-base --all "$BEFORE" "$verified") ||
+              fatal 'cannot establish a base for both documentation ranges'
+            require_sha "$base" documentation-base
+            ./check-docs.sh --range "$base" "$SHA"
+          }
           require_sha "$SHA" event
           case "$EVENT" in
             pull_request)
@@ -88,17 +160,137 @@ jobs:
               require_sha "$BEFORE" BEFORE
               if [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
                 check_first_push
+              elif [[ "$FORCED" == false || "$FORCED" == true ]]; then
+                check_main_range
               else
-                ./check-docs.sh --range "$BEFORE" "$SHA"
+                fatal 'push ancestry metadata is missing'
               fi
               ;;
-            workflow_dispatch)
+            workflow_dispatch|schedule)
               ./check-docs.sh --commit "$SHA"
               ;;
             *)
               fatal 'unsupported event'
               ;;
           esac
+
+  superseded:
+    name: Cancel superseded main push
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: documentation
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Cancel verified predecessor
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REPO_ID: ${{ github.repository_id }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+          ATTEMPT: ${{ github.run_attempt }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+          FORCED: ${{ toJSON(github.event.forced) }}
+          CREATED: ${{ toJSON(github.event.created) }}
+          DELETED: ${{ toJSON(github.event.deleted) }}
+        run: |
+          report() {
+            printf '%s\n' "$1"
+            printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+          }
+          skip() {
+            report "Superseded main push: no cancellation ($1)."
+            exit 0
+          }
+          [[ "$ATTEMPT" == 1 && "$FORCED" == false && "$CREATED" == false && "$DELETED" == false ]] ||
+            skip 'not an ordinary first-attempt main push'
+          [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$SHA" =~ ^[0-9a-f]{40}$ &&
+             "$BEFORE" != 0000000000000000000000000000000000000000 && "$BEFORE" != "$SHA" &&
+             "$REPO" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ &&
+             "$REPO_ID" =~ ^[1-9][0-9]*$ && "$RUN_ID" =~ ^[1-9][0-9]*$ &&
+             "$RUN_NUMBER" =~ ^[1-9][0-9]*$ ]] || skip 'invalid push metadata'
+
+          repo="repos/$REPO"
+          api="$repo/actions"
+          read_api() { gh api "$@" 2>/dev/null; }
+          latest_main() {
+            read_api "$repo/git/ref/heads/main" | jq -e --arg sha "$SHA" '
+              .ref == "refs/heads/main" and .object.type == "commit" and .object.sha == $sha
+            ' >/dev/null
+          }
+          latest_main || skip 'main tip changed or could not be verified'
+          read_api "$repo/compare/$BEFORE...$SHA" |
+            jq -e --arg before "$BEFORE" '
+              .status == "ahead" and .base_commit.sha == $before and .merge_base_commit.sha == $before
+            ' >/dev/null || skip 'push ancestry not verified'
+
+          # shellcheck disable=SC2016 # These variables are passed to jq.
+          candidate='def candidate:
+            .path == ".github/workflows/ci.yml" and .event == "push" and .head_branch == "main"
+            and .head_sha == $before and .repository.id == $repo and .head_repository.id == $repo
+            and (.id | type == "number" and . > 0 and . == floor) and .id != $current
+            and (.run_number | type == "number" and . > 0 and . == floor) and .run_number < $number
+            and .run_attempt == 1 and .conclusion == null and (.status == "queued" or .status == "in_progress");
+          '
+          args=(--arg before "$BEFORE" --argjson repo "$REPO_ID" --argjson current "$RUN_ID" --argjson number "$RUN_NUMBER")
+          # Candidate selection requires the complete exact-SHA list. A
+          # duplicate active run is ambiguous; do not cancel either one.
+          id=$(read_api "$api/workflows/ci.yml/runs?branch=main&event=push&head_sha=$BEFORE&per_page=100" --paginate --slurp |
+            jq -er "${args[@]}" "$candidate"'
+              select(type == "array" and length > 0) | .[0].total_count as $count
+              | select(all(.[]; (.workflow_runs | type) == "array" and .total_count == $count))
+              | [.[].workflow_runs[]] | select(length == $count and (map(.id) | unique | length) == $count)
+              | map(select(candidate)) | select(length == 1) | .[0].id
+            ') || skip 'no unique active predecessor or run lookup failed'
+
+          # Inspect all tag refs, including annotated tags, without checking
+          # out or executing any code from either commit.
+          tags=$(read_api "$repo/git/matching-refs/tags/?per_page=100" --paginate --slurp |
+            jq -r '
+              if type == "array" and length > 0 and all(.[]; type == "array")
+                 and all(.[][]; (.ref | type == "string" and startswith("refs/tags/"))
+                                 and (.object.sha | type == "string" and test("^[0-9a-f]{40}$"))
+                                 and (.object.type == "commit" or .object.type == "tag"))
+              then [ .[][].object | "\(.type) \(.sha)" ] | unique[]
+              else error("invalid tag refs") end
+            ') || skip 'tag lookup failed'
+          while IFS= read -r target; do
+            [[ -n $target ]] || continue
+            for (( depth=0; depth<16; depth++ )); do
+              [[ "$target" =~ ^tag\ ([0-9a-f]{40})$ ]] || break
+              target=$(read_api "$repo/git/tags/${BASH_REMATCH[1]}" |
+                jq -er '.object | "\(.type) \(.sha)"') || skip 'annotated tag lookup failed'
+            done
+            [[ "$target" =~ ^commit\ [0-9a-f]{40}$ ]] || skip 'tag target was not verified'
+            [[ "$target" != "commit $BEFORE" ]] || skip 'predecessor is tagged'
+          done <<< "$tags"
+
+          # Check all refs/events of release.yml, not just the current SHA.
+          read_api "$api/workflows/release.yml/runs?per_page=100" --paginate --slurp |
+            jq -e '
+              type == "array" and length > 0 and
+              (.[0].total_count as $count |
+                all(.[]; (.workflow_runs | type) == "array" and .total_count == $count)
+                and ([.[].workflow_runs[]] | length == $count and
+                     (map(.id) | unique | length) == $count and all(.[]; .status == "completed")))
+            ' >/dev/null || skip 'release is active or release state is unknown'
+
+          latest_main || skip 'main tip changed or could not be reverified'
+          read_api "$api/runs/$id" | jq -e "${args[@]}" --argjson id "$id" \
+            "$candidate"' .id == $id and candidate' >/dev/null ||
+            skip 'predecessor is no longer cancellable'
+          if response=$(gh api --method POST --include "$api/runs/$id/cancel" 2>&1); then
+            report "Superseded main push: cancellation requested for run $id."
+          elif [[ "$response" =~ HTTP/[0-9.]+[[:blank:]]409[[:space:]] ]]; then
+            skip 'predecessor changed before cancellation'
+          else
+            report "Superseded main push: cancellation request failed for run $id."
+            exit 1
+          fi
 
   # Keep the required check name and reject skipped or cancelled prerequisites.
   build-and-test:
@@ -110,4 +302,9 @@ jobs:
       - name: Require every check
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: jq -e 'length == 2 and all(.[]; .result == "success")' <<< "$RESULTS"
+        run: |
+          jq -e '
+            keys == ["documentation", "validation"]
+            and all(.[]; .result == "success")
+            and (.validation.outputs.coverage == "full" or .validation.outputs.coverage == "partial")
+          ' <<< "$RESULTS"

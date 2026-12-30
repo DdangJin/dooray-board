@@ -9,9 +9,20 @@ on:
       make_dmg:
         type: boolean
         required: true
+      mode:
+        type: string
+        default: full
     outputs:
+      coverage:
+        value: ${{ jobs.collect.outputs.coverage }}
       artifact_id:
-        value: ${{ jobs.package.outputs.artifact_id }}
+        value: ${{ jobs.collect.outputs.artifact_id }}
+
+env:
+  VALIDATION_SHA: ${{ inputs.sha }}
+  VALIDATION_MODE: ${{ inputs.mode }}
+  MAKE_DMG: ${{ inputs.make_dmg }}
+  PYTHONDONTWRITEBYTECODE: '1'
 
 permissions:
   contents: read
@@ -19,34 +30,94 @@ permissions:
 jobs:
   documentation:
     name: Documentation policy
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+      macos: ${{ steps.plan.outputs.macos }}
+      legacy: ${{ steps.plan.outputs.legacy }}
+      package: ${{ steps.plan.outputs.package }}
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - run: ./test-docs.sh
+      - name: Check validation prerequisites
+        id: policy
+        env:
+          LEGACY_TAG: ${{ github.workflow == 'Release DMG' && inputs.mode == 'full' && inputs.make_dmg && inputs.sha != github.workflow_sha && github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '' }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$VALIDATION_SHA"
+          if [[ ! -f ci/impact.py ]]; then
+            [[ "$LEGACY_TAG" == true ]] || { echo 'Missing validation policy' >&2; exit 1; }
+            for script in test.sh test-lifecycle.sh package-dmg.sh; do test -x "$script"; done
+            echo 'legacy=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ./test-checks.sh lint
+          ./test-checks.sh invariants
+          python3 -m unittest discover -s ci -p 'test_*.py'
+          PYTHONPATH=ci python3 -c 'import inputs; inputs.check_docs()'
+      - name: Plan validation
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_ID: ${{ github.repository_id }}
+          LEGACY: ${{ steps.policy.outputs.legacy }}
+        run: |
+          if [[ "$LEGACY" == true ]]; then
+            printf 'legacy=true\nmacos=true\npackage=universal\n' >> "$GITHUB_OUTPUT"
+          else
+            python3 ci/impact.py plan
+          fi
 
   swift:
-    name: ${{ matrix.target }} + ${{ matrix.group }}
+    name: Check ${{ matrix.lane }}
+    needs: documentation
+    if: needs.documentation.outputs.macos == 'true'
     runs-on: macos-15
+    env:
+      LANE: ${{ matrix.lane }}
     strategy:
       fail-fast: false
       # Keep the two release builds and all checks within five macOS slots.
       matrix:
         include:
           - target: DoorayBoardCoreTests
-            group: install
+            lane: core
           - target: DoorayBoardAdaptersTests
-            group: other
+            lane: adapters
           - target: DoorayBoardUITests
-            group: distribution
+            lane: ui
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.sha }}
           persist-credentials: false
+      - name: Validate legacy tag
+        if: needs.documentation.outputs.legacy == 'true'
+        run: |
+          test "$(git rev-parse HEAD)" = "$VALIDATION_SHA"
+          case "$LANE" in
+            core) ./test.sh ;;
+            adapters) ./test-lifecycle.sh ;;
+            ui) test -x ./package-dmg.sh ;;
+            *) exit 2 ;;
+          esac
+      - name: Compare runner environment
+        if: needs.documentation.outputs.legacy != 'true'
+        id: prepare
+        env:
+          PLAN: ${{ needs.documentation.outputs.plan }}
+        run: |
+          printf '%s\n' "$PLAN" > "$RUNNER_TEMP/plan.json"
+          python3 ci/impact.py prepare --lane "$LANE"
       - name: Identify compiler and test inputs
+        if: steps.prepare.outputs.compile == 'true'
         id: swift
         env:
           TARGET: ${{ matrix.target }}
@@ -66,19 +137,30 @@ jobs:
       # Only exact hits can run compiled tests. Never restore into a packaging directory.
       - uses: actions/cache@v5
         id: products
+        if: steps.prepare.outputs.compile == 'true'
         with:
           path: .build/test-shards/${{ matrix.target }}
           key: swift-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ steps.swift.outputs.key }}
-      - run: ./test.sh "${{ matrix.target }}" --with-lifecycle "${{ matrix.group }}"
+      - name: Run units
+        if: needs.documentation.outputs.legacy != 'true'
         env:
           CI_TEST_PRODUCTS_READY: ${{ steps.products.outputs.cache-hit }}
+        run: python3 ci/impact.py run --lane "$LANE"
       - name: Check native release build when not packaging
-        if: ${{ !inputs.make_dmg && matrix.target == 'DoorayBoardUITests' }}
+        if: needs.documentation.outputs.package == 'native' && matrix.lane == 'ui'
         run: swift build -c release -Xswiftc -warnings-as-errors
+      - uses: actions/upload-artifact@v7
+        if: needs.documentation.outputs.legacy != 'true'
+        with:
+          name: lane-${{ github.run_attempt }}-${{ matrix.lane }}
+          path: ${{ runner.temp }}/${{ matrix.lane }}.json
+          if-no-files-found: error
+          retention-days: 1
 
   build:
     name: Build ${{ matrix.arch }}
-    if: inputs.make_dmg
+    needs: documentation
+    if: needs.documentation.outputs.package == 'universal'
     permissions:
       contents: read
       actions: read
@@ -93,6 +175,8 @@ jobs:
           persist-credentials: false
       - name: Fingerprint compiler and release inputs
         id: inputs
+        env:
+          PACKAGE_INPUT: ${{ needs.documentation.outputs.legacy == 'true' && inputs.sha || fromJSON(needs.documentation.outputs.plan).package_input }}
         run: |
           set -euo pipefail
           key=$({
@@ -100,6 +184,7 @@ jobs:
             xcodebuild -version
             xcrun --show-sdk-build-version
             sw_vers -buildVersion
+            echo "$PACKAGE_INPUT"
             git rev-parse HEAD:Sources HEAD:Package.swift HEAD:package-dmg.sh HEAD:signing-identity.sh \
               HEAD:lifecycle-paths.sh HEAD:.github/workflows/validation.yml
           } | shasum -a 256 | cut -d' ' -f1)
@@ -122,7 +207,9 @@ jobs:
             .head_branch == "main" and .head_sha == $sha and .repository.id == $repo and
             .head_repository.id == $repo and .status == "completed" and .conclusion == "success") | .id' <<< "$runs")
           [[ $run =~ ^[1-9][0-9]*$ ]] || exit 0
-          name="slice-$BEFORE-$ARCH-$KEY"
+          attempt=$(jq -r '.workflow_runs[0].run_attempt' <<< "$runs")
+          [[ $attempt =~ ^[1-9][0-9]*$ ]] || exit 0
+          name="slice-$BEFORE-$attempt-$ARCH-$KEY"
           assets=$(gh api "$api/runs/$run/artifacts?name=$name") || exit 0
           id=$(jq -r --arg name "$name" --arg sha "$BEFORE" --argjson repo "$REPO_ID" --argjson run "$run" '
             select(.total_count == 1 and (.artifacts | length) == 1) | .artifacts[0] |
@@ -143,7 +230,7 @@ jobs:
         if: steps.previous.outputs.artifact == ''
       - uses: actions/upload-artifact@v7
         with:
-          name: slice-${{ inputs.sha }}-${{ matrix.arch }}-${{ steps.inputs.outputs.key }}
+          name: slice-${{ inputs.sha }}-${{ github.run_attempt }}-${{ matrix.arch }}-${{ steps.inputs.outputs.key }}
           path: slice/
           if-no-files-found: error
           overwrite: true
@@ -162,14 +249,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          pattern: slice-${{ inputs.sha }}-*
+          pattern: slice-${{ inputs.sha }}-${{ github.run_attempt }}-*
           merge-multiple: true
           path: slices
       - run: SIGN_IDENTITY="-" ./package-dmg.sh --from-slices slices
       - uses: actions/upload-artifact@v7
         id: dmg
         with:
-          name: dmg-${{ inputs.sha }}
+          name: dmg-${{ inputs.sha }}-${{ github.run_attempt }}
           path: |
             dist/DoorayBoard-*-universal.dmg
             dist/SHA256SUMS.txt
@@ -177,3 +264,61 @@ jobs:
           compression-level: 0
           overwrite: true
           retention-days: 1
+
+  collect:
+    name: Collect validation
+    needs: [documentation, swift, build, package]
+    if: always()
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    outputs:
+      artifact_id: ${{ steps.results.outputs.artifact_id || steps.legacy.outputs.artifact_id }}
+      coverage: ${{ steps.results.outputs.coverage || steps.legacy.outputs.coverage }}
+    env:
+      ARTIFACT_ID: ${{ needs.package.outputs.artifact_id }}
+      STATES: >-
+        {"documentation":"${{ needs.documentation.result }}","swift":"${{ needs.swift.result }}",
+        "build":"${{ needs.build.result }}","package":"${{ needs.package.result }}"}
+    steps:
+      - name: Require successful prerequisites
+        run: |
+          echo "$STATES" >> "$GITHUB_STEP_SUMMARY"
+          jq -e '.documentation == "success" and all(.[]; . == "success" or . == "skipped")' <<< "$STATES"
+      - name: Require complete legacy validation
+        id: legacy
+        if: needs.documentation.outputs.legacy == 'true'
+        run: |
+          jq -e 'all(.[]; . == "success")' <<< "$STATES"
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          printf 'coverage=full\nartifact_id=%s\n' "$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        if: needs.documentation.outputs.legacy != 'true'
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        if: needs.documentation.outputs.legacy != 'true' && needs.documentation.outputs.macos == 'true'
+        with:
+          pattern: lane-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/reports
+      - name: Collect results
+        id: results
+        if: needs.documentation.outputs.legacy != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ needs.documentation.outputs.plan }}
+        run: |
+          printf '%s\n' "$PLAN" > "$RUNNER_TEMP/plan.json"
+          python3 ci/impact.py collect
+      - uses: actions/upload-artifact@v7
+        if: needs.documentation.outputs.legacy != 'true'
+        with:
+          name: validation-${{ inputs.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/validation.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Full validation proof
+        if: steps.results.outputs.coverage == 'full' && needs.documentation.outputs.package == 'universal'
+        run: python3 ci/impact.py proof

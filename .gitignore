@@ -1,5 +1,6 @@
 .DS_Store
 .build/
+ci/__pycache__/
 dist/
 *.swp
 *.swo
