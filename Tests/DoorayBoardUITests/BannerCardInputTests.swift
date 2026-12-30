@@ -136,15 +136,12 @@ final class BannerCardInputTests: XCTestCase {
         XCTAssertEqual(dismissed, 1)
     }
 
-    func testHeaderDragBoundariesAndReversal() throws {
+    func testUpwardDragBoundariesAndReversal() throws {
         let (window, card) = makeCard()
         defer { window.close() }
         let header = NSView(frame: NSRect(x: 20, y: 140, width: 320, height: 25))
         card.addSubview(header)
         card.expansionHeader = header
-        let control = NSButton(frame: NSRect(x: 280, y: 140, width: 25, height: 25))
-        card.addSubview(control)
-        card.actionButtons = [control]
         var hidden = 0, dismissed = 0
         card.onHideBannerStack = { hidden += 1 }
         card.onDismiss = { dismissed += 1 }
@@ -165,20 +162,24 @@ final class BannerCardInputTests: XCTestCase {
         try drag(0, -50, from: start)
         try drag(20, 24, from: start)
         try drag(0, 30, from: start, reverse: true)
-        try drag(0, 80, from: NSPoint(x: 140, y: 70))
-        try drag(0, 24, from: NSPoint(x: 140, y: 170))
-        try drag(0, 24, from: NSPoint(x: 290, y: 150))
         XCTAssertEqual(hidden, 0)
-        try drag(0, 24, from: start)
+        // The body, the band above the header and the header itself all take the same gesture.
+        for point in [NSPoint(x: 140, y: 70), NSPoint(x: 140, y: 170), start] {
+            let before = hidden
+            try drag(0, 23, from: point)
+            XCTAssertEqual(hidden, before, "\(point)")
+            try drag(0, 24, from: point)
+            XCTAssertEqual(hidden, before + 1, "\(point)")
+        }
         for sign: CGFloat in [-1, 1] {
             try drag(sign * 63, 0, from: start)
             try drag(sign * 64, 0, from: start)
         }
-        XCTAssertEqual(hidden, 1)
+        XCTAssertEqual(hidden, 3)
         XCTAssertEqual(dismissed, 2)
     }
 
-    func testTrackpadHeaderLocksDirectionAndClearsHint() throws {
+    func testTrackpadLocksDirectionAndClearsHint() throws {
         let (window, card) = makeCard()
         defer { window.close() }
         let header = NSView(frame: NSRect(x: 20, y: 140, width: 320, height: 25))
@@ -208,10 +209,11 @@ final class BannerCardInputTests: XCTestCase {
         card.handleMomentum(.ended, event: start)
         XCTAssertNil(card.hideHintText)
         card.trackSwipe(phase: .ended, dx: 0, dy: 60, event: start)
-        for event in [body, nil] {
-            card.trackSwipe(phase: .began, dx: 0, dy: 10, event: event)
-            card.trackSwipe(phase: .ended, dx: 0, dy: 60, event: start)
-        }
+        XCTAssertEqual(hidden, 2)
+        card.trackSwipe(phase: .began, dx: 0, dy: 10, event: body)
+        XCTAssertEqual(card.hideHintText, "위로 쓸어 모두 가리기")
+        card.trackSwipe(phase: .ended, dx: 0, dy: 38, event: start)
+        XCTAssertEqual(hidden, 3)
         card.trackSwipe(phase: .began, dx: 0, dy: 50, event: start)
         XCTAssertEqual(card.hideHintText, "놓으면 모두 가리기")
         card.isExpanded = true
@@ -221,7 +223,7 @@ final class BannerCardInputTests: XCTestCase {
             card.trackSwipe(phase: .began, dx: dx, dy: 0, event: start)
             card.trackSwipe(phase: .ended, dx: 0, dy: 0)
         }
-        XCTAssertEqual(hidden, 2)
+        XCTAssertEqual(hidden, 3)
         XCTAssertEqual(dismissed, 2)
     }
 

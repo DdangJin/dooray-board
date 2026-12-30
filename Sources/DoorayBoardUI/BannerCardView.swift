@@ -82,29 +82,23 @@ public final class BannerCardView: AccessibleCardContainerView {
     private var press: (origin: NSPoint, opening: CardRoomOpening)?
     private var didDrag = false
     private var verticalDrag = false
-    private var startedOnHeader = false
+    // An upward gesture hides the stack from anywhere on the banner, unless it still scrolls the message list.
+    private var canHideStack = false
     private var hideHint: NSTextField?
     var hideHintText: String? { hideHint?.stringValue }
 
     private enum PointerRegion {
         case outside, control, scrollbar(BannerMessageListView)
-        case header, headerBand, list(BannerMessageListView), body
+        case header, list(BannerMessageListView), body
 
         var isCardSurface: Bool {
             switch self {
             case .outside, .control, .scrollbar: false
-            case .header, .headerBand, .list, .body: true
+            case .header, .list, .body: true
             }
         }
 
-        var isInHeaderClickBand: Bool {
-            switch self {
-            case .header, .headerBand: true
-            default: false
-            }
-        }
-
-        var isInsideHeader: Bool {
+        var isHeader: Bool {
             if case .header = self { return true }
             return false
         }
@@ -259,7 +253,7 @@ public final class BannerCardView: AccessibleCardContainerView {
         resetScrollGesture()
         resetDragVisual(animated: false)
         press = (event.locationInWindow, cardRoomOpening())
-        startedOnHeader = region.isInsideHeader && onHideBannerStack != nil
+        canHideStack = onHideBannerStack != nil
         didDrag = false
         alphaValue = 0.88
         if !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
@@ -268,7 +262,20 @@ public final class BannerCardView: AccessibleCardContainerView {
         }
     }
 
+    /// A control handles its own press. Once the pointer moves on, the press becomes a drag of the banner.
+    private func takeOverPress(at point: NSPoint) {
+        let controls = (actionButtons + attachmentBoxes).lazy.compactMap { $0 as? any DragYieldingControl }
+        guard let control = controls.first(where: { $0.pressOrigin != nil }), let origin = control.pressOrigin,
+              max(abs(point.x - origin.x), abs(point.y - origin.y)) >= 5 else { return }
+        control.yieldPress()
+        resetScrollGesture()
+        press = (origin, cardRoomOpening())
+        canHideStack = onHideBannerStack != nil
+        didDrag = false
+    }
+
     override public func mouseDragged(with event: NSEvent) {
+        if press == nil { takeOverPress(at: event.locationInWindow) }
         guard let press else { return }
         let point = event.locationInWindow
         let dx = point.x - press.origin.x, dy = point.y - press.origin.y
@@ -278,18 +285,18 @@ public final class BannerCardView: AccessibleCardContainerView {
             verticalDrag = abs(dy) >= abs(dx)
         }
         updateSwipe(dx, dy, vertical: verticalDrag)
-        if verticalDrag && startedOnHeader { showHideHint(dx: dx, up: dy, threshold: 24) }
+        if verticalDrag && canHideStack { showHideHint(dx: dx, up: dy, threshold: 24) }
     }
 
     override public func mouseUp(with event: NSEvent) {
         guard let press else { return }
         self.press = nil
-        defer { startedOnHeader = false }
+        defer { canHideStack = false }
         let point = event.locationInWindow
         let dx = point.x - press.origin.x, dy = point.y - press.origin.y
         if didDrag || max(abs(dx), abs(dy)) >= 5 {
             let vertical = didDrag ? verticalDrag : abs(dy) >= abs(dx)
-            if vertical && startedOnHeader { finishHeaderSwipe(dx: dx, up: dy, threshold: 24) }
+            if vertical && canHideStack { finishHideGesture(dx: dx, up: dy, threshold: 24) }
             else { finishSwipe(dx, dy, vertical: vertical) }
             return
         }
@@ -297,7 +304,7 @@ public final class BannerCardView: AccessibleCardContainerView {
         let region = pointerRegion(at: convert(point, from: nil))
         guard region.isCardSurface else { return }
         let optionPressed = event.modifierFlags.contains(.option)
-        if !optionPressed && messageCount > 1 && (!isExpanded || region.isInHeaderClickBand) {
+        if !optionPressed && messageCount > 1 && (!isExpanded || region.isHeader) {
             onToggleExpansion?()
             return
         }
@@ -334,18 +341,19 @@ public final class BannerCardView: AccessibleCardContainerView {
             if let event {
                 let region = pointerRegion(at: convert(event.locationInWindow, from: nil))
                 scrollList = region.scrollList
-                if !region.isCardSurface {
-                    // Keep scrollbar input with AppKit, even if the gesture is horizontal.
-                    guard scrollList != nil else { return }
-                    scrollAxis = .vertical
+                switch region {
+                case .outside: return
+                // Keep scrollbar input with AppKit, even if the gesture is horizontal.
+                case .scrollbar: scrollAxis = .vertical
+                // Scrolling does not press anything, so the gesture may start on a control.
+                case .control, .header, .list, .body: break
                 }
-                startedOnHeader = region.isInsideHeader && onHideBannerStack != nil
             }
             scrollOffset = .zero
         }
         guard var offset = scrollOffset else { return }
         if phase.contains(.cancelled) {
-            if scrollAxis == .vertical, let event { forwardToScrollList(event) }
+            if scrollAxis == .vertical, !canHideStack, let event { forwardToScrollList(event) }
             if scrollAxis == .horizontal { resetDragVisual(animated: true) }
             resetScrollGesture()
             return
@@ -354,10 +362,13 @@ public final class BannerCardView: AccessibleCardContainerView {
         if scrollAxis == nil {
             if dx != 0 || dy != 0 {
                 scrollAxis = abs(dy) >= abs(dx) ? .vertical : .horizontal
-                if scrollAxis == .vertical, let start = scrollStartEvent {
-                    forwardToScrollList(start)
+                if scrollAxis == .vertical {
+                    let isUpward = (inverted ? -dy : dy) > 0
+                    canHideStack = onHideBannerStack != nil
+                        && (scrollList.map { isUpward && !$0.canScroll(by: dy) } ?? true)
+                    if canHideStack, phase.contains(.began) { scrollStartEvent = event }
                 }
-                scrollStartEvent = nil
+                if !canHideStack { startListScroll() }
             } else if phase.contains(.began), scrollList != nil {
                 // While the axis is unknown, retain the native scroll's zero-delta start.
                 scrollStartEvent = event
@@ -366,12 +377,18 @@ public final class BannerCardView: AccessibleCardContainerView {
 
         switch scrollAxis {
         case .vertical:
-            if startedOnHeader {
-                offset.x += dx
-                offset.y += inverted ? -dy : dy
-                scrollOffset = offset
+            offset.x += dx
+            offset.y += inverted ? -dy : dy
+            scrollOffset = offset
+            if canHideStack, offset.y < 0, scrollList != nil {
+                // Turning back at the end of the list resumes reading.
+                canHideStack = false
+                clearHint()
+                startListScroll()
+            }
+            if canHideStack {
                 if phase.contains(.ended) {
-                    finishHeaderSwipe(dx: offset.x, up: offset.y, threshold: 48)
+                    finishHideGesture(dx: offset.x, up: offset.y, threshold: 48)
                 } else {
                     showHideHint(dx: offset.x, up: offset.y, threshold: 48)
                 }
@@ -391,7 +408,7 @@ public final class BannerCardView: AccessibleCardContainerView {
         if phase.contains(.ended) {
             scrollOffset = nil
             scrollStartEvent = nil
-            startedOnHeader = false
+            canHideStack = false
             // Keep the chosen axis and list for any following momentum events.
         }
     }
@@ -414,7 +431,7 @@ public final class BannerCardView: AccessibleCardContainerView {
                                      y: convert(header.bounds, from: header).minY - label.frame.height - 3))
     }
 
-    private func finishHeaderSwipe(dx: CGFloat, up: CGFloat, threshold: CGFloat) {
+    private func finishHideGesture(dx: CGFloat, up: CGFloat, threshold: CGFloat) {
         cancelGestures()
         if up >= max(threshold, 1.5 * abs(dx)) { onHideBannerStack?() }
     }
@@ -431,12 +448,18 @@ public final class BannerCardView: AccessibleCardContainerView {
     }
 
     private func resetScrollGesture() {
-        startedOnHeader = false
+        canHideStack = false
         clearHint()
         scrollAxis = nil
         scrollOffset = nil
         scrollStartEvent = nil
         scrollList = nil
+    }
+
+    // The list needs the event that began the gesture, which waits until the gesture is known to scroll.
+    private func startListScroll() {
+        if scrollAxis == .vertical, let start = scrollStartEvent { forwardToScrollList(start) }
+        scrollStartEvent = nil
     }
 
     private func forwardToScrollList(_ event: NSEvent) {
@@ -527,10 +550,8 @@ public final class BannerCardView: AccessibleCardContainerView {
         for button in actionButtons where contains(point, in: button) { return .control }
         for link in attachmentBoxes where contains(point, in: link) { return .control }
         if let header = expansionHeader, !header.isHiddenOrHasHiddenAncestor {
-            let headerRect = convert(header.bounds, from: header)
-            if headerRect.contains(point) { return .header }
-            // Clicking also accepts the icon gutter and top padding; hiding by swipe does not.
-            if point.y >= headerRect.minY { return .headerBand }
+            // The icon gutter and top padding belong to the header as well.
+            if point.y >= convert(header.bounds, from: header).minY { return .header }
         }
         if let list, list.bounds.contains(list.convert(point, from: self)) { return .list(list) }
         return .body

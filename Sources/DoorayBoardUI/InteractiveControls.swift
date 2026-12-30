@@ -42,7 +42,7 @@ extension NSView {
 // MARK: - Interactive Controls for Non-Activating Overlay Panels
 
 @MainActor
-public final class PillActionButton: NSView {
+public final class PillActionButton: NSView, DragYieldingControl {
     private let stack = NSStackView()
     private let leadingImageView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
@@ -61,7 +61,10 @@ public final class PillActionButton: NSView {
     }
     private var isPressed = false {
         didSet {
-            if !isPressed { pendingPointerTap = nil }
+            if !isPressed {
+                pendingPointerTap = nil
+                pressOrigin = nil
+            }
             updateColors()
         }
     }
@@ -86,6 +89,8 @@ public final class PillActionButton: NSView {
     var performValidatedTap: (() -> Bool)?
     var makePointerTap: (() -> (NSEvent.ModifierFlags) -> Void)?
     private var pendingPointerTap: ((NSEvent.ModifierFlags) -> Void)?
+    private(set) var pressOrigin: NSPoint?
+    private var hasYieldedPress = false
     var canPerformAction: (() -> Bool)?
     private var canPress: Bool { isEnabled && (canPerformAction?() ?? true) }
 
@@ -339,13 +344,25 @@ public final class PillActionButton: NSView {
         return true
     }
 
+    func yieldPress() {
+        isPressed = false
+        hasYieldedPress = true
+    }
+
     override public func mouseDown(with event: NSEvent) {
+        hasYieldedPress = false
         guard canPress else { return }
         pendingPointerTap = makePointerTap?()
         isPressed = true
+        pressOrigin = event.locationInWindow
     }
 
     override public func mouseUp(with event: NSEvent) {
+        if hasYieldedPress {
+            hasYieldedPress = false
+            super.mouseUp(with: event)
+            return
+        }
         let wasPressed = isPressed
         let pointerTap = pendingPointerTap
         isPressed = false
@@ -361,11 +378,22 @@ public final class PillActionButton: NSView {
     }
 }
 
+/// A control that gives up its press once the pointer drags the banner beneath it.
 @MainActor
-public final class ClickableAttachmentBox: NSView {
+protocol DragYieldingControl: NSView {
+    /// Where the current press began, in window coordinates.
+    var pressOrigin: NSPoint? { get }
+    /// Ends the press without an action. The rest of the drag goes up the responder chain.
+    func yieldPress()
+}
+
+@MainActor
+public final class ClickableAttachmentBox: NSView, DragYieldingControl {
     private let isPrimary: Bool
     private var trackingArea: NSTrackingArea?
-    private var isPressed = false
+    private var isPressed = false { didSet { if !isPressed { pressOrigin = nil } } }
+    private(set) var pressOrigin: NSPoint?
+    private var hasYieldedPress = false
     public var accessibilitySummary: String?
 
     private var isHovered = false {
@@ -461,15 +489,27 @@ public final class ClickableAttachmentBox: NSView {
         isPressed = false
     }
 
+    func yieldPress() {
+        isPressed = false
+        hasYieldedPress = true
+    }
+
     override public func mouseDown(with event: NSEvent) {
+        hasYieldedPress = false
         if onTap == nil {
             super.mouseDown(with: event)
         } else {
             isPressed = true
+            pressOrigin = event.locationInWindow
         }
     }
 
     override public func mouseUp(with event: NSEvent) {
+        if hasYieldedPress {
+            hasYieldedPress = false
+            super.mouseUp(with: event)
+            return
+        }
         let wasPressed = isPressed
         isPressed = false
         if let onTap {

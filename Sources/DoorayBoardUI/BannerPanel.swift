@@ -1902,7 +1902,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     private func updateHeaderHelp() {
         let toggle = canExpand ? (isExpanded ? "클릭하여 접기" : "클릭하여 펼치기") : nil
-        let hide = onHideBannerStackRequested == nil ? nil : "위로 쓸어 새 알림까지 모두 가리기"
+        let hide = onHideBannerStackRequested == nil ? nil : "배너를 위로 쓸거나 끌어 새 알림까지 모두 가리기"
         (persistentHeaderStack ?? persistentHeaderRow)?.toolTip = [toggle, hide].compactMap { $0 }.joined(separator: " · ")
     }
 

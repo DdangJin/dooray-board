@@ -159,6 +159,12 @@ final class BannerMessageListView: NSScrollView {
         restoreOffset(followBottom ? maximumOffset : oldViewport.minY)
     }
 
+    /// Whether a wheel event would still move the messages. A positive delta shows earlier ones.
+    func canScroll(by deltaY: CGFloat) -> Bool {
+        let offset = contentView.bounds.minY
+        return deltaY > 0 ? offset > 0.5 : offset < maximumOffset - 0.5
+    }
+
     private var maximumOffset: CGFloat { max(0, contentHeight - contentView.bounds.height) }
 
     private func restoreOffset(_ y: CGFloat) {
