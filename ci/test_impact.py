@@ -139,6 +139,64 @@ class Selection(unittest.TestCase):
                                          completed_at=self.stamp(0))]))
         return reports, jobs
 
+    def test_compact_routes_only_proven_document_changes(self):
+        plan = self.plan(['version'])
+        self.assertEqual(ci.compact_route(plan), 'version')
+        self.assertEqual(ci.compact_route(self.plan(docs=True)), 'docs')
+        for other in (self.plan(['core']), self.plan(['version'], True), self.plan(enabled=False),
+                      self.plan(['version', 'ui']), dict(plan, mode='compare'), dict(plan, attempt=2)):
+            self.assertEqual(ci.compact_route(other), '')
+        self.origins.pop('launch')
+        self.assertEqual(ci.compact_route(self.plan(['version'])), '')
+
+    def test_compact_record_binds_live_job_and_cannot_authorize_release(self):
+        plan = self.plan(['version'])
+        job = dict(id=123, run_id=12, run_attempt=1, head_sha=self.current['sha'],
+                   name='Build, Test & Static Invariants', status='in_progress')
+        report = dict(self.current, environment='e' * 64, started=self.now,
+                      completed_at=self.stamp(0), units={'version': 7})
+        record = ci.compact_record(plan, report, job, self.now)
+        self.assertFalse(record['full'])
+        self.assertTrue(record['compact'])
+        self.assertEqual(record['units']['version']['origin']['job_id'], 123)
+        self.assertEqual(record['units']['core']['origin'], self.origin)
+        with self.assertRaises(ValueError):
+            ci.proof(record, self.current, 71)
+        for bad in (dict(report, units={}), dict(report, units={'version': 0, 'ui': 3}),
+                    dict(report, environment='a' * 64), dict(report, attempt=2)):
+            with self.assertRaises(ValueError):
+                ci.compact_record(plan, bad, job, self.now)
+        for bad in (dict(job, run_id=99), dict(job, head_sha='b' * 40), dict(job, name='Other')):
+            with self.assertRaises(ValueError):
+                ci.compact_record(plan, report, bad, self.now)
+        with self.assertRaises(ValueError):
+            ci.compact_record(plan, report, job, self.now + 1)
+        expired = dict(report, environment='a' * 64, units=dict.fromkeys(ci.UNITS, 2))
+        result = ci.compact_record(plan, expired, job, self.now)
+        self.assertTrue(all(r['outcome'] == 'executed' for r in result['units'].values()))
+        self.assertFalse(result['full'])
+
+    def test_compact_rechecks_every_invalidated_target(self):
+        plan = self.plan(['version'])
+        for env, expected in [('e' * 64, {'version'}), ('a' * 64, set(ci.UNITS))]:
+            with patch.dict(ci.ENV, COMPACT='version', RUNNER_OS='macOS', BEFORE=plan['base_sha'],
+                            GITHUB_EVENT_NAME='push'), patch.object(ci, 'load_plan', return_value=plan), \
+                    patch.object(ci, 'identity', return_value=self.current), patch.object(ci, 'save') as save, \
+                    patch.object(ci, 'temp'), patch.object(ci.time, 'time', return_value=self.now), \
+                    patch.object(ci, 'environment', return_value=env), patch('inputs.check_graph') as graph, \
+                    patch.object(ci, 'execute_units', side_effect=lambda units, _: dict.fromkeys(units, 7)):
+                ci.run_compact()
+                self.assertEqual(set(save.call_args.args[1]['units']), expected)
+                self.assertEqual(graph.called, 'core' in expected)
+
+    def test_compact_docs_cannot_refresh_origins(self):
+        plan = self.plan(docs=True)
+        record = ci.compact_record(plan, None, None, self.now)
+        self.assertTrue(all(row['origin'] is None and row['outcome'] == 'unaffected'
+                            for row in record['units'].values()))
+        with self.assertRaises(ValueError):
+            ci.compact_record(plan, None, None, self.now + 1)
+
     def test_aggregate(self):
         plan = self.plan(['version'], True)
         reports, jobs = self.reports(plan)

@@ -71,6 +71,23 @@ class Fixture:
                 event='push', package='universal', reused=None, unaffected=False):
         return Run(self, run_id, head, attempt, when, mode, event, package, reused or {}, unaffected)
 
+    def publish_compact(self, run_id=100, head=SHA, attempt=1, *, when=NOW - 30, event='push',
+                        reused=None, unaffected=False, skipped_validation=False):
+        run = self.publish(run_id, head, attempt, when=when, event=event, package='not-needed',
+                           reused=reused, unaffected=unaffected)
+        del run.jobs[3:]
+        aggregate = run.jobs[0]
+        aggregate['steps'] = [dict(step('Run units', when + 1), started_at=date(when - 2)),
+                              step('Collect results', when + 2)]
+        if skipped_validation:
+            run.add_job('validation', conclusion='skipped')
+        run.record['compact'] = True
+        for unit in run.record['units'].values():
+            if unit['outcome'] == 'executed':
+                unit['origin']['job_id'] = aggregate['id']
+        run.refresh()
+        return run
+
 
 class Run:
     def __init__(self, fixture, run_id, head, attempt, when, mode, event, package, reused, unaffected):
@@ -263,6 +280,56 @@ class EvidenceTests(unittest.TestCase):
             fixture.evidence().read(run.info, events=('workflow_dispatch',))
 
 
+    def test_later_push_resolves_the_original_compact_execution(self):
+        fixture = Fixture()
+        previous = fixture.publish(98, '2' * 40, when=NOW - 80)
+        reused = {unit: result['origin'] for unit, result in previous.record['units'].items()
+                  if unit not in ('core', 'version')}
+        original = fixture.publish_compact(99, OLD_SHA, when=NOW - 55, reused=reused)
+        compact_core = original.record['units']['core']['origin']
+        current = fixture.publish_compact(reused={**reused, 'core': compact_core})
+        evidence = fixture.evidence()
+        origins = evidence.origins(evidence.read(current.info))
+        self.assertEqual(origins, {**reused, 'core': compact_core,
+                                   'version': current.record['units']['version']['origin']})
+        self.assertEqual(fixture.calls[original.jobs_path], 1)
+        self.assertEqual(fixture.calls[previous.jobs_path], 1)
+
+        # A claimed execution on the compact run must not resolve its reused record.
+        forged = dict(reused['ui'], sha=OLD_SHA, run_id=99, job_id=original.jobs[0]['id'],
+                      completed_at=compact_core['completed_at'])
+        current.record['units']['ui']['origin'] = forged
+        current.refresh()
+        evidence = fixture.evidence()
+        self.assertNotIn('ui', evidence.origins(evidence.read(current.info)))
+
+    def test_compact_executed_origins_use_inclusive_step_bounds_and_freshness(self):
+        for when, offset, accepted in ((NOW - 30, -2, True), (NOW - 30, 1, True),
+                                       (NOW - 30, -3, False), (NOW - 30, 2, False),
+                                       (NOW - trust.DAY + 1, -1, False)):
+            with self.subTest(when=when, offset=offset):
+                fixture = Fixture()
+                run = fixture.publish_compact(when=when)
+                run.record['units']['version']['origin']['completed_at'] = date(when + offset)
+                run.refresh()
+                evidence = fixture.evidence()
+                if accepted:
+                    record = evidence.read(run.info)
+                    self.assertEqual(evidence.origins(record)['version'], run.record['units']['version']['origin'])
+                else:
+                    error = (trust.UnavailableEvidence if when + offset == NOW - trust.DAY
+                             else trust.InvalidEvidence)
+                    with self.assertRaises(error):
+                        evidence.read(run.info)
+
+    def test_compact_requires_first_attempt_main_push(self):
+        for event, attempt in (('push', 2), ('workflow_dispatch', 1), ('schedule', 1), ('pull_request', 1)):
+            with self.subTest(event=event, attempt=attempt):
+                fixture = Fixture()
+                run = fixture.publish_compact(attempt=attempt, event=event)
+                with self.assertRaisesRegex(trust.InvalidEvidence, 'Invalid compact validation record'):
+                    fixture.evidence().read(run.info, events=(event,))
+
     def test_job_listing_must_prove_all_pages_and_reject_duplicate_ids(self):
         fixture = Fixture()
         run = fixture.publish()
@@ -331,6 +398,93 @@ class ReleaseEvidenceTests(unittest.TestCase):
                         run.package['name'] = f'dmg-{SHA}'
                     run.refresh()
                 self.verify(fixture, 0)
+
+    def test_release_falls_back_for_compact_partial_with_or_without_skipped_validation(self):
+        for docs_only in (False, True):
+            for skipped_validation in (False, True):
+                with self.subTest(docs_only=docs_only, skipped_validation=skipped_validation):
+                    fixture = Fixture()
+                    reused = None
+                    if not docs_only:
+                        previous = fixture.publish(99, OLD_SHA)
+                        reused = {unit: result['origin'] for unit, result in previous.record['units'].items()
+                                  if unit != 'version'}
+                    run = fixture.publish_compact(reused=reused, unaffected=docs_only,
+                                                  skipped_validation=skipped_validation)
+                    self.verify(fixture, 0)
+                    self.assertNotIn(f'{ROOT}/artifacts/{run.id * 10 + 2}/zip', fixture.calls)
+
+    def test_release_blocks_invalid_compact_metadata_and_job_topology(self):
+        for case in ('false-marker', 'integer-marker', 'no-marker', 'full', 'forced', 'native', 'artifact-id', 'dmg',
+                     'wrong-producer', 'wrong-origin-sha', 'run-precedes-origin', 'outside-step', 'future-step',
+                     'stale-forgery',
+                     'failed-run', 'failed-collect', 'no-collect', 'wrong-required-name', 'skipped-docs',
+                     'missing-superseded', 'active-validation', 'unexpected-success', 'unexpected-skip',
+                     'regular-collector', 'regular-check', 'reused-version', 'mixed-unaffected'):
+            with self.subTest(case=case):
+                fixture = Fixture()
+                run = fixture.publish_compact(skipped_validation=True)
+                version = run.record['units']['version']
+                steps = run.jobs[0]['steps']
+                if case == 'false-marker':
+                    run.record['compact'] = False
+                elif case == 'integer-marker':
+                    run.record['compact'] = 1
+                elif case == 'no-marker':
+                    del run.record['compact']
+                elif case == 'full':
+                    run.record['full'] = True
+                elif case == 'forced':
+                    run.record['mode'] = 'full'
+                elif case == 'native':
+                    run.record['package'] = 'native'
+                elif case == 'artifact-id':
+                    run.record['artifact_id'] = 123
+                elif case == 'dmg':
+                    run.add_artifact(f'dmg-{SHA}-1', 1002, b'unexpected DMG')
+                elif case == 'wrong-producer':
+                    version['origin']['job_id'] = run.jobs[1]['id']
+                elif case == 'wrong-origin-sha':
+                    version['origin']['sha'] = OLD_SHA
+                elif case == 'run-precedes-origin':
+                    steps[0]['started_at'] = date(NOW - 29)
+                elif case == 'outside-step':
+                    version['origin']['completed_at'] = date(NOW - 28)
+                elif case == 'future-step':
+                    steps[0]['completed_at'] = date(NOW + 1)
+                elif case == 'stale-forgery':
+                    version['origin']['completed_at'] = date(NOW - trust.DAY)
+                elif case == 'failed-run':
+                    steps[0]['conclusion'] = 'failure'
+                elif case == 'failed-collect':
+                    steps[1]['conclusion'] = 'failure'
+                elif case == 'no-collect':
+                    steps.pop()
+                elif case == 'wrong-required-name':
+                    run.jobs[0]['name'] = f'validation / {trust.AGGREGATE}'
+                elif case == 'skipped-docs':
+                    run.jobs[1]['conclusion'] = 'skipped'
+                elif case == 'missing-superseded':
+                    run.jobs.pop(2)
+                elif case == 'active-validation':
+                    run.jobs[-1]['conclusion'] = 'success'
+                elif case == 'unexpected-success':
+                    run.add_job('Unrelated job')
+                elif case == 'unexpected-skip':
+                    run.add_job('build', conclusion='skipped')
+                elif case == 'regular-collector':
+                    run.add_job('validation / Collect validation', steps=[step('Collect results', NOW - 25)])
+                elif case == 'regular-check':
+                    run.add_job('validation / Check adapters')
+                elif case == 'reused-version':
+                    previous = fixture.publish(99, OLD_SHA)
+                    version.update(outcome='reused', decision='reuse', duration_ms=0,
+                                   origin=previous.record['units']['version']['origin'])
+                elif case == 'mixed-unaffected':
+                    run.record['units']['core'].update(outcome='unaffected', decision='unaffected',
+                                                      duration_ms=0, origin=None)
+                run.refresh()
+                self.verify(fixture, 1)
 
     def test_release_blocks_failed_or_untrusted_sources(self):
         cases = {'failed': ('conclusion', 'failure'), 'cancelled': ('conclusion', 'cancelled'),

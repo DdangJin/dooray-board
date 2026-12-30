@@ -569,6 +569,15 @@ for mutation in '.documentation.result="skipped"' '.validation.result="cancelled
     expect 1 env RESULTS="$(jq "$mutation" <<< "$results")" bash -eo pipefail "$aggregate_step"
 done
 
+compact='{"documentation":{"result":"success","outputs":{"compact":"version","plan":"nonempty"}},"validation":{"result":"skipped"}}'
+expect 0 env RESULTS="$compact" bash -eo pipefail "$aggregate_step"
+expect 0 env RESULTS="$(jq '.documentation.outputs.compact="docs"' <<< "$compact")" bash -eo pipefail "$aggregate_step"
+for mutation in '.documentation.result="failure"' '.validation.result="cancelled"' \
+                '.documentation.outputs.compact="other"' 'del(.documentation.outputs.plan)' \
+                '.validation.result="success"' '.documentation.outputs.plan=""'; do
+    expect 1 env RESULTS="$(jq "$mutation" <<< "$compact")" bash -eo pipefail "$aggregate_step"
+done
+
 mkdir "$tmp/amend"
 cd "$tmp/amend"
 GIT_TEMPLATE_DIR= git init -q

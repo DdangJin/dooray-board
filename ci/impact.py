@@ -144,20 +144,31 @@ def previous_run(current, keys, event, payload, now):
         ancestor(base, pr['base']['sha'])
     require(fresh(latest['updated_at'], now), 'expired push')
     evidence = trust.Evidence(ENV['GITHUB_REPOSITORY'], int(ENV['REPO_ID']), now)
-    previous = evidence.read(latest)
-    require(previous['policy'] == keys['policy'], 'policy changed')
-    if current['mode'] != 'compare':
-        for run in manual:
-            require(run['conclusion'] == 'success' and fresh(run['updated_at'], now), 'comparison unavailable')
-            record = evidence.read(run, events=('workflow_dispatch', 'schedule'))
-            if record['mode'] == 'compare':
-                require(record['full'] and record['policy'] == keys['policy'] and record['candidate_units'],
-                        'unproven comparison')
-                ancestor(record['sha'], sha)
-                break
-        else:
-            raise ValueError('missing comparison')
-    origins = evidence.origins(previous)
+
+    def push_proof():
+        previous = evidence.read(latest)
+        require(previous['policy'] == keys['policy'], 'policy changed')
+        return previous, evidence.origins(previous)
+
+    if current['mode'] == 'compare':
+        previous, origins = push_proof()
+    else:
+        # Manual runs and push origins are disjoint. Never share a mutable
+        # evidence cache across the two readers.
+        comparisons = trust.Evidence(ENV['GITHUB_REPOSITORY'], int(ENV['REPO_ID']), now)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(push_proof)
+            for run in manual:
+                require(run['conclusion'] == 'success' and fresh(run['updated_at'], now), 'comparison unavailable')
+                record = comparisons.read(run, events=('workflow_dispatch', 'schedule'))
+                if record['mode'] == 'compare':
+                    require(record['full'] and record['policy'] == keys['policy'] and record['candidate_units'],
+                            'unproven comparison')
+                    ancestor(record['sha'], sha)
+                    break
+            else:
+                raise ValueError('missing comparison')
+            previous, origins = pending.result()
     for source in {o['sha'] for o in origins.values()}:
         ancestor(source, base)
     changed, package, docs = inputs.changes(base, sha)
@@ -198,6 +209,51 @@ def lane_runs(plan, lane, environment, now):
                 or not fresh(row['origin']['completed_at'], now)):
             selected.append(unit)
     return selected
+
+
+def compact_route(plan):
+    if (plan['mode'] != 'auto' or plan['attempt'] != 1 or plan['package'] != 'not-needed'
+            or not plan['base_sha'] or set(plan['units']) != set(UNITS)):
+        return ''
+    if documents_only(plan):
+        return 'docs'
+    if all(row['decision'] == ('run' if unit == 'version' else 'reuse')
+           for unit, row in plan['units'].items()):
+        return 'version'
+    return ''
+
+
+def checks():
+    import inputs
+    commands = (['./test-docs.sh'], ['./test-checks.sh', 'lint'], ['./test-checks.sh', 'invariants'],
+                [sys.executable, '-m', 'unittest', 'discover', '-s', 'ci', '-p', 'test_*.py'])
+    env = ENV.copy()
+    for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'GITHUB_OUTPUT', 'GITHUB_ENV', 'GITHUB_PATH'):
+        env.pop(name, None)
+    with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+        tasks = [pool.submit(subprocess.run, command, env=env, check=True) for command in commands]
+        inputs.check_docs()
+        for task in tasks:
+            task.result()
+
+
+def preflight():
+    import inputs
+    current = identity()
+    event = json.loads(Path(ENV['GITHUB_EVENT_PATH']).read_text())
+    if (ENV['GITHUB_EVENT_NAME'] != 'push' or current['attempt'] != 1 or current['mode'] != 'auto'
+            or event.get('forced') is not False or event.get('created') is not False):
+        return
+    changed, package, docs = inputs.changes(event['before'], current['sha'])
+    if package or not (docs or changed == {'version'}):
+        return
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(make_plan)
+        checks()
+        plan = pending.result()
+    route = compact_route(plan)
+    if route:
+        output(compact=route, plan=json.dumps(plan, separators=(',', ':')))
 
 
 def check_states(plan, states):
@@ -247,23 +303,48 @@ def aggregate(plan, reports, jobs, artifact, now):
             require(len(steps) == 1 and steps[0]['status'] == 'completed'
                     and steps[0]['conclusion'] == 'success' and fresh(steps[0]['completed_at'], now),
                     'unverified execution')
-            for unit in LANES[lane]:
-                row = plan['units'][unit]
-                if unit in selected:
-                    duration = report['units'][unit]
-                    require(type(duration) is int and duration >= 0, 'invalid duration')
-                    origin = dict(sha=current['sha'], run_id=current['run_id'], attempt=current['attempt'],
-                                  job_id=job['id'], completed_at=steps[0]['completed_at'], environment=env)
-                    rows[unit] = dict(row, outcome='executed', origin=origin, duration_ms=duration)
-                    if row['decision'] == 'reuse':
-                        rows[unit].update(decision='run', reason='environment changed or proof expired')
-                else:
-                    require(row['decision'] == 'reuse' and fresh(row['origin']['completed_at'], now),
-                            'expired reuse')
-                    rows[unit] = dict(row, outcome='reused', duration_ms=0)
+            rows.update(unit_results(plan, LANES[lane], report, job['id'], steps[0]['completed_at'], now))
     result['full'] = all(row['outcome'] == 'executed' for row in rows.values()) and plan['package'] != 'not-needed'
     require(current['mode'] == 'auto' or result['full'], 'incomplete forced validation')
     return result
+
+
+def unit_results(plan, units, report, job_id, completed_at, now):
+    rows = {}
+    for unit in units:
+        row = plan['units'][unit]
+        if unit in report['units']:
+            duration = report['units'][unit]
+            require(type(duration) is int and duration >= 0, 'invalid duration')
+            origin = dict(sha=plan['sha'], run_id=plan['run_id'], attempt=plan['attempt'],
+                          job_id=job_id, completed_at=completed_at, environment=report['environment'])
+            rows[unit] = dict(row, outcome='executed', origin=origin, duration_ms=duration)
+            if row['decision'] == 'reuse':
+                rows[unit].update(decision='run', reason='environment changed or proof expired')
+        else:
+            require(row['decision'] == 'reuse' and fresh(row['origin']['completed_at'], now), 'expired reuse')
+            rows[unit] = dict(row, outcome='reused', duration_ms=0)
+    return rows
+
+
+def compact_record(plan, report, job, now):
+    import trust
+    route = compact_route(plan)
+    require(route, 'ineligible compact plan')
+    if route == 'docs':
+        require(report is None and job is None, 'unexpected documentation execution')
+        return dict(aggregate(plan, [], [], None, now), compact=True)
+    current = {k: plan[k] for k in ('schema', 'sha', 'run_id', 'attempt', 'mode')}
+    require(matches(report, current) and re.fullmatch('[a-f0-9]{64}', report['environment'])
+            and 0 < report['started'] <= now and fresh(report['completed_at'], now), 'wrong compact report')
+    expected = {u for lane in LANES for u in lane_runs(plan, lane, report['environment'], report['started'])}
+    require(set(report['units']) == expected, 'incomplete compact execution')
+    require(job['name'] == trust.AGGREGATE and job['status'] == 'in_progress'
+            and job['run_id'] == plan['run_id'] and job['run_attempt'] == plan['attempt']
+            and job['head_sha'] == plan['sha'] and trust.positive(job['id']), 'invalid compact producer')
+    rows = unit_results(plan, UNITS, report, job['id'], report['completed_at'], now)
+    return dict(current, units=rows, policy=plan['policy'], compact=True, full=False,
+                package='not-needed', artifact_id=None)
 
 
 def proof(record, current, artifact):
@@ -300,7 +381,8 @@ def environment():
     commands = (['sw_vers', '-buildVersion'], ['swift', '--version'], ['xcodebuild', '-version'],
                 ['xcrun', '--show-sdk-build-version'])
     fields = [ENV[k] for k in ('RUNNER_OS', 'RUNNER_ARCH', 'ImageOS', 'ImageVersion')]
-    fields.extend(subprocess.check_output(c, text=True).strip() for c in commands)
+    with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+        fields.extend(pool.map(lambda cmd: subprocess.check_output(cmd, text=True).strip(), commands))
     require(all(fields), 'missing runner identity')
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
@@ -322,23 +404,66 @@ def run_lane(lane):
     require(state['environment'] == environment(), 'environment changed during preparation')
     state['started'] = time.time()
     selected = lane_runs(plan, lane, state['environment'], state['started'])
-    commands = {}
-    lifecycle = []
-    for u in selected:
-        if u in TARGETS:
-            commands[u] = ['./test.sh', '--swift-only', TARGETS[u]]
-        else:
-            lifecycle.append(u)
-    directory = temp('timings')
+    results = execute_units(selected, temp('timings'))
+    save(lane + '.json', dict(identity(), lane=lane, units=results, **state))
+
+
+def execute_units(selected, directory):
+    lifecycle = [u for u in selected if u not in TARGETS]
+    swift = [u for u in selected if u in TARGETS]
     directory.mkdir()
+    commands = {}
     if lifecycle:
         commands['lifecycle'] = ['./test-lifecycle.sh', '--units', ','.join(lifecycle)]
-
+    lane = swift[0] if swift else None
+    if lane:
+        commands[lane] = ['./test.sh', '--swift-only', TARGETS[lane]]
     results = execute_pair(commands, lane, directory)
     results.pop('lifecycle', None)
     for u in lifecycle:
         results[u] = int((directory / (u + '.ms')).read_text())
-    save(lane + '.json', dict(identity(), lane=lane, units=results, **state))
+    # An image change may invalidate several Swift targets on a single runner.
+    for target in swift[1:]:
+        results.update(execute_pair({target: ['./test.sh', '--swift-only', TARGETS[target]]}, target, directory))
+    return results
+
+
+def run_compact():
+    import inputs
+    plan = load_plan()
+    route = compact_route(plan)
+    require(route and route == ENV['COMPACT'] and ENV['GITHUB_EVENT_NAME'] == 'push'
+            and plan['base_sha'] == ENV['BEFORE'], 'invalid compact routing')
+    if route == 'docs':
+        return
+    require(ENV['RUNNER_OS'] == 'macOS', 'version tests require macOS')
+    started = time.time()
+    # The version fixture is mandatory regardless of the runner identity.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        probe = pool.submit(environment)
+        results = execute_units(['version'], temp('version-timings'))
+        env = probe.result()
+    selected = [u for lane in LANES for u in lane_runs(plan, lane, env, started) if u != 'version']
+    # Core's verified input includes the manifest and its graph checker.
+    if 'core' in selected:
+        inputs.check_graph()
+    if selected:
+        results.update(execute_units(selected, temp('other-timings')))
+    save('compact.json', dict(identity(), started=started, environment=env, units=results,
+                              completed_at=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')))
+
+
+def collect_compact():
+    import trust
+    plan = load_plan()
+    job = report = None
+    if not documents_only(plan):
+        report = json.loads(temp('compact.json').read_text())
+        job = trust.jobs(trust.api, ENV['GITHUB_REPOSITORY'], plan['sha'],
+                         plan['run_id'], plan['attempt'])[trust.AGGREGATE]
+    record = compact_record(plan, report, job, time.time())
+    summary(record)
+    save('validation.json', record)
 
 
 def execute_pair(commands, lane, directory):
@@ -406,7 +531,7 @@ def collect():
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest='command', required=True)
-    for cmd in ('plan', 'collect', 'proof', 'verify-release'):
+    for cmd in ('plan', 'collect', 'proof', 'verify-release', 'checks', 'preflight', 'compact', 'collect-compact'):
         commands.add_parser(cmd)
     for cmd in ('prepare', 'run'):
         commands.add_parser(cmd).add_argument('--lane', required=True, choices=LANES)
@@ -417,6 +542,14 @@ def main():
         save('plan.json', plan)
         output(plan=temp('plan.json').read_text(), package=plan['package'],
                macos=str(not documents_only(plan)).lower(), legacy='false')
+    elif args.command == 'checks':
+        checks()
+    elif args.command == 'preflight':
+        preflight()
+    elif args.command == 'compact':
+        run_compact()
+    elif args.command == 'collect-compact':
+        collect_compact()
     elif args.command == 'prepare':
         prepare(args.lane)
     elif args.command == 'run':

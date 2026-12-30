@@ -29,6 +29,8 @@ permissions:
 
 jobs:
   validation:
+    needs: documentation
+    if: needs.documentation.outputs.compact == ''
     permissions:
       contents: read
       actions: read
@@ -41,6 +43,9 @@ jobs:
   documentation:
     name: Documentation per commit
     runs-on: ubuntu-latest
+    outputs:
+      compact: ${{ steps.route.outputs.compact }}
+      plan: ${{ steps.route.outputs.plan }}
     permissions:
       contents: read
       actions: read
@@ -51,8 +56,14 @@ jobs:
           persist-credentials: false
 
       - name: Check documentation for each commit
+        id: route
         shell: bash
         env:
+          TRY_COMPACT: ${{ github.event_name == 'push' && github.run_attempt == 1 && !github.event.forced && !github.event.created }}
+          VALIDATION_SHA: ${{ github.sha }}
+          VALIDATION_MODE: auto
+          MAKE_DMG: 'true'
+          PYTHONDONTWRITEBYTECODE: '1'
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           REPO_ID: ${{ github.repository_id }}
@@ -161,7 +172,17 @@ jobs:
               if [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
                 check_first_push
               elif [[ "$FORCED" == false || "$FORCED" == true ]]; then
-                check_main_range
+                if [[ ${TRY_COMPACT:-} == true ]]; then
+                  unset TRY_COMPACT
+                  python3 ci/impact.py preflight &
+                  planner=$!
+                  trap 'kill "$planner" 2>/dev/null || :; wait "$planner" || :' EXIT
+                  check_main_range
+                  wait "$planner"
+                  trap - EXIT
+                else
+                  check_main_range
+                fi
               else
                 fatal 'push ancestry metadata is missing'
               fi
@@ -297,7 +318,15 @@ jobs:
     name: Build, Test & Static Invariants
     needs: [validation, documentation]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.documentation.outputs.compact == 'version' && 'macos-15' || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      actions: read
+    env:
+      VALIDATION_SHA: ${{ github.sha }}
+      VALIDATION_MODE: auto
+      COMPACT: ${{ needs.documentation.outputs.compact }}
+      PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - name: Require every check
         env:
@@ -305,6 +334,38 @@ jobs:
         run: |
           jq -e '
             keys == ["documentation", "validation"]
-            and all(.[]; .result == "success")
-            and (.validation.outputs.coverage == "full" or .validation.outputs.coverage == "partial")
+            and .documentation.result == "success"
+            and (if (.documentation.outputs.compact // "") == "" then
+              .validation.result == "success" and
+              (.validation.outputs.coverage == "full" or .validation.outputs.coverage == "partial")
+            else
+              .validation.result == "skipped" and
+              (.documentation.outputs.compact == "version" or .documentation.outputs.compact == "docs") and
+              (.documentation.outputs.plan | type == "string" and length > 0)
+            end)
           ' <<< "$RESULTS"
+      - uses: actions/checkout@v6
+        if: env.COMPACT != ''
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Run units
+        if: env.COMPACT != ''
+        env:
+          PLAN: ${{ needs.documentation.outputs.plan }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          printf '%s\n' "$PLAN" > "$RUNNER_TEMP/plan.json"
+          python3 ci/impact.py compact
+      - name: Collect results
+        if: env.COMPACT != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/impact.py collect-compact
+      - uses: actions/upload-artifact@v7
+        if: env.COMPACT != ''
+        with:
+          name: validation-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/validation.json
+          if-no-files-found: error
+          retention-days: 1

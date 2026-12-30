@@ -220,7 +220,7 @@ administrator to chain `./check-docs.sh --commit-msg "$1"` in that case.
 
 #### CI coverage
 
-Every run checks documentation, shell syntax, invariants, images and the selection policy on Linux. In **Collect validation**, open the job summary for each unit's input fingerprint, decision, elapsed time and original job.
+Every run checks documentation, shell syntax, invariants, images and the selection policy on Linux. For each unit's input, decision, elapsed time and original job, open the summary of **Build, Test & Static Invariants** (compact) or **Collect validation** (standard).
 
 | Change or mode | macOS validation | Build |
 |---|---|---|
@@ -234,7 +234,10 @@ Every run checks documentation, shell syntax, invariants, images and the selecti
 - `full_validation` overrides `compare`. Failed, cancelled or uncertain history disables reuse. A retry executes all units. A comparison run never supplies test results to a push.
 - `ci/inputs.py` owns the file rules and SwiftPM graph. Update it and the fixture tests with manifest changes. Run `python3 -m unittest discover -s ci` and `actionlint .github/workflows/*.yml` locally.
 - To inspect historical candidates, run `python3 ci/impact.py replay --history pushes.json` with a newest-first array of `head_sha` and `conclusion` objects. This neither proves a pass nor measures time saved.
-- Each of three macOS jobs pairs a complete Swift test target with selected shell units. Compile caches never replace a test result. Matching unsigned CPU slices still undergo source, digest and architecture checks before signing.
+- On eligible first-attempt `main` pushes, **Documentation per commit** checks the range while planning and running the basic checks in parallel. Missing evidence selects the standard workflow.
+- For documentation only, the required check finishes on Linux. When only `version` needs execution, the required check runs both tag and version-change tests on one Mac, with isolated rollback, cleanup and editor-race fixtures.
+- The compact job checks the runner environment while executing `version`, reruns invalidated units locally, and writes one partial record without intermediate uploads. It cannot supply a release package.
+- In the standard workflow, each of three macOS jobs pairs a complete Swift test target with selected shell units. Compile caches never replace a test result. Matching unsigned CPU slices still undergo source, digest and architecture checks before signing.
   When both run, the shell log follows the Swift log so test names stay intact. Use the summary durations, not log order, to compare concurrent work.
 - Only **Cancel superseded main push** has `actions: write`. It uses no checkout and checks the immediate predecessor, documentation range, current tip, tags and active releases before requesting cancellation. PR cancellation is confined to the same PR.
 - Checkouts do not retain credentials. Only **Publish verified release** has `contents: write`. Verification and rehearsal are read-only.

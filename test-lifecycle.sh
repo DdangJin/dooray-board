@@ -2576,9 +2576,10 @@ test_tag_verification() {
     printf 'Release source verification: 13 cases passed.\n'
 }
 
-# A failed version bump restores its own writes without overwriting other edits.
-test_version_bump() {
-    work="$tmp/bump-write-failure"
+# Each scheduled bump fixture starts with independent copies and fault injectors.
+prepare_version_bump_fixture() {
+    local version
+    work="$tmp/bump"
     mkdir -p "$work"/{bin,docs,Sources/DoorayBoardCore}
     cd "$work"
     cp "$ROOT/"{bump-version.sh,build.sh} .
@@ -2594,13 +2595,6 @@ test_version_bump() {
     cat > bin/bump-event <<'SH'
 #!/bin/bash
 set -eu
-# Inject an editor save after staging, before the live README is published.
-if [[ ${BUMP_EVENT:-} == concurrent-staging && ${!#} == */staged/README.md && $1 == -i ]]; then
-    printf '\n%s\n' "$BUMP_EDITOR_LINE" >> "$BUMP_FIXTURE/README.md"
-    touch "$BUMP_FIXTURE/editor-saved"
-    exit 0
-fi
-[[ ${!#} == README.md ]] || exit 0
 case "${BUMP_EVENT:-}" in
     fail) touch "$BUMP_FIXTURE/publish-rejected"; exit 48 ;;
     concurrent-rollback)
@@ -2625,8 +2619,13 @@ if [[ ${FAIL_BUMP_WRITE:-0} == 1 && $1 == -i ]]; then
     touch "$BUMP_FIXTURE/first-edit"
     exit 0
 fi
-/usr/bin/sed "$@"
-"$BUMP_FIXTURE/bin/bump-event" "$@"
+# Inject an editor save after staging, before the live README is published.
+if [[ ${BUMP_EVENT:-} == concurrent-staging && ${!#} == */staged/README.md && $1 == -i ]]; then
+    /usr/bin/sed "$@"
+    printf '\n%s\n' "$BUMP_EDITOR_LINE" >> "$BUMP_FIXTURE/README.md"
+    exec touch "$BUMP_FIXTURE/editor-saved"
+fi
+exec /usr/bin/sed "$@"
 SH
     cat > bin/editor-save <<'SH'
 #!/bin/bash
@@ -2658,10 +2657,11 @@ case "${BUMP_EVENT:-}:$source:$destination" in
         touch published-readme-removed
         exit 49 ;;
 esac
-/usr/bin/ruby "$@"
-if [[ $source == */staged/* ]]; then
-    "$BUMP_FIXTURE/bin/bump-event" '' "$source" "$destination"
+if [[ $source == */staged/README.md && $destination == README.md ]]; then
+    /usr/bin/ruby "$@"
+    exec "$BUMP_FIXTURE/bin/bump-event"
 fi
+exec /usr/bin/ruby "$@"
 SH
     cat > bin/rm <<'SH'
 #!/bin/bash
@@ -2675,29 +2675,33 @@ exec /bin/rm "$@"
 SH
     chmod +x bin/{sed,ruby,bump-event,editor-save,rm}
     export PATH="$work/bin:$PATH"
+}
 
-    status=0
+assert_bump_restored() {
+    local scenario=$1 status=$2 file restored=0
+    for file in "${files[@]}"; do
+        if ! cmp -s "$ROOT/$file" "$file"; then
+            printf 'Version bump (%s): expected %s unchanged; actual file differs (exit %s).\n' "$scenario" "$file" "$status" >&2
+            restored=1
+        fi
+        cp "$ROOT/$file" "$file" || exit 1
+    done
+    return "$restored"
+}
+
+test_version_bump_cleanup() {
+    local status=0 failed=0 phase cleanup_failure event recovery file
+    prepare_version_bump_fixture
     FAIL_BUMP_WRITE=1 /bin/bash ./bump-version.sh "$candidate" > failed.log 2>&1 || status=$?
     if [[ ! -e write-rejected || "$status" == 0 ]]; then
         printf 'Version bump: expected injected failure and nonzero exit (actual exit %s).\n' "$status" >&2
         exit 1
     fi
-    failed=0
-    assert_restored() {
-        local file
-        for file in "${files[@]}"; do
-            if ! cmp -s "$ROOT/$file" "$file"; then
-                printf 'Version bump (%s): expected %s unchanged; actual file differs (exit %s).\n' "$1" "$file" "$status" >&2
-                failed=1
-            fi
-            cp "$ROOT/$file" "$file"
-        done
-    }
-    assert_restored staging
+    assert_bump_restored staging "$status" || failed=1
     status=0
     BUMP_EVENT=fail /bin/bash ./bump-version.sh "$candidate" > publish.log 2>&1 || status=$?
     [[ -e publish-rejected && "$status" == 48 ]]
-    assert_restored publication
+    assert_bump_restored publication "$status" || failed=1
 
     git init -q
     git add -- "${files[@]}"
@@ -2744,27 +2748,13 @@ SH
         fi
         for file in "${files[@]}"; do cp "$ROOT/$file" "$file"; done
     done
+    [[ "$failed" == 0 ]]
+}
 
-    status=0
-    BUMP_EVENT=rollback-vacant BUMP_CANDIDATE="$candidate" \
-        /bin/bash ./bump-version.sh "$candidate" > rollback-vacant.log 2>&1 || status=$?
-    [[ -f published-readme-removed ]] || { cat rollback-vacant.log >&2; exit 1; }
-    if [[ "$status" != 49 ]]; then
-        printf 'Version bump (rollback-vacant): expected the original publication failure (49), got %s.\n' "$status" >&2
-        failed=1
-    fi
-    assert_restored rollback-vacant
-
-    rm README.md
-    status=0
-    /bin/bash ./bump-version.sh "$candidate" > originally-absent.log 2>&1 || status=$?
-    if [[ "$status" == 0 || -e README.md || -L README.md ]] ||
-        ! grep -Fq 'Expected a regular version file at README.md.' originally-absent.log; then
-        printf 'Version bump (originally-absent): expected missing README to remain absent (exit %s).\n' "$status" >&2
-        failed=1
-    fi
-    cp "$ROOT/README.md" README.md
-    assert_restored originally-absent
+# A failed version bump restores its own writes without overwriting other edits.
+test_version_bump_races() {
+    local status failed=0 file event recovery
+    prepare_version_bump_fixture
 
     export BUMP_EDITOR_LINE='Independent README edit from another process.'
     for event in concurrent-staging concurrent-rollback publish-race rollback-race publish-occupied rollback-occupied; do
@@ -2803,6 +2793,32 @@ SH
         fi
         for file in "${files[@]}"; do cp "$ROOT/$file" "$file"; done
     done
+    [[ "$failed" == 0 ]]
+}
+
+test_version_bump_rollback() {
+    local status=0 failed=0 signal
+    prepare_version_bump_fixture
+
+    BUMP_EVENT=rollback-vacant BUMP_CANDIDATE="$candidate" \
+        /bin/bash ./bump-version.sh "$candidate" > rollback-vacant.log 2>&1 || status=$?
+    [[ -f published-readme-removed ]] || { cat rollback-vacant.log >&2; exit 1; }
+    if [[ "$status" != 49 ]]; then
+        printf 'Version bump (rollback-vacant): expected the original publication failure (49), got %s.\n' "$status" >&2
+        failed=1
+    fi
+    assert_bump_restored rollback-vacant "$status" || failed=1
+
+    rm README.md
+    status=0
+    /bin/bash ./bump-version.sh "$candidate" > originally-absent.log 2>&1 || status=$?
+    if [[ "$status" == 0 || -e README.md || -L README.md ]] ||
+        ! grep -Fq 'Expected a regular version file at README.md.' originally-absent.log; then
+        printf 'Version bump (originally-absent): expected missing README to remain absent (exit %s).\n' "$status" >&2
+        failed=1
+    fi
+    cp "$ROOT/README.md" README.md
+    assert_bump_restored originally-absent "$status" || failed=1
 
     mkfifo ready resume
     for signal in HUP INT TERM; do
@@ -2843,7 +2859,7 @@ SH
             *) printf 'Version bump (%s): unexpected exit %s.\n' "$signal" "$status" >&2; failed=1 ;;
         esac
         rm signalled
-        assert_restored "$signal"
+        assert_bump_restored "$signal" "$status" || failed=1
     done
     /bin/bash ./bump-version.sh "$candidate" > control.log 2>&1
     /bin/bash ./bump-version.sh --check >> control.log 2>&1
@@ -3191,7 +3207,8 @@ end
 documentation = checks.fetch("documentation")
 abort "Optional documentation job" if documentation["continue-on-error"] || documentation["if"]
 abort "Missing required documentation checks" unless documentation.fetch("steps").any? do |step|
-  step["run"] == "./test-docs.sh" && !step["continue-on-error"] && !step["if"]
+  run = step["run"].to_s
+  run.include?("python3 ci/impact.py checks") && run.include?("./test-docs.sh") && !step["continue-on-error"] && !step["if"]
 end
 swift = checks.fetch("swift")
 matrix = swift.fetch("strategy").fetch("matrix").fetch("include")
@@ -3674,7 +3691,9 @@ schedule_fixture distribution dmg 'DMG publication and release artifact' test_dm
 schedule_fixture distribution dmg 'DMG slice versions' test_slice_versions
 schedule_fixture other cli 'CLI diagnostics' /bin/bash "$ROOT/Tests/test-cli-diagnostics.sh"
 schedule_fixture install bundle 'Build lifecycle' /bin/bash "$ROOT/test-lifecycle-build.sh"
-schedule_fixture other version 'Version bump' test_version_bump
+schedule_fixture other version 'Version bump cleanup' test_version_bump_cleanup
+schedule_fixture other version 'Version bump editor races' test_version_bump_races
+schedule_fixture other version 'Version bump rollback and signals' test_version_bump_rollback
 schedule_fixture distribution version 'Tag verification' test_tag_verification
 schedule_fixture distribution sign 'Signing setup race' /bin/bash "$ROOT/Tests/test-signing-setup-race.sh"
 schedule_fixture distribution sign 'Signing verification' test_signing_verification

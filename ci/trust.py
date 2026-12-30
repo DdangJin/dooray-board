@@ -312,6 +312,14 @@ class Evidence:
         universal = record['package'] == 'universal'
         require(positive(record['artifact_id']) if universal else record['artifact_id'] is None,
                 'Invalid validation package ID')
+        compact = 'compact' in record
+        if compact:
+            require(record['compact'] is True and event == 'push' and attempt == 1 and
+                    record['mode'] == 'auto' and not record['full'] and record['package'] == 'not-needed',
+                    'Invalid compact validation record')
+            package_name = f'dmg-{head}-{attempt}'
+            require(not any(row.get('name') == package_name for row in self.artifact_lists[run_id]),
+                    'Compact validation must not produce a DMG')
         units = record.get('units')
         require(isinstance(units, dict) and units.keys() == UNITS.keys(), 'Invalid validation unit list')
         if record['mode'] == 'compare':
@@ -322,13 +330,28 @@ class Evidence:
             require('candidate_units' not in record, 'Invalid unexpected comparison record')
         result = jobs(self.api, self.repo, head, run_id, attempt)
         self.job_lists[key] = result
-        required_jobs = {AGGREGATE, COLLECT, 'Documentation policy', 'Documentation per commit'}
-        if event == 'push':
-            required_jobs.add(SUPERSEDED)
-        require(all(concluded(result.get(name), 'success') for name in required_jobs),
-                'Unsuccessful aggregate, collector or documentation job')
-        successful_step(result[COLLECT], 'Collect results')
+        compact_producer = None
+        if compact:
+            required_jobs = {AGGREGATE, 'Documentation per commit', SUPERSEDED}
+            require(all(name == job['name'] and
+                        ((name in required_jobs and concluded(job, 'success')) or
+                         (name == 'validation' and concluded(job, 'skipped')))
+                        for name, job in result.items()) and required_jobs <= result.keys(),
+                    'Missing or unexpected compact validation jobs')
+            aggregate = result[AGGREGATE]
+            compact_producer = successful_step(aggregate, 'Run units')
+            successful_step(aggregate, 'Collect results')
+        else:
+            required_jobs = {AGGREGATE, COLLECT, 'Documentation policy', 'Documentation per commit'}
+            if event == 'push':
+                required_jobs.add(SUPERSEDED)
+            require(all(concluded(result.get(name), 'success') for name in required_jobs),
+                    'Unsuccessful aggregate, collector or documentation job')
+            successful_step(result[COLLECT], 'Collect results')
         steps, executed, unaffected = {}, set(), set()
+        updated_at = timestamp(detail['updated_at'])
+        compact_window = None
+        compact_oldest = self.now
         for unit, lane in UNITS.items():
             value = units[unit]
             require(isinstance(value, dict) and digest(value.get('input')) and
@@ -351,21 +374,37 @@ class Evidence:
                         'Invalid reused validation unit')
                 continue
             require(outcome == 'executed' and decision == 'run', 'Invalid executed validation unit')
-            fresh(origin['completed_at'], self.now)
             executed.add(unit)
-            if lane not in steps:
-                job = result.get(f'Check {lane}')
-                require(concluded(job, 'success'), 'Unsuccessful validation producer job')
-                step = successful_step(job, 'Run units')
-                steps[lane] = (job['id'], step.get('completed_at'))
-            require((origin['sha'], origin['run_id'], origin['attempt'], origin['job_id'], origin['completed_at']) ==
-                    (head, run_id, attempt, *steps[lane]) and origin_time <= timestamp(detail['updated_at']),
+            if compact:
+                if compact_window is None:
+                    compact_window = (timestamp(compact_producer.get('started_at')),
+                                      timestamp(compact_producer.get('completed_at')))
+                producer_id = aggregate['id']
+                start, end = compact_window
+                time_matches = start <= origin_time <= end <= updated_at
+                compact_oldest = min(compact_oldest, origin_time)
+            else:
+                fresh(origin['completed_at'], self.now)
+                if lane not in steps:
+                    job = result.get(f'Check {lane}')
+                    require(concluded(job, 'success'), 'Unsuccessful validation producer job')
+                    step = successful_step(job, 'Run units')
+                    steps[lane] = (job['id'], step.get('completed_at'))
+                producer_id, completed_at = steps[lane]
+                time_matches = origin['completed_at'] == completed_at and origin_time <= updated_at
+            require((origin['sha'], origin['run_id'], origin['attempt'], origin['job_id']) ==
+                    (head, run_id, attempt, producer_id) and time_matches,
                     'Validation origin does not match its producer job and step')
         require(record['full'] == (executed == UNITS.keys() and record['package'] != 'not-needed'),
                 'Incorrect full coverage claim')
         require(not unaffected or (unaffected == UNITS.keys() and record['mode'] == 'auto' and
                                    record['package'] == 'not-needed'), 'Invalid partial documentation-only record')
         require(record['mode'] != 'full' or record['full'], 'Incomplete forced full validation record')
+        if compact:
+            require(unaffected or 'version' in executed, 'Compact validation must execute version checks')
+            if self.now - compact_oldest >= DAY:
+                raise UnavailableEvidence('Evidence has expired')
+            return record
         skips = set()
         if unaffected:
             skips.update(skipped_matrix(result, CHECK_LANES, SKIPPED_CHECKS))
