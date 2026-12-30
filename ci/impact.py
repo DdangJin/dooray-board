@@ -4,9 +4,13 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -330,20 +334,34 @@ def run_lane(lane):
     if lifecycle:
         commands['lifecycle'] = ['./test-lifecycle.sh', '--units', ','.join(lifecycle)]
 
-    def execute(name):
-        start = time.monotonic_ns()
-        env = dict(ENV, LIFECYCLE_RESULTS=str(directory))
-        if name != lane:
-            env.pop('CI_TEST_PRODUCTS_READY', None)
-        subprocess.run(commands[name], check=True, env=env)
-        return (time.monotonic_ns() - start) // 1000000
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = dict(zip(commands, pool.map(execute, commands)))
+    results = execute_pair(commands, lane, directory)
     results.pop('lifecycle', None)
     for u in lifecycle:
         results[u] = int((directory / (u + '.ms')).read_text())
     save(lane + '.json', dict(identity(), lane=lane, units=results, **state))
+
+
+def execute_pair(commands, lane, directory):
+    def execute(name):
+        start = time.monotonic_ns()
+        env = dict(ENV, LIFECYCLE_RESULTS=str(directory))
+        output = None
+        if name != lane:
+            env.pop('CI_TEST_PRODUCTS_READY', None)
+            output = log
+        subprocess.run(commands[name], check=True, env=env, stdout=output, stderr=subprocess.STDOUT)
+        return (time.monotonic_ns() - start) // 1000000
+
+    # Swift Testing can write one identifier in several chunks. Drain the
+    # other stream only after both children finish, including on failure.
+    with (tempfile.TemporaryFile() if len(commands) == 2 else nullcontext()) as log:
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                return dict(zip(commands, pool.map(execute, commands)))
+        finally:
+            if log is not None:
+                log.seek(0)
+                shutil.copyfileobj(log, sys.stdout.buffer)
 
 
 def summary(record):

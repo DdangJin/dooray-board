@@ -1,9 +1,37 @@
 import copy
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 from datetime import datetime, timezone
 
 import impact as ci
+
+
+class LaneLogs(unittest.TestCase):
+    def test_parallel_children_keep_identifiers_intact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = """
+import impact, sys
+swift = '''from pathlib import Path
+import time
+print('test-', end='', flush=True)
+Path('ready').touch()
+while not Path('done').exists(): time.sleep(0.01)
+print('name')'''
+shell = '''from pathlib import Path
+import time
+while not Path('ready').exists(): time.sleep(0.01)
+print('shell-case', flush=True)
+Path('done').touch()'''
+impact.execute_pair({'core': [sys.executable, '-c', swift], 'lifecycle': [sys.executable, '-c', shell]}, 'core', '.')
+"""
+            result = subprocess.run([sys.executable, '-c', script], cwd=directory, timeout=10,
+                                    env=dict(ci.ENV, PYTHONPATH=str(Path(__file__).resolve().parent)),
+                                    text=True, stdout=subprocess.PIPE, check=True)
+            self.assertEqual(result.stdout.splitlines(), ['test-name', 'shell-case'])
 
 
 class Selection(unittest.TestCase):

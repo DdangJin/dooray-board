@@ -235,6 +235,7 @@ Every run checks documentation, shell syntax, invariants, images and the selecti
 - `ci/inputs.py` owns the file rules and SwiftPM graph. Update it and the fixture tests with manifest changes. Run `python3 -m unittest discover -s ci` and `actionlint .github/workflows/*.yml` locally.
 - To inspect historical candidates, run `python3 ci/impact.py replay --history pushes.json` with a newest-first array of `head_sha` and `conclusion` objects. This neither proves a pass nor measures time saved.
 - Each of three macOS jobs pairs a complete Swift test target with selected shell units. Compile caches never replace a test result. Matching unsigned CPU slices still undergo source, digest and architecture checks before signing.
+  When both run, the shell log follows the Swift log so test names stay intact. Use the summary durations, not log order, to compare concurrent work.
 - Only **Cancel superseded main push** has `actions: write`. It uses no checkout and checks the immediate predecessor, documentation range, current tip, tags and active releases before requesting cancellation. PR cancellation is confined to the same PR.
 - Checkouts do not retain credentials. Only **Publish verified release** has `contents: write`. Verification and rehearsal are read-only.
 
