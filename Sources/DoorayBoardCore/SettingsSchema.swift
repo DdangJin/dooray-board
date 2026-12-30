@@ -638,6 +638,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
         guard !item.isTest, !isVIP, item.priority != .mention, !mutedKeywords.isEmpty else { return false }
         let combined = [
             item.cleanBody,
+            item.forwardedFrom ?? "",
             item.attachment?.title ?? "",
             item.attachment?.text ?? "",
             item.attachment?.extraSearchableText ?? "",

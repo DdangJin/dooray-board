@@ -24,7 +24,11 @@ enum VIPActionLabel {
 
 extension DoorayNotification {
     /// The one line that stands for the message. A change outranks the attachment title that otherwise leads.
-    var leadingText: String { revision == nil ? attachment?.title ?? cleanBody : annotatedBody }
+    var leadingText: String {
+        guard revision == nil else { return oneLineBody }
+        let text = attachment?.title ?? cleanBody
+        return forwardedFrom == nil ? text : oneLine(text)
+    }
 }
 
 enum MessageCopy {

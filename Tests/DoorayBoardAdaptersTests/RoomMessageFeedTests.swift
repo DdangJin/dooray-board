@@ -30,6 +30,25 @@ struct RoomMessageFeedTests {
         #expect(h.shown.elements.count == 1)
     }
 
+    @Test("The author of a forwarded message is looked up like a sender, and only the message is searched for mentions")
+    func forwardedAuthorIsNamed() throws {
+        let h = Harness()
+        h.mentionRule.value = MentionRule(keywords: ["김개발", "예시방"])
+        h.connect()
+        for (seq, author, text) in [(5, "8", "전달한 글"), (6, "99", "전달한 글"), (7, "8", "김개발 님 확인")] as [(Int64, String, String)] {
+            var entry = h.entry(seq, text: text)
+            entry.forward = .init(roomTitle: "예시방", authorName: nil, authorId: author)
+            h.post(entry)
+        }
+        h.advance(by: 10)
+        let shown = h.shown.elements.sorted { ($0.channelSeq ?? 0) < ($1.channelSeq ?? 0) }
+        try #require(shown.count == 3)
+        #expect(shown.map(\.sender) == ["홍길동", "홍길동", "홍길동"])
+        // An unknown author must not hold the message back.
+        #expect(shown.map(\.forwardedFrom) == ["예시방 · 김개발 작성", "예시방", "예시방 · 김개발 작성"])
+        #expect(shown.map(\.priority) == [.group, .group, .mention])
+    }
+
     @Test("Room title and message text do not classify a person as a bot or media")
     func literalRoomMessage() throws {
         let h = Harness()

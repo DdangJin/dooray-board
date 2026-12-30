@@ -244,6 +244,7 @@ public enum CardSummaryPolicy {
             hasher.combine(mention)
             hasher.combine(indicatesIssue)
             hasher.combine(message.revision?.isDeleted == true)
+            hasher.combine(promptOrigin(message))
 
             if let attachment = message.attachment, attachment.hasContent {
                 let text = [attachment.title, attachment.text]
@@ -258,6 +259,11 @@ public enum CardSummaryPolicy {
             }
         }
         return String(hasher.finalize(), radix: 16)
+    }
+
+    /// Without it the summary attributes a forwarded message to the person who forwarded it.
+    package static func promptOrigin(_ message: DoorayNotification) -> String? {
+        message.forwardedFrom.map { promptExcerpt(sanitizeForPrompt($0), limit: 60) }
     }
 
     private static func isSubstantive(_ message: DoorayNotification) -> Bool {

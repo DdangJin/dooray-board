@@ -185,6 +185,21 @@ struct MessageRevisionTests {
         #expect(fingerprints.count == 3)
     }
 
+    @Test("A forwarding heading is shown, filtered and hidden with its message, but never counts as a mention")
+    func forwardedHeading() {
+        var item = message(5)
+        item.forwardedFrom = "장애 알림 · 김개발 작성"
+        #expect(item.annotatedBody == "FW: 장애 알림 · 김개발 작성\n회의는 3시입니다")
+        #expect(NotificationClassifier.priority(for: item, rule: MentionRule(keywords: ["김개발"])) == .group)
+        #expect(SettingsSnapshot(mutedKeywords: ["장애 알림"]).isNotificationMutedByKeyword(item, isVIP: false))
+        var plain = item
+        plain.forwardedFrom = nil
+        #expect(CardSummaryPolicy.fingerprint(for: ChannelCard(channelId: "101", title: "개발팀", messages: [item]))
+            != CardSummaryPolicy.fingerprint(for: ChannelCard(channelId: "101", title: "개발팀", messages: [plain])))
+        item.restrictContent(to: .senderOnly)
+        #expect(item.forwardedFrom == nil && item.annotatedBody == "새 메시지가 도착했습니다.")
+    }
+
     @Test("Text alone never repeats itself")
     func annotation() {
         var item = message(5)

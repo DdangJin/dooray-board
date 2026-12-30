@@ -115,7 +115,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     private struct PendingReplyCandidate: Sendable {
-        let entry: DoorayChannelLogEntry
+        var entry: DoorayChannelLogEntry
         let incarnation: UInt64
         let followEpoch: UInt64
         var resolvedSender: String?
@@ -1258,6 +1258,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var channels = parentChannels
         func collectNameIds(for entry: DoorayChannelLogEntry, resolvedSender: String? = nil) {
             if resolvedSender == nil, let id = entry.unnamedSenderId { idsToResolve.insert(id) }
+            if let id = entry.forward?.unnamedAuthorId { idsToResolve.insert(id) }
             channels.insert(entry.channelId)
         }
         for candidate in filtered { collectNameIds(for: candidate.entry, resolvedSender: candidate.resolvedSender) }
@@ -1319,6 +1320,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 guard shouldDeliverLocked(candidate, rule: nil) else { return nil }
                 var held = candidate
                 held.resolvedSender = held.resolvedSender ?? candidate.entry.senderId.flatMap { nameMap[$0] }
+                held.entry.forward?.resolveAuthor(from: nameMap)
                 heldReplies.append(held)
                 return nil
             }
@@ -1416,6 +1418,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         guard let thread = feedThreads[entry.channelId] else { return nil }
         let identity = thread.identity
         let sender = entry.senderName(resolving: [:]) ?? resolvedSender ?? entry.senderName(resolving: nameMap)
+        var entry = entry
+        entry.forward?.resolveAuthor(from: nameMap)
         return ServerMessageFactory.notification(
             for: entry, title: Self.title(for: identity), thread: identity, isDirect: false,
             viewerId: viewerId(for: thread), sender: sender, mentionRule: mentionRule,

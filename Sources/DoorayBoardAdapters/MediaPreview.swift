@@ -17,7 +17,7 @@ final class MediaPreview: @unchecked Sendable {
         // Never follow a prefixUrl or file URL supplied by a message with the session cookie.
         switch kind {
         case .sticker:
-            guard case .message(let content) = ServerLogContent.resolve(log),
+            guard case .message(let content, _) = ServerLogContent.resolve(log),
                   ServerLogContent.integer(content["type"]) == ServerLogContent.sticker,
                   let text = content["text"] as? String,
                   let sticker = try? JSONDecoder().decode(Sticker.self, from: Data(text.utf8)),

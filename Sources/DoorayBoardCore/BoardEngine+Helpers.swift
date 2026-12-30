@@ -651,6 +651,7 @@ extension BoardEngine {
             && existing.attachment == incoming.attachment
             && existing.mediaKind == nil && incoming.mediaKind == nil
             && existing.revision == nil && incoming.revision == nil
+            && existing.forwardedFrom == incoming.forwardedFrom
     }
 
     func appendBannerPresentationLocked(_ item: DoorayNotification, to effects: inout [BoardEffect]) {

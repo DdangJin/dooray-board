@@ -229,6 +229,8 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public private(set) var body: String
     public var sender: String?
     public var cleanBody: String
+    /// The room and author of a forwarded message. Kept out of `cleanBody`, because a name in it is not a mention.
+    package var forwardedFrom: String?
     /// Set when the message was edited or deleted after delivery.
     public var revision: MessageRevision?
     public let messageKind: MessageKind
@@ -335,6 +337,7 @@ extension DoorayNotification {
             if let thread { self.thread = displayIdentity(thread) }
         }
         subtitle = nil
+        forwardedFrom = nil
         body = isThread ? "새 댓글이 도착했습니다." : "새 메시지가 도착했습니다."
         cleanBody = body
         botSenderID = nil
@@ -475,6 +478,7 @@ extension DoorayNotification {
         bytes += attachment?.extraSearchableText?.utf8.count ?? 0
         bytes += attachment?.titleLink?.utf8.count ?? 0
         bytes += revision?.editedText?.utf8.count ?? 0
+        bytes += forwardedFrom?.utf8.count ?? 0
         return bytes
     }
 
@@ -496,6 +500,7 @@ extension DoorayNotification {
         if result.contentVisibility == .everything {
             result.subtitle = subtitle ?? other.subtitle
             result.attachment = attachment ?? other.attachment
+            result.forwardedFrom = forwardedFrom ?? other.forwardedFrom
         }
         result.repeatCount = max(repeatCount, other.repeatCount)
         if thread == nil || (thread?.parentChannelId == nil && other.thread?.parentChannelId != nil) {

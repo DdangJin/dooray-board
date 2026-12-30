@@ -33,6 +33,7 @@ enum ServerMessageFactory {
             originalBody: entry.rawText, messageKind: kind, mediaKind: entry.mediaKind, botSenderID: entry.senderId
         )
         if entry.fileName != nil, entry.text.isEmpty { notification.cleanBody = body }
+        if needsContent { notification.forwardedFrom = entry.forward?.origin }
         if directMention {
             notification.hasDirectMemberMention = true
             notification.priority = .mention

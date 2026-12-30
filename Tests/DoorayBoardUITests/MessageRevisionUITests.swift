@@ -74,6 +74,38 @@ final class MessageRevisionUITests: XCTestCase {
         XCTAssertEqual(struckText(in: deletedLabel.attributedStringValue), "회의는 3시입니다")
     }
 
+    func testForwardedOriginReachesEverySurface() throws {
+        func forwarded(_ id: Int64 = 1, body: String = "점검 부탁드립니다") -> DoorayNotification {
+            var item = message(nil, id: id, body: body)
+            item.forwardedFrom = "장애 알림 · Incoming 작성"
+            return item
+        }
+        let heading = "FW: 장애 알림 · Incoming 작성"
+        let view = boardCard([forwarded()])
+        XCTAssertTrue(fields(in: view).contains { $0.stringValue == "김철수  \(heading)\n점검 부탁드립니다" })
+        XCTAssertTrue((view.accessibilityLabel() ?? "").contains("FW: 점검 부탁드립니다 (장애 알림 · Incoming 작성)"))
+        for text in fields(in: boardCard([forwarded()], privacy: true)).map(\.stringValue) {
+            XCTAssertFalse(text.contains("Incoming"), text)
+        }
+        // A picture stands in for its file name, not for where it came from.
+        XCTAssertTrue(fields(in: boardCard([forwarded(body: "")])).contains { $0.stringValue == "김철수  \(heading)" })
+
+        let panel = BannerPanel(notification: message(nil))
+        defer { panel.close() }
+        let height = panel.cardSize.height
+        panel.update(with: forwarded())
+        XCTAssertEqual(panel.bodyTextForTesting, "김철수: \(heading)\n점검 부탁드립니다")
+        XCTAssertGreaterThan(panel.cardSize.height, height)
+        // One line keeps the message ahead of the origin, which may be cut off.
+        panel.coalesce(forwarded(2))
+        XCTAssertEqual(panel.bodyTextForTesting, "김철수: FW: 점검 부탁드립니다  (장애 알림 · Incoming 작성)")
+        XCTAssertTrue(fields(in: try XCTUnwrap(panel.contentView)).contains {
+            $0.stringValue == "김철수: FW: 점검 부탁드립니다 (장애 알림 · Incoming 작성)"
+        })
+        XCTAssertEqual(MessageCopy.text(for: forwarded(), conversationTitle: "개발팀"),
+                       "[개발팀] 김철수: \(heading)\n점검 부탁드립니다")
+    }
+
     func testPrivacyMaskingHidesRevisions() {
         let view = boardCard([message(edited)], privacy: true)
         let panel = BannerPanel(notification: message(edited), settings: SettingsSnapshot(privacyModeEnabled: true))

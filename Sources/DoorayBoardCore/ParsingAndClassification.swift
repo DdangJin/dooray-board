@@ -12,30 +12,39 @@ package enum ServerLogContent {
     case event
     /// The row holding the visible `type`, `text`, `file` and `attachments`.
     /// Its ID, sequence, sender and time may belong to a forwarded message, so read those from the original.
-    case message([String: Any])
+    case message([String: Any], forward: Forward?)
     case unsupported(MessageAnomaly)
 
+    /// Where a forwarded message came from. Its text alone would read as the words of whoever forwarded it.
+    package struct Forward {
+        package let roomTitle: String?
+        /// The forwarded row, which names its author the way any row does.
+        package let row: [String: Any]
+    }
+
     package static func resolve(_ row: [String: Any]) -> Self {
-        guard let value = row["type"] else { return .message(row) }
+        guard let value = row["type"] else { return .message(row, forward: nil) }
         let text = row["text"] as? String ?? ""
         let hasPayload = text.first(where: { !$0.isWhitespace }) == "{"
         switch integer(value) {
         case -1, 1:
             return .event
         case 0, 2, 4, sticker, 6:
-            return .message(row)
+            return .message(row, forward: nil)
         case 10 where hasPayload:
             guard let reply = object(text) else { return .unsupported(.malformedEnvelope) }
             guard let type = integer(reply["type"]), [0, 2, 4, sticker].contains(type),
                   let content = reply["text"] as? String else { return .unsupported(.unsupportedEnvelope) }
             // An uploaded file stays on the outer row.
-            return .message(row.merging(["type": type, "text": content]) { $1 })
+            return .message(row.merging(["type": type, "text": content]) { $1 }, forward: nil)
         case forward where hasPayload:
             guard let payload = object(text) else { return .unsupported(.malformedEnvelope) }
             guard let original = payload["log"] as? [String: Any] else { return .unsupported(.unsupportedEnvelope) }
-            return resolve(original)
+            let resolved = resolve(original)
+            guard case .message(let content, _) = resolved else { return resolved }
+            return .message(content, forward: Forward(roomTitle: payload["channelTitle"] as? String, row: original))
         default:
-            return hasPayload ? .unsupported(.unsupportedLogType) : .message(row)
+            return hasPayload ? .unsupported(.unsupportedLogType) : .message(row, forward: nil)
         }
     }
 

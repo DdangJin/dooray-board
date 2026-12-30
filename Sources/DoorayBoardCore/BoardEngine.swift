@@ -310,7 +310,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 id: notif.id,
                 title: notif.title,
                 priority: destination.priority,
-                snippet: notif.annotatedBody.replacingOccurrences(of: "\n", with: " "),
+                snippet: notif.oneLineBody,
                 thread: notif.thread
             )) { return (items, totalCount) }
         }
@@ -320,7 +320,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 id: card.id,
                 title: card.title,
                 priority: card.highestPriority,
-                snippet: card.retainedMessages.first?.annotatedBody.replacingOccurrences(of: "\n", with: " ") ?? "",
+                snippet: card.retainedMessages.first?.oneLineBody ?? "",
                 thread: card.thread
             )) { break }
         }

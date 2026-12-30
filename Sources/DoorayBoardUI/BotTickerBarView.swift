@@ -149,7 +149,7 @@ public final class BotTickerBarView: AccessibleCardContainerView {
                 return "[\(displayTitle)] (\(card.totalMessageCount)건 · 내용 가림)"
             }
             let latest = card.messages.first
-            let snippet = (latest?.annotatedBody ?? "").replacingOccurrences(of: "\n", with: " ")
+            let snippet = latest?.oneLineBody ?? ""
             let attTitle = (latest?.attachment?.title ?? "").replacingOccurrences(of: "\n", with: " ")
             if !attTitle.isEmpty && !snippet.isEmpty {
                 return "[\(displayTitle)] \(snippet) — \(attTitle)"

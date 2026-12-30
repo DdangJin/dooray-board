@@ -18,6 +18,7 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
     /// What the row says happened to the message since it was sent.
     var change: MessageChange.Kind?
     var hasWrappedSticker = false
+    var forward: Forward?
     /// An AI bot's intermediate output, which Messenger never announces.
     var isReasoning = false
     // The thread started from this row, and when it last received a reply.
@@ -26,6 +27,26 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
     public let attachment: NotificationAttachment?
     public let fileName: String?
     public let isImageFile: Bool
+
+    /// Where a forwarded message came from. People are identified by ID, so their names are looked up.
+    struct Forward: Equatable, Sendable {
+        let roomTitle: String?
+        var authorName: String?
+        let authorId: String?
+
+        var unnamedAuthorId: String? {
+            authorName == nil && DoorayDeepLinkResolver.isStrictAsciiDigits(authorId) ? authorId : nil
+        }
+
+        mutating func resolveAuthor(from names: [String: String]) {
+            authorName = authorName ?? authorId.flatMap { nonempty(names[$0]) }
+        }
+
+        var origin: String {
+            let parts = [roomTitle, authorName.map { "\($0) 작성" }].compactMap(\.self)
+            return parts.isEmpty ? "전달한 메시지" : parts.joined(separator: " · ")
+        }
+    }
 
     static func fileName(in file: [String: Any]?) -> String? {
         if let name = file?["fileName"] as? String, !name.isEmpty { return name }
@@ -40,7 +61,7 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
         guard ServerLogContent.isEdited(row) else { return nil }
         var row = row
         if let latest = row[RecentOriginals.latestTextKey] { row["text"] = latest }
-        guard case .message(let content) = ServerLogContent.resolve(row), let raw = content["text"] as? String,
+        guard case .message(let content, _) = ServerLogContent.resolve(row), let raw = content["text"] as? String,
               raw != fileName(in: content["file"] as? [String: Any]) else { return nil }
         let text = MessageParser.cleanBodyPreservingPrefix(
             MessageParser.prepareServerLogText(raw, normalizeMentions: DoorayTextNormalizer.normalizeMentions)
@@ -102,6 +123,9 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
               DoorayDeepLinkResolver.isStrictAsciiDigits(senderId) else { return nil }
         return senderId
     }
+
+    /// Everyone whose name the message shows but the row leaves out.
+    var unnamedMemberIds: [String] { [unnamedSenderId, forward?.unnamedAuthorId].compactMap(\.self) }
 
     func senderName(resolving names: [String: String]) -> String? {
         Self.nonempty(senderName) ?? senderId.flatMap { names[$0] }
@@ -837,7 +861,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 if let self, let logs {
                     for log in logs.reversed() {
                         guard DoorayChannelLogEntry.matchesChannel(in: log, expected: channelId),
-                              case .message(let content) = ServerLogContent.resolve(log),
+                              case .message(let content, _) = ServerLogContent.resolve(log),
                               let att = self.extractAttachment(from: content) else { continue }
                         let summary = self.cleanAttachmentText(content["text"] as? String) ?? ""
                         box.lock.lock()
@@ -2077,10 +2101,19 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         // Keep the sequence number even when a page contains only system events.
         var isEvent = false
         var content = log
+        var forward: DoorayChannelLogEntry.Forward?
         switch ServerLogContent.resolve(log) {
         case .event: isEvent = true
-        case .message(let row):
+        case .message(let row, let source):
             content = row
+            forward = source.map { source in
+                let author = source.row["sender"] as? [String: Any]
+                return .init(
+                    roomTitle: cleanAttachmentText(source.roomTitle),
+                    authorName: logSenderName(source.row, sender: author, bot: source.row["bot"] as? [String: Any]),
+                    authorId: source.row["senderId"] as? String ?? (author?["member"] as? [String: Any])?["id"] as? String
+                )
+            }
             if !DoorayChannelLogEntry.isMessageType(type) {
                 // Keep the row for cursor and edit reconciliation, not for presentation.
                 envelopeAnomalies.record(.unsupportedLogType, source: "server", logger: logger)
@@ -2124,6 +2157,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         )
         if !isEvent { entry.rawText = rawText }
         entry.isReasoning = log["isReasoning"] as? Bool == true
+        entry.forward = forward
         entry.hasWrappedSticker = !isEvent && isSticker && type != ServerLogContent.sticker
         entry.change = ServerLogContent.isDeleted(log) ? .deleted : DoorayChannelLogEntry.editedText(of: log).map { .edited($0) }
         if let thread = log["thread"] as? [String: Any], let id = thread["channelId"] as? String,

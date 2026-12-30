@@ -374,6 +374,22 @@ struct DoorayAttachmentEnricherTests {
         #expect(reply.mediaKind == mediaKind)
     }
 
+    @Test("A forwarded message names the room and author it came from", arguments: [
+        (#"{"channelTitle":"[예시] 장애 알림","log":{"type":0,"senderId":"77","customName":"Incoming","text":"[CRITICAL] host-1"}}"#,
+         "FW: [예시] 장애 알림 · Incoming 작성\n[CRITICAL] host-1"),
+        (#"{"channelTitle":"예시","log":{"type":0,"text":"전달한 글"}}"#, "FW: 예시\n전달한 글"),
+        (#"{"channelTitle":" ","log":{"type":0,"customName":"Incoming","text":"전달한 글"}}"#, "FW: Incoming 작성\n전달한 글"),
+        (#"{"log":{"type":0,"text":"전달한 글"}}"#, "FW: 전달한 메시지\n전달한 글"),
+        (#"{"channelTitle":"예시","log":{"type":10,"customName":"Incoming","text":"{\"type\":0,\"text\":\"전달한 답장\"}"}}"#,
+         "FW: 예시 · Incoming 작성\n전달한 답장"),
+    ])
+    func forwardedMessageNamesItsOrigin(wireText: String, expected: String) async throws {
+        let forward = try await serverReply(wireText: wireText, type: 9)
+        #expect(forward.annotatedBody == expected)
+        #expect(forward.sender == "발신 예시")
+        #expect(!forward.cleanBody.contains("FW:"))
+    }
+
     @Test("Only a reply can mention the viewer directly; a forwarded mention was addressed elsewhere")
     func forwardedMentionIsNotDirect() async throws {
         let mention = #"[@나](dooray://1/members/9000 \"member\") 확인"#

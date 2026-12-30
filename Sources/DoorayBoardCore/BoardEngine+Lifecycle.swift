@@ -350,7 +350,7 @@ extension BoardEngine {
     }
 
     func recentHistorySnippet(for item: DoorayNotification) -> String {
-        let body = item.annotatedBody.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = item.oneLineBody.trimmingCharacters(in: .whitespacesAndNewlines)
         return body.isEmpty ? item.attachment?.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" : body
     }
 

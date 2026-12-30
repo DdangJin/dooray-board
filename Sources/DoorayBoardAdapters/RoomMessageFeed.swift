@@ -280,7 +280,7 @@ final class RoomMessageFeed {
         if visibility == .nothing {
             return completion(self, notifications(for: entries, in: room, viewerID: viewerID, names: [:], visibility: visibility))
         }
-        var ids = Set(entries.compactMap(\.unnamedSenderId))
+        var ids = Set(entries.flatMap(\.unnamedMemberIds))
         if room.isDirect {
             if let opponent = room.opponentId { ids.insert(opponent) }
         } else if room.title == nil {
@@ -333,6 +333,8 @@ final class RoomMessageFeed {
         // Hidden messages must be classified against the real text, before it is discarded.
         let rule = mentionRuleProvider()
         return entries.map { entry in
+            var entry = entry
+            entry.forward?.resolveAuthor(from: names)
             let sender = visibility == .nothing ? nil : entry.senderName(resolving: names)
             var notification = ServerMessageFactory.notification(
                 for: entry, title: visibility == .nothing ? "" : title(of: room, viewerID: viewerID, sender: sender, names: names),

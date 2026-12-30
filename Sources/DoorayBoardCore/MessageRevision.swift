@@ -47,8 +47,27 @@ extension DoorayNotification {
 
     /// The body in one run of plain text, with any later change spelled out.
     package var annotatedBody: String {
+        let text = revisedBody
+        return forwardedLabel.map { text.isEmpty ? $0 : "\($0)\n\(text)" } ?? text
+    }
+
+    /// `annotatedBody` for a surface with one line. The origin comes last, because the end may be cut off.
+    package var oneLineBody: String { oneLine(revisedBody) }
+
+    package func oneLine(_ text: String) -> String {
+        guard let forwardedFrom, !text.isEmpty else { return (forwardedLabel ?? text).replacingOccurrences(of: "\n", with: " ") }
+        return "FW: \(text) (\(forwardedFrom))".replacingOccurrences(of: "\n", with: " ")
+    }
+
+    private var revisedBody: String {
         guard let revision else { return cleanBody }
         let latest = currentBody.isEmpty ? revision.label : "\(revision.label) · \(currentBody)"
         return supersededBody.map { "\(latest) (수정 전: \($0))" } ?? latest
     }
+
+    /// The heading Messenger puts above a forwarded message.
+    package var forwardedLabel: String? { forwardedFrom.map { "FW: \($0)" } }
+
+    /// Whether the body says something even when the delivered text is empty.
+    package var hasBodyAnnotation: Bool { revision != nil || forwardedFrom != nil }
 }

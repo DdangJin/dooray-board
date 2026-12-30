@@ -252,10 +252,37 @@ enum RevisedBodyLayout {
 }
 
 extension MentionAttributedTextBuilder {
-    /// The message as it was delivered, plus what the sender changed since.
+    /// The message as it was delivered, plus where it was forwarded from and what the sender changed since.
     /// `body` is what the surface shows of the delivered text; it is empty when a preview stands in for it.
     @MainActor
     func messageBody(
+        _ message: DoorayNotification, body: String, layout: RevisedBodyLayout,
+        baseFont: NSFont, baseColor: NSColor, highContrast: Bool
+    ) -> NSAttributedString {
+        let content = revisedBody(message, body: body, layout: layout, baseFont: baseFont, baseColor: baseColor, highContrast: highContrast)
+        guard let origin = message.forwardedFrom, let label = message.forwardedLabel else { return content }
+        let heading: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: baseFont.pointSize, weight: .semibold),
+            .foregroundColor: BoardColors.textWhite(alpha: highContrast ? 0.92 : 0.70),
+        ]
+        if layout == .singleLine, content.length > 0 {
+            // A long room name must not push the message out of the line.
+            let result = NSMutableAttributedString(string: "FW: ", attributes: heading)
+            result.append(content)
+            result.append(NSAttributedString(string: "  (\(origin))", attributes: heading))
+            return result
+        }
+        let result = NSMutableAttributedString(string: label, attributes: heading)
+        guard content.length > 0 else { return result }
+        // With limited lines the original of an edit shares the one line that is cut off.
+        let separator = layout == .limited && message.supersededBody != nil ? "  " : "\n"
+        result.append(NSAttributedString(string: separator, attributes: heading))
+        result.append(content)
+        return result
+    }
+
+    @MainActor
+    private func revisedBody(
         _ message: DoorayNotification, body: String, layout: RevisedBodyLayout,
         baseFont: NSFont, baseColor: NSColor, highContrast: Bool
     ) -> NSAttributedString {
@@ -301,10 +328,10 @@ extension MentionAttributedTextBuilder {
         return original
     }
 
-    /// Keeps the first of several paragraphs on one line once everything before it is in place.
+    /// Keeps a forwarding heading or the original of an edit on one line once everything before it is in place.
     @MainActor
-    static func truncatingOriginal(in text: NSMutableAttributedString, of message: DoorayNotification) {
-        guard message.supersededBody != nil else { return }
+    static func truncatingFirstLine(in text: NSMutableAttributedString, of message: DoorayNotification) {
+        guard message.supersededBody != nil || message.forwardedFrom != nil else { return }
         let lineBreak = (text.string as NSString).range(of: "\n")
         guard lineBreak.location != NSNotFound else { return }
         let style = NSMutableParagraphStyle()

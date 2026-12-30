@@ -159,6 +159,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         let sender: String
         let displayBody: String
         let revision: MessageRevision?
+        let forwardedFrom: String?
         let isSingleLine: Bool
         let highContrast: Bool
         let timeZoneIdentifier: String
@@ -1169,7 +1170,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                     maxLines = 2
                 }
 
-                let hasBodyOrSender = !displayBody.isEmpty || msg.revision != nil || !(msg.sender ?? "").isEmpty
+                let hasBodyOrSender = !displayBody.isEmpty || msg.hasBodyAnnotation || !(msg.sender ?? "").isEmpty
                 if hasBodyOrSender || !hasAttachment {
                     let msgLabel = reusable.removeValue(forKey: msg.id) ?? BitmapTextField(wrappingLabelWithString: "")
                     let labelLines = hasAttachment ? min(maxLines, 2) : maxLines
@@ -1930,6 +1931,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             sender: message.sender ?? "",
             displayBody: displayBody,
             revision: message.revision,
+            forwardedFrom: message.forwardedFrom,
             isSingleLine: maxLines == 1,
             highContrast: highContrast,
             timeZoneIdentifier: calendar.timeZone.identifier
@@ -1955,11 +1957,11 @@ public final class BoardCardView: AccessibleCardContainerView {
                 .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
                 .foregroundColor: senderColor,
             ]
-            let senderText = displayBody.isEmpty && message.revision == nil ? sender : "\(sender)  "
+            let senderText = displayBody.isEmpty && !message.hasBodyAnnotation ? sender : "\(sender)  "
             result.append(NSAttributedString(string: senderText, attributes: senderAttr))
         }
 
-        if !displayBody.isEmpty || message.revision != nil {
+        if !displayBody.isEmpty || message.hasBodyAnnotation {
             result.append(
                 mentionBuilder.messageBody(
                     message, body: displayBody, layout: maxLines == 1 ? .singleLine : .limited,
@@ -1967,7 +1969,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                     baseColor: bodyColor, highContrast: highContrast
                 )
             )
-            if maxLines != 1 { MentionAttributedTextBuilder.truncatingOriginal(in: result, of: message) }
+            if maxLines != 1 { MentionAttributedTextBuilder.truncatingFirstLine(in: result, of: message) }
         }
         if formattedMessageCache.count > 120 {
             formattedMessageCache.removeAll()

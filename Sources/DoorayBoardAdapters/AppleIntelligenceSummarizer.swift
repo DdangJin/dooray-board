@@ -325,6 +325,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
                     entry += " [첨부: \(clippedAtt)]"
                 }
             }
+            if let origin = CardSummaryPolicy.promptOrigin(msg) { entry += " [전달: \(origin)]" }
             if msg.revision?.isDeleted == true { entry += " [삭제됨]" }
             if msg.priority == .mention {
                 entry += " [멘션]"
