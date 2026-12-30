@@ -82,6 +82,7 @@ extension BoardEngine {
         let originHost: String?
         let accountGeneration: UInt64?
         let bannerNotificationId: UUID?
+        var readCardId: UUID?
     }
 
     private func prepareActivationContext(cardId: UUID) -> ActivationContext? {
@@ -89,7 +90,10 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         if let card = _snapshot.cards.first(where: { $0.id == cardId }) {
-            return card.retainedMessages.first.map { activationContextLocked(for: $0) }
+            guard let latest = card.retainedMessages.first else { return nil }
+            var context = activationContextLocked(for: latest)
+            if hasAlreadyReadMessageLocked(card) { context.readCardId = cardId }
+            return context
         }
         return bannerNotifications.first { $0.id == cardId }.map { activationContextLocked(for: $0, bannerNotificationId: cardId) }
     }
@@ -168,7 +172,9 @@ extension BoardEngine {
         }
 
         guard let action else { return [] }
-        return [context.bannerNotificationId.map { .executeBannerActivation(action, notificationId: $0) } ?? .executeActivation(action)]
+        if let id = context.bannerNotificationId { return [.executeBannerActivation(action, notificationId: id)] }
+        if let id = context.readCardId { return [.executeReadCardActivation(action, cardId: id)] }
+        return [.executeActivation(action)]
     }
 
     @discardableResult

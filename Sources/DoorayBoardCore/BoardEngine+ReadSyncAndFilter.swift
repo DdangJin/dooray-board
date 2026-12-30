@@ -5,13 +5,38 @@ import Foundation
 extension BoardEngine {
     /// Whether the account had already read this message when it arrived.
     func shouldSuppressReadDeliveryLocked(_ item: DoorayNotification) -> Bool {
-        guard !item.isTest, let seq = item.channelSeq, seq > 0, let channelId = item.conversationChannelId else { return false }
+        isAlreadyReadLocked(NotificationReadMetadata(item))
+    }
+
+    private func isAlreadyReadLocked(_ item: NotificationReadMetadata) -> Bool {
+        guard !item.isTest, let seq = item.channelSeq, seq > 0, let channelId = item.channelId else { return false }
+        let (host, account) = (item.receipt.tenantHost, item.receipt.roomReadAccountGeneration)
         let cursor = item.isThread
-            ? threadReadThrough[ThreadAccountChannelKey(
-                tenantHost: item.tenantHost, channelId: channelId, accountGeneration: item.roomReadAccountGeneration
-            )]
-            : roomReadCursorLocked(channelId: channelId, tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration)
+            ? threadReadThrough[ThreadAccountChannelKey(tenantHost: host, channelId: channelId, accountGeneration: account)]
+            : roomReadCursorLocked(channelId: channelId, tenantHost: host, accountGeneration: account)
         return cursor.map { seq <= $0.through } ?? false
+    }
+
+    /// Whether the card shows a message that was brought back after its read.
+    func hasAlreadyReadMessageLocked(_ card: ChannelCard) -> Bool {
+        card.retainedMessages.contains { message in
+            var isRead = false
+            message.forEachReceipt { receipt in
+                isRead = isRead || isAlreadyReadLocked(NotificationReadMetadata(message, receipt: receipt))
+            }
+            return isRead
+        }
+    }
+
+    /// The server has nothing new to report when an already read room is opened, so opening it counts as the read.
+    /// Messages of the card that are still unread wait for their read position.
+    @discardableResult
+    public func readCardActivationDidSucceed(cardId: UUID) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let channelId = _snapshot.cards.first(where: { $0.id == cardId })?.conversationAnchor?.conversationChannelId else { return [] }
+        return markReadLocked(reason: "openedAgain") { $0.channelId == channelId && isAlreadyReadLocked($0) }
     }
 
     private func roomReadCursorLocked(
@@ -62,13 +87,14 @@ extension BoardEngine {
 
     @discardableResult
     public func markThreadRead(
-        channelId: String, through seq: Int64, tenantHost: String? = nil, accountGeneration: UInt64? = nil
+        channelId: String, through seq: Int64, tenantHost: String? = nil, accountGeneration: UInt64? = nil, isObserved: Bool = false
     ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
         let key = ThreadAccountChannelKey(tenantHost: tenantHost, channelId: channelId, accountGeneration: accountGeneration)
-        let advancesRead = seq > (threadReadThrough[key]?.through ?? 0)
+        let known = threadReadThrough[key]?.through ?? 0
+        let advancesRead = seq > known || (isObserved && seq == known && seq > 0)
         if advancesRead {
             sequenceReadRevision += 1
             threadReadThrough[key] = SequenceReadCursor(through: seq, revision: sequenceReadRevision)
@@ -111,7 +137,8 @@ extension BoardEngine {
             receiptsByRoom[receipt.channelId] = receipt
             // A room ID and sequence may not be known until after this receipt.
             guard let through = receipt.through else { continue }
-            if let previous = roomReadThrough[receipt.channelId], previous.through >= through { continue }
+            if let previous = roomReadThrough[receipt.channelId],
+               previous.through > through || (previous.through == through && !receipt.isObserved) { continue }
             sequenceReadRevision += 1
             roomReadThrough.record(SequenceReadCursor(through: through, revision: sequenceReadRevision), for: receipt.channelId)
         }

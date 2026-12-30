@@ -188,6 +188,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let stateLock = NSLock()
     private var _onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
     private var _onThreadReadThrough: (@Sendable (String, Int64, String?, UInt64?) -> Void)?
+    private var _onThreadReadAgain: (@Sendable (String, Int64, String?, UInt64?) -> Void)?
     private var _needsInitialThreadRead: (@Sendable (String, Int64, String?, UInt64?) -> Bool)?
     private var _onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?, UInt64?) -> Void)?
     private var _onMessageChange: (@Sendable (MessageChange, String?, UInt64?) -> Void)?
@@ -245,6 +246,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         set {
             stateLock.withLock { _onNotifications = newValue }
         }
+    }
+
+    public var onThreadReadAgain: (@Sendable (String, Int64, String?, UInt64?) -> Void)? {
+        get { stateLock.withLock { _onThreadReadAgain } }
+        set { stateLock.withLock { _onThreadReadAgain = newValue } }
     }
 
     public var onThreadReadThrough: (@Sendable (String, Int64, String?, UInt64?) -> Void)? {
@@ -574,7 +580,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 pendingReads[id] = (seq, monotonicClock.elapsed())
                 return
             }
-            publishSocketReadLocked(channelId: id, through: seq, thread: thread, refreshDetail: true)
+            if seq == thread.lastReadSeq {
+                emitThreadReadAgain(channelId: id, through: seq)
+            } else {
+                publishSocketReadLocked(channelId: id, through: seq, thread: thread, refreshDetail: true)
+            }
         case .messageChanged(let change):
             guard socketConnected else { return }
             if change.kind == .deleted {
@@ -1506,6 +1516,13 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             watcher.logDetailRead(channelId: channelId, through: seq)
             handler(channelId, seq, host, account)
         }
+    }
+
+    private func emitThreadReadAgain(channelId: String, through seq: Int64) {
+        guard let handler = stateLock.withLock({ _onThreadReadAgain }) else { return }
+        let host = tenantHost
+        let account = accountGeneration
+        dispatchCallback { handler(channelId, seq, host, account) }
     }
 
     private func logDetailRead(channelId: String, through seq: Int64) {

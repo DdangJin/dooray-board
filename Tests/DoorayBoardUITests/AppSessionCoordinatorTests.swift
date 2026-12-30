@@ -4632,6 +4632,35 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(rescheduleCount, 1)
     }
 
+    func testOpeningACardBroughtBackAfterItsReadRetiresIt() throws {
+        for (undo, opensRoom) in [(true, true), (true, false), (false, true)] {
+            let context = "undo \(undo), opens room \(opensRoom)"
+            let h = makeHarness(canResolveDeepLink: opensRoom)
+            defer { h.overlay.stop() }
+            let read = owned(bannerNote(5, "읽은 메시지"))
+            let unread = owned(bannerNote(6, "안 읽은 메시지", room: "43"))
+            h.roomFeed.deliver([read, unread])
+            let cardID = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == "42" }?.id)
+            if undo { h.coordinator.applyEffects(h.engine.dismissCard(cardId: cardID)) }
+            h.confirmRead(["42": 5])
+            if undo {
+                h.coordinator.restoreDismissed(cardId: cardID)
+            } else {
+                h.coordinator.replayNotification(id: read.id)
+            }
+            func rooms() -> Set<String?> { Set(h.engine.snapshot.cards.map(\.channelId)) }
+            XCTAssertEqual(rooms(), ["42", "43"], context)
+            // Looking the position up again does not take back what the user asked to see.
+            h.confirmRead(["42": 5])
+            XCTAssertEqual(rooms(), ["42", "43"], context)
+
+            for id in h.engine.snapshot.cards.map(\.id) { h.overlay.onCardActivate?(id, false) }
+            XCTAssertEqual(rooms(), ["43"], "\(context): an unread card still waits for the server")
+            h.confirmRead(["43": 6])
+            XCTAssertEqual(rooms(), [], context)
+        }
+    }
+
     private func bannerNote(
         _ id: Int64, _ text: String, room: String = "42", test: Bool = false, mediaKind: MediaKind? = nil
     ) -> DoorayNotification {

@@ -75,7 +75,9 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
   - Recheck the mention rule at live admission for queued messages. Reclassify only if the rule changed after the watcher classified the message. Keep direct mentions, the thread feed's mention requirement for bot replies, and explicit replay behavior.
   - Read server rows through Core's `ServerLogContent.resolve`. The outer `type` decides whether `text` is a payload (`9` forward, `10` reply); never infer it from the text. Add a new type only after seeing its real shape.
   - Extract mention IDs only from prose, before replacing links. A backtick fence has at least three backticks and closes with a delimiter of the same length on its own line. Keep files, bots, code samples and unknown formats outside wrapper decoding.
-  - A read retires an explicitly replayed message only when its room or thread cursor advanced after the replay.
+  - A read retires a message brought back by replay or undo only if it follows that action: the cursor advanced, or the socket reported the same position again. A looked-up position never counts as a new read, because it may predate the action.
+  - Opening an already read card must retire its read rows without waiting for the server, which may send nothing. Keep its unread rows until their read arrives.
+  - Keep a forwarded message's room and author in `forwardedFrom`, never in `cleanBody`. Exclusion keywords search both; mention keywords search only the body. On one-line surfaces put the message before its origin.
   - Keep the last 500 advancing thread read cursors in memory.
   - During screen lock, keep eligible arrivals with any matching snoozed group. Keep the deadline unchanged and use the normal expiry checks on unlock.
   - In banner mode, arrivals during screen lock without a matching snooze go to recent history only. The shared sound check rejects locked arrivals before spending the cooldown in either mode.

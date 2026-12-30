@@ -393,6 +393,12 @@ extension DoorayNotification {
         replayReadRevision = receipt.replayReadRevision
     }
 
+    /// Only a read that follows this revision retires the message again.
+    mutating func markRecalled(at revision: UInt64) {
+        replayReadRevision = revision
+        for index in foldedReceipts.indices { foldedReceipts[index].replayReadRevision = revision }
+    }
+
     func forEachReceipt(_ visit: (NotificationReceipt) -> Void) {
         if foldedReceipts.isEmpty { visit(NotificationReceipt(self)) }
         else { foldedReceipts.forEach(visit) }
@@ -551,7 +557,7 @@ struct NotificationReceipt: Equatable, Sendable {
     let tenantHost: String?
     let roomReadAccountGeneration: UInt64?
     let accountDiscriminator: String?
-    @ReplayReadRevision private(set) var replayReadRevision: UInt64?
+    @ReplayReadRevision fileprivate(set) var replayReadRevision: UInt64?
     let channelSeq: Int64?
 
     init(_ message: DoorayNotification) {
@@ -580,12 +586,14 @@ struct NotificationReadMetadata: Equatable, Sendable {
     let receipt: NotificationReceipt
     let channelId: String?
     let channelSeq: Int64?
+    let isThread: Bool
     let isTest: Bool
 
     init(_ message: DoorayNotification, receipt: NotificationReceipt? = nil) {
         self.receipt = receipt ?? NotificationReceipt(message)
         channelId = message.thread?.channelId ?? message.channelId
         channelSeq = self.receipt.channelSeq
+        isThread = message.isThread
         isTest = message.isTest
     }
 }

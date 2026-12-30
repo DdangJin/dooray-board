@@ -5,10 +5,13 @@ public struct RoomReadReceipt: Equatable, Sendable {
     public let channelId: String
     /// `nil` means the server gave no sequence evidence; zero is a known cursor.
     public let through: Int64?
+    /// The account was just seen reading the room. Otherwise the position was looked up and may be an old one.
+    public let isObserved: Bool
 
-    public init(channelId: String, through: Int64?) {
+    public init(channelId: String, through: Int64?, isObserved: Bool = false) {
         self.channelId = channelId
         self.through = through
+        self.isObserved = isObserved
     }
 }
 

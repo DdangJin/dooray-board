@@ -306,7 +306,7 @@ struct RoomReadSynchronizerTests {
         case .failed: break
         }
         h.send(.read(channelId: "101", through: 5))
-        #expect(h.applied.elements.map(\.receipt) == [RoomReadReceipt(channelId: "101", through: 5)])
+        #expect(h.applied.elements.map(\.receipt) == [RoomReadReceipt(channelId: "101", through: 5, isObserved: true)])
         #expect(h.fetcher.requests.elements == ["all", "101"])
 
         let answer = try #require(h.fetcher.heldDetail.withLock { held in defer { held = nil }; return held })
@@ -479,7 +479,7 @@ struct RoomReadSynchronizerTests {
         h.send(.read(channelId: "101", through: 6)) // The list is behind this read and detail is unavailable.
         h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
         #expect(h.fetcher.requests.elements == ["all", "all", "all", "101"])
-        #expect(h.applied.elements.last?.receipt == RoomReadReceipt(channelId: "101", through: 6))
+        #expect(h.applied.elements.last?.receipt == RoomReadReceipt(channelId: "101", through: 6, isObserved: true))
 
         h.fetcher.directory.withLock { $0 = nil }
         h.send(.connected)
@@ -719,7 +719,7 @@ struct RoomReadSynchronizerTests {
 
     /// The account-owned directory, synchronizer and board wired as in the app.
     private func withBoard(
-        mode: DisplayMode = .dedicatedBoard, _ body: (Harness, BoardEngine, @escaping () -> Void) throws -> Void
+        mode: DisplayMode = .dedicatedBoard, appliesReads: Bool = false, _ body: (Harness, BoardEngine, @escaping () -> Void) throws -> Void
     ) throws {
         let clock = FakeClock()
         let scheduler = FakeScheduler(clock: clock)
@@ -737,6 +737,11 @@ struct RoomReadSynchronizerTests {
                                           published: published)
             }
         )
+        if appliesReads {
+            directory.onRoomsRead = { [weak board] receipts, host, account, replacesDirectory in
+                board?.markRoomsRead(receipts, tenantHost: host, accountGeneration: account, replacesDirectory: replacesDirectory)
+            }
+        }
         // More rooms than can be checked without evidence that narrows them.
         h.fetcher.directory.value = [
             h.room("101", opponent: "901", seq: 9, read: 4), h.room("201", title: "서버 도구", seq: 9, read: 4),
@@ -796,6 +801,28 @@ struct RoomReadSynchronizerTests {
             h.send(.settingsChanged)
             h.scheduler.advance(by: 60, drain: flush)
             #expect(h.fetcher.logRequests.elements.count == requests)
+        }
+    }
+
+    @Test("Reading an already read room again retires what was brought back")
+    func readingAgainRetiresRecalledMessages() throws {
+        try withBoard(appliesReads: true) { h, board, flush in
+            func visible() -> [UUID] { board.snapshot.cards.flatMap(\.messages).map(\.id) }
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: flush)
+            let message = h.message(9, in: "201", "서버 도구", "확인 부탁드립니다", at: h.clock.now())
+            board.show(message)
+            h.send(.read(channelId: "201", through: 9))
+            #expect(visible().isEmpty)
+
+            board.replayNotification(id: message.id)
+            #expect(visible() == [message.id])
+            // A list only repeats a position from before the recall.
+            h.send(.settingsChanged)
+            #expect(visible() == [message.id])
+
+            h.send(.read(channelId: "201", through: 9))
+            #expect(visible().isEmpty)
         }
     }
 
@@ -1408,7 +1435,7 @@ struct RoomReadSynchronizerTests {
             let receipts = h.applied.elements.dropFirst(count).map(\.receipt)
             #expect(h.fetcher.requests.elements == before + (previouslyLoaded ? ["101"] : []))
             // The position the socket reported, then the room's own answer.
-            #expect(receipts == Array(repeating: RoomReadReceipt(channelId: "101", through: 6), count: previouslyLoaded ? 2 : 0))
+            #expect(receipts == (previouslyLoaded ? [true, false] : []).map { RoomReadReceipt(channelId: "101", through: 6, isObserved: $0) })
             #expect(try readSyncStatus(h.logger, at: file) == (previouslyLoaded ? .server : .stopped))
         }
     }

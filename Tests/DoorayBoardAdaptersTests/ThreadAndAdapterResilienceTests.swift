@@ -23,6 +23,9 @@ struct ThreadAndAdapterResilienceTests {
             reads.append(seq)
             board.markThreadRead(channelId: id, through: seq, tenantHost: host)
         }
+        h.watcher.onThreadReadAgain = { id, seq, host, _ in
+            board.markThreadRead(channelId: id, through: seq, tenantHost: host, isObserved: true)
+        }
         h.setFeed(5, read: 3)
         h.start()
         stream.send(.connected(memberId: "42"))
@@ -44,6 +47,13 @@ struct ThreadAndAdapterResilienceTests {
         #expect(board.snapshot.cards.flatMap(\.messages).map(\.id) == [known.id])
         #expect(board.snapshot.dailyHandledCount == 1)
 
+        // Opening the thread again reports the same position, and only that event retires the replay.
+        stream.send(.read(channelId: thread.channelId, through: 5))
+        h.watcher.flushForTesting()
+        #expect(reads.elements == [5])
+        #expect(board.snapshot.cards.isEmpty)
+
+        board.replayNotification(id: known.id)
         stream.send(.read(channelId: thread.channelId, through: 6))
         h.watcher.flushForTesting()
         #expect(reads.elements.last == 6)

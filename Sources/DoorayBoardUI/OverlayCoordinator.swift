@@ -80,6 +80,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onActivationAction: ((ActivationAction) -> Bool)?
     var cardRoomOpening: ((UUID) -> CardRoomOpening)?
     var onBannerActivationSucceeded: ((UUID) -> Void)?
+    var onReadCardActivationSucceeded: ((UUID) -> Void)?
     public var onPlayHighPrioritySound: (() -> Void)?
     public var onBannerDismissed: ((DoorayNotification) -> Void)?
     var onHideBannerStack: (() -> Void)?
@@ -289,6 +290,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
             case .executeActivation(let action):
                 _ = onActivationAction?(action)
+
+            case .executeReadCardActivation(let action, let id):
+                if onActivationAction?(action) == true { onReadCardActivationSucceeded?(id) }
 
             case .executeBannerActivation(let action, let id):
                 guard onActivationAction?(action) == true else { break }

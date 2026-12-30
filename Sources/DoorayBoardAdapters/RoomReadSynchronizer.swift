@@ -486,10 +486,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomFeedPort {
                       self.accountGenerationProvider(tenantHost) == accountGeneration else { return }
                 self.feed.markRead(id, through: through)
                 // Threads report reads as well, and the thread watcher owns those.
-                if self.isCurrentConnection, self.readPositions.isListed(id), self.readPositions[id] ?? 0 < through {
+                // The same position again means that the room was opened once more, which only this event tells.
+                if self.isCurrentConnection, self.readPositions.isListed(id), self.readPositions[id] ?? 0 <= through {
                     self.readPositions.record(through, for: id)
-                    self.publish([ServerRoom(title: nil, updatedAt: .distantPast, receipt: .init(channelId: id, through: through))],
-                                 update: .read) { _, _ in }
+                    let receipt = RoomReadReceipt(channelId: id, through: through, isObserved: true)
+                    self.publish([ServerRoom(title: nil, updatedAt: .distantPast, receipt: receipt)], update: .read) { _, _ in }
                 }
                 if let index = self.waitingReads.firstIndex(where: { $0.id == id }) {
                     self.waitingReads[index].through = max(self.waitingReads[index].through, through)

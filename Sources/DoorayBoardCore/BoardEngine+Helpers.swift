@@ -312,7 +312,7 @@ extension BoardEngine {
     func prepareForReplayLocked(_ raw: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
         var replayed = applyingConfirmedThreadLocked(raw, settings: settings)
         applyKnownRevisionLocked(to: &replayed)
-        replayed.replayReadRevision = sequenceReadRevision
+        replayed.markRecalled(at: sequenceReadRevision)
         replayed = reclassifyNotification(replayed, rule: settings.mentionRule)
         return replayed
     }

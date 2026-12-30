@@ -1016,6 +1016,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             return (nil, [.renderBoard(_snapshot)])
         }
         var effects: [BoardEffect] = []
+        // The room may have been read while the card was away.
+        for index in restored.retainedMessages.indices { restored.retainedMessages[index].markRecalled(at: sequenceReadRevision) }
         guard let targetId = admitBoardRecoveryLocked(restored, to: &effects) else { return (nil, []) }
         logMessagesLocked(restored.retainedMessages, category: "board", event: "dismissRestored", reason: "user")
         _snapshot.dismissedHistory.remove(at: idx)

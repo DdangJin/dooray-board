@@ -130,6 +130,10 @@ public final class AppSessionCoordinator {
                 return workspace.activateDoorayMessenger()
             }
         }
+        overlayCoordinator.onReadCardActivationSucceeded = { [weak self] id in
+            guard let self else { return }
+            self.applyAdmissionEffects(self.engine.readCardActivationDidSucceed(cardId: id))
+        }
         overlayCoordinator.onBannerActivationSucceeded = { [weak self] id in
             self?.completeBannerActivation(notificationId: id)
         }
@@ -305,6 +309,16 @@ public final class AppSessionCoordinator {
         }
         threadReplyWatcher?.onMessageChange = applyMessageChange
         roomFeed?.onMessageChange = applyMessageChange
+        threadReplyWatcher?.onThreadReadAgain = { [weak self] channelId, seq, tenantHost, accountGeneration in
+            Self.dispatchToMain { [weak self] in
+                guard let self else { return }
+                self.applyNotificationEffects {
+                    self.engine.markThreadRead(
+                        channelId: channelId, through: seq, tenantHost: tenantHost, accountGeneration: accountGeneration, isObserved: true
+                    )
+                }
+            }
+        }
         threadReplyWatcher?.onThreadReadThrough = { [weak self] channelId, seq, tenantHost, accountGeneration in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
@@ -418,7 +432,7 @@ public final class AppSessionCoordinator {
                 statusNeedsUpdate = true
             case .renderBoard, .showBanner, .updateBanner, .replaceBannerReceiptRow, .dismissBanner, .dismissAllBanners:
                 didChangeBoardOrBanners = true
-            case .executeActivation, .executeBannerActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
+            case .executeActivation, .executeBannerActivation, .executeReadCardActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
                 break
             }
         }
@@ -1121,7 +1135,7 @@ public final class AppSessionCoordinator {
         applyEffects(effects)
         guard effects.contains(where: {
             switch $0 {
-            case .executeActivation, .executeBannerActivation: true
+            case .executeActivation, .executeBannerActivation, .executeReadCardActivation: true
             default: false
             }
         }) else { return false }

@@ -73,6 +73,8 @@ public protocol ThreadReplyWatcherPort: AnyObject {
     var onThreadsConfirmed: (@Sendable (_ threads: [ThreadIdentity], _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
     var onMessageChange: (@Sendable (_ change: MessageChange, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
     var onThreadReadThrough: (@Sendable (_ channelId: String, _ seq: Int64, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
+    /// The account just opened a thread it had already read this far.
+    var onThreadReadAgain: (@Sendable (_ channelId: String, _ seq: Int64, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? { get set }
 
     func start()
     func stop()
@@ -88,6 +90,11 @@ public extension ThreadReplyWatcherPort {
     var recentNotifications: [DoorayNotification] { [] }
 
     var onMessageChange: (@Sendable (_ change: MessageChange, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    var onThreadReadAgain: (@Sendable (_ channelId: String, _ seq: Int64, _ tenantHost: String?, _ accountGeneration: UInt64?) -> Void)? {
         get { nil }
         set {}
     }

@@ -101,6 +101,8 @@ public enum BoardEffect: Equatable, Sendable {
     case requestAttachmentEnrichment(notification: DoorayNotification, channelId: String)
     case executeActivation(ActivationAction)
     case executeBannerActivation(ActivationAction, notificationId: UUID)
+    /// Activates a board card that shows already read messages. They retire once the activation succeeds.
+    case executeReadCardActivation(ActivationAction, cardId: UUID)
     case playHighPrioritySound
     case scheduleNextSnoozeWake(at: Date?)
     case notifyActiveCountChanged(Int)
@@ -167,6 +169,8 @@ public protocol BoardEngineProtocol: AnyObject {
     /// Retire an active banner after the workspace accepts room navigation or an attachment URL.
     @discardableResult
     func bannerActivationDidSucceed(notificationId: UUID) -> [BoardEffect]
+    @discardableResult
+    func readCardActivationDidSucceed(cardId: UUID) -> [BoardEffect]
     @discardableResult
     func switchDisplayMode() -> [BoardEffect]
     @discardableResult
