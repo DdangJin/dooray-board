@@ -137,17 +137,16 @@ struct MessengerSettingsTests {
     }
 
     @Test func receiveTimeSettingsKeepOnlyTheActiveSchedule() throws {
-        typealias Window = MessengerNotificationRule.ReceiveWindow
-        func window(_ value: String) throws -> Window? {
+        func window(_ value: String) throws -> MessengerNotificationRule.ReceiveWindow? {
             let content = try JSONSerialization.jsonObject(with: Data(#"{"value":\#(value)}"#.utf8)) as? [String: Any]
-            return Window(setting: try #require(content))
+            return MessengerNotificationRule.ReceiveWindow(setting: try #require(content))
         }
         let hours = #"{"start":"08:00","end":"20:00"}"#
-        let span = Window.Span(startMinute: 480, endMinute: 1_200)
+        let span = MessengerNotificationRule.ReceiveWindow.Span(startMinute: 480, endMinute: 1_200)
         #expect(try window(#"{"enabled":false,"type":"daily","daily":\#(hours)}"#) == nil)
-        #expect(try window(#"{"enabled":true,"type":"daily","daily":\#(hours)}"#) == Window(schedule: .daily(span)))
+        #expect(try window(#"{"enabled":true,"type":"daily","daily":\#(hours)}"#) == .init(schedule: .daily(span)))
         #expect(try window(#"{"enabled":true,"type":"custom","custom":{"sunday":\#(hours),"friday":\#(hours),"monday":null}}"#)
-            == Window(schedule: .custom([1: span, 6: span])))
+            == .init(schedule: .custom([1: span, 6: span])))
         #expect(try window(#"{"enabled":true,"type":"daily","daily":{"start":"오전","end":"20:00"}}"#) == nil)
     }
 
