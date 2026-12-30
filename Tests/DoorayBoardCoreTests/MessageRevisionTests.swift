@@ -71,6 +71,74 @@ struct MessageRevisionTests {
         #expect(engine.snapshot.cards.isEmpty)
     }
 
+    private func read(_ seq: Int64, thread: Bool, observed: Bool = true, in engine: BoardEngine) {
+        if thread {
+            engine.markThreadRead(channelId: "880", through: seq, tenantHost: Self.host, accountGeneration: 1, isObserved: observed)
+        } else {
+            engine.markRoomsRead([RoomReadReceipt(channelId: "101", through: seq, isObserved: observed)],
+                                 tenantHost: Self.host, accountGeneration: 1)
+        }
+    }
+
+    private func visibleSequences(_ engine: BoardEngine) -> [Int64] {
+        engine.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted()
+    }
+
+    @Test("Reading a room or thread retires the deleted messages right after the read position", arguments: [false, true])
+    func readRetiresTrailingDeletions(isThread: Bool) {
+        let (engine, _) = makeEngine()
+        let thread = ThreadIdentity(channelId: "880", parentChannelId: "101", parentRoom: "개발팀", topic: "점검")
+        let room = isThread ? "880" : "101"
+        engine.showBatch((5...9).map { message($0, room: room, thread: isThread ? thread : nil) }, bypassFilter: false)
+        for seq in [Int64(6), 7, 9] { apply(.deleted, seq, room: room, to: engine) }
+        // Other rooms' changes must not make the board forget what it still shows as deleted.
+        for seq in Int64(1)...200 { apply(.deleted, seq, room: "999", to: engine) }
+
+        // A position that was only looked up does not show that the user saw the deletions.
+        read(5, thread: isThread, observed: false, in: engine)
+        #expect(visibleSequences(engine) == [6, 7, 8, 9])
+        // The unread message keeps its place, and so does the deletion after it.
+        read(5, thread: isThread, in: engine)
+        #expect(visibleSequences(engine) == [8, 9])
+        read(8, thread: isThread, in: engine)
+        #expect(engine.snapshot.cards.isEmpty)
+    }
+
+    @Test("A message deleted after the room was read stays until the room is read again")
+    func laterDeletionWaitsForARead() {
+        let (engine, _) = makeEngine()
+        read(5, thread: false, in: engine)
+        engine.showBatch([message(6)], bypassFilter: false)
+        apply(.deleted, 6, to: engine)
+        engine.markRoomsRead([RoomReadReceipt(channelId: "101", through: 5)],
+                             tenantHost: Self.host, accountGeneration: 1, replacesDirectory: true)
+        #expect(visibleSequences(engine) == [6])
+        // Dooray repeats the old position, because the deleted message no longer counts.
+        read(5, thread: false, in: engine)
+        #expect(engine.snapshot.cards.isEmpty)
+    }
+
+    @Test("Opening a card retires its deleted messages and keeps the unread ones")
+    func openingRetiresDeletions() throws {
+        let (engine, _) = makeEngine()
+        var otherAccount = message(6)
+        otherAccount.roomReadAccountGeneration = 2
+        engine.showBatch([message(5), message(6), otherAccount], bypassFilter: false)
+        let card = try #require(engine.snapshot.cards.first { $0.totalMessageCount == 2 })
+        func reportsOpening() -> Bool {
+            engine.activateCard(cardId: card.id, optionPressed: false).contains {
+                if case .executeReadCardActivation(_, let id) = $0 { id == card.id } else { false }
+            }
+        }
+        #expect(!reportsOpening())
+        apply(.deleted, 6, to: engine)
+        apply(.deleted, 6, account: 2, to: engine)
+        #expect(reportsOpening())
+        engine.readCardActivationDidSucceed(cardId: card.id)
+        #expect(engine.snapshot.cards.first { $0.id == card.id }?.messages.map(\.channelSeq) == [5])
+        #expect(engine.snapshot.cards.contains { $0.messages.contains { $0.roomReadAccountGeneration == 2 } })
+    }
+
     @Test("A change reaches only the same message of the same account")
     func changeIsScoped() {
         let (engine, _) = makeEngine()

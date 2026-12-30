@@ -826,6 +826,24 @@ struct RoomReadSynchronizerTests {
         }
     }
 
+    @Test("A deleted last message leaves the board when its room is read, not when the room list is loaded again")
+    func readingRetiresDeletedLastMessage() throws {
+        try withBoard(appliesReads: true) { h, board, flush in
+            func visible() -> [Int64?] { board.snapshot.cards.flatMap(\.messages).map(\.channelSeq) }
+            h.send(.connected)
+            h.scheduler.advance(by: 6, drain: flush)
+            board.show(h.message(10, in: "201", "서버 도구", "/call", at: h.clock.now()))
+            board.applyMessageChange(MessageChange(channelId: "201", seq: 10, kind: .deleted), tenantHost: Self.host, accountGeneration: 0)
+            // The server no longer counts the deleted message, so the room ends at the one before it.
+            h.fetcher.directory.value = [h.room("201", title: "서버 도구", seq: 9, read: 9)]
+            h.send(.settingsChanged)
+            #expect(visible() == [10])
+
+            h.send(.read(channelId: "201", through: 9))
+            #expect(visible().isEmpty)
+        }
+    }
+
     @Test("A renamed room is reloaded at once")
     func renamedRoomIsReloaded() throws {
         try withBoard { h, _, flush in

@@ -17,26 +17,34 @@ extension BoardEngine {
         return cursor.map { seq <= $0.through } ?? false
     }
 
-    /// Whether the card shows a message that was brought back after its read.
-    func hasAlreadyReadMessageLocked(_ card: ChannelCard) -> Bool {
+    /// Whether the card shows a message that no later read may report: one brought back after its read, or a deleted one.
+    func hasMessageToRetireOnOpeningLocked(_ card: ChannelCard) -> Bool {
         card.retainedMessages.contains { message in
-            var isRead = false
+            var retires = false
             message.forEachReceipt { receipt in
-                isRead = isRead || isAlreadyReadLocked(NotificationReadMetadata(message, receipt: receipt))
+                retires = retires || retiresOnOpeningLocked(NotificationReadMetadata(message, receipt: receipt))
             }
-            return isRead
+            return retires
         }
     }
 
-    /// The server has nothing new to report when an already read room is opened, so opening it counts as the read.
-    /// Messages of the card that are still unread wait for their read position.
+    private func retiresOnOpeningLocked(_ item: NotificationReadMetadata) -> Bool {
+        item.isDeleted || isAlreadyReadLocked(item)
+    }
+
+    /// The server has nothing new to report when a room is opened for messages already read or deleted,
+    /// so opening it counts as the read. Messages of the card that are still unread wait for their read position.
     @discardableResult
     public func readCardActivationDidSucceed(cardId: UUID) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
-        guard let channelId = _snapshot.cards.first(where: { $0.id == cardId })?.conversationAnchor?.conversationChannelId else { return [] }
-        return markReadLocked(reason: "openedAgain") { $0.channelId == channelId && isAlreadyReadLocked($0) }
+        guard let anchor = _snapshot.cards.first(where: { $0.id == cardId })?.conversationAnchor,
+              let channelId = anchor.conversationChannelId else { return [] }
+        return markReadLocked(reason: "openedAgain") {
+            $0.channelId == channelId && $0.receipt.tenantHost == anchor.tenantHost
+                && $0.receipt.roomReadAccountGeneration == anchor.roomReadAccountGeneration && retiresOnOpeningLocked($0)
+        }
     }
 
     private func roomReadCursorLocked(
@@ -62,7 +70,7 @@ extension BoardEngine {
         }
     }
 
-    private func containsRetainedDeliveryLocked(where matches: (DoorayNotification) -> Bool) -> Bool {
+    func containsRetainedDeliveryLocked(where matches: (DoorayNotification) -> Bool) -> Bool {
         _snapshot.cards.contains { $0.retainedMessages.contains(where: matches) }
             || _snapshot.snoozedCards.contains { $0.card.retainedMessages.contains(where: matches) }
             || bannerNotifications.contains(where: matches)
@@ -105,13 +113,14 @@ extension BoardEngine {
             }
         }
         let cursor = threadReadThrough[key]
+        let end = isObserved ? endOfDeletionsLocked(after: seq, in: key) : seq
         return markReadLocked(reason: "threadRead") { item in
             guard !item.isTest, item.receipt.tenantHost == tenantHost,
                   item.receipt.roomReadAccountGeneration == accountGeneration else { return false }
             if let revision = item.receipt.replayReadRevision {
                 guard let cursor, cursor.through == seq, cursor.revision > revision else { return false }
             }
-            return advancesRead && item.channelId == channelId && item.channelSeq.map { $0 <= seq } == true
+            return advancesRead && item.channelId == channelId && item.channelSeq.map { $0 <= end } == true
         }
     }
 
@@ -131,12 +140,16 @@ extension BoardEngine {
         roomReadScope = (tenantHost, accountGeneration)
         if replacesDirectory { roomReadThrough.replaceDirectory(with: receipts) }
 
-        var receiptsByRoom: [String: RoomReadReceipt] = [:]
-        receiptsByRoom.reserveCapacity(receipts.count)
+        var readsByRoom: [String: (through: Int64, end: Int64)] = [:]
+        readsByRoom.reserveCapacity(receipts.count)
         for receipt in receipts {
-            receiptsByRoom[receipt.channelId] = receipt
             // A room ID and sequence may not be known until after this receipt.
             guard let through = receipt.through else { continue }
+            // A looked-up position can reach a deletion that the user has not seen yet.
+            let end = receipt.isObserved ? endOfDeletionsLocked(after: through, in: ThreadAccountChannelKey(
+                tenantHost: tenantHost, channelId: receipt.channelId, accountGeneration: accountGeneration
+            )) : through
+            readsByRoom[receipt.channelId] = (through, end)
             if let previous = roomReadThrough[receipt.channelId],
                previous.through > through || (previous.through == through && !receipt.isObserved) { continue }
             sequenceReadRevision += 1
@@ -145,12 +158,12 @@ extension BoardEngine {
         return markReadLocked(reason: "roomRead") { item in
             guard !item.isTest, item.receipt.tenantHost == tenantHost,
                   item.receipt.roomReadAccountGeneration == accountGeneration,
-                  let id = item.channelId, let seq = item.channelSeq, let through = receiptsByRoom[id]?.through else { return false }
+                  let id = item.channelId, let seq = item.channelSeq, let read = readsByRoom[id] else { return false }
             if let revision = item.receipt.replayReadRevision {
-                guard let cursor = roomReadThrough[id], cursor.through == through,
+                guard let cursor = roomReadThrough[id], cursor.through == read.through,
                       cursor.revision > revision else { return false }
             }
-            return seq <= through
+            return seq <= read.end
         }
     }
 

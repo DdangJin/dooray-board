@@ -71,6 +71,21 @@ extension BoardEngine {
         }
     }
 
+    /// The end of the deleted messages that directly follow a read position. The server never reports those as read,
+    /// but someone reading the room up to the position has nothing left to read there.
+    func endOfDeletionsLocked(after seq: Int64, in conversation: ThreadAccountChannelKey) -> Int64 {
+        var end = seq
+        while end < .max, isDeletedLocked(MessageKey(conversation: conversation, seq: end + 1)) { end += 1 }
+        return end
+    }
+
+    private func isDeletedLocked(_ key: MessageKey) -> Bool {
+        // Changes are remembered for a limited number of messages, but a retained message keeps its own mark.
+        messageRevisions[key]?.isDeleted == true || containsRetainedDeliveryLocked {
+            $0.revision?.isDeleted == true && $0.channelSeq == key.seq && Self.messageKey(of: $0) == key
+        }
+    }
+
     private static func messageKey(of message: DoorayNotification) -> MessageKey? {
         guard !message.isTest, let seq = message.channelSeq,
               let channelId = message.conversationChannelId else { return nil }

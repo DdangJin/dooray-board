@@ -92,7 +92,7 @@ extension BoardEngine {
         if let card = _snapshot.cards.first(where: { $0.id == cardId }) {
             guard let latest = card.retainedMessages.first else { return nil }
             var context = activationContextLocked(for: latest)
-            if hasAlreadyReadMessageLocked(card) { context.readCardId = cardId }
+            if hasMessageToRetireOnOpeningLocked(card) { context.readCardId = cardId }
             return context
         }
         return bannerNotifications.first { $0.id == cardId }.map { activationContextLocked(for: $0, bannerNotificationId: cardId) }

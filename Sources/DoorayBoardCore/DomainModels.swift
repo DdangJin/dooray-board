@@ -592,6 +592,7 @@ struct NotificationReadMetadata: Equatable, Sendable {
     let channelId: String?
     let channelSeq: Int64?
     let isThread: Bool
+    let isDeleted: Bool
     let isTest: Bool
 
     init(_ message: DoorayNotification, receipt: NotificationReceipt? = nil) {
@@ -599,6 +600,7 @@ struct NotificationReadMetadata: Equatable, Sendable {
         channelId = message.thread?.channelId ?? message.channelId
         channelSeq = self.receipt.channelSeq
         isThread = message.isThread
+        isDeleted = message.revision?.isDeleted == true
         isTest = message.isTest
     }
 }

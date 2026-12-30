@@ -23,7 +23,7 @@ struct ThreadAndAdapterResilienceTests {
             reads.append(seq)
             board.markThreadRead(channelId: id, through: seq, tenantHost: host)
         }
-        h.watcher.onThreadReadAgain = { id, seq, host, _ in
+        h.watcher.onThreadReadObserved = { id, seq, host, _ in
             board.markThreadRead(channelId: id, through: seq, tenantHost: host, isObserved: true)
         }
         h.setFeed(5, read: 3)
@@ -57,6 +57,36 @@ struct ThreadAndAdapterResilienceTests {
         stream.send(.read(channelId: thread.channelId, through: 6))
         h.watcher.flushForTesting()
         #expect(reads.elements.last == 6)
+        #expect(board.snapshot.cards.isEmpty)
+    }
+
+    @Test("Reading a thread to its last remaining reply retires the deleted one after it")
+    func readingRetiresDeletedLastReply() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
+        let thread = ThreadIdentity(channelId: "9101", parentRoom: "개발팀", topic: "첫 댓글")
+        board.showBatch([Int64(4), 5].map { (seq: Int64) in
+            DoorayNotification(title: "개발팀 | 첫 댓글", subtitle: nil, body: "Reply \(seq)", deliveredDate: h.clock.now(), isTest: false,
+                               channelId: thread.channelId, thread: thread, channelSeq: seq)
+        }, bypassFilter: false)
+        h.watcher.onMessageChange = { board.applyMessageChange($0, tenantHost: $1, accountGeneration: $2) }
+        h.watcher.onThreadReadThrough = { board.markThreadRead(channelId: $0, through: $1, tenantHost: $2, accountGeneration: $3) }
+        h.watcher.onThreadReadObserved = {
+            board.markThreadRead(channelId: $0, through: $1, tenantHost: $2, accountGeneration: $3, isObserved: true)
+        }
+        h.setFeed(5, read: 3)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        stream.send(.messageChanged(MessageChange(channelId: thread.channelId, seq: 5, kind: .deleted)))
+        h.watcher.flushForTesting()
+        #expect(board.snapshot.cards.flatMap(\.messages).count == 2)
+
+        h.setFeed(4, read: 4)
+        stream.send(.read(channelId: thread.channelId, through: 4))
+        h.watcher.flushForTesting()
         #expect(board.snapshot.cards.isEmpty)
     }
 

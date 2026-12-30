@@ -309,7 +309,7 @@ public final class AppSessionCoordinator {
         }
         threadReplyWatcher?.onMessageChange = applyMessageChange
         roomFeed?.onMessageChange = applyMessageChange
-        threadReplyWatcher?.onThreadReadAgain = { [weak self] channelId, seq, tenantHost, accountGeneration in
+        threadReplyWatcher?.onThreadReadObserved = { [weak self] channelId, seq, tenantHost, accountGeneration in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
                 self.applyNotificationEffects {
