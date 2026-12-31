@@ -403,6 +403,7 @@ The scripts recheck the loaded job after process lookup and just before unregist
 The build, registration, and removal scripts require an exact string bundle identifier before replacing or acting on an existing bundle; linked bundle metadata is rejected. The build also checks that both staged plist version strings match the source version before publication.
 Keep the lock file across removals: unlinking a locked inode would let another process acquire a different lock at the same path.
 After registration, [compare the LaunchAgent's PID with the installation's reported PIDs](USAGE.md#launchagent-실행-확인) rather than using a process-name match as proof that the job is running.
+`RunAtLoad` starts the app at login. `KeepAlive.SuccessfulExit = false` recovers failed exits but respects Quit. For rollback, match the single `successful exit => 0` semaphore against the saved policy; reject additional or ambiguous conditions. Legacy unconditional jobs can still be replaced.
 ```bash
 APP=/Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard
 $APP --version; $APP --status

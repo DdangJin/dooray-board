@@ -111,7 +111,7 @@ launchagent_arguments_match() {
 }
 
 launchagent_startup_matches() {
-    local plist=$1 properties=$2 flag key live saved
+    local plist=$1 properties=$2 recovery=$3 flag key live saved
     local token='[[:alnum:]]+([-/ ][[:alnum:]]+)*'
     # An empty properties row represents no flags; a different format does not.
     [[ -z $properties || $properties =~ ^$token(\ \|\ $token)*$ ]] || return 1
@@ -123,8 +123,11 @@ launchagent_startup_matches() {
         live=false
         if [[ " | $properties | " == *" | $flag | "* ]]; then live=true; fi
         saved=false
-        if plutil -type "$key" "$plist" >/dev/null 2>&1; then
-            # A conditional KeepAlive cannot be verified by the Boolean flag.
+        if [[ $key == KeepAlive && $recovery == 1 ]]; then
+            # A successful-exit condition must not coexist with unconditional keepalive.
+            [[ $(plutil -extract KeepAlive raw -expect dictionary -o - "$plist" 2>/dev/null) == SuccessfulExit &&
+               $(plutil -extract KeepAlive.SuccessfulExit raw -expect bool -o - "$plist" 2>/dev/null) == false ]] || return 1
+        elif plutil -type "$key" "$plist" >/dev/null 2>&1; then
             saved=$(plutil -extract "$key" raw -expect bool -o - "$plist" 2>/dev/null) || return 1
         fi
         [[ $saved == "$live" ]] || return 1
@@ -169,7 +172,7 @@ launchagent_configuration_matches() {
 read_service_registration() {
     local rollback_plist=${1-} info line path= program= has_program=0 status=0
     local has_arguments=0 in_arguments=0 malformed_arguments=0
-    local properties= property_rows=0 conditional_startup=0 in_event_triggers=0
+    local properties= property_rows=0 conditional_startup=0 in_event_triggers=0 recovery=0
     local runtime= runtime_rows=0 base_runtime= base_runtime_rows=0
     local spawn_type= spawn_type_rows=0 custom_configuration=0 in_job_environment=0
     local pid= pid_rows=0
@@ -227,7 +230,14 @@ read_service_registration() {
                 $'\tworking directory = '*|$'\troot directory = '*|$'\tstdin path = '*|$'\tstdout path = '*|$'\tstderr path = '*)
                     # An override can remain loaded after its key disappears from disk.
                     custom_configuration=1 ;;
-                $'\tsemaphores = {') conditional_startup=1 ;;
+                $'\tsemaphores = {')
+                    # Only the installer's exact, single restart condition is restorable.
+                    if (( ! recovery )) && IFS= read -r line && [[ $line == $'\t\tsuccessful exit => 0' ]] &&
+                       IFS= read -r line && [[ $line == $'\t}' ]]; then
+                        recovery=1
+                    else
+                        conditional_startup=1
+                    fi ;;
                 $'\tevent triggers = {') in_event_triggers=1 ;;
                 $'\t}') in_event_triggers=0 ;;
                 $'\t\tcom.apple.launchd.PathState => {')
@@ -258,10 +268,8 @@ read_service_registration() {
                 echo "Error: Cannot verify the previous LaunchAgent arguments against $PLIST_PATH. No registration changes were made." >&2
                 return 1
             fi
-            # launchctl print exposes independent Boolean flags, not a restorable
-            # definition of conditional KeepAlive. Do not infer it from job state.
             if (( property_rows != 1 || conditional_startup )) ||
-               ! launchagent_startup_matches "$rollback_plist" "$properties"; then
+               ! launchagent_startup_matches "$rollback_plist" "$properties" "$recovery"; then
                 echo "Error: Cannot verify the previous LaunchAgent startup policy against $PLIST_PATH. No registration changes were made." >&2
                 return 1
             fi

@@ -16,6 +16,11 @@
 DMG 설치본은 앱에서 업데이트하거나 새 DMG로 교체합니다.
 소스 설치본은 기존 서명 인증서로 `./build.sh && ./install-launchagent.sh`를 실행합니다.
 
+> [!IMPORTANT]
+> v2.1.2 이하에서 LaunchAgent를 등록했다면 v2.1.3 이상 소스에서 `./install-launchagent.sh`를 다시 실행하세요.
+> 앱만 교체하면 이전 자동 재시작 설정이 유지됩니다.
+> DMG만 설치한 사용자는 이 절차를 건너뛰세요.
+
 | 확인할 항목 | 업데이트 후 할 일 |
 |---|---|
 | 대화방 규칙 | 이름·방 번호·조직만으로 등록한 숨김·일시 알림 끄기·VIP 규칙은 적용되지 않습니다. 현재 계정의 대화방을 ID로 다시 선택하세요. |
@@ -115,6 +120,14 @@ DMG를 연결하지 못해 임시 폴더 경로가 표시되면 기존 앱은 �
 자동으로 다시 열리지 않으면 기존 앱을 종료한 뒤 설치한 DoorayBoard를 확인하고 다시 여세요.
 
 #### LaunchAgent 실행 확인
+
+빠른 제어판이나 메뉴에서 **종료**를 누르면 다음 로그인까지 자동으로 다시 열리지 않습니다.
+비정상 종료하면 LaunchAgent가 다시 실행합니다.
+다음 로그인 전에 직접 다시 시작하려면 다음 명령을 실행하세요.
+
+```bash
+launchctl kickstart "gui/$(id -u)/io.github.ddangjin.dooray-board"
+```
 
 `Installed and registered`는 등록에 성공했다는 뜻이며 앱이 실제로 실행 중이라는 뜻은 아닙니다.
 
@@ -493,7 +506,7 @@ macOS 집중 모드 연동으로 알림이 일시정지 중이면 보류 시간�
   --send-test \
   --title "Dooray! News" \
   --body "Comment @김개발" \
-  --attachment-title "플랫폼개발팀/412: macOS 알림 보드 v2.1.2 릴리즈 체크리스트" \
+  --attachment-title "플랫폼개발팀/412: macOS 알림 보드 v2.1.3 릴리즈 체크리스트" \
   --attachment-text "@김개발 테스트 시나리오 확인했습니다." \
   --attachment-color "#6a7dd0" \
   --attachment-link "https://example.dooray.com/project/tasks/412" \

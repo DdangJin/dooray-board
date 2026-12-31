@@ -139,7 +139,9 @@ case ${0##*/} in
                         fi
                         if [[ -f registered-pid ]]; then printf '\tpid = %s\n' "$(<registered-pid)"; fi
                     else
-                        printf '\targuments = {\n\t\t%s\n\t}\n\tproperties = keepalive | runatload | inferred program\n\tminimum runtime = 5\n\tspawn type = interactive (4)\n' "$applications/DoorayBoard.app/Contents/MacOS/DoorayBoard"
+                        printf '\targuments = {\n\t\t%s\n\t}\n' "$applications/DoorayBoard.app/Contents/MacOS/DoorayBoard"
+                        printf '\tsemaphores = {\n\t\tsuccessful exit => 0\n\t}\n'
+                        printf '\tproperties = runatload | inferred program\n\tminimum runtime = 5\n\tspawn type = interactive (4)\n'
                     fi
                     printf '}\n'
                 fi ;;
@@ -232,6 +234,8 @@ case ${0##*/} in
                             properties=
                             if [[ $(plutil -extract KeepAlive raw -expect bool -o - "$3" 2>/dev/null) == true ]]; then
                                 properties=keepalive
+                            elif [[ $(plutil -extract KeepAlive.SuccessfulExit raw -expect bool -o - "$3" 2>/dev/null) == false ]]; then
+                                printf '\tsemaphores = {\n\t\tsuccessful exit => 0\n\t}\n' > registered-policy-evidence
                             fi
                             if [[ $(plutil -extract RunAtLoad raw -expect bool -o - "$3" 2>/dev/null) == true ]]; then
                                 properties="${properties:+$properties | }runatload"
@@ -466,6 +470,13 @@ assert_launch_case() {
                 bootstrap-policy-run-at-load-on) runatload=true ;;
                 bootstrap-policy-match) printf 'keepalive | runatload\n' > registered-properties; keepalive=true; runatload=true ;;
                 bootstrap-policy-missing) /bin/rm -f registered-properties ;;
+                bootstrap-policy-recovery|bootstrap-policy-inverted)
+                    runatload=true
+                    printf 'runatload\n' > registered-properties
+                    printf '\tsemaphores = {\n\t\tsuccessful exit => 0\n\t}\n' > registered-policy-evidence
+                    if [[ $SCENARIO == bootstrap-policy-inverted ]]; then
+                        printf '\tsemaphores = {\n\t\tsuccessful exit => 1\n\t}\n' > registered-policy-evidence
+                    fi ;;
                 bootstrap-policy-conditional-live)
                     printf 'runatload\n' > registered-properties
                     printf '\tsemaphores = {\n\t\tsuccessful exit => 1\n\t}\n' > registered-policy-evidence
@@ -473,7 +484,10 @@ assert_launch_case() {
                 bootstrap-policy-pathstate-live)
                     printf '\tevent triggers = {\n\t\tcom.apple.launchd.PathState => {\n\t\t\tkeepalive = 1\n\t\t\tstream = com.apple.fsevents.matching\n\t\t}\n\t}\n' > registered-policy-evidence ;;
             esac
-            if [[ $SCENARIO == bootstrap-policy-conditional-saved ]]; then
+            if [[ $SCENARIO == bootstrap-policy-recovery || $SCENARIO == bootstrap-policy-inverted ]]; then
+                plutil -insert KeepAlive -dictionary "$plist"
+                plutil -insert KeepAlive.SuccessfulExit -bool NO "$plist"
+            elif [[ $SCENARIO == bootstrap-policy-conditional-saved ]]; then
                 plutil -insert KeepAlive -dictionary "$plist"
                 plutil -insert KeepAlive.Crashed -bool YES "$plist"
             else
@@ -853,6 +867,11 @@ assert_launch_case() {
                     cat output events >&2
                     exit 1
                 fi ;;
+            bootstrap-policy-recovery)
+                cmp "$plist" original.plist && [[ $(<registered) == original && $(<registered-properties) == runatload ]] &&
+                    grep -q '^launchctl bootout ' events && grep -q '^launchctl bootstrap ' events &&
+                    grep -q 'successful exit => 0' registered-policy-evidence ||
+                    { echo "Failed to restore crash recovery policy" >&2; cat output events >&2; exit 1; } ;;
             bootstrap-policy-match)
                 if ! cmp -s "$plist" original.plist || [[ $(<registered) != original ||
                    $(<registered-properties) != 'keepalive | runatload' ]] ||
@@ -951,6 +970,12 @@ assert_launch_case() {
         plutil -lint "$plist" >/dev/null
         grep -q 'launchctl bootstrap' events
         grep -q 'Installed and registered LaunchAgent' output
+        if [[ $(plutil -extract RunAtLoad raw -expect bool -o - "$plist") != true ||
+              $(plutil -extract KeepAlive raw -expect dictionary -o - "$plist") != SuccessfulExit ||
+              $(plutil -extract KeepAlive.SuccessfulExit raw -expect bool -o - "$plist") != false ]]; then
+            echo "$SCENARIO: expected login startup and recovery only after unsuccessful exit" >&2
+            exit 1
+        fi
         ! grep -q 'started LaunchAgent' output || exit 1
     fi
     case $SCENARIO in
@@ -1151,7 +1176,7 @@ for throttle in edited removed invalid-type missing ambiguous conflicting-eviden
     run_case install-launchagent "bootstrap-throttle-$throttle" 1
 done
 run_case uninstall bootstrap-throttle-edited 0
-for policy in keepalive-off keepalive-on run-at-load-off run-at-load-on match missing conditional-live conditional-saved pathstate-live; do
+for policy in keepalive-off keepalive-on run-at-load-off run-at-load-on match missing conditional-live conditional-saved pathstate-live recovery inverted; do
     run_case install-launchagent "bootstrap-policy-$policy" 1
 done
 run_case install-launchagent bootstrap-unloaded 1
