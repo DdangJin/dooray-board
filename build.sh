@@ -101,6 +101,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 mkdir -p "$MACOS_DIR" "$RES_DIR"
+cp "$SCRIPT_DIR/"{install-launchagent,launchagent-common,lifecycle-paths}.sh "$RES_DIR/"
 
 echo "Compiling DoorayBoard (SwiftPM release)..."
 # SwiftPM releases its build lock before we copy the products. Use a private

@@ -9,6 +9,15 @@ import Testing
 @Suite(.serialized)
 #endif
 struct AppLifecycleTests {
+    @Test func automaticMigrationPreservesCustomLaunchAgent() async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let status = try await LifecycleFixture.run(URL(fileURLWithPath: "/bin/bash"), arguments: [
+            root.appendingPathComponent("test-lifecycle.sh").path, "install-launchagent", "migrate-custom",
+        ])
+        #expect(status == 0, "A user-defined restart interval must survive automatic migration")
+    }
+
     @Test func staleLaunchAgentPlistDoesNotSuppressRelaunch() async throws {
         try await runFixture(.updateRelaunch)
     }

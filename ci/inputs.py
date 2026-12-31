@@ -73,7 +73,7 @@ UNIT_FILES = {
         f"Sources/{ADAPTERS}/SystemClock.swift", f"Sources/{ADAPTERS}/OperationMemoryMeter.swift",
     },
     "version": VERSION_DOCS | {"bump-version.sh", "build.sh", DOMAIN},
-    "dmg": {"package-dmg.sh", "signing-identity.sh", DOMAIN},
+    "dmg": {"package-dmg.sh", "signing-identity.sh", "install-launchagent.sh", "launchagent-common.sh", DOMAIN},
     "sign": {"Tests/test-signing-setup-race.sh", "setup-signing-cert.sh", "signing-identity.sh"},
     "publish": {"package-dmg.sh", "bump-version.sh"},
     "updater": {
@@ -132,6 +132,8 @@ def _rules(path):
         return set(UNITS), True, True, False, True
     parent, _, name = path.rpartition("/")
     units = {unit for unit, files in UNIT_FILES.items() if path in files}
+    if path in {"install-launchagent.sh", "launchagent-common.sh"}:
+        units.add("adapters")
     package = path in PACKAGE_FILES
     if name.endswith(".swift"):
         folder = "/".join(path.split("/", 2)[:2])

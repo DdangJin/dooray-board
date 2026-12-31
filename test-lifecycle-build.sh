@@ -17,7 +17,7 @@ mkdir -p bin home first second caller search
 source_with_newline="$sandbox/source with space"$'\n'
 for source in "$sandbox/source-a" "$sandbox/source-b" "$source_with_newline"; do
     mkdir -p "$source/Sources/DoorayBoardCore"
-    cp "$ROOT/"{build.sh,signing-identity.sh} "$source/"
+    cp "$ROOT/"{build.sh,signing-identity.sh,install-launchagent.sh,launchagent-common.sh} "$source/"
     sed 's|/usr/bin/ruby|ruby|' "$ROOT/lifecycle-paths.sh" > "$source/lifecycle-paths.sh"
     cp "$ROOT/Sources/DoorayBoardCore/DomainModels.swift" "$source/Sources/DoorayBoardCore/"
 done

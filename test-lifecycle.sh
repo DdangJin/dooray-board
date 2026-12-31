@@ -110,6 +110,7 @@ case ${0##*/} in
         case $1 in
             print) [[ $SCENARIO != domain ]] || exit 1
                 if [[ $2 == */*/* ]]; then
+                    if [[ -e fail-next-lookup ]]; then /bin/rm fail-next-lookup; exit 5; fi
                     [[ -e registered ]] || exit 113
                     printf '%s = {\n\tpath = %s\n' "$2" "$(<registered-path)"
                     if [[ $(<registered) == original ]]; then
@@ -157,6 +158,7 @@ case ${0##*/} in
                 elif [[ $SCENARIO == install-plist-in-place ]]; then
                     cat original-foreign.plist > "$(<registered-path)"
                 fi
+                if [[ $SCENARIO == migrate-lookup ]]; then touch fail-next-lookup; fi
                 if [[ $SCENARIO == signal-bootout* ]]; then
                     [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
                     /bin/kill -HUP "$PPID"
@@ -252,7 +254,7 @@ case ${0##*/} in
                     case $SCENARIO in
                         bootstrap-query) touch lookup-error; exit 5 ;;
                         rollback-registration-program) printf 'replacement\n' > registered; exit 5 ;;
-                        bootstrap*|install-plist-rollback-target|install-plist-rollback-withdraw) exit 5 ;;
+                        bootstrap*|migrate-rollback|install-plist-rollback-target|install-plist-rollback-withdraw) exit 5 ;;
                         signal)
                             printf 'replacement\n' > "$sandbox/registered"
                             [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
@@ -495,7 +497,7 @@ assert_launch_case() {
             fi
             plutil -insert RunAtLoad -bool "$runatload" "$plist"
             cp "$plist" original.plist ;;
-        bootstrap-schema-*)
+        bootstrap-schema-*|migrate-*)
             case $SCENARIO in
                 bootstrap-schema-directory-edited|bootstrap-schema-directory-removed)
                     printf '%s\n' "$sandbox/old working directory" > registered-directory
@@ -503,7 +505,7 @@ assert_launch_case() {
                         plutil -insert WorkingDirectory -string "$sandbox/new working directory" "$plist"
                     fi ;;
                 bootstrap-schema-custom-key) plutil -insert Umask -integer 63 "$plist" ;;
-                bootstrap-schema-process-edited|bootstrap-schema-managed*)
+                bootstrap-schema-process-edited|bootstrap-schema-managed*|migrate-*)
                     plutil -remove Program "$plist"
                     plutil -insert ProgramArguments -array "$plist"
                     plutil -insert ProgramArguments.0 -string "$app/Contents/MacOS/DoorayBoard" "$plist"
@@ -520,6 +522,21 @@ assert_launch_case() {
                     printf 'keepalive | runatload | inferred program\n' > registered-properties
                     printf '\tminimum runtime = 5\n' > registered-runtime
                     case $SCENARIO in
+                        migrate-*)
+                            mkdir -p "$HOME/Library/Caches"
+                            printf '99999999\n' > registered-pid
+                            case $SCENARIO in
+                                migrate-custom)
+                                    plutil -replace ThrottleInterval -integer 30 "$plist"
+                                    printf '\tminimum runtime = 30\n' > registered-runtime ;;
+                                migrate-alias)
+                                    ln -s "$app/Contents/MacOS/DoorayBoard" "$sandbox/absolute-alias"
+                                    printf '%s\n' "$sandbox/absolute-alias" > registered-program
+                                    printf '%s\n' "$app/Contents/MacOS/DoorayBoard" > registered-arguments ;;
+                                migrate-other) printf '99999998\n' > registered-pid ;;
+                                migrate-disabled) touch disabled ;;
+                                migrate-unloaded) /bin/rm -f registered ;;
+                            esac ;;
                         bootstrap-schema-managed-environment)
                             printf '\t\tFIXTURE_JOB_SETTING => synthetic custom environment\n' > registered-environment ;;
                         bootstrap-schema-managed-path)
@@ -646,7 +663,21 @@ assert_launch_case() {
             script="$checkout/$script" ;;
         link) /bin/mv "$app" "$sandbox/target-$command"; ln -s "$sandbox/target-$command" "$app" ;;
     esac
-    if [[ $SCENARIO == uninstall-hup* ]]; then
+    if [[ $SCENARIO == migrate-* ]]; then
+        CDPATH="$sandbox/search" /bin/bash "$script" --migrate 99999999 > output 2>&1 || result=$?
+        if [[ $SCENARIO == migrate-rollback || $SCENARIO == migrate-lookup ]]; then
+            cmp -s "$plist" original.plist && [[ $(<registered) == original ]] &&
+                grep -q '^launchctl bootout ' events && grep -q '^launchctl bootstrap ' events ||
+                { cat output events >&2; exit 1; }
+        elif [[ $SCENARIO != migrate-managed ]]; then
+            if ! cmp -s "$plist" original.plist || grep -Eq '^launchctl (bootout|bootstrap|enable|disable) |^p?kill ' events; then
+                echo "$SCENARIO: automatic migration changed a non-target job" >&2
+                exit 1
+            fi
+            echo "PASS $command $SCENARIO"
+            return
+        fi
+    elif [[ $SCENARIO == uninstall-hup* ]]; then
         CDPATH="$sandbox/search" BASH_ENV="$sandbox/uninstall-hup.bash" /bin/bash "$script" > output 2>&1 || result=$?
     else
         # An embedded shell may give a real child the host application's PID as PPID.
@@ -798,7 +829,7 @@ assert_launch_case() {
                     fi
                 done
                 [[ $preserved == yes ]] || exit 1 ;;
-            bootstrap|signal|signal-bootout) cmp "$plist" original.plist && [[ $(<registered) == original ]] || exit 1 ;;
+            bootstrap|signal|signal-bootout|migrate-rollback|migrate-lookup) cmp "$plist" original.plist && [[ $(<registered) == original ]] || exit 1 ;;
             bootstrap-arguments-*)
                 if ! cmp -s "$plist" original.plist || [[ ! -f $app/Contents/MacOS/DoorayBoard || ! -f registered ]] ||
                    ! cmp -s registered-arguments original-arguments; then
@@ -1151,6 +1182,11 @@ for command in install-launchagent uninstall; do
     run_case "$command" stop-managed-old-mapping-lingers 1
     for scenario in absent raced slow-bootout unrelated normal spoofed reuse-during-TERM reuse-during-KILL checkout-newline owned-arguments owned-program-precedence owned-registered-arguments owned-registered-program; do run_case "$command" "$scenario" 0; done
 done
+for migration in managed custom disabled other unloaded alias; do
+    run_case install-launchagent "migrate-$migration" 0
+done
+run_case install-launchagent migrate-rollback 1
+run_case install-launchagent migrate-lookup 1
 run_case install-launchagent stageCleanup 0
 run_case uninstall foreign-plist-missing 1
 run_case install-launchagent empty 1
@@ -1239,7 +1275,7 @@ done
 
 # Intercept either the old mv call or the exclusive rename in these synthetic fixtures.
 copy_package_fixture() {
-    cp "$ROOT/"{package-dmg.sh,signing-identity.sh,Package.swift} "$1/"
+    cp "$ROOT/"{package-dmg.sh,signing-identity.sh,Package.swift,install-launchagent.sh,launchagent-common.sh} "$1/"
     sed 's|/usr/bin/ruby|ruby|' "$ROOT/lifecycle-paths.sh" > "$1/lifecycle-paths.sh"
 }
 

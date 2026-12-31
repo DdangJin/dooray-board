@@ -195,6 +195,30 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
 @main
 @MainActor
 struct DoorayBoardMain {
+    private nonisolated static func migrateLegacyLaunchAgent() {
+        let home = NSHomeDirectory()
+        let plist = "\(home)/Library/LaunchAgents/\(AppConstants.bundleID).plist"
+        guard Bundle.main.bundlePath == "/Applications/DoorayBoard.app",
+              let attributes = try? FileManager.default.attributesOfItem(atPath: plist),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: plist)),
+              let job = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              job["Label"] as? String == AppConstants.bundleID,
+              job["KeepAlive"] as? Bool == true,
+              let script = Bundle.main.path(forResource: "install-launchagent", ofType: "sh") else { return }
+
+        // The helper must survive launchd stopping this process to reload its job.
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/bash")
+        helper.arguments = [script, "--migrate", String(getpid())]
+        helper.environment = ["HOME": home, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        do {
+            try helper.run()
+        } catch {
+            ConsoleLogger().log("app", "launchAgentMigrationStartFailed", level: .error)
+        }
+    }
+
     private static var signalSources: [DispatchSourceSignal] = []
     private static var instanceLock: SingleInstanceLock?
     private static var activeDelegate: AppDelegate?
@@ -358,6 +382,7 @@ struct DoorayBoardMain {
         let delegate = AppDelegate(settingsStore: settingsStore, logger: logger)
         activeDelegate = delegate
         app.delegate = delegate
+        DispatchQueue.global(qos: .utility).async { migrateLegacyLaunchAgent() }
         app.run()
     }
 }

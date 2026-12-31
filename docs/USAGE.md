@@ -16,10 +16,15 @@
 DMG 설치본은 앱에서 업데이트하거나 새 DMG로 교체합니다.
 소스 설치본은 기존 서명 인증서로 `./build.sh && ./install-launchagent.sh`를 실행합니다.
 
-> [!IMPORTANT]
-> v2.1.2 이하에서 LaunchAgent를 등록했다면 v2.1.3 이상 소스에서 `./install-launchagent.sh`를 다시 실행하세요.
-> 앱만 교체하면 이전 자동 재시작 설정이 유지됩니다.
-> DMG만 설치한 사용자는 이 절차를 건너뛰세요.
+> [!TIP]
+> **종료해도 다시 열리던 경우**: v2.1.4 이상으로 업데이트하고 새 버전을 실행하세요.
+> 기존 기본 LaunchAgent가 `/Applications/DoorayBoard.app`을 시작하면 설정을 자동으로 바꾸면서 앱이 한 번 더 열립니다.
+> 직접 재등록할 필요가 없습니다.
+
+- Finder에서 직접 열었다면 다음에 기존 LaunchAgent가 앱을 시작할 때 전환합니다.
+- 직접 수정하거나 비활성화한 LaunchAgent, DMG만 설치한 경우, 이미 전환한 설정은 그대로 둡니다.
+- 전환에 실패하면 이전 설정과 등록을 복구합니다.
+  계속 다시 열린다면 [실행 상태](#launchagent-실행-확인)를 확인하고 기본 설정을 쓸 때만 `./install-launchagent.sh`를 다시 실행하세요.
 
 | 확인할 항목 | 업데이트 후 할 일 |
 |---|---|
@@ -506,7 +511,7 @@ macOS 집중 모드 연동으로 알림이 일시정지 중이면 보류 시간�
   --send-test \
   --title "Dooray! News" \
   --body "Comment @김개발" \
-  --attachment-title "플랫폼개발팀/412: macOS 알림 보드 v2.1.3 릴리즈 체크리스트" \
+  --attachment-title "플랫폼개발팀/412: macOS 알림 보드 v2.1.4 릴리즈 체크리스트" \
   --attachment-text "@김개발 테스트 시나리오 확인했습니다." \
   --attachment-color "#6a7dd0" \
   --attachment-link "https://example.dooray.com/project/tasks/412" \

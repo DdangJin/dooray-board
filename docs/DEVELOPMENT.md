@@ -404,6 +404,11 @@ The build, registration, and removal scripts require an exact string bundle iden
 Keep the lock file across removals: unlinking a locked inode would let another process acquire a different lock at the same path.
 After registration, [compare the LaunchAgent's PID with the installation's reported PIDs](USAGE.md#launchagent-실행-확인) rather than using a process-name match as proof that the job is running.
 `RunAtLoad` starts the app at login. `KeepAlive.SuccessfulExit = false` recovers failed exits but respects Quit. For rollback, match the single `successful exit => 0` semaphore against the saved policy; reject additional or ambiguous conditions. Legacy unconditional jobs can still be replaced.
+
+The installed GUI launches the bundled installer off the main thread for legacy `KeepAlive = true` jobs.
+Automatic migration requires the original typed defaults, a matching enabled registration, the app's PID and its mapped executable.
+Only launchd stops the owning process. A failed attempt keeps a cache marker for that executable and plist identity so rollback cannot trigger repeated restarts.
+Manual installation is independent of this marker.
 ```bash
 APP=/Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard
 $APP --version; $APP --status

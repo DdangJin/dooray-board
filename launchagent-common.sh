@@ -179,6 +179,7 @@ read_service_registration() {
     local -a arguments=()
     registered=0
     registered_pid=
+    registered_program=
     info=$(launchctl print "$SERVICE" 2>/dev/null) || status=$?
     if [[ $status == 0 ]]; then
         # Only job-level fields identify the job. Nested entries are arguments or other settings.
@@ -288,6 +289,7 @@ read_service_registration() {
             fi
         fi
         registered=1
+        registered_program=$program
         if (( pid_rows == 1 )) && [[ $pid =~ ^[1-9][0-9]*$ ]]; then registered_pid=$pid; fi
         return 0
     fi
@@ -298,9 +300,7 @@ read_service_registration() {
 }
 
 unregister_dooray_board() {
-    # bootout can return before launchd finishes removing the job. Outlast launchd's
-    # default 20-second exit timeout, after which it kills an app that has not quit.
-    local attempts=125 expected_registered=$registered
+    local expected_registered=$registered
     require_stop_target || return 1
     # Process and filesystem checks can outlive the job they examined. Recheck
     # the loaded definition at the point of use; launchctl has no conditional bootout.
@@ -310,6 +310,13 @@ unregister_dooray_board() {
         return 1
     fi
     if (( ! registered )); then return 0; fi
+    bootout_verified_job
+}
+
+bootout_verified_job() {
+    # bootout can return before launchd finishes removing the job. Outlast launchd's
+    # default 20-second exit timeout, after which it kills an app that has not quit.
+    local attempts=125
     launchctl bootout "$SERVICE" || echo 'Checking registration after bootout failure.' >&2
     while read_service_registration; do
         if (( ! registered )); then return 0; fi

@@ -6,7 +6,7 @@
 
 [![macOS](https://img.shields.io/badge/macOS-14.0%2B-black?logo=apple)](https://www.apple.com/macos/)
 [![Swift](https://img.shields.io/badge/Swift_6-Zero_Dependencies-orange?logo=swift)](https://www.swift.org/)
-[![Release](https://img.shields.io/badge/Release-v2.1.3-blue)](https://github.com/DdangJin/dooray-board/releases)
+[![Release](https://img.shields.io/badge/Release-v2.1.4-blue)](https://github.com/DdangJin/dooray-board/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 [빠른 시작](#빠른-시작) · [모드 비교](#전용-보드-vs-배너-모드) · [첨부 미리보기](#두레이-첨부attachment-미리보기) · [상세 사용 가이드](docs/USAGE.md) · [아키텍처 & 보안](docs/ARCHITECTURE.md)
@@ -117,7 +117,7 @@ cd dooray-board
 ```
 
 **종료**를 누르면 다음 로그인이나 직접 실행 전까지 꺼진 상태를 유지합니다.
-기존 LaunchAgent 사용자는 v2.1.3 이상에서 `./install-launchagent.sh`를 한 번 다시 실행하세요.
+v2.1.4부터 [기존 기본 LaunchAgent 설정](docs/USAGE.md#기존-버전에서-업데이트)은 앱 업데이트 후 자동으로 전환됩니다.
 
 LaunchAgent를 쓰면 앱의 로그인 항목은 따로 켜지 않습니다. 등록 뒤 [LaunchAgent 실행 확인](docs/USAGE.md#launchagent-실행-확인) 절차로 설치본을 확인하세요.
 

@@ -178,6 +178,7 @@ trap 'exit 143' TERM
 PACKAGE_DIR="$STAGE_PARENT/package"
 mkdir "$PACKAGE_DIR"
 cp -RL "$SCRIPT_DIR/Package.swift" "$SCRIPT_DIR/Sources" "$PACKAGE_DIR/"
+cp "$SCRIPT_DIR/"{install-launchagent,launchagent-common,lifecycle-paths}.sh "$PACKAGE_DIR/"
 if [[ "${1:-}" != --from-slices && -d "$SCRIPT_DIR/Tests" ]]; then
     cp -RL "$SCRIPT_DIR/Tests" "$PACKAGE_DIR/"
 fi
@@ -190,7 +191,7 @@ fi
 # Hash relative paths and contents, not timestamps or Git metadata.
 source_fingerprint() (
     cd "$PACKAGE_DIR" || exit 1
-    find Package.swift Sources -type f -exec shasum -a 256 {} + |
+    find Package.swift Sources *.sh -type f -exec shasum -a 256 {} + |
         LC_ALL=C sort | shasum -a 256 | cut -d ' ' -f 1
 )
 
@@ -288,6 +289,7 @@ APP_DIR="$STAGE_DIR/$APP_NAME"
 MACOS_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
+cp "$PACKAGE_DIR/"*.sh "$RES_DIR/"
 
 arches=("$HOST_ARCH")
 if [[ "$DMG_UNIVERSAL" == 1 ]]; then

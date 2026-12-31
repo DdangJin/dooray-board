@@ -18,8 +18,17 @@ if [[ ! -f "$APP_BIN" || ! -s "$APP_BIN" || ! -x "$APP_BIN" ]]; then
     exit 1
 fi
 
+migration_pid=
+if (( $# )); then
+    [[ $# == 2 && $1 == --migrate && $2 =~ ^[1-9][0-9]*$ ]] || exit 2
+    migration_pid=$2
+fi
 read_service_registration
-mkdir -p "$HOME/Library/Logs"
+if [[ -n $migration_pid ]]; then
+    [[ -n $plist_identity && $registered_pid == "$migration_pid" && -O $PLIST_PATH ]] || exit 0
+else
+    mkdir -p "$HOME/Library/Logs"
+fi
 
 stage=$(mktemp -d "$PLIST_PATH.XXXXXX")
 staged="$stage/$LABEL.plist"
@@ -162,10 +171,34 @@ if [[ -n $plist_identity ]]; then
     fi
 fi
 disabled=$(launchctl print-disabled "$DOMAIN")
-require_plist matches_original
-stop_started=1
-stop_dooray_board "$verified"
-stopped=1
+is_disabled() {
+    grep -Eq '^[[:space:]]*"io\.github\.ddangjin\.dooray-board" => (disabled|true)[[:space:]]*$' <<< "$disabled"
+}
+if [[ -n $migration_pid ]]; then
+    if is_disabled; then exit 0; fi
+    # Compare the whole typed definition, not just the label or executable.
+    plutil -replace KeepAlive -bool YES -o "$stage/legacy.plist" "$staged"
+    plutil -convert xml1 -o "$stage/current.plist" "$verified"
+    cmp -s "$stage/legacy.plist" "$stage/current.plist" || exit 0
+    app_pid_matches_executable "$migration_pid" || exit 0
+    marker="$HOME/Library/Caches/$LABEL.migration.$app_bin_identity.$plist_identity"
+    mkdir -p "$HOME/Library/Caches"
+    require_stop_target
+    read_service_registration "$verified"
+    [[ $registered_pid == "$migration_pid" && $registered_program == "$APP_BIN" ]] || exit 0
+    require_plist matches_original
+    # A rollback starts the previous job again. Never loop on a failed replacement.
+    mkdir "$marker" || exit 0
+    previously_registered=1
+    # Even a failed confirmation can follow a successful bootout.
+    stopped=1
+    bootout_verified_job
+else
+    require_plist matches_original
+    stop_started=1
+    stop_dooray_board "$verified"
+    stopped=1
+fi
 require_plist matches_original
 if [[ -n $plist_identity ]]; then
     rename_exclusively "$PLIST_PATH" "$backup"
@@ -173,7 +206,7 @@ if [[ -n $plist_identity ]]; then
 fi
 rename_exclusively "$staged" "$PLIST_PATH"
 require_plist matches_plist "$PLIST_PATH" "$replacement_identity" "$replacement"
-if grep -Eq '^[[:space:]]*"io\.github\.ddangjin\.dooray-board" => (disabled|true)[[:space:]]*$' <<< "$disabled"; then
+if is_disabled; then
     restore_disabled=1
     launchctl enable "$SERVICE"
 fi
@@ -187,7 +220,12 @@ for attempt in 1 2 3; do
             require_plist matches_plist "$backup" "$plist_identity" "$verified"
         fi
         require_plist matches_plist "$PLIST_PATH" "$replacement_identity" "$replacement"
+        if [[ -n $migration_pid ]]; then
+            read_service_registration "$replacement"
+            (( registered )) || exit 1
+        fi
         committed=1
+        if [[ -n $migration_pid ]]; then rmdir "$marker" || :; fi
         echo "Installed and registered LaunchAgent: $PLIST_PATH"
         exit 0
     fi
