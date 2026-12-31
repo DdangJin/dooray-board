@@ -183,6 +183,8 @@ LaunchAgent를 쓰면 앱의 로그인 항목은 따로 켜지 않습니다. 등
 `main`에 README만 올리면 Linux의 문서 검사와 macOS의 버전 변경·복구 및 릴리스 태그 검사가 동시에 시작됩니다.
 **Check version**에서 버전 검사 결과를 확인할 수 있습니다. 나머지 검사 결과를 재사용할 수 있으면 Linux에서 두 작업의 결과를 집계하고 DMG는 만들지 않습니다.
 
+직전 `main` CI가 이미 끝났다면 **Cancel superseded main push**는 `skipped`로 표시됩니다. 취소할 작업이 없다는 뜻이며, [필수 검사](docs/DEVELOPMENT.md#ci-coverage)를 생략한 것은 아닙니다.
+
 ```bash
 # 이전 검사 결과를 재사용하지 않고 전체 검사
 GH_HOST=github.com gh workflow run ci.yml -R DdangJin/dooray-board --ref main -f full_validation=true
