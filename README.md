@@ -6,7 +6,7 @@
 
 [![macOS](https://img.shields.io/badge/macOS-14.0%2B-black?logo=apple)](https://www.apple.com/macos/)
 [![Swift](https://img.shields.io/badge/Swift_6-Zero_Dependencies-orange?logo=swift)](https://www.swift.org/)
-[![Release](https://img.shields.io/badge/Release-v2.1.0-blue)](https://github.com/DdangJin/dooray-board/releases)
+[![Release](https://img.shields.io/badge/Release-v2.1.1-blue)](https://github.com/DdangJin/dooray-board/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 [빠른 시작](#빠른-시작) · [모드 비교](#전용-보드-vs-배너-모드) · [첨부 미리보기](#두레이-첨부attachment-미리보기) · [상세 사용 가이드](docs/USAGE.md) · [아키텍처 & 보안](docs/ARCHITECTURE.md)
@@ -52,6 +52,8 @@
 - **모니터 구성별 설정**: 모니터를 연결하거나 분리하면 그 구성에서 마지막으로 쓴 표시 방식과 배치를 복원합니다.
   새 구성은 화면 1개에서 배너, 화면 2개 이상에서 두 번째 화면의 전용 보드로 시작합니다.
   [구성별 설정 방법](docs/USAGE.md#배너-모드-활용-사례-및-표시-방식-선택) · [macOS 중복 배너 끄기](docs/USAGE.md#3-macos-기본-배너가-중복으로-뜰-때)
+- **전체 화면 보드**: 대기 화면에서도 선택한 모니터 전체가 클릭을 받습니다.
+  보드를 숨기거나 다른 모니터로 옮기면 원래 자리에서 아래 앱을 바로 클릭하거나 우클릭할 수 있습니다.
 - **보드 창 모드**: 모니터 하나를 다 쓰기 부담스러우면 `보드 배치 → 창 모드`로 바꿔 크기를 조절하고 다른 모니터로 끌어다 둘 수 있습니다(`항상 위` 선택). 글자 크기는 `70%~160%`에서 5% 단위로 고릅니다.
 - **묶음 배너**: 1건은 클릭하면 확인된 대화방이 열리고, 2건부터는 읽음 상태와 작업 앱의 포커스를 유지하며 원문을 펼칩니다. 펼친 동안 자동 닫기가 멈춥니다.
 - **계정 전환**: 다시 로그인한 계정이 알림을 받은 계정과 같은지 확인되지 않으면 대화방 대신 메신저만 엽니다. 이미 계정을 확인한 조직에서는 로그인 세션 변경을 감지하면 새 계정을 확인할 때까지 읽음을 반영하지 않습니다.
