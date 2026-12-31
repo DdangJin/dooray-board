@@ -136,6 +136,47 @@ final class BannerCardInputTests: XCTestCase {
         XCTAssertEqual(dismissed, 1)
     }
 
+    func testHideFollowsPointerAndTrackpadWithoutLeavingAnOffset() throws {
+        let (window, card) = makeCard()
+        defer { window.close() }
+        card.wantsLayer = true
+        card.motionInputProvider = { AccessibilityMotionInput(reduceMotion: false) }
+        var hidden = 0
+        card.onHideBannerStack = { hidden += 1 }
+        let layer = try XCTUnwrap(card.layer)
+        let start = NSPoint(x: 140, y: 75)
+        try card.mouseDown(with: mouse(.leftMouseDown, at: start, in: card))
+        try card.mouseDragged(with: mouse(.leftMouseDragged, at: NSPoint(x: 142, y: 87), in: card))
+        let lift = layer.affineTransform().ty
+        XCTAssertGreaterThan(lift, 0)
+        XCTAssertEqual(layer.affineTransform().tx, 0)
+        try card.mouseDragged(with: mouse(.leftMouseDragged, at: NSPoint(x: 142, y: 105), in: card))
+        XCTAssertGreaterThan(layer.affineTransform().ty, lift)
+        try card.mouseUp(with: mouse(.leftMouseUp, at: start, in: card))
+        XCTAssertTrue(layer.affineTransform().isIdentity)
+        for inverted in [false, true] {
+            let sign: CGFloat = inverted ? -1 : 1
+            card.trackSwipe(phase: .began, dx: 0, dy: 50 * sign, inverted: inverted)
+            XCTAssertGreaterThan(layer.affineTransform().ty, 0)
+            card.trackSwipe(phase: .cancelled, dx: 0, dy: 0)
+            XCTAssertTrue(layer.affineTransform().isIdentity)
+            card.trackSwipe(phase: .began, dx: 0, dy: 500 * sign, inverted: inverted)
+            XCTAssertLessThan(layer.affineTransform().ty, card.bounds.height / 2)
+            card.trackSwipe(phase: .changed, dx: 0, dy: -510 * sign, inverted: inverted)
+            XCTAssertTrue(layer.affineTransform().isIdentity)
+            card.trackSwipe(phase: .ended, dx: 0, dy: 0)
+        }
+        XCTAssertEqual(hidden, 0)
+        card.trackSwipe(phase: .began, dx: 0, dy: 50)
+        card.trackSwipe(phase: .began, dx: 0, dy: 0)
+        XCTAssertTrue(layer.affineTransform().isIdentity)
+        card.motionInputProvider = { AccessibilityMotionInput(reduceMotion: true) }
+        card.trackSwipe(phase: .changed, dx: 0, dy: 48)
+        XCTAssertTrue(layer.affineTransform().isIdentity)
+        card.trackSwipe(phase: .ended, dx: 0, dy: 0)
+        XCTAssertEqual(hidden, 1)
+    }
+
     func testUpwardDragBoundariesAndReversal() throws {
         let (window, card) = makeCard()
         defer { window.close() }
@@ -152,10 +193,10 @@ final class BannerCardInputTests: XCTestCase {
             try card.mouseDown(with: mouse(.leftMouseDown, at: p, in: card))
             try card.mouseDragged(with: mouse(.leftMouseDragged, at: end, in: card))
             if p == start && dx == 0 && dy >= 6 {
-                XCTAssertEqual(card.hideHintText, dy >= 24 ? "놓으면 모두 가리기" : "위로 쓸어 모두 가리기")
+                XCTAssertEqual(card.gestureHintText, dy >= 24 ? "놓으면 모두 가리기" : "위로 쓸어 모두 가리기")
             }
             try card.mouseUp(with: mouse(.leftMouseUp, at: reverse ? p : end, in: card))
-            XCTAssertNil(card.hideHintText)
+            XCTAssertNil(card.gestureHintText)
         }
         try drag(0, 6, from: start)
         try drag(0, 23, from: start)
@@ -196,7 +237,7 @@ final class BannerCardInputTests: XCTestCase {
                 card.trackSwipe(phase: .began, dx: 0, dy: 0, event: start, inverted: inverted)
                 card.trackSwipe(phase: .changed, dx: dx, dy: dy * sign, inverted: inverted)
                 card.trackSwipe(phase: end, dx: 0, dy: back * sign, inverted: inverted)
-                XCTAssertNil(card.hideHintText)
+                XCTAssertNil(card.gestureHintText)
             }
             let before = hidden
             swipe(47); swipe(-60); swipe(48, dx: 40); swipe(60, end: .cancelled); swipe(60, back: -20)
@@ -207,17 +248,17 @@ final class BannerCardInputTests: XCTestCase {
         card.trackSwipe(phase: .began, dx: 0, dy: 6, event: start)
         card.handleMomentum(.changed, event: start)
         card.handleMomentum(.ended, event: start)
-        XCTAssertNil(card.hideHintText)
+        XCTAssertNil(card.gestureHintText)
         card.trackSwipe(phase: .ended, dx: 0, dy: 60, event: start)
         XCTAssertEqual(hidden, 2)
         card.trackSwipe(phase: .began, dx: 0, dy: 10, event: body)
-        XCTAssertEqual(card.hideHintText, "위로 쓸어 모두 가리기")
+        XCTAssertEqual(card.gestureHintText, "위로 쓸어 모두 가리기")
         card.trackSwipe(phase: .ended, dx: 0, dy: 38, event: start)
         XCTAssertEqual(hidden, 3)
         card.trackSwipe(phase: .began, dx: 0, dy: 50, event: start)
-        XCTAssertEqual(card.hideHintText, "놓으면 모두 가리기")
+        XCTAssertEqual(card.gestureHintText, "놓으면 모두 가리기")
         card.isExpanded = true
-        XCTAssertNil(card.hideHintText)
+        XCTAssertNil(card.gestureHintText)
         card.trackSwipe(phase: .ended, dx: 0, dy: 60, event: start)
         for dx: CGFloat in [-64, -63, 63, 64] {
             card.trackSwipe(phase: .began, dx: dx, dy: 0, event: start)

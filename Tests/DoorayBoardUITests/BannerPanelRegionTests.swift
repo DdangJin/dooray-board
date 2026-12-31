@@ -429,6 +429,39 @@ final class BannerPanelRegionTests: XCTestCase {
         XCTAssertEqual(dismissed, 2)
     }
 
+    func testPanelShowsWhichGestureWillCommitAndKeepsLiftDuringFade() throws {
+        let (panel, root, card, _) = try makePanel(scale: 100, withSummary: false, media: .none)
+        defer { panel.close() }
+        card.motionInputProvider = { AccessibilityMotionInput(reduceMotion: false) }
+        panel.onHideBannerStackRequested = { [weak panel] in panel?.markClosing() }
+        panel.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+        panel.orderFrontRegardless()
+        root.layoutSubtreeIfNeeded()
+        let layer = try XCTUnwrap(card.layer)
+        card.trackSwipe(phase: .began, dx: 0, dy: 18)
+        CATransaction.flush()
+        card.trackSwipe(phase: .ended, dx: 0, dy: 0)
+        let spring = try XCTUnwrap(layer.animation(forKey: "bannerSwipeSnap") as? CASpringAnimation)
+        XCTAssertEqual(spring.keyPath, "transform.translation.y")
+        XCTAssertTrue(layer.affineTransform().isIdentity)
+        for dx: CGFloat in [-64, 64] {
+            card.trackSwipe(phase: .began, dx: dx, dy: 0)
+            XCTAssertEqual(card.gestureHintText, "놓으면 이 배너 닫기")
+            card.trackSwipe(phase: .changed, dx: -dx / 2, dy: 0)
+            XCTAssertNil(card.gestureHintText)
+            card.trackSwipe(phase: .cancelled, dx: 0, dy: 0)
+            XCTAssertTrue(layer.affineTransform().isIdentity)
+        }
+        card.trackSwipe(phase: .began, dx: 0, dy: 48)
+        XCTAssertEqual(card.gestureHintText, "놓으면 모두 가리기")
+        let lift = layer.affineTransform().ty
+        XCTAssertGreaterThan(lift, 0)
+        card.trackSwipe(phase: .ended, dx: 0, dy: 0)
+        XCTAssertNil(card.gestureHintText)
+        XCTAssertEqual(layer.affineTransform().ty, lift)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+    }
+
     func testTrackpadScrollsTheListUntilItsEndThenHides() throws {
         let (panel, root, card, _) = try makePanel(scale: 100, withSummary: false, media: .none)
         defer { panel.close() }
@@ -439,6 +472,8 @@ final class BannerPanelRegionTests: XCTestCase {
         let list = try XCTUnwrap(card.messageList)
         let end = list.contentHeight - list.contentView.bounds.height
         XCTAssertGreaterThan(end, 60)
+        card.motionInputProvider = { AccessibilityMotionInput(reduceMotion: false) }
+        let layer = try XCTUnwrap(card.layer)
         let point = rect(of: list.contentView, in: card).center
         for inverted in [true, false] {
             // Fingers moving up show later messages with natural scrolling, and earlier ones without it.
@@ -449,8 +484,11 @@ final class BannerPanelRegionTests: XCTestCase {
                 for (phase, delta): (CGScrollPhase, Int32) in [(.began, 0), (.changed, up), (.changed, back), (.ended, 0)] {
                     let event = try scrollEvent(phase, dy: delta * sign, at: point, card: card)
                     card.trackSwipe(phase: event.phase, dx: 0, dy: event.scrollingDeltaY, event: event, inverted: inverted)
+                    if phase == .changed {
+                        XCTAssertEqual(layer.affineTransform().ty > 0, offset == limit && up > 0 && delta >= 0)
+                    }
                 }
-                XCTAssertNil(card.hideHintText)
+                XCTAssertNil(card.gestureHintText)
             }
             hidden = 0
             try swipe(60, from: abs(limit - 40))
