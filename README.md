@@ -180,7 +180,8 @@ LaunchAgent를 쓰면 앱의 로그인 항목은 따로 켜지 않습니다. 등
 **CI 결과 확인**: [Actions → CI](https://github.com/DdangJin/dooray-board/actions/workflows/ci.yml)에서 실행을 열고 **Summary**를 확인하세요.
 문서 변경을 간소화해 검사한 경우 **Build, Test & Static Invariants**, 그 외에는 **Collect validation**에 검사별 실행·재사용 사유와 원래 통과한 작업 링크가 표시됩니다.
 
-README만 고쳐도 버전 변경·복구와 릴리스 태그를 검사합니다. 나머지 검사 결과를 재사용할 수 있으면 Mac 한 대에서 검사와 집계를 끝내고 DMG는 만들지 않습니다.
+`main`에 README만 올리면 Linux의 문서 검사와 macOS의 버전 변경·복구 및 릴리스 태그 검사가 동시에 시작됩니다.
+**Check version**에서 버전 검사 결과를 확인할 수 있습니다. 나머지 검사 결과를 재사용할 수 있으면 Linux에서 두 작업의 결과를 집계하고 DMG는 만들지 않습니다.
 
 ```bash
 # 이전 검사 결과를 재사용하지 않고 전체 검사
