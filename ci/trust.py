@@ -9,6 +9,7 @@ import subprocess
 import time
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 
@@ -24,6 +25,7 @@ COLLECT = 'Collect validation'
 SUPERSEDED = 'Cancel superseded main push'
 BUILD_LANES = {'Build arm64', 'Build x86_64'}
 CHECK_LANES = {f'Check {lane}' for lane in LANES}
+VERSION = 'Check version'
 PACKAGE = 'Package Universal DMG'
 SKIPPED_BUILDS = {'build', 'Build', 'Build ${{ matrix.arch }}'}
 SKIPPED_CHECKS = {'swift', 'Check', 'Check ${{ matrix.lane }}'}
@@ -159,14 +161,18 @@ def jobs(api, repo, sha, run_id, attempt):
     return result
 
 
-def successful_step(job, name):
+def _step_with_conclusion(job, name, conclusion):
     steps = job.get('steps')
     require(isinstance(steps, list) and all(isinstance(step, dict) for step in steps),
             'Missing producer job steps')
     rows = [step for step in steps if step.get('name') == name]
-    require(len(rows) == 1 and rows[0].get('status') == 'completed' and
-            rows[0].get('conclusion') == 'success', f'Missing successful {name} step')
+    description = 'successful' if conclusion == 'success' else conclusion
+    require(len(rows) == 1 and concluded(rows[0], conclusion), f'Missing {description} {name} step')
     return rows[0]
+
+
+def successful_step(job, name):
+    return _step_with_conclusion(job, name, 'success')
 
 
 def concluded(job, result):
@@ -223,14 +229,17 @@ class Evidence:
                 raise
         return self.runs[run_id]
 
-    def artifact(self, run_id, head, name):
+    def _artifacts(self, run_id):
         if run_id not in self.artifact_lists:
             rows = listing(self.api, f'{self.root}/runs/{run_id}/artifacts?per_page=100', 'artifacts')
             ids = [row.get('id') for row in rows]
             require(all(positive(item) for item in ids) and len(set(ids)) == len(ids),
                     'Wrong or duplicate GitHub Actions artifact ID')
             self.artifact_lists[run_id] = rows
-        rows = [row for row in self.artifact_lists[run_id] if row.get('name') == name]
+        return self.artifact_lists[run_id]
+
+    def artifact(self, run_id, head, name):
+        rows = [row for row in self._artifacts(run_id) if row.get('name') == name]
         if not rows:
             raise UnavailableEvidence('Matching artifact is unavailable')
         require(len(rows) == 1, 'Ambiguous GitHub Actions artifact name')
@@ -293,12 +302,23 @@ class Evidence:
                 raise
         return self.records[key]
 
-    def _read(self, key):
-        run_id, attempt, head, event = key
-        detail = self.run(run_id)
-        require(self.identity(detail, (event,)) == key and concluded(detail, 'success'),
+    def _completed_run(self, key):
+        detail = self.run(key[0])
+        require(self.identity(detail, (key[3],)) == key and concluded(detail, 'success'),
                 'CI run or attempt changed while checking evidence')
         fresh(detail.get('updated_at'), self.now)
+        return detail
+
+    def _read(self, key):
+        run_id, attempt, head, event = key
+        if run_id in self.runs or run_id in self.artifact_lists:
+            detail = self._completed_run(key)
+        else:
+            # Prefetch the listing, but validate run identity before consuming its artifacts.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                artifacts = executor.submit(self._artifacts, run_id)
+                detail = self._completed_run(key)
+                artifacts.result()
         artifact = self.artifact(run_id, head, f'validation-{head}-{attempt}')
         record = self.validation_file(artifact)
         require(isinstance(record, dict) and type(record.get('schema')) is int and record['schema'] == 1 and
@@ -313,6 +333,9 @@ class Evidence:
         require(positive(record['artifact_id']) if universal else record['artifact_id'] is None,
                 'Invalid validation package ID')
         compact = 'compact' in record
+        parallel = 'parallel' in record
+        require(not parallel or (record['parallel'] is True and compact),
+                'Invalid parallel validation marker')
         if compact:
             require(record['compact'] is True and event == 'push' and attempt == 1 and
                     record['mode'] == 'auto' and not record['full'] and record['package'] == 'not-needed',
@@ -330,17 +353,22 @@ class Evidence:
             require('candidate_units' not in record, 'Invalid unexpected comparison record')
         result = jobs(self.api, self.repo, head, run_id, attempt)
         self.job_lists[key] = result
-        compact_producer = None
         if compact:
             required_jobs = {AGGREGATE, 'Documentation per commit', SUPERSEDED}
+            if parallel:
+                required_jobs.add(VERSION)
             require(all(name == job['name'] and
                         ((name in required_jobs and concluded(job, 'success')) or
                          (name == 'validation' and concluded(job, 'skipped')))
                         for name, job in result.items()) and required_jobs <= result.keys(),
                     'Missing or unexpected compact validation jobs')
             aggregate = result[AGGREGATE]
-            compact_producer = successful_step(aggregate, 'Run units')
             successful_step(aggregate, 'Collect results')
+            if parallel:
+                successful_step(aggregate, 'Require every check')
+                version_job = result[VERSION]
+            else:
+                compact_producer = successful_step(aggregate, 'Run units')
         else:
             required_jobs = {AGGREGATE, COLLECT, 'Documentation policy', 'Documentation per commit'}
             if event == 'push':
@@ -376,12 +404,18 @@ class Evidence:
             require(outcome == 'executed' and decision == 'run', 'Invalid executed validation unit')
             executed.add(unit)
             if compact:
-                if compact_window is None:
-                    compact_window = (timestamp(compact_producer.get('started_at')),
-                                      timestamp(compact_producer.get('completed_at')))
-                producer_id = aggregate['id']
-                start, end = compact_window
-                time_matches = start <= origin_time <= end <= updated_at
+                if parallel:
+                    require(unit == 'version', 'Parallel compact validation must execute only version checks')
+                    step = successful_step(version_job, 'Run units')
+                    producer_id = version_job['id']
+                    time_matches = origin['completed_at'] == step.get('completed_at') and origin_time <= updated_at
+                else:
+                    if compact_window is None:
+                        compact_window = (timestamp(compact_producer.get('started_at')),
+                                          timestamp(compact_producer.get('completed_at')))
+                    producer_id = aggregate['id']
+                    start, end = compact_window
+                    time_matches = start <= origin_time <= end <= updated_at
                 compact_oldest = min(compact_oldest, origin_time)
             else:
                 fresh(origin['completed_at'], self.now)
@@ -402,6 +436,8 @@ class Evidence:
         require(record['mode'] != 'full' or record['full'], 'Incomplete forced full validation record')
         if compact:
             require(unaffected or 'version' in executed, 'Compact validation must execute version checks')
+            if parallel and unaffected:
+                _step_with_conclusion(version_job, 'Run units', 'skipped')
             if self.now - compact_oldest >= DAY:
                 raise UnavailableEvidence('Evidence has expired')
             return record
@@ -421,7 +457,7 @@ class Evidence:
             if record['package'] == 'native':
                 successful_step(result['Check ui'], 'Check native release build when not packaging')
         if event != 'push':
-            skips.add(SUPERSEDED)
+            skips.update((SUPERSEDED, VERSION))
         require(all(concluded(job, 'success') or (name in skips and concluded(job, 'skipped'))
                     for name, job in result.items()), 'Unsuccessful or unexpectedly skipped CI job')
         if record['full'] and universal:

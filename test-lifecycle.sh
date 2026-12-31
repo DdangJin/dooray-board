@@ -2492,7 +2492,7 @@ test_tag_verification() {
     original=$(echo original | git commit-tree "$(git write-tree)")
     git tag "$TAG_NAME" "$original"
     printf 'same version, different commit\n' > marker
-    git update-index --add --cacheinfo 100644,"$(git hash-object -w marker)",marker
+    git add marker
     replacement=$(echo replacement | git commit-tree "$(git write-tree)" -p "$original")
     git update-ref HEAD "$replacement"
     git tag -f "$TAG_NAME" >/dev/null
@@ -2583,7 +2583,8 @@ prepare_version_bump_fixture() {
     mkdir -p "$work"/{bin,docs,Sources/DoorayBoardCore}
     cd "$work"
     cp "$ROOT/"{bump-version.sh,build.sh} .
-    sed 's|/usr/bin/ruby|ruby|' "$ROOT/lifecycle-paths.sh" > lifecycle-paths.sh
+    # Call the system Ruby directly unless this scenario injects a rename fault.
+    sed 's|/usr/bin/ruby|"${BUMP_RUBY:-/usr/bin/ruby}"|' "$ROOT/lifecycle-paths.sh" > lifecycle-paths.sh
     files=(README.md AGENTS.md docs/PARITY_MATRIX.md docs/USAGE.md Sources/DoorayBoardCore/DomainModels.swift)
     cp "$ROOT/"{README.md,AGENTS.md} .
     cp "$ROOT/docs/"{PARITY_MATRIX.md,USAGE.md} docs/
@@ -2592,74 +2593,72 @@ prepare_version_bump_fixture() {
     candidate=98.7.6
     [[ "$version" != "$candidate" ]] || candidate=98.7.7
     export BUMP_FIXTURE="$work"
-    cat > bin/bump-event <<'SH'
-#!/bin/bash
-set -eu
-case "${BUMP_EVENT:-}" in
-    fail) touch "$BUMP_FIXTURE/publish-rejected"; exit 48 ;;
-    concurrent-rollback)
-        printf '\n%s\n' "$BUMP_EDITOR_LINE" >> "$BUMP_FIXTURE/README.md"
-        touch "$BUMP_FIXTURE/editor-saved"
-        exit 48 ;;
-    HUP|INT|TERM)
-        # The fixture driver signals only the bump child it launched.
-        printf 'ready\n' > "$BUMP_FIXTURE/ready"
-        read -r _ < "$BUMP_FIXTURE/resume" ;;
-esac
-SH
     cat > bin/sed <<'SH'
 #!/bin/bash
 set -eu
 if [[ ${FAIL_BUMP_WRITE:-0} == 1 && $1 == -i ]]; then
     if [[ -e "$BUMP_FIXTURE/first-edit" ]]; then
-        touch "$BUMP_FIXTURE/write-rejected"
+        : > "$BUMP_FIXTURE/write-rejected"
         exit 47
     fi
     /usr/bin/sed "$@"
-    touch "$BUMP_FIXTURE/first-edit"
+    : > "$BUMP_FIXTURE/first-edit"
     exit 0
 fi
 # Inject an editor save after staging, before the live README is published.
 if [[ ${BUMP_EVENT:-} == concurrent-staging && ${!#} == */staged/README.md && $1 == -i ]]; then
     /usr/bin/sed "$@"
     printf '\n%s\n' "$BUMP_EDITOR_LINE" >> "$BUMP_FIXTURE/README.md"
-    exec touch "$BUMP_FIXTURE/editor-saved"
+    : > "$BUMP_FIXTURE/editor-saved"
+    exit 0
 fi
 exec /usr/bin/sed "$@"
 SH
-    cat > bin/editor-save <<'SH'
+    cat > bin/bump-ruby <<'SH'
 #!/bin/bash
 set -eu
-cd "$BUMP_FIXTURE"
-cat "${1:-README.md}" > editor-replacement
-printf '\n%s\n' "$BUMP_EDITOR_LINE" >> editor-replacement
-cp editor-replacement editor-expected
-/bin/mv -fh editor-replacement README.md
-touch editor-saved
-SH
-    cat > bin/ruby <<'SH'
-#!/bin/bash
-set -eu
+editor_save() {
+    cat "${1:-README.md}" > editor-replacement
+    printf '\n%s\n' "$BUMP_EDITOR_LINE" >> editor-replacement
+    cp editor-replacement editor-expected
+    /bin/mv -fh editor-replacement README.md
+    : > editor-saved
+}
 source=${@: -2:1}
 destination=${!#}
 [[ $PWD == "$BUMP_FIXTURE" && $source != /* && $destination != /* ]]
 case "${BUMP_EVENT:-}:$source:$destination" in
     publish-race:README.md:*/displaced/README.md|rollback-race:README.md:*/staged/README.md)
-        "$BUMP_FIXTURE/bin/editor-save" ;;
+        editor_save ;;
     publish-occupied:*/staged/README.md:README.md|rollback-occupied:*/displaced/README.md:README.md)
         [[ ! -e README.md && ! -L README.md ]]
-        "$BUMP_FIXTURE/bin/editor-save" "${source%/*}/../original/README.md" ;;
+        editor_save "${source%/*}/../original/README.md" ;;
     rollback-race:*/staged/AGENTS.md:AGENTS.md|rollback-occupied:*/staged/AGENTS.md:AGENTS.md)
         exit 49 ;;
     rollback-vacant:*/staged/AGENTS.md:AGENTS.md)
         grep -Fq "img.shields.io/badge/Release-v${BUMP_CANDIDATE}-blue" README.md
         rm README.md
-        touch published-readme-removed
+        : > published-readme-removed
         exit 49 ;;
 esac
 if [[ $source == */staged/README.md && $destination == README.md ]]; then
-    /usr/bin/ruby "$@"
-    exec "$BUMP_FIXTURE/bin/bump-event"
+    case "${BUMP_EVENT:-}" in
+        fail)
+            /usr/bin/ruby "$@"
+            : > publish-rejected
+            exit 48 ;;
+        concurrent-rollback)
+            /usr/bin/ruby "$@"
+            printf '\n%s\n' "$BUMP_EDITOR_LINE" >> README.md
+            : > editor-saved
+            exit 48 ;;
+        HUP|INT|TERM)
+            /usr/bin/ruby "$@"
+            # The fixture driver signals only the bump child it launched.
+            printf 'ready\n' > ready
+            read -r _ < resume
+            exit 0 ;;
+    esac
 fi
 exec /usr/bin/ruby "$@"
 SH
@@ -2673,8 +2672,7 @@ if [[ ${FAIL_BUMP_CLEANUP:-0} == 1 && $# == 2 && $1 == -rf && $2 == ./.bump-vers
 fi
 exec /bin/rm "$@"
 SH
-    chmod +x bin/{sed,ruby,bump-event,editor-save,rm}
-    export PATH="$work/bin:$PATH"
+    chmod +x bin/{sed,bump-ruby,rm}
 }
 
 assert_bump_restored() {
@@ -2683,23 +2681,23 @@ assert_bump_restored() {
         if ! cmp -s "$ROOT/$file" "$file"; then
             printf 'Version bump (%s): expected %s unchanged; actual file differs (exit %s).\n' "$scenario" "$file" "$status" >&2
             restored=1
+            cp "$ROOT/$file" "$file" || exit 1
         fi
-        cp "$ROOT/$file" "$file" || exit 1
     done
     return "$restored"
 }
 
 test_version_bump_cleanup() {
-    local status=0 failed=0 phase cleanup_failure event recovery file
+    local status=0 failed=0 phase cleanup_failure event ruby bump_path recovery file
     prepare_version_bump_fixture
-    FAIL_BUMP_WRITE=1 /bin/bash ./bump-version.sh "$candidate" > failed.log 2>&1 || status=$?
+    PATH="$work/bin:$PATH" FAIL_BUMP_WRITE=1 /bin/bash ./bump-version.sh "$candidate" > failed.log 2>&1 || status=$?
     if [[ ! -e write-rejected || "$status" == 0 ]]; then
         printf 'Version bump: expected injected failure and nonzero exit (actual exit %s).\n' "$status" >&2
         exit 1
     fi
     assert_bump_restored staging "$status" || failed=1
     status=0
-    BUMP_EVENT=fail /bin/bash ./bump-version.sh "$candidate" > publish.log 2>&1 || status=$?
+    BUMP_RUBY="$work/bin/bump-ruby" BUMP_EVENT=fail /bin/bash ./bump-version.sh "$candidate" > publish.log 2>&1 || status=$?
     [[ -e publish-rejected && "$status" == 48 ]]
     assert_bump_restored publication "$status" || failed=1
 
@@ -2707,12 +2705,13 @@ test_version_bump_cleanup() {
     git add -- "${files[@]}"
     for phase in precommit postcommit normal; do
         status=0
-        cleanup_failure=0 event=
+        cleanup_failure=0 event= ruby= bump_path=$PATH
         case "$phase" in
-            precommit) cleanup_failure=1 event=fail; rm -f publish-rejected ;;
+            precommit) cleanup_failure=1 event=fail ruby="$work/bin/bump-ruby"; rm -f publish-rejected ;;
             postcommit) cleanup_failure=1 ;;
         esac
-        FAIL_BUMP_CLEANUP="$cleanup_failure" BUMP_EVENT="$event" \
+        if [[ "$cleanup_failure" == 1 ]]; then bump_path="$work/bin:$PATH"; fi
+        PATH="$bump_path" FAIL_BUMP_CLEANUP="$cleanup_failure" BUMP_RUBY="$ruby" BUMP_EVENT="$event" \
             /bin/bash ./bump-version.sh "$candidate" > "$phase.out" 2> "$phase.err" || status=$?
         if [[ "$phase" == precommit ]]; then
             if [[ ! -f publish-rejected || "$status" != 48 ]] ||
@@ -2753,14 +2752,17 @@ test_version_bump_cleanup() {
 
 # A failed version bump restores its own writes without overwriting other edits.
 test_version_bump_races() {
-    local status failed=0 file event recovery
+    local status failed=0 file event ruby bump_path recovery
     prepare_version_bump_fixture
 
     export BUMP_EDITOR_LINE='Independent README edit from another process.'
     for event in concurrent-staging concurrent-rollback publish-race rollback-race publish-occupied rollback-occupied; do
         rm -f editor-saved
         status=0
-        BUMP_EVENT="$event" /bin/bash ./bump-version.sh "$candidate" > "$event.log" 2>&1 || status=$?
+        ruby="$work/bin/bump-ruby" bump_path=$PATH
+        if [[ $event == concurrent-staging ]]; then ruby= bump_path="$work/bin:$PATH"; fi
+        PATH="$bump_path" BUMP_RUBY="$ruby" BUMP_EVENT="$event" \
+            /bin/bash ./bump-version.sh "$candidate" > "$event.log" 2>&1 || status=$?
         [[ -f editor-saved ]] || { cat "$event.log" >&2; exit 1; }
         if ! grep -Fxq "$BUMP_EDITOR_LINE" README.md; then
             printf 'Version bump (%s): expected the independent README edit; actual edit missing (exit %s).\n' "$event" "$status" >&2
@@ -2778,6 +2780,7 @@ test_version_bump_races() {
             if ! cmp -s "$ROOT/$file" "$file"; then
                 printf 'Version bump (%s): unrelated version file %s was not restored.\n' "$event" "$file" >&2
                 failed=1
+                cp "$ROOT/$file" "$file"
             fi
         done
         if [[ "$event" == concurrent-rollback || "$event" == rollback-race || "$event" == *-occupied ]]; then
@@ -2791,7 +2794,7 @@ test_version_bump_races() {
                 failed=1
             fi
         fi
-        for file in "${files[@]}"; do cp "$ROOT/$file" "$file"; done
+        cp "$ROOT/README.md" README.md
     done
     [[ "$failed" == 0 ]]
 }
@@ -2800,7 +2803,7 @@ test_version_bump_rollback() {
     local status=0 failed=0 signal
     prepare_version_bump_fixture
 
-    BUMP_EVENT=rollback-vacant BUMP_CANDIDATE="$candidate" \
+    BUMP_RUBY="$work/bin/bump-ruby" BUMP_EVENT=rollback-vacant BUMP_CANDIDATE="$candidate" \
         /bin/bash ./bump-version.sh "$candidate" > rollback-vacant.log 2>&1 || status=$?
     [[ -f published-readme-removed ]] || { cat rollback-vacant.log >&2; exit 1; }
     if [[ "$status" != 49 ]]; then
@@ -2823,7 +2826,7 @@ test_version_bump_rollback() {
     mkfifo ready resume
     for signal in HUP INT TERM; do
         status=0
-        BUMP_EVENT="$signal" /usr/bin/perl -e '
+        BUMP_RUBY="$work/bin/bump-ruby" BUMP_EVENT="$signal" /usr/bin/perl -e '
             use strict;
             use warnings;
             my ($pid, $finished);

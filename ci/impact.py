@@ -219,7 +219,9 @@ def compact_route(plan):
         return 'docs'
     if all(row['decision'] == ('run' if unit == 'version' else 'reuse')
            for unit, row in plan['units'].items()):
-        return 'version'
+        images = {row['origin']['environment'] for row in plan['units'].values() if row['decision'] == 'reuse'}
+        if len(images) == 1:
+            return 'version'
     return ''
 
 
@@ -253,7 +255,8 @@ def preflight():
         plan = pending.result()
     route = compact_route(plan)
     if route:
-        output(compact=route, plan=json.dumps(plan, separators=(',', ':')))
+        image = plan['units']['core']['origin']['environment'] if route == 'version' else ''
+        output(compact=route, image=image, plan=json.dumps(plan, separators=(',', ':')))
 
 
 def check_states(plan, states):
@@ -333,18 +336,19 @@ def compact_record(plan, report, job, now):
     require(route, 'ineligible compact plan')
     if route == 'docs':
         require(report is None and job is None, 'unexpected documentation execution')
-        return dict(aggregate(plan, [], [], None, now), compact=True)
+        return dict(aggregate(plan, [], [], None, now), compact=True, parallel=True)
     current = {k: plan[k] for k in ('schema', 'sha', 'run_id', 'attempt', 'mode')}
     require(matches(report, current) and re.fullmatch('[a-f0-9]{64}', report['environment'])
-            and 0 < report['started'] <= now and fresh(report['completed_at'], now), 'wrong compact report')
-    expected = {u for lane in LANES for u in lane_runs(plan, lane, report['environment'], report['started'])}
-    require(set(report['units']) == expected, 'incomplete compact execution')
-    require(job['name'] == trust.AGGREGATE and job['status'] == 'in_progress'
+            and report['environment'] == plan['units']['core']['origin']['environment']
+            and set(report['units']) == {'version'}, 'wrong parallel version report')
+    require(job['name'] == trust.VERSION and job['status'] == 'completed' and job['conclusion'] == 'success'
             and job['run_id'] == plan['run_id'] and job['run_attempt'] == plan['attempt']
-            and job['head_sha'] == plan['sha'] and trust.positive(job['id']), 'invalid compact producer')
-    rows = unit_results(plan, UNITS, report, job['id'], report['completed_at'], now)
-    return dict(current, units=rows, policy=plan['policy'], compact=True, full=False,
-                package='not-needed', artifact_id=None)
+            and job['head_sha'] == plan['sha'] and trust.positive(job['id']), 'invalid version producer')
+    completed = trust.successful_step(job, 'Run units')['completed_at']
+    require(fresh(completed, now), 'expired version execution')
+    rows = unit_results(plan, UNITS, report, job['id'], completed, now)
+    return dict(current, units=rows, policy=plan['policy'], compact=True, parallel=True,
+                full=False, package='not-needed', artifact_id=None)
 
 
 def proof(record, current, artifact):
@@ -410,57 +414,51 @@ def run_lane(lane):
 
 def execute_units(selected, directory):
     lifecycle = [u for u in selected if u not in TARGETS]
-    swift = [u for u in selected if u in TARGETS]
+    lane = next((u for u in selected if u in TARGETS), None)
     directory.mkdir()
     commands = {}
     if lifecycle:
         commands['lifecycle'] = ['./test-lifecycle.sh', '--units', ','.join(lifecycle)]
-    lane = swift[0] if swift else None
     if lane:
         commands[lane] = ['./test.sh', '--swift-only', TARGETS[lane]]
     results = execute_pair(commands, lane, directory)
     results.pop('lifecycle', None)
     for u in lifecycle:
         results[u] = int((directory / (u + '.ms')).read_text())
-    # An image change may invalidate several Swift targets on a single runner.
-    for target in swift[1:]:
-        results.update(execute_pair({target: ['./test.sh', '--swift-only', TARGETS[target]]}, target, directory))
     return results
 
 
-def run_compact():
+def version_inputs():
     import inputs
-    plan = load_plan()
-    route = compact_route(plan)
-    require(route and route == ENV['COMPACT'] and ENV['GITHUB_EVENT_NAME'] == 'push'
-            and plan['base_sha'] == ENV['BEFORE'], 'invalid compact routing')
-    if route == 'docs':
-        return
-    require(ENV['RUNNER_OS'] == 'macOS', 'version tests require macOS')
-    started = time.time()
-    # The version fixture is mandatory regardless of the runner identity.
+    current = identity()
+    changed, package, _ = inputs.changes(ENV['BEFORE'], current['sha'])
+    output(version=str(not package and changed == {'version'}).lower())
+
+
+def run_version():
+    current = identity()
+    require(ENV['RUNNER_OS'] == 'macOS' and ENV['GITHUB_EVENT_NAME'] == 'push'
+            and current['attempt'] == 1, 'invalid version runner')
     with ThreadPoolExecutor(max_workers=1) as pool:
         probe = pool.submit(environment)
         results = execute_units(['version'], temp('version-timings'))
         env = probe.result()
-    selected = [u for lane in LANES for u in lane_runs(plan, lane, env, started) if u != 'version']
-    # Core's verified input includes the manifest and its graph checker.
-    if 'core' in selected:
-        inputs.check_graph()
-    if selected:
-        results.update(execute_units(selected, temp('other-timings')))
-    save('compact.json', dict(identity(), started=started, environment=env, units=results,
-                              completed_at=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')))
+    report = dict(current, environment=env, units=results)
+    output(image=env, report=json.dumps(report, separators=(',', ':')))
 
 
 def collect_compact():
     import trust
     plan = load_plan()
-    job = report = None
-    if not documents_only(plan):
-        report = json.loads(temp('compact.json').read_text())
+    route = compact_route(plan)
+    require(route and route == ENV['COMPACT'] and ENV['GITHUB_EVENT_NAME'] == 'push'
+            and plan['base_sha'] == ENV['BEFORE'], 'invalid compact routing')
+    report = json.loads(ENV['REPORT']) if ENV['REPORT'] else None
+    job = None
+    if route == 'version':
+        require(isinstance(report, dict), 'missing version report')
         job = trust.jobs(trust.api, ENV['GITHUB_REPOSITORY'], plan['sha'],
-                         plan['run_id'], plan['attempt'])[trust.AGGREGATE]
+                         plan['run_id'], plan['attempt'])[trust.VERSION]
     record = compact_record(plan, report, job, time.time())
     summary(record)
     save('validation.json', record)
@@ -505,8 +503,11 @@ def summary(record):
             print(f"|{u}|{row['outcome']}|`{row['input'][:16]}`|{row['reason']}|{row['duration_ms']}|{link}|", file=f)
         print('\n<details><summary>Swift test files (whole targets)</summary>\n', file=f)
         for lane, target in TARGETS.items():
-            for path in sorted((Path('Tests') / target).rglob('*.swift')):
-                print('-', lane, rows[lane]['outcome'], '`' + path.name.encode('unicode_escape').decode()
+            paths = subprocess.check_output(['git', 'ls-tree', '-rz', '--name-only', 'HEAD', '--', 'Tests/' + target])
+            for path in paths.split(b'\0'):
+                if not path.endswith(b'.swift'):
+                    continue
+                print('-', lane, rows[lane]['outcome'], '`' + os.fsdecode(path).encode('unicode_escape').decode()
                       .replace('`', '').replace('<', '&lt;') + '`', file=f)
         print('\n</details>', file=f)
 
@@ -531,7 +532,8 @@ def collect():
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest='command', required=True)
-    for cmd in ('plan', 'collect', 'proof', 'verify-release', 'checks', 'preflight', 'compact', 'collect-compact'):
+    for cmd in ('plan', 'collect', 'proof', 'verify-release', 'checks', 'preflight',
+                'version-inputs', 'version', 'collect-compact'):
         commands.add_parser(cmd)
     for cmd in ('prepare', 'run'):
         commands.add_parser(cmd).add_argument('--lane', required=True, choices=LANES)
@@ -546,8 +548,10 @@ def main():
         checks()
     elif args.command == 'preflight':
         preflight()
-    elif args.command == 'compact':
-        run_compact()
+    elif args.command == 'version-inputs':
+        version_inputs()
+    elif args.command == 'version':
+        run_version()
     elif args.command == 'collect-compact':
         collect_compact()
     elif args.command == 'prepare':

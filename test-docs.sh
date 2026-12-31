@@ -560,23 +560,30 @@ contains 'cancellation request failed'
 [[ $(<"$tmp/summary") == 'Superseded main push: cancellation request failed for run 41.' ]]
 [[ $(<"$api_fixture/writes") == POST ]]
 
-results='{"documentation":{"result":"success"},"validation":{"result":"success","outputs":{"coverage":"full"}}}'
+export CHECK_EVENT=push
+results='{"documentation":{"result":"success"},"version":{"result":"success"},"validation":{"result":"success","outputs":{"coverage":"full"}}}'
+expect 0 env CHECK_EVENT=schedule RESULTS="$(jq '.version.result="skipped"' <<< "$results")" bash -eo pipefail "$aggregate_step"
 expect 0 env RESULTS="$results" bash -eo pipefail "$aggregate_step"
 expect 0 env RESULTS="$(jq '.validation.outputs.coverage="partial"' <<< "$results")" bash -eo pipefail "$aggregate_step"
 for mutation in '.documentation.result="skipped"' '.validation.result="cancelled"' \
                 'del(.validation.outputs.coverage)' '.validation.outputs.coverage="FULL"' \
-                'del(.documentation)' '.other={result:"success"}'; do
+                'del(.documentation)' '.other={result:"success"}' '.version.result="failure"' '.version.result="skipped"'; do
     expect 1 env RESULTS="$(jq "$mutation" <<< "$results")" bash -eo pipefail "$aggregate_step"
 done
 
-compact='{"documentation":{"result":"success","outputs":{"compact":"version","plan":"nonempty"}},"validation":{"result":"skipped"}}'
+compact='{"documentation":{"result":"success","outputs":{"compact":"version","plan":"nonempty","image":"same"}},"version":{"result":"success","outputs":{"image":"same","report":"version-result"}},"validation":{"result":"skipped"}}'
 expect 0 env RESULTS="$compact" bash -eo pipefail "$aggregate_step"
-expect 0 env RESULTS="$(jq '.documentation.outputs.compact="docs"' <<< "$compact")" bash -eo pipefail "$aggregate_step"
+expect 0 env RESULTS="$(jq '.documentation.outputs.compact="docs"|.version.outputs={}' <<< "$compact")" bash -eo pipefail "$aggregate_step"
+expect 0 env RESULTS="$(jq '.version.outputs.image="changed"|.validation={result:"success",outputs:{coverage:"full"}}' <<< "$compact")" bash -eo pipefail "$aggregate_step"
 for mutation in '.documentation.result="failure"' '.validation.result="cancelled"' \
                 '.documentation.outputs.compact="other"' 'del(.documentation.outputs.plan)' \
-                '.validation.result="success"' '.documentation.outputs.plan=""'; do
+                '.validation.result="success"' '.documentation.outputs.plan=""' '.version.result="skipped"' \
+                'del(.version.outputs.report)' '.version.outputs.image="changed"' '.version.result="failure"' \
+                '.version.outputs.image="changed"|.validation={result:"success",outputs:{coverage:"partial"}}'; do
     expect 1 env RESULTS="$(jq "$mutation" <<< "$compact")" bash -eo pipefail "$aggregate_step"
 done
+
+unset CHECK_EVENT
 
 mkdir "$tmp/amend"
 cd "$tmp/amend"

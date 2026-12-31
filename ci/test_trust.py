@@ -72,7 +72,7 @@ class Fixture:
         return Run(self, run_id, head, attempt, when, mode, event, package, reused or {}, unaffected)
 
     def publish_compact(self, run_id=100, head=SHA, attempt=1, *, when=NOW - 30, event='push',
-                        reused=None, unaffected=False, skipped_validation=False):
+                        reused=None, unaffected=False, skipped_validation=False, parallel=False):
         run = self.publish(run_id, head, attempt, when=when, event=event, package='not-needed',
                            reused=reused, unaffected=unaffected)
         del run.jobs[3:]
@@ -82,9 +82,17 @@ class Fixture:
         if skipped_validation:
             run.add_job('validation', conclusion='skipped')
         run.record['compact'] = True
+        producer = aggregate
+        if parallel:
+            run.record['parallel'] = True
+            aggregate['steps'][0] = step('Require every check', when - 2)
+            version_step = dict(step('Run units', when), started_at=date(when - 2))
+            if unaffected:
+                version_step.update(conclusion='skipped', started_at=None, completed_at=None)
+            producer = run.add_job(trust.VERSION, steps=[version_step])
         for unit in run.record['units'].values():
             if unit['outcome'] == 'executed':
-                unit['origin']['job_id'] = aggregate['id']
+                unit['origin']['job_id'] = producer['id']
         run.refresh()
         return run
 
@@ -322,6 +330,36 @@ class EvidenceTests(unittest.TestCase):
                     with self.assertRaises(error):
                         evidence.read(run.info)
 
+    def test_later_push_resolves_exact_parallel_version_origin(self):
+        fixture = Fixture()
+        previous = fixture.publish(98, '2' * 40, when=NOW - 80)
+        reused = {unit: result['origin'] for unit, result in previous.record['units'].items() if unit != 'version'}
+        parallel = fixture.publish_compact(99, OLD_SHA, when=NOW - 55, parallel=True, reused=reused)
+        origin = parallel.record['units']['version']['origin']
+        current = fixture.publish(package='not-needed', reused={'version': origin})
+        evidence = fixture.evidence()
+        self.assertEqual(evidence.origins(evidence.read(current.info))['version'], origin)
+
+        parallel.record['units']['version']['origin']['completed_at'] = date(NOW - 56)
+        parallel.refresh()
+        evidence = fixture.evidence()
+        self.assertNotIn('version', evidence.origins(evidence.read(current.info)))
+
+    def test_standard_accepts_version_skip_only_on_nonpush(self):
+        for event, package in (('workflow_dispatch', 'native'), ('push', 'universal'), ('push', 'not-needed')):
+            with self.subTest(event=event, package=package):
+                fixture = Fixture()
+                run = fixture.publish(event=event, package=package)
+                version = run.add_job(trust.VERSION, steps=[dict(step('Run units', NOW - 30), conclusion='skipped')])
+                run.refresh()
+                self.assertEqual(fixture.evidence().read(run.info, (event,)), run.record)
+                version['conclusion'] = 'skipped'
+                if event == 'push':
+                    with self.assertRaises(trust.InvalidEvidence):
+                        fixture.evidence().read(run.info)
+                else:
+                    self.assertEqual(fixture.evidence().read(run.info, (event,)), run.record)
+
     def test_compact_requires_first_attempt_main_push(self):
         for event, attempt in (('push', 2), ('workflow_dispatch', 1), ('schedule', 1), ('pull_request', 1)):
             with self.subTest(event=event, attempt=attempt):
@@ -414,6 +452,76 @@ class ReleaseEvidenceTests(unittest.TestCase):
                     self.verify(fixture, 0)
                     self.assertNotIn(f'{ROOT}/artifacts/{run.id * 10 + 2}/zip', fixture.calls)
 
+    def test_release_parallel_compact_proves_partial_but_not_a_package(self):
+        fixture = Fixture()
+        previous = fixture.publish(99, OLD_SHA)
+        reused = {unit: result['origin'] for unit, result in previous.record['units'].items() if unit != 'version'}
+        for docs_only in (False, True):
+            with self.subTest(docs_only=docs_only):
+                run = fixture.publish_compact(parallel=True, skipped_validation=True, unaffected=docs_only,
+                                              reused=None if docs_only else reused)
+                evidence = fixture.evidence()
+                record = evidence.read(run.info)
+                origins = {} if docs_only else {**reused, 'version': run.record['units']['version']['origin']}
+                self.assertEqual(evidence.origins(record), origins)
+                self.verify(fixture, 0)
+                self.assertNotIn(f'{ROOT}/artifacts/{run.id * 10 + 2}/zip', fixture.calls)
+
+    def test_release_blocks_invalid_parallel_compact_proof(self):
+        for case in ('false-marker', 'integer-marker', 'no-compact-marker', 'no-parallel-marker',
+                     'skipped-version-job', 'wrong-version-name', 'no-version-job', 'missing-version-step',
+                     'duplicate-version-step', 'wrong-origin-job', 'non-exact-origin-time', 'extra-executed-unit',
+                     'no-executed-unit', 'missing-gate', 'skipped-gate', 'missing-collect', 'dmg', 'docs-executed',
+                     'docs-no-version-step'):
+            with self.subTest(case=case):
+                fixture = Fixture()
+                docs_only = case.startswith('docs-')
+                previous = fixture.publish(99, OLD_SHA)
+                reused = {unit: result['origin'] for unit, result in previous.record['units'].items()
+                          if unit != 'version' and not (unit == 'core' and case == 'extra-executed-unit')}
+                run = fixture.publish_compact(parallel=True, unaffected=docs_only,
+                                              reused=None if docs_only else reused)
+                version = run.jobs[-1]
+                aggregate = run.jobs[0]
+                origin = run.record['units']['version']['origin']
+                if case == 'false-marker':
+                    run.record['parallel'] = False
+                elif case == 'integer-marker':
+                    run.record['parallel'] = 1
+                elif case == 'no-compact-marker':
+                    del run.record['compact']
+                elif case == 'no-parallel-marker':
+                    del run.record['parallel']
+                elif case == 'skipped-version-job':
+                    version['conclusion'] = 'skipped'
+                elif case == 'wrong-version-name':
+                    version['name'] = 'validation / Check version'
+                elif case == 'no-version-job':
+                    run.jobs.pop()
+                elif case in ('missing-version-step', 'docs-no-version-step'):
+                    version['steps'].clear()
+                elif case == 'duplicate-version-step':
+                    version['steps'].append(version['steps'][0])
+                elif case == 'wrong-origin-job':
+                    origin['job_id'] = aggregate['id']
+                elif case == 'non-exact-origin-time':
+                    origin['completed_at'] = version['steps'][0]['started_at']
+                elif case == 'no-executed-unit':
+                    run.record['units']['version'].update(outcome='reused', decision='reuse', duration_ms=0,
+                                                          origin=previous.record['units']['version']['origin'])
+                elif case == 'missing-gate':
+                    aggregate['steps'].pop(0)
+                elif case == 'skipped-gate':
+                    aggregate['steps'][0]['conclusion'] = 'skipped'
+                elif case == 'missing-collect':
+                    aggregate['steps'].pop()
+                elif case == 'dmg':
+                    run.add_artifact(f'dmg-{SHA}-1', 1002, b'unexpected DMG')
+                elif case == 'docs-executed':
+                    version['steps'][0]['conclusion'] = 'success'
+                run.refresh()
+                self.verify(fixture, 1)
+
     def test_release_blocks_invalid_compact_metadata_and_job_topology(self):
         for case in ('false-marker', 'integer-marker', 'no-marker', 'full', 'forced', 'native', 'artifact-id', 'dmg',
                      'wrong-producer', 'wrong-origin-sha', 'run-precedes-origin', 'outside-step', 'future-step',
@@ -491,7 +599,8 @@ class ReleaseEvidenceTests(unittest.TestCase):
                  'fork': ('head_repository', {'id': REPO_ID + 1}), 'pr': ('event', 'pull_request'),
                  'wrong-sha': ('head_sha', OLD_SHA), 'wrong-branch': ('head_branch', 'devel'),
                  'wrong-workflow': ('path', '.github/workflows/validation.yml')}
-        for case in (*cases, 'lookup-error', 'wrong-run', 'wrong-package', 'skipped', 'old-attempt', 'incomplete',
+        for case in (*cases, 'lookup-error', 'artifact-lookup-error', 'wrong-run', 'wrong-package', 'skipped',
+                     'old-attempt', 'incomplete',
                      'missing-proof', 'forged-proof-time', 'duplicate-artifact', 'package-sha', 'wrong-repo'):
             with self.subTest(case=case):
                 fixture = Fixture()
@@ -502,6 +611,10 @@ class ReleaseEvidenceTests(unittest.TestCase):
                     summary[key] = value
                 elif case == 'lookup-error':
                     del fixture.responses[RUNS]
+                elif case == 'artifact-lookup-error':
+                    del fixture.responses[run.artifacts_path]
+                    self.verify(fixture, 1)
+                    continue
                 elif case == 'wrong-run':
                     run.info['id'] += 1
                 elif case == 'wrong-package':
