@@ -400,6 +400,31 @@ class ReleaseEvidenceTests(unittest.TestCase):
                     watch.assert_not_called()
             self.assertEqual(output.read_text() if output.exists() else '', expected_output)
 
+    def test_only_the_optional_cancellation_job_may_skip_on_full_push(self):
+        fixture = Fixture()
+        run = fixture.publish()
+        cancel = next(job for job in run.jobs if job['name'] == trust.SUPERSEDED)
+        cancel['conclusion'] = 'skipped'
+        self.verify(fixture, 0, 'run=100\nartifact=1002\n')
+        for bad in ('failure', 'cancelled'):
+            cancel['conclusion'] = bad
+            self.verify(fixture, 1)
+        cancel['conclusion'] = 'skipped'
+        cancel['name'] = 'validation / ' + trust.SUPERSEDED
+        self.verify(fixture, 1)
+
+    def test_compact_push_accepts_skipped_cancellation_not_missing_or_failed(self):
+        fixture = Fixture()
+        run = fixture.publish_compact(parallel=True, unaffected=True)
+        cancel = next(job for job in run.jobs if job['name'] == trust.SUPERSEDED)
+        cancel['conclusion'] = 'skipped'
+        self.verify(fixture, 0)
+        cancel['conclusion'] = 'failure'
+        self.verify(fixture, 1)
+        run.jobs.remove(cancel)
+        run.refresh()
+        self.verify(fixture, 1)
+
     def test_release_reuses_only_verified_complete_package(self):
         fixture = Fixture()
         fixture.publish()

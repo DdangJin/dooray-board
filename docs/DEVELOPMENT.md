@@ -242,10 +242,11 @@ Every run checks documentation, shell syntax, invariants, images and the selecti
 - The compact record uses no intermediate uploads and cannot supply a release package. A failed check on either runner fails CI.
 - In the standard workflow, each of three macOS jobs pairs a complete Swift test target with selected shell units. Compile caches never replace a test result. Matching unsigned CPU slices still undergo source, digest and architecture checks before signing.
   When both run, the shell log follows the Swift log so test names stay intact. Use the summary durations, not log order, to compare concurrent work.
-- Only **Cancel superseded main push** has `actions: write`. It uses no checkout and checks the immediate predecessor, documentation range, current tip, tags and active releases before requesting cancellation. PR cancellation is confined to the same PR.
+- Only **Cancel superseded main push** has `actions: write`. It starts only if the documentation history shows the previous `main` push queued or running on its first attempt.
+  Without a checkout, it rechecks the candidate, ancestry, current tip, tags and active releases before requesting cancellation. PR cancellation is confined to the same PR.
 - Checkouts do not retain credentials. Only **Publish verified release** has `contents: write`. Verification and rehearsal are read-only.
 
-Release waits for the latest exact-SHA `main` push. Reuse requires every job to succeed, a fresh **Full validation proof** for all 13 executions, and the same attempt's Universal DMG ID and digest.
+Release waits for the latest exact-SHA `main` push. Reuse requires every validation job to succeed, a fresh **Full validation proof** for all 13 executions, and the same attempt's Universal DMG ID and digest. Only the cancellation job may be skipped.
 Partial, legacy, absent or expired proof requires fresh full validation and packaging. Failed or cancelled CI and inconsistent provenance block the release.
 CI checks each non-merge commit in the push or PR range, not the combined diff.
 For a new `main` ref, CI checks the push event's commit list against the checked-out tip.

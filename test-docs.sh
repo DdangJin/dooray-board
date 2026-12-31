@@ -399,7 +399,7 @@ cat > "$api_fixture/bin/gh" <<'GH'
 set -euo pipefail
 printf '%s\n' "$*" >> "$API_FIXTURE/calls"
 case "$*" in
-    'api repos/fixture/repo/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100&page=1')
+    'api repos/fixture/repo/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page=1')
         [[ $SCENARIO != lookup-failed ]] || exit 1
         cat "$API_FIXTURE/history"
         ;;
@@ -473,20 +473,43 @@ candidate() {
     }'
 }
 docs_push() {
+    : > "$tmp/route-output"
     env PATH="$api_fixture/bin:$PATH" API_FIXTURE="$api_fixture" SCENARIO="${3-}" \
-        REPO=fixture/repo REPO_ID=3 RUN_NUMBER=5 EVENT=push FORCED="${4:-false}" \
+        REPO=fixture/repo REPO_ID=3 RUN_NUMBER=5 EVENT=push FORCED="${4:-false}" GITHUB_OUTPUT="$tmp/route-output" \
         BEFORE="$1" SHA="$2" bash -eo pipefail "$docs_step"
 }
 
 # A valid implementation push starts after a successful pre-policy run. Do
 # not recheck that run's old undocumented commit or require a validation ZIP.
-candidate "$bad_root" | jq '{workflow_runs:[(.status="completed" | .conclusion="success")]}' > "$api_fixture/history"
+candidate "$bad_root" | jq '{workflow_runs:[(.run_number=3 | .status="completed" | .conclusion="success")]}' > "$api_fixture/history"
 git read-tree "$bad_root"
 put docs/DEVELOPMENT.md 'Introduce the CI policy'
 first_policy_tip=$(make_commit 'Introduce the CI policy' -p "$bad_root")
 git update-ref HEAD "$first_policy_tip"
 expect 0 docs_push "$bad_root" "$first_policy_tip"
 rejects "docs-check: $bad_root:"
+[[ ! -s $tmp/route-output ]] || exit 1
+
+# An active predecessor is only a hint to start the isolated cancellation job.
+candidate "$first_policy_tip" > "$api_fixture/candidate"
+git read-tree "$first_policy_tip"
+put docs/DEVELOPMENT.md 'Subsequent change'
+next_tip=$(make_commit 'Another documented change' -p "$first_policy_tip")
+git update-ref HEAD "$next_tip"
+cp "$api_fixture/history" "$tmp/success-only"
+for mutation in '.' '.status="queued"' '.status="completed"|.conclusion="failure"' \
+                '.status="completed"|.conclusion="cancelled"' '.run_attempt=2' '.head_repository.id=9' \
+                '.head_sha="other"' '.run_number=5' '.event="workflow_dispatch"' '.head_branch="other"' \
+                '.path=".github/workflows/release.yml"'; do
+    jq "$mutation" "$api_fixture/candidate" | jq -s '.[1].workflow_runs += [.[0]] | .[1]' - "$tmp/success-only" > "$api_fixture/history"
+    expect 0 docs_push "$first_policy_tip" "$next_tip"
+    case $mutation in
+        '.'|'.status="queued"') expected=cancel_candidate=true ;;
+        *) expected='' ;;
+    esac
+    [[ $(<"$tmp/route-output") == "$expected" ]] || { echo "Wrong cancellation routing: $mutation" >&2; exit 1; }
+done
+mv "$tmp/success-only" "$api_fixture/history"
 
 # The last success predates BEFORE: an uncovered, potentially cancelled,
 # intervening commit must still fail, even though the tip alone passes.

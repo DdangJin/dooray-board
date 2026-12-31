@@ -179,6 +179,12 @@ def concluded(job, result):
     return job is not None and job.get('status') == 'completed' and job.get('conclusion') == result
 
 
+def job_passed(job):
+    # Cancellation is maintenance, not a validation producer. A missing job,
+    # a failed cancellation or a namespaced look-alike must still fail.
+    return concluded(job, 'success') or (concluded(job, 'skipped') and job['name'] == SUPERSEDED)
+
+
 def skipped_matrix(jobs_by_name, expanded, collapsed):
     names = jobs_by_name.keys()
     skipped = names & (expanded | collapsed)
@@ -358,7 +364,7 @@ class Evidence:
             if parallel:
                 required_jobs.add(VERSION)
             require(all(name == job['name'] and
-                        ((name in required_jobs and concluded(job, 'success')) or
+                        ((name in required_jobs and job_passed(job)) or
                          (name == 'validation' and concluded(job, 'skipped')))
                         for name, job in result.items()) and required_jobs <= result.keys(),
                     'Missing or unexpected compact validation jobs')
@@ -373,7 +379,7 @@ class Evidence:
             required_jobs = {AGGREGATE, COLLECT, 'Documentation policy', 'Documentation per commit'}
             if event == 'push':
                 required_jobs.add(SUPERSEDED)
-            require(all(concluded(result.get(name), 'success') for name in required_jobs),
+            require(all(job_passed(result.get(name)) for name in required_jobs),
                     'Unsuccessful aggregate, collector or documentation job')
             successful_step(result[COLLECT], 'Collect results')
         steps, executed, unaffected = {}, set(), set()
@@ -457,8 +463,8 @@ class Evidence:
             if record['package'] == 'native':
                 successful_step(result['Check ui'], 'Check native release build when not packaging')
         if event != 'push':
-            skips.update((SUPERSEDED, VERSION))
-        require(all(concluded(job, 'success') or (name in skips and concluded(job, 'skipped'))
+            skips.add(VERSION)
+        require(all(job_passed(job) or (name in skips and concluded(job, 'skipped'))
                     for name, job in result.items()), 'Unsuccessful or unexpectedly skipped CI job')
         if record['full'] and universal:
             successful_step(result[COLLECT], 'Full validation proof')
@@ -492,8 +498,8 @@ class Evidence:
             raise UnavailableEvidence('CI did not prove full Universal validation')
         key = (record['run_id'], record['attempt'], record['sha'], 'push')
         require(self.records.get(key) is record, 'Unverified release validation record')
-        require(all(concluded(job, 'success') for job in self.job_lists[key].values()),
-                'Full release validation requires all jobs to succeed')
+        require(all(job_passed(job) for job in self.job_lists[key].values()),
+                'Full release validation requires all validation jobs to succeed')
         for unit in record['units'].values():
             fresh(unit['origin']['completed_at'], self.now)
         artifact = self.artifact(key[0], key[2], f'dmg-{key[2]}-{key[1]}')
