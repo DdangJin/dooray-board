@@ -993,6 +993,59 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertEqual(cancelCalls, 2)
     }
 
+    func testReturningDisplayMenuCannotReplaceReopenedEscape() throws {
+        @MainActor final class Tracking {
+            var registrations = 0
+            weak var panel: QuickControlPanel?
+            var escape: (@MainActor () -> Void)?
+            var menu: NSMenu?
+            var reopened = false
+        }
+        let tracking = Tracking()
+        let panel = QuickControlPanel(callbacks: QuickControlCallbacks(), registerEscapeDismiss: { handler in
+            tracking.registrations += 1
+            tracking.escape = handler
+            return { tracking.escape = nil }
+        })
+        defer { panel.dismiss() }
+        let state = makeFontScaleState(percent: 100)
+        @MainActor func show() {
+            tracking.panel?.show(anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24), state: state,
+                       visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 775))
+        }
+        tracking.panel = panel
+        show()
+        let button = try XCTUnwrap(collectSubviews(ofType: PillActionButton.self, in: XCTUnwrap(panel.contentView))
+            .first { $0.toolTip?.hasPrefix("알림을 표시할 모니터 변경") == true })
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
+        ) { notification in
+            nonisolated(unsafe) let candidate = notification.object as? NSMenu
+            MainActor.assumeIsolated {
+                guard let menu = candidate, menu.items.first?.target === tracking.panel, tracking.menu == nil else { return }
+                tracking.menu = menu
+                let timer = Timer(timeInterval: 0, repeats: false) { _ in
+                    MainActor.assumeIsolated {
+                        guard let panel = tracking.panel else { return }
+                        XCTAssertNil(tracking.escape)
+                        panel.dismiss()
+                        XCTAssertTrue(panel.ignoresMouseEvents)
+                        show()
+                        tracking.reopened = true
+                        tracking.menu?.cancelTrackingWithoutAnimation()
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        XCTAssertTrue(button.accessibilityPerformPress())
+        XCTAssertTrue(tracking.reopened)
+        XCTAssertEqual(tracking.registrations, 2)
+        try XCTUnwrap(tracking.escape)()
+        XCTAssertFalse(panel.isVisible)
+    }
+
     func testQueuedEscapeCannotDismissAReopenedQuickControlPanel() async throws {
         var registeredEscape: (@MainActor () -> Void)?
         let panel = QuickControlPanel(

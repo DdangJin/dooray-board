@@ -558,34 +558,62 @@ public final class AppSessionCoordinator {
         case startup, change, resume
     }
 
+    private var observingDisplays = false
+    private var displayChangePending = false
+    private var unlockPending = false
+    private var wakePending = false
+
     package func handleDisplayConfigurationChange() {
-        guard !engine.snapshot.isDisplaySleeping else { return }
+        guard observingDisplays || !engine.snapshot.isDisplaySleeping else { return }
         applyDisplayConfiguration(.change)
     }
 
-    private func applyDisplayConfiguration(_ observation: DisplayObservation) {
-        overlayCoordinator.withCurrentDisplays { displays in
-            withObservedFocus {
-                let effects = engine.activateDisplayProfile(for: displays)
-                syncTargetDisplayIdentity(with: displays)
-                if observation != .resume { logDisplayResolution(observation, displays: displays) }
-                switch effects {
-                case nil:
-                    if observation != .resume {
-                        overlayCoordinator.relayoutIfNeeded()
-                        onStatusIconNeedsUpdate?()
-                    }
-                case let effects?:
-                    overlayCoordinator.prepareForDisplayProfileChange()
-                    if !effects.isEmpty {
-                        applyEffects(effects, refreshStatus: true)
-                    } else if engine.snapshot.displayMode == .dedicatedBoard {
-                        applyEffects([.renderBoard(engine.snapshot)], refreshStatus: true)
-                    } else {
-                        overlayCoordinator.refreshAppearance()
-                        onStatusIconNeedsUpdate?()
-                    }
+    private func applyDisplayConfiguration(_ initial: DisplayObservation) {
+        if observingDisplays {
+            displayChangePending = true
+            overlayCoordinator.prepareForDisplayObservation(pending: true)
+            return
+        }
+        observingDisplays = true
+        defer { observingDisplays = false }
+        var observation = initial
+        repeat {
+            displayChangePending = false
+            let unlock = unlockPending
+            let wake = wakePending
+            unlockPending = false
+            wakePending = false
+            overlayCoordinator.prepareForDisplayObservation()
+            overlayCoordinator.withCurrentDisplays { displays in
+                updateDisplayProfile(observation, displays: displays)
+                if unlock { finishUnlock() }
+                if wake { finishWake() }
+            }
+            // Only the outer scope can release the cached display list.
+            observation = unlockPending || wakePending ? .resume : .change
+        } while displayChangePending
+    }
+
+    private func updateDisplayProfile(_ observation: DisplayObservation, displays: [DisplayDescriptor]) {
+        withObservedFocus {
+            let effects = engine.activateDisplayProfile(for: displays)
+            syncTargetDisplayIdentity(with: displays)
+            if observation != .resume { logDisplayResolution(observation, displays: displays) }
+            guard let effects else {
+                if observation != .resume {
+                    overlayCoordinator.relayoutIfNeeded()
+                    onStatusIconNeedsUpdate?()
                 }
+                return
+            }
+            overlayCoordinator.prepareForDisplayProfileChange()
+            if !effects.isEmpty {
+                applyEffects(effects, refreshStatus: true)
+            } else if engine.snapshot.displayMode == .dedicatedBoard {
+                applyEffects([.renderBoard(engine.snapshot)], refreshStatus: true)
+            } else {
+                overlayCoordinator.refreshAppearance()
+                onStatusIconNeedsUpdate?()
             }
         }
     }
@@ -618,21 +646,23 @@ public final class AppSessionCoordinator {
     public func handleScreenUnlocked() {
         // Unlock may restore due snoozes before a queued Focus callback arrives.
         refreshSyncedFocusState()
-        overlayCoordinator.withCurrentDisplays { _ in
-            applyDisplayConfiguration(.resume)
-            let effects = engine.setScreenLocked(false)
-            let hasRenderBoard = effects.contains {
-                if case .renderBoard = $0 { return true }
-                return false
-            }
-            overlayCoordinator.setScreenLocked(false, renderIfEligible: !hasRenderBoard)
-            applyEffects(effects)
+        unlockPending = true
+        applyDisplayConfiguration(.resume)
+    }
+
+    private func finishUnlock() {
+        let effects = engine.setScreenLocked(false)
+        overlayCoordinator.setScreenLocked(false, renderIfEligible: false)
+        applyEffects(effects)
+        if !effects.contains(where: { if case .renderBoard = $0 { return true }; return false }) {
+            overlayCoordinator.relayoutIfNeeded()
         }
         handlePauseStateTransition()
         overlayCoordinator.refreshClock()
     }
 
     public func handleDisplaySleeping() {
+        guard !engine.snapshot.isDisplaySleeping else { return }
         threadReplyWatcher?.setDisplaySleeping(true)
         focusWatcher.setDisplaySleeping(true)
         applyEffects(engine.setDisplaySleeping(true))
@@ -643,18 +673,20 @@ public final class AppSessionCoordinator {
         threadReplyWatcher?.setDisplaySleeping(false)
         focusWatcher.setDisplaySleeping(false)
         refreshSyncedFocusState()
+        wakePending = true
+        applyDisplayConfiguration(.resume)
+    }
+
+    private func finishWake() {
         let wasDisplaySleeping = engine.snapshot.isDisplaySleeping
-        overlayCoordinator.withCurrentDisplays { _ in
-            applyDisplayConfiguration(.resume)
-            overlayCoordinator.setDisplaySleeping(false)
-            applyEffects(engine.setDisplaySleeping(false))
-            handlePauseStateTransition(refreshStatus: false)
-            pruneExpiredNotifications()
-            overlayCoordinator.relayoutIfNeeded()
-            overlayCoordinator.refreshClock()
-            // Recent rows distinguish visible banners from replay candidates after layout.
-            onStatusIconNeedsUpdate?()
-        }
+        overlayCoordinator.setDisplaySleeping(false)
+        applyEffects(engine.setDisplaySleeping(false))
+        handlePauseStateTransition(refreshStatus: false)
+        pruneExpiredNotifications()
+        overlayCoordinator.relayoutIfNeeded()
+        overlayCoordinator.refreshClock()
+        // Recent rows distinguish visible banners from replay candidates after layout.
+        onStatusIconNeedsUpdate?()
         if !wasDisplaySleeping {
             // A system wake may arrive without a preceding display-sleep event.
             rescheduleMaintenanceIfAwake()

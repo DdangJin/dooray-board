@@ -34,6 +34,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var screenObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var sleepDisplayObserver: NSObjectProtocol?
+    private var sleepSystemObserver: NSObjectProtocol?
     private var wakeDisplayObserver: NSObjectProtocol?
     private var clockChangeObserver: NSObjectProtocol?
     private var tzChangeObserver: NSObjectProtocol?
@@ -337,6 +338,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         if let sleepDisplayObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepDisplayObserver) }
+        if let sleepSystemObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepSystemObserver) }
         if let wakeDisplayObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeDisplayObserver) }
         if let clockChangeObserver { NotificationCenter.default.removeObserver(clockChangeObserver) }
         if let tzChangeObserver { NotificationCenter.default.removeObserver(tzChangeObserver) }
@@ -366,6 +368,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     // MARK: - System Observers
 
+    func handleScreenParametersChanged() {
+        quickControlPanel?.dismiss()
+        sessionCoordinator.handleDisplayConfigurationChange()
+    }
+
+    func handleScreensSleeping() {
+        quickControlPanel?.dismiss()
+        guard !engine.snapshot.isDisplaySleeping else { return }
+        maintenanceTimer.cancel()
+        logger.setMemoryMonitoring(false)
+        sessionCoordinator.handleDisplaySleeping()
+    }
+
+    func handleScreensWaking() {
+        quickControlPanel?.dismiss()
+        logger.setMemoryMonitoring(true)
+        sessionCoordinator.handleDisplayOrSystemWake()
+    }
+
     private func installSystemObservers() {
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -373,7 +394,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.sessionCoordinator.handleDisplayConfigurationChange()
+                self?.handleScreenParametersChanged()
             }
         }
 
@@ -385,22 +406,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.logger.log("app", "woke")
-                self.sessionCoordinator.handleDisplayOrSystemWake()
+                self.handleScreensWaking()
             }
         }
 
-        sleepDisplayObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.screensDidSleepNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.maintenanceTimer.cancel()
-                self.logger.setMemoryMonitoring(false)
-                self.sessionCoordinator.handleDisplaySleeping()
-            }
+        let sleep: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleScreensSleeping() }
         }
+        sleepDisplayObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main, using: sleep
+        )
+        sleepSystemObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main, using: sleep
+        )
 
         wakeDisplayObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.screensDidWakeNotification,
@@ -408,8 +426,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.logger.setMemoryMonitoring(true)
-                self?.sessionCoordinator.handleDisplayOrSystemWake()
+                self?.handleScreensWaking()
             }
         }
 

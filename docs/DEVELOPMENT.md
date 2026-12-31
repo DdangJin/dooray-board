@@ -151,6 +151,8 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
   - Select the profile using the complete logical display UUID set before updating the saved target's numeric ID or placing any surface. Keep profile writes suspended across an incomplete observation.
   - Startup, screen changes and resume share that order. The CLI override affects placement, not saved target validation. Cancel an old panel's unfinished move before presenting the new profile; deferred first placement must not overwrite saved geometry.
   - Display controls submit the UUID of the listed choice, not a fresh lookup by numeric ID when the click is handled.
+  - Keep input disabled until placement completes. Retain the outgoing panel in tests: neither a delayed animation completion nor a second presentation request may make a closed panel interactive.
+  - Check nested display notifications with a changed list, not just a repeated callback. A continuous full-screen board keeps its window number; a move or resize must not cross profiles.
 - **Korean copy**: always use natural counters (`"대화방 N개"`, `"BOT N건"`, `"중요 N건"`, `"숨긴 대화방 관리"`); never abbreviate room counts with a bare `"방"` suffix.
 
 ### Grouped banner invariants

@@ -94,6 +94,38 @@ final class OffscreenAppKitUITests: XCTestCase {
         XCTAssertFalse(panel.isMainWindow)
     }
 
+    func testNonActivatingOverlayAcceptsInputOnlyWhilePresented() {
+        let panel = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: 400, height: 220))
+        defer { panel.orderOut(nil) }
+
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertTrue(panel.ignoresMouseEvents, "An unordered panel must start with input disabled")
+
+        panel.showWithoutActivating()
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+        XCTAssertFalse(panel.isKeyWindow)
+        XCTAssertFalse(panel.isMainWindow)
+
+        panel.orderOut(nil)
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertTrue(panel.ignoresMouseEvents, "Ordering out must withdraw input")
+
+        panel.showWithoutActivating()
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertFalse(panel.ignoresMouseEvents, "Ordering out is reversible")
+        XCTAssertFalse(panel.isKeyWindow)
+        XCTAssertFalse(panel.isMainWindow)
+
+        panel.close()
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+
+        panel.showWithoutActivating()
+        XCTAssertFalse(panel.isVisible, "A stale show request must not reopen a closed panel")
+        XCTAssertTrue(panel.ignoresMouseEvents)
+    }
+
     func testAccessibleCardContainerAndChildControl() {
         let container = AccessibleCardContainerView(frame: NSRect(x: 0, y: 0, width: 320, height: 140))
         container.accessibilitySummary = "프로덕션 배포방 알림 1건"

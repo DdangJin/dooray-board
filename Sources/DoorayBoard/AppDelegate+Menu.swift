@@ -124,7 +124,7 @@ extension AppDelegate {
     }
 
     private func toggleQuickControlPanel(anchorScreenRect: NSRect, anchorView: NSView?) {
-        guard !engine.snapshot.isScreenLocked else { return }
+        guard !engine.snapshot.isScreenLocked, !engine.snapshot.isDisplaySleeping else { return }
         if let existing = quickControlPanel, existing.isVisible {
             existing.dismiss()
             (anchorView as? PillActionButton)?.syncHoverFromCursor()

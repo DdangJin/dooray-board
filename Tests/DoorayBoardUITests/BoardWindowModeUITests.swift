@@ -908,6 +908,8 @@ final class BoardWindowModeUITests: XCTestCase {
         box.displays = [smaller]
         snapshot.isDisplaySleeping = true
         coordinator.apply([.renderBoard(snapshot)])
+        XCTAssertFalse(panel.isVisible, "The sleep snapshot must withdraw the panel before the sleep callback")
+        XCTAssertTrue(panel.ignoresMouseEvents)
         XCTAssertFalse(panel.isWindowInteractionActive, "The engine's sleep snapshot must cancel resize")
         XCTAssertEqual(panel.cardViewsForTesting.count, 2, "Cancellation releases deferred card layout")
         let fitted = DisplayRect(x: -5000, y: -4800, width: 900, height: 500)
@@ -915,8 +917,13 @@ final class BoardWindowModeUITests: XCTestCase {
         coordinator.setDisplaySleeping(true)
 
         coordinator.setDisplaySleeping(false)
+        XCTAssertFalse(panel.isVisible, "The sleep callback alone cannot present a panel with a sleeping snapshot")
+        XCTAssertTrue(panel.ignoresMouseEvents)
         snapshot.isDisplaySleeping = false
         coordinator.apply([.renderBoard(snapshot)])
+        XCTAssertTrue(coordinator.boardPanelForTesting === panel)
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertFalse(panel.ignoresMouseEvents)
         XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted)
         panel.finishWindowInteractionForTesting()
         XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "A delayed mouse-up must not change the fit")
@@ -960,17 +967,78 @@ final class BoardWindowModeUITests: XCTestCase {
         panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: 1400, y: 20), finish: false)
         XCTAssertEqual(panel.frame.minX, -3600)
         coordinator.setDisplaySleeping(true)
+        XCTAssertFalse(panel.isVisible, "The sleep callback must withdraw the panel before the sleep snapshot")
+        XCTAssertTrue(panel.ignoresMouseEvents)
         XCTAssertFalse(panel.isWindowInteractionActive)
         XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "Undo the uncommitted drag at sleep, even before a relayout")
 
         panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: 1200, y: 0))
         XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "Do not start a fresh drag during sleep")
 
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        XCTAssertFalse(panel.isVisible, "An awake snapshot cannot present the panel during display sleep")
+        XCTAssertTrue(panel.ignoresMouseEvents)
+
         coordinator.setDisplaySleeping(false)
+        XCTAssertFalse(panel.isVisible, "Wait for placement before restoring input")
+        XCTAssertTrue(panel.ignoresMouseEvents)
         box.displays = [displayA, displayB]
         coordinator.relayoutIfNeeded()
+        XCTAssertTrue(coordinator.boardPanelForTesting === panel)
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertFalse(panel.ignoresMouseEvents)
         panel.finishWindowInteractionForTesting()
         XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Restore the saved geometry, not the temporary fit")
+    }
+
+    func testHiddenRenderDuringBoardCreationDoesNotLeaveAVisiblePanel() {
+        assertBoardCreationIsInterrupted { coordinator, snapshot in
+            var hidden = snapshot
+            hidden.isBoardHidden = true
+            coordinator.apply([.renderBoard(hidden)])
+        }
+    }
+
+    func testStopDuringBoardCreationDoesNotLeaveAVisiblePanel() {
+        assertBoardCreationIsInterrupted { coordinator, _ in
+            coordinator.stop()
+        }
+    }
+
+    private func assertBoardCreationIsInterrupted(
+        by interrupt: @escaping (OverlayCoordinator, BoardSnapshot) -> Void,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        var settings = windowSettings(target: displayA)
+        settings.boardPlacement = .fullScreen
+        let snapshot = boardSnapshot()
+        let previousWindows = Set(NSApp.windows.map(ObjectIdentifier.init))
+        weak var runningCoordinator: OverlayCoordinator?
+        var didInterrupt = false
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { [displayA] in [displayA] },
+            settingsProvider: { settings },
+            motionInputProvider: {
+                if !didInterrupt, let runningCoordinator {
+                    didInterrupt = true
+                    interrupt(runningCoordinator, snapshot)
+                }
+                return AccessibilityMotionInput(reduceMotion: true)
+            },
+            snoozeOptionsProvider: { [] }
+        )
+        runningCoordinator = coordinator
+        defer { coordinator.stop() }
+
+        coordinator.apply([.renderBoard(snapshot)])
+        let newPanels = NSApp.windows.compactMap { $0 as? DedicatedBoardPanel }
+            .filter { !previousWindows.contains(ObjectIdentifier($0)) }
+        defer { newPanels.filter(\.isVisible).forEach { $0.orderOut(nil) } }
+
+        XCTAssertTrue(didInterrupt, "The rendering callback must run", file: file, line: line)
+        XCTAssertNil(coordinator.boardPanelForTesting, file: file, line: line)
+        XCTAssertTrue(newPanels.allSatisfy { !$0.isVisible }, file: file, line: line)
     }
 
     func testSelectingDifferentMonitorWithReusedIDDoesNotRestoreOldFrame() throws {

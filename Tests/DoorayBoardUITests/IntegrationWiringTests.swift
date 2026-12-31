@@ -1165,6 +1165,72 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertEqual(panel.coalescedMessageCount, 3)
     }
 
+    func testInterruptedBannerTransitionsNeverRestoreStaleInput() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let screen = try XCTUnwrap(NSScreen.screens.max { $0.frame.maxX < $1.frame.maxX })
+        let area = DisplayRect(x: screen.frame.maxX - 17, y: screen.frame.midY - 300, width: 1280, height: 600)
+        let display = DisplayDescriptor(displayId: 1, name: "Test", frame: area, visibleFrame: area, isPrimary: true)
+        let settings = MemorySettings(SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        settings.update { $0.bannerPosition = .topLeft }
+        final class Motion { var reduced = false }
+        let motion = Motion()
+        for interruption in ["sleep", "profile", "motion"] {
+            motion.reduced = false
+            let overlay = OverlayCoordinator(
+                displaysProvider: { [display] }, settingsProvider: { settings.load() },
+                motionInputProvider: { AccessibilityMotionInput(reduceMotion: motion.reduced) }
+            )
+            defer { overlay.stop() }
+            let note = DoorayNotification(title: "Test", subtitle: nil, body: "Body", deliveredDate: Date(),
+                                          isTest: false, channelId: "101", channelSeq: 1)
+            overlay.apply([.showBanner(note)])
+            let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
+            XCTAssertTrue(panel.frame.intersects(screen.frame))
+            XCTAssertTrue(panel.isArriving)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            let old = panel.beginArrival()
+            panel.setSpaceHidden(true)
+            panel.finishArrival(old)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            panel.setSpaceHidden(false)
+            let current = panel.beginArrival()
+            panel.finishArrival(old)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            panel.finishArrival(current)
+            XCTAssertFalse(panel.ignoresMouseEvents)
+            let profile = panel.beginArrival()
+            overlay.prepareForDisplayObservation()
+            overlay.prepareForDisplayProfileChange()
+            panel.finishArrival(profile)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            overlay.relayoutIfNeeded()
+            XCTAssertFalse(panel.ignoresMouseEvents)
+            let sleeping = panel.beginArrival()
+            overlay.setDisplaySleeping(true)
+            panel.finishArrival(sleeping)
+            panel.ensureAlwaysOnTop()
+            XCTAssertFalse(panel.isVisible)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            overlay.setDisplaySleeping(false)
+            XCTAssertTrue(panel.isVisible)
+            XCTAssertFalse(panel.ignoresMouseEvents)
+            let closing = panel.beginArrival()
+            try XCTUnwrap(panel.onDismissRequested)(panel)
+            panel.finishArrival(closing)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            XCTAssertTrue(panel.isVisible)
+            switch interruption {
+            case "sleep": overlay.setDisplaySleeping(true)
+            case "profile": overlay.prepareForDisplayProfileChange()
+            default:
+                motion.reduced = true
+                overlay.refreshAppearance()
+            }
+            XCTAssertFalse(panel.isVisible)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+        }
+    }
+
     func testPrivacyProtectsBannerDuringAnimatedDismissal() throws {
         let screen = try XCTUnwrap(NSScreen.screens.first, "The dismissal animation needs a connected display")
         let area = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)

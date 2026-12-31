@@ -87,6 +87,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private var clockTimerFireInterval: TimeInterval?
     private var expandedCardIds: Set<UUID> = []
     private var isDisplaySleeping = false
+    override var allowsOverlayInput: Bool { !isDisplaySleeping }
     private var isOcclusionVisible = false
     private var cardAnimationsPaused: Bool { isDisplaySleeping || !isOcclusionVisible }
     private var isHeaderHovered = false
@@ -246,7 +247,6 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         self.isMovable = false
         self.isMovableByWindowBackground = false
         self.acceptsMouseMovedEvents = true
-        self.ignoresMouseEvents = false
         self.delegate = self
 
         buildShell(size: frame.size)
@@ -281,6 +281,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     override public func close() {
+        retireInput()
         delegate = nil
         windowInteraction = nil
         clockTimer.invalidate()
@@ -496,6 +497,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     private func handleWindowModeMouseEvent(_ event: NSEvent) {
+        guard !isRetired, !isDisplaySleeping else { return }
         switch event.type {
         case .leftMouseDown:
             // A never-key panel is not raised by AppKit on click; raise it like a normal window would be.

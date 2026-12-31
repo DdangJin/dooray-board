@@ -157,6 +157,32 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var isClosing = false
     private var isDisplaySleeping = false
     var awaitingPresentation = false
+    private var arrivalGeneration: UInt = 0
+    private(set) var isArriving = false
+
+    override var allowsOverlayInput: Bool {
+        !awaitingPresentation && !isSpaceHidden && !isOrderedOut && !isDisplaySleeping && !isArriving
+    }
+
+    func beginArrival() -> UInt {
+        suspendInput()
+        arrivalGeneration &+= 1
+        isArriving = true
+        return arrivalGeneration
+    }
+
+    func finishArrival(_ generation: UInt) {
+        guard isArriving, generation == arrivalGeneration, !isRetired else { return }
+        isArriving = false
+        resumeInputIfPresented()
+    }
+
+    func cancelArrival() {
+        guard isArriving else { return }
+        arrivalGeneration &+= 1
+        isArriving = false
+        if !isRetired { alphaValue = 1 }
+    }
     private(set) var navigating = false
     private(set) var isExpanded = false
     private(set) var isSpaceHidden = false
@@ -218,12 +244,20 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     func setDisplaySleeping(_ sleeping: Bool) {
         guard isDisplaySleeping != sleeping else { return }
         isDisplaySleeping = sleeping
+        if sleeping {
+            suspendInput()
+            cancelArrival()
+        }
         syncPauseState()
     }
 
     func setSpaceHidden(_ hidden: Bool) {
         guard isSpaceHidden != hidden else { return }
         isSpaceHidden = hidden
+        if hidden {
+            suspendInput()
+            cancelArrival()
+        }
         syncPauseState()
         if hidden {
             releasePreview()
@@ -498,7 +532,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         self.hasShadow = true
         self.isMovable = false
         self.acceptsMouseMovedEvents = true
-        self.ignoresMouseEvents = false
 
         buildUI()
         applyMeasuredFrame(NSRect(origin: frame.origin, size: cardSize), display: false)
@@ -515,7 +548,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     public func ensureAlwaysOnTop() {
-        guard !isClosing, !awaitingPresentation, !isSpaceHidden else { return }
+        guard !isClosing, !isRetired, isVisible, allowsOverlayInput else { return }
         let targetLevel = Self.alwaysOnTopLevel
         if level != targetLevel {
             level = targetLevel
@@ -811,13 +844,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     public func markClosing() {
+        retireInput()
+        cancelArrival()
         onHideBannerStackRequested = nil
         clearExpansion()
         persistentMediaPreview?.animates = false
         isClosing = true
         trackingContextMenu?.cancelTracking()
         persistentCloseButton?.isEnabled = false
-        ignoresMouseEvents = true
         cancelTimer()
     }
 
@@ -834,12 +868,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     override public func orderOut(_ sender: Any?) {
+        suspendInput()
         isOrderedOut = true
+        cancelArrival()
         trackingContextMenu?.cancelTracking()
         super.orderOut(sender)
     }
 
     override public func close() {
+        retireInput()
         markClosing()
         releasePreview()
         super.close()

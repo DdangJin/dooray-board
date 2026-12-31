@@ -46,6 +46,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private weak var navigationTarget: BannerPanel?
     private let pendingFocus = WorkItemBox()
     private var boardPanel: DedicatedBoardPanel?
+    private var renderingBoard = false
+    private var pendingBoardRender: Bool?
+    private var boardRenderCancelled = false
     private var boardWindowUsedDisplayOverride = false
     private struct BoardWindowPlacement {
         let target: DisplayDescriptor
@@ -249,7 +252,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             case .renderBoard(let snapshot):
                 latestSnapshot = snapshot
                 if idx == lastRenderIdx {
-                    renderBoardIfEligible(snapshot)
+                    renderBoardIfEligible()
                 }
 
             case .showBanner(let notification):
@@ -334,21 +337,38 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             closeBoardPanel()
             dismissAllBanners(animated: false)
         } else if renderIfEligible {
-            renderBoardIfEligible(latestSnapshot)
+            renderBoardIfEligible()
         }
     }
 
     public func setDisplaySleeping(_ sleeping: Bool) {
         guard isDisplaySleeping != sleeping else { return }
         isDisplaySleeping = sleeping
-        if sleeping { interruptBoardSampling() }
+        if sleeping {
+            boardPanel?.suspendInput()
+            boardPanel?.orderOut(nil)
+            interruptBoardSampling()
+        }
         boardPanel?.setDisplaySleeping(sleeping)
-        for panel in activeBanners { panel.setDisplaySleeping(sleeping) }
-        if sleeping { clearExpansion() }
-        refreshBannerSummaries()
+        if sleeping {
+            finishFadingBanners()
+            finishNavigation()
+            clearExpansion()
+        }
+        for panel in activeBanners {
+            panel.setDisplaySleeping(sleeping)
+            if sleeping { panel.orderOut(nil) }
+        }
+        if !sleeping, !activeBanners.isEmpty {
+            relayoutIfNeeded()
+        } else {
+            refreshBannerSummaries()
+        }
     }
 
     public func stop() {
+        boardRenderCancelled = true
+        pendingBoardRender = nil
         closeBoardPanel()
         boardWindowPlacement = nil
         boardWindowUsedDisplayOverride = false
@@ -361,7 +381,12 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public func refreshAppearance() {
         let settings = settingsProvider()
         // Don't repaint a window that's already closing; remove its unmasked surface immediately.
-        if settings.masksNotificationContent { finishFadingBanners() }
+        if settings.masksNotificationContent || (!fadingBanners.isEmpty && MotionPolicy.shouldReduceMotion(input: motionInputProvider())) {
+            finishFadingBanners()
+        }
+        if !activeBanners.isEmpty, MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
+            for panel in activeBanners { panel.cancelArrival() }
+        }
         boardPanel?.refreshAppearance(settings: settings)
         for panel in activeBanners {
             panel.updateSettings(settings, updateFrameImmediately: false)
@@ -417,7 +442,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     public func refreshBoardIfEligible() {
-        renderBoardIfEligible(latestSnapshot)
+        renderBoardIfEligible()
     }
 
     func refreshBoardRecall(from snapshot: BoardSnapshot) {
@@ -455,22 +480,33 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         update(displays)
     }
 
+    private var displayChangePending = false
+
+    func prepareForDisplayObservation(pending: Bool = false) {
+        displayChangePending = pending
+        finishFadingBanners()
+        boardPanel?.suspendInput()
+        for panel in activeBanners {
+            panel.suspendInput()
+            panel.cancelArrival()
+        }
+        for panel in navigationPanels {
+            panel.suspendInput()
+            panel.cancelArrival()
+        }
+    }
+
     func prepareForDisplayProfileChange() {
         finishFadingBanners()
         clearExpansion()
         finishNavigation()
-        if let panel = boardPanel {
-            panel.onWindowFrameCommitted = nil
-            panel.onWindowPressReleased = nil
-            panel.onResetWindowFrame = nil
-            panel.onStepResizeWindow = nil
-            panel.onSelectDisplay = nil
-            panel.onSelectBoardPlacement = nil
-            panel.onToggleBoardWindowAlwaysOnTop = nil
-            panel.onPromptCustomDisplay = nil
-            panel.cancelWindowInteraction()
+        let settings = settingsProvider()
+        if boardPanel?.placement != .fullScreen || settings.boardPlacement != .fullScreen
+            || settings.displayMode != .dedicatedBoard || settings.isBoardHidden
+            || isScreenLocked || isDisplaySleeping || resolveTargetDisplay(settings: settings) == nil {
             closeBoardPanel()
         }
+        boardWindowLayoutDeferred = false
         boardWindowPlacement = nil
         boardWindowUsedDisplayOverride = false
         for panel in activeBanners {
@@ -486,10 +522,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     func relayoutIfNeeded(persistWindowPlacement: Bool) {
         let settings = settingsProvider()
         if settings.displayMode == .dedicatedBoard {
-            renderBoardIfEligible(latestSnapshot, persistWindowPlacement: persistWindowPlacement)
+            renderBoardIfEligible(persistWindowPlacement: persistWindowPlacement)
         }
         // Arrivals can still be reconciled after the sleep notification, but only wake can present them.
-        guard !isDisplaySleeping, !activeBanners.isEmpty || !navigationPanels.isEmpty else { return }
+        guard !isDisplaySleeping, !displayChangePending, !activeBanners.isEmpty || !navigationPanels.isEmpty else { return }
         guard let display = resolveTargetDisplay(settings: settings) else {
             bannerDisplayMissing = true
             for panel in activeBanners {
@@ -523,7 +559,19 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         return BoardWindowGeometry.isSameDisplay(oldDisplay, newDisplay)
     }
 
-    private func renderBoardIfEligible(_ snapshot: BoardSnapshot, persistWindowPlacement: Bool? = nil) {
+    private func renderBoardIfEligible(persistWindowPlacement: Bool? = nil) {
+        pendingBoardRender = persistWindowPlacement ?? automaticallyPersistsWindowPlacement
+        guard !renderingBoard else { return }
+        renderingBoard = true
+        defer { renderingBoard = false }
+        while let persist = pendingBoardRender {
+            pendingBoardRender = nil
+            boardRenderCancelled = false
+            renderBoard(latestSnapshot, persistWindowPlacement: persist)
+        }
+    }
+
+    private func renderBoard(_ snapshot: BoardSnapshot, persistWindowPlacement: Bool) {
         let settings = settingsProvider()
         let shouldShow = !isScreenLocked
             && !snapshot.isScreenLocked
@@ -533,7 +581,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             && !settings.isBoardHidden
 
         let displays = currentDisplays()
-        guard shouldShow, let display = resolveTargetDisplay(settings: settings, displays: displays) else {
+        guard shouldShow, let display = resolveTargetDisplay(settings: settings, displays: displays),
+              display.frame.width > 0, display.frame.height > 0, display.frame.width.isFinite,
+              display.frame.height.isFinite, display.frame.x.isFinite, display.frame.y.isFinite else {
             closeBoardPanel()
             return
         }
@@ -544,7 +594,11 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         // Cancel an interrupted gesture before reading the panel's frame or interaction state.
         let sleeping = isDisplaySleeping || snapshot.isDisplaySleeping
         guard !sleeping || boardPanel != nil else { return }
-        if sleeping { interruptBoardSampling() }
+        if sleeping {
+            boardPanel?.suspendInput()
+            boardPanel?.orderOut(nil)
+            interruptBoardSampling()
+        }
         boardPanel?.setDisplaySleeping(sleeping)
 
         boardWindowLayoutDeferred = false
@@ -588,7 +642,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                         displays: displays
                     )
                     let commitsPlacement = resolved.shouldPersist && !usesDisplayOverride && observedDisplays == nil
-                        && (persistWindowPlacement ?? automaticallyPersistsWindowPlacement)
+                        && persistWindowPlacement
                     // A temporary recenter must not become the starting frame for the next screen observation.
                     let intendedFrame = (resolved.shouldPersist && !commitsPlacement ? intended : nil)
                         ?? resolved.unclippedFrame ?? resolved.frame
@@ -619,27 +673,26 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             }
         }
         let wasVisible = boardPanel?.isVisible == true
-        if let existing = boardPanel {
-            existing.applyPlacement(placement, alwaysOnTop: settings.boardWindowAlwaysOnTop)
-            existing.updateSharingType(hideFromScreenSharing: settings.hideFromScreenSharing)
-            existing.update(
-                frame: boardRect,
-                snapshot: snapshot,
-                settings: settings,
-                highlightedCardId: snapshot.highlightedCardId,
-                pulseHighPriority: snapshot.pulseHighPriority
-            )
-            // A normal-level window must not jump above the user's other windows on every board update.
-            if placement == .fullScreen || !existing.isVisible {
-                existing.showWithoutActivating()
-            }
-            latestSnapshot.highlightedCardId = nil
-            latestSnapshot.pulseHighPriority = false
+        let panel = boardPanel ?? makeBoardPanel(frame: boardRect, settings: settings)
+        guard !boardRenderCancelled, pendingBoardRender == nil, boardPanel === panel else { return }
+        panel.applyPlacement(placement, alwaysOnTop: settings.boardWindowAlwaysOnTop)
+        panel.updateSharingType(hideFromScreenSharing: settings.hideFromScreenSharing)
+        panel.update(frame: boardRect, snapshot: snapshot, settings: settings,
+                     highlightedCardId: snapshot.highlightedCardId, pulseHighPriority: snapshot.pulseHighPriority)
+        guard !boardRenderCancelled, pendingBoardRender == nil, boardPanel === panel,
+              !sleeping, !isDisplaySleeping, !displayChangePending,
+              !panel.isRetired, !isScreenLocked, !latestSnapshot.isScreenLocked,
+              !latestSnapshot.isBoardHidden, latestSnapshot.displayMode == .dedicatedBoard else { return }
+        latestSnapshot.highlightedCardId = nil
+        latestSnapshot.pulseHighPriority = false
+        // A normal-level board must not jump above other windows on every update.
+        if placement == .fullScreen || !panel.isVisible {
+            panel.showWithoutActivating()
         } else {
-            showNewBoardPanel(frame: boardRect, snapshot: snapshot, settings: settings)
+            panel.resumeInputIfPresented()
         }
-
-        if !wasVisible, boardPanel?.isVisible == true {
+        guard !boardRenderCancelled, pendingBoardRender == nil, boardPanel === panel else { return }
+        if !wasVisible, panel.isVisible {
             logger?.log("board", "presented")
         }
         if let placedFrameToPersist {
@@ -654,7 +707,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         return !previouslyVisible.isEmpty && !NSRect(displayRect: current).contains(previouslyVisible)
     }
 
-    private func showNewBoardPanel(frame: NSRect, snapshot: BoardSnapshot, settings: SettingsSnapshot) {
+    private func makeBoardPanel(frame: NSRect, settings: SettingsSnapshot) -> DedicatedBoardPanel {
         let panel = DedicatedBoardPanel(
             frame: frame,
             settings: settings,
@@ -666,19 +719,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             nowProvider: nowProvider,
             calendar: calendar
         )
-        wireBoardCallbacks(panel)
-        panel.applyPlacement(settings.boardPlacement, alwaysOnTop: settings.boardWindowAlwaysOnTop)
-        panel.setDisplaySleeping(isDisplaySleeping || snapshot.isDisplaySleeping)
-        panel.update(
-            snapshot: snapshot,
-            settings: settings,
-            highlightedCardId: snapshot.highlightedCardId,
-            pulseHighPriority: snapshot.pulseHighPriority
-        )
-        panel.showWithoutActivating()
+        if boardRenderCancelled {
+            panel.close()
+            return panel
+        }
         boardPanel = panel
-        latestSnapshot.highlightedCardId = nil
-        latestSnapshot.pulseHighPriority = false
+        wireBoardCallbacks(panel)
+        return panel
     }
 
     private func wireBoardCallbacks(_ panel: DedicatedBoardPanel) {
@@ -719,7 +766,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
         panel.onWindowPressReleased = { [weak self] in
             guard let self, boardWindowLayoutDeferred else { return }
-            renderBoardIfEligible(latestSnapshot, persistWindowPlacement: false)
+            renderBoardIfEligible(persistWindowPlacement: false)
         }
         panel.onResetWindowFrame = { [weak self] in self?.onResetBoardWindowFrame?() }
         panel.onStepResizeWindow = { [weak self] grow in self?.onStepResizeBoardWindow?(grow) }
@@ -832,6 +879,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         logger.log("board", "placementGeometry", level: .debug, fields: [
             "placement": .code(panel.placement.rawValue), "widthPx": .number(Int(pixels.width.rounded())),
             "heightPx": .number(Int(pixels.height.rounded())),
+            "windowNumber": .number(panel.windowNumber), "ignoresMouseEvents": .bool(panel.ignoresMouseEvents),
+            "x": .number(Int(frame.minX.rounded())), "y": .number(Int(frame.minY.rounded())),
+            "width": .number(Int(frame.width.rounded())), "height": .number(Int(frame.height.rounded())),
         ])
     }
 
@@ -843,12 +893,28 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     private func closeBoardPanel() {
         boardWindowLayoutDeferred = false
-        guard let panel = boardPanel else { return }
+        guard let panel = boardPanel, !panel.isRetired else { return }
+        panel.retireInput()
+        panel.onWindowFrameCommitted = nil
+        panel.onWindowPressReleased = nil
+        panel.onResetWindowFrame = nil
+        panel.onStepResizeWindow = nil
+        panel.onSelectDisplay = nil
+        panel.onSelectBoardPlacement = nil
+        panel.onToggleBoardWindowAlwaysOnTop = nil
+        panel.onPromptCustomDisplay = nil
+        panel.cancelWindowInteraction()
+        guard boardPanel === panel else { return }
         interruptBoardSampling()
         let probe = logger.map { _ in DedicatedBoardPanel.ReleaseProbe(panel) }
         let finish = logger?.beginMemoryMeasurement(.boardClose)
+        let number = panel.windowNumber
         boardPanel = nil
         panel.orderOut(nil)
+        logger?.log("board", "withdrawn", level: .debug, fields: [
+            "windowNumber": .number(number), "isVisible": .bool(panel.isVisible),
+            "ignoresMouseEvents": .bool(panel.ignoresMouseEvents),
+        ])
         panel.close()
         finish?()
         if !isDisplaySleeping, !latestSnapshot.isDisplaySleeping {
@@ -1201,18 +1267,19 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
         expanded?.setExpanded(true, maxHeight: min(heightLimit, max(1, availableHeight - siblingsHeight)))
 
-        let restoring = visible.filter(\.isSpaceHidden)
-        for panel in restoring { panel.setSpaceHidden(false) }
+        for panel in visible where panel.isSpaceHidden { panel.setSpaceHidden(false) }
         let frames = computeBannerFrames(for: visible, in: display.visibleFrame, position: settings.bannerPosition)
         for (panel, frame) in zip(visible, frames) {
             panel.applyMeasuredFrame(frame, display: panel.isVisible)
         }
         for panel in visible {
+            guard !displayChangePending, !isDisplaySleeping, !isScreenLocked else { return }
             if panel.awaitingPresentation {
                 panel.awaitingPresentation = false
                 showArrivingBanner(panel, duration: settings.toastDuration, animated: expanded == nil)
             } else {
-                if restoring.contains(panel) { panel.showWithoutActivating() }
+                if !panel.isVisible { panel.showWithoutActivating() }
+                else { panel.resumeInputIfPresented() }
                 panel.syncHoverFromCursor()
             }
         }
@@ -1220,14 +1287,22 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     private func showArrivingBanner(_ panel: BannerPanel, duration: Double, animated: Bool) {
         let fadeIn = animated && shouldAnimateBanners(to: [panel.frame])
+        let generation = fadeIn ? panel.beginArrival() : nil
         panel.alphaValue = fadeIn ? 0 : 1
         panel.showWithoutActivating()
-        if fadeIn {
-            NSAnimationContext.runAnimationGroup { context in
+        if let generation {
+            NSAnimationContext.runAnimationGroup({ context in
                 context.duration = 0.22
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 panel.animator().alphaValue = 1
-            }
+            }, completionHandler: { [weak self, weak panel] in
+                MainActor.assumeIsolated {
+                    guard let self, let panel, !self.displayChangePending,
+                          self.activeBanners.contains(where: { $0 === panel })
+                            || self.navigationPanels.contains(where: { $0 === panel }) else { return }
+                    panel.finishArrival(generation)
+                }
+            })
         }
         panel.syncHoverFromCursor()
         didPresent(panel, duration: duration)
@@ -1277,15 +1352,11 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
                 panel.animator().alphaValue = 0
-            }, completionHandler: { [weak self, logger] in
+            }, completionHandler: { [weak self, weak panel, logger] in
                 MainActor.assumeIsolated {
-                    if let self {
-                        if let panel = self.fadingBanners.removeValue(forKey: id) {
-                            Self.closeBanner(panel, logger: logger)
-                        }
-                    } else {
-                        Self.closeBanner(panel, logger: logger)
-                    }
+                    guard let panel else { return }
+                    if let self, self.fadingBanners.removeValue(forKey: id) == nil { return }
+                    Self.closeBanner(panel, logger: logger)
                 }
             })
         } else {

@@ -241,8 +241,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private weak var panelFallbackScrollView: NSScrollView?
     private weak var monitorButton: PillActionButton?
     private weak var snoozedMenuButton: PillActionButton?
-    private var isPopupMenuOpen = false
+    private weak var trackingMenu: NSMenu?
     private var isShown = false
+    override var allowsOverlayInput: Bool { isShown }
     private var shortcutSession: UInt64 = 0
     private var recentDrawerSession: UInt64 = 0
     private var isUsingScrollFallback = false
@@ -468,6 +469,13 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     }
 
     public func dismiss() {
+        suspendInput()
+        guard isShown else { return }
+        isShown = false
+        shortcutSession &+= 1
+        let menu = trackingMenu
+        trackingMenu = nil
+        openSnoozedMenu = nil
         removeDismissMonitors()
         removeEscapeDismiss()
         savedRecentDrawerScrollY = 0
@@ -475,10 +483,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         recentDrawerScrollView = nil
         panelFallbackScrollView = nil
         lastRenderKey = nil
-        guard isShown else { return }
-        isShown = false
-        shortcutSession &+= 1
         orderOut(nil)
+        menu?.cancelTrackingWithoutAnimation()
         onDismissCallback?()
     }
 
@@ -2090,17 +2096,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         customItem.target = self
         menu.addItem(customItem)
 
-        isPopupMenuOpen = true
-        removeEscapeDismiss()
-        if let btn = monitorButton {
-            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: btn)
-            btn.syncHoverFromCursor()
-        } else if let contentView {
-            let anchorPt = NSPoint(x: frame.width - 148, y: frame.height - 38)
-            menu.popUp(positioning: nil, at: anchorPt, in: contentView)
-        }
-        isPopupMenuOpen = false
-        installEscapeDismiss()
+        track(menu, button: monitorButton, fallback: NSPoint(x: frame.width - 148, y: frame.height - 38))
     }
 
     private func showSnoozedMenu(state: QuickControlState) {
@@ -2125,17 +2121,20 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             allItem.target = self
             menu.addItem(allItem)
         }
-        isPopupMenuOpen = true
-        removeEscapeDismiss()
         openSnoozedMenu = menu
-        if let btn = snoozedMenuButton {
-            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: btn)
-            btn.syncHoverFromCursor()
-        } else if let contentView {
-            menu.popUp(positioning: nil, at: NSPoint(x: 16, y: 120), in: contentView)
-        }
+        track(menu, button: snoozedMenuButton, fallback: NSPoint(x: 16, y: 120))
+    }
+
+    private func track(_ menu: NSMenu, button: PillActionButton?, fallback: NSPoint) {
+        guard isShown else { return }
+        let session = shortcutSession
+        trackingMenu = menu
+        removeEscapeDismiss()
+        menu.popUp(positioning: nil, at: button == nil ? fallback : NSPoint(x: 0, y: -4), in: button ?? contentView)
+        guard isShown, shortcutSession == session, trackingMenu === menu else { return }
+        trackingMenu = nil
         openSnoozedMenu = nil
-        isPopupMenuOpen = false
+        button?.syncHoverFromCursor()
         installEscapeDismiss()
     }
 
@@ -2163,11 +2162,12 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     // MARK: - Click-Outside & ESC Dismissal Monitors
 
     private func installDismissMonitors() {
+        let session = shortcutSession
         var newMonitors: [Any] = []
 
         let globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isShown, !self.isPopupMenuOpen else { return }
+                guard let self, self.isShown, self.shortcutSession == session, self.trackingMenu == nil else { return }
                 let pt = NSEvent.mouseLocation
                 if !self.frame.contains(pt) && !self.currentAnchorRect.contains(pt) {
                     self.dismiss()
@@ -2179,7 +2179,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         }
 
         let localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            guard let self, self.isShown, !self.isPopupMenuOpen else { return event }
+            guard let self, self.isShown, self.shortcutSession == session, self.trackingMenu == nil else { return event }
             let screenPt = NSEvent.mouseLocation
             if !self.frame.contains(screenPt) && !self.currentAnchorRect.contains(screenPt) {
                 self.dismiss()
@@ -2191,7 +2191,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         }
 
         let localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.isShown else { return event }
+            guard let self, self.isShown, self.shortcutSession == session, self.trackingMenu == nil else { return event }
             if event.keyCode == 53 { // Escape
                 self.dismiss()
                 return nil

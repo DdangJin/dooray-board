@@ -516,7 +516,7 @@ public final class BannerCardView: AccessibleCardContainerView {
         committingGesture = true
         action()
         committingGesture = false
-        if window?.ignoresMouseEvents != true { resetDragVisual(animated: false) }
+        if (window as? BannerPanel)?.isRetired != true { resetDragVisual(animated: false) }
     }
 
     private func applyDragVisual(x: CGFloat, y: CGFloat) {

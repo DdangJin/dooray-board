@@ -3969,12 +3969,17 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         let quickSelect = h.coordinator.buildQuickControlCallbacks().onSelectDisplay
         let settingsSelect = h.coordinator.buildSettingsWindowCallbacks().onSelectDisplay
-        for select in [
+        for (index, select) in [
             { menu.dispatchEnabledItem(at: monitorIndex) },
             { quickSelect(selected.name, selected.displayId, selected.uuid) },
             { settingsSelect(selected.name, selected.displayId, selected.uuid) },
-        ] {
-            h.coordinator.applyDisplaySelection("Another monitor")
+        ].enumerated() {
+            if index != 0 {
+                h.coordinator.applyDisplaySelection("Another monitor")
+                menu.dispatchEnabledItem(at: monitorIndex)
+                XCTAssertEqual(h.settings.load().targetDisplayName, "Another monitor",
+                               "A menu retained after board teardown must not change the new selection")
+            }
             displays = [replacement]
             select()
             XCTAssertEqual(h.settings.load().targetDisplayUUID, selected.uuid)
@@ -4288,8 +4293,18 @@ final class AppSessionCoordinatorTests: XCTestCase {
             XCTAssertNil(h.overlay.boardPanelForTesting)
             XCTAssertTrue(panel.cardViewsForTesting.isEmpty)
             XCTAssertFalse(panel.isClockTimerRunningForTesting)
+            XCTAssertFalse(panel.isVisible)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+
             h.overlay.setScreenLocked(false)
-            XCTAssertFalse(h.overlay.boardPanelForTesting === panel)
+            let replacement = try XCTUnwrap(h.overlay.boardPanelForTesting)
+            XCTAssertFalse(replacement === panel)
+            panel.showWithoutActivating()
+            XCTAssertFalse(panel.isVisible, "A retained panel cannot be shown after its replacement")
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            XCTAssertTrue(replacement.isVisible)
+            XCTAssertFalse(replacement.ignoresMouseEvents)
+            panel.orderOut(nil)
         }
         XCTAssertEqual(logger.measurements.filter { $0 == "boardOpenFollowUp" }.count, 4)
         XCTAssertEqual(logger.measurements.filter { $0 == "boardCloseFollowUp" }.count, 3)

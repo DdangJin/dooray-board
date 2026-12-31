@@ -19,6 +19,143 @@ final class EndToEndContractTests: XCTestCase {
         }
     }
 
+    private func monitor(_ id: UInt32, _ uuid: String?, _ x: Double, _ y: Double,
+                         _ width: Double, _ height: Double) -> DisplayDescriptor {
+        let frame = DisplayRect(x: x - 8000, y: y - 8000, width: width, height: height)
+        return DisplayDescriptor(displayId: id, name: "Display \(id)", frame: frame, visibleFrame: frame,
+                                 isPrimary: x == 0 && y == 0, uuid: uuid)
+    }
+
+    func testFullScreenProfileSwitchLeavesOnlyCurrentBoardInteractive() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let domain = "DoorayBoard.ProfileInput.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let settings = UserDefaultsSettingsStore(defaults: defaults)
+        let a = monitor(1, "A", 679, -1169, 1800, 1169)
+        let b = monitor(5, "B", 0, 0, 1920, 1080)
+        let c = monitor(4, "C", 2479, -540, 960, 540)
+        let d = monitor(130, "D", -1200, -240, 1200, 1920)
+        let displays = DisplayList([a, b])
+        let delegate = AppDelegate(
+            settingsStore: settings, logger: ConsoleLogger(), updater: FakeAppUpdater(), displaysProvider: { displays.read() },
+            workspace: FakeWorkspace(), loginItemManager: FakeLoginItemManager(), summarizer: FakeMessageSummarizer()
+        )
+        let session = delegate.sessionCoordinator
+        let overlay = delegate.overlayCoordinator
+        session.wire()
+        defer { overlay.stop() }
+        var sounds = 0
+        overlay.onPlayHighPrioritySound = { sounds += 1 }
+        session.handleDisplayConfigurationChange()
+        settings.update { $0.toastDuration = 0; $0.playSoundOnHighPriority = true }
+        let alert = DoorayNotification(title: "Test", subtitle: nil, body: "Alert", priority: .mention,
+                                       deliveredDate: delegate.clock.now(), isTest: false, channelId: "123", channelSeq: 1)
+        session.applyEffects(delegate.engine.showBatch([alert], bypassFilter: false))
+        let original = try XCTUnwrap(overlay.boardPanelForTesting)
+        displays.connected = [a]
+        session.handleDisplayConfigurationChange()
+        XCTAssertFalse(original.isVisible)
+        XCTAssertTrue(original.ignoresMouseEvents)
+        var owned = [original]
+        func interactive() -> [NSWindow] {
+            NSApp.windows.filter { window in
+                owned.contains { $0 === window } && window.isVisible && !window.ignoresMouseEvents
+            }
+        }
+        for _ in 0..<3 {
+            var first: DedicatedBoardPanel?
+            var number: Int?
+            for list in [[a, b], [b, c, a], [b, a, c, d]] {
+                displays.connected = list
+                session.handleDisplayConfigurationChange()
+                let panel = try XCTUnwrap(overlay.boardPanelForTesting)
+                owned.append(panel)
+                if first == nil { first = panel; number = panel.windowNumber }
+                XCTAssertTrue(panel === first)
+                XCTAssertEqual(panel.windowNumber, number)
+                XCTAssertEqual(DisplayRect(nsRect: panel.frame), list[1].frame)
+                XCTAssertEqual(interactive(), [panel])
+                XCTAssertEqual(settings.load().targetDisplayUUID, list[1].uuid)
+                XCTAssertEqual(settings.load().boardPlacement, .fullScreen)
+                XCTAssertFalse(settings.load().isBoardHidden)
+                XCTAssertEqual(delegate.engine.snapshot.cards.flatMap(\.messages).map(\.id), [alert.id])
+            }
+            displays.connected = [a]
+            session.handleDisplayConfigurationChange()
+            XCTAssertEqual(settings.load().displayMode, .banner)
+            XCTAssertNil(overlay.boardPanelForTesting)
+            XCTAssertTrue(interactive().isEmpty)
+            XCTAssertTrue(owned.allSatisfy { !$0.isVisible && $0.ignoresMouseEvents })
+        }
+        XCTAssertEqual(sounds, 1)
+    }
+
+    func testDisplayObservationUsesLatestProfileAfterReentry() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let domain = "DoorayBoard.ProfileReentry.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let settings = UserDefaultsSettingsStore(defaults: defaults)
+        let a = monitor(1, "A", 679, -1169, 1800, 1169)
+        let b = monitor(5, "B", 0, 0, 1920, 1080)
+        let c = monitor(4, "C", 2479, -540, 960, 540)
+        let d = monitor(130, "D", -1200, -240, 1200, 1920)
+        let displays = DisplayList([a, b])
+        let delegate = AppDelegate(
+            settingsStore: settings, logger: ConsoleLogger(), updater: FakeAppUpdater(), displaysProvider: { displays.read() },
+            workspace: FakeWorkspace(), loginItemManager: FakeLoginItemManager(), summarizer: FakeMessageSummarizer()
+        )
+        let session = delegate.sessionCoordinator
+        let overlay = delegate.overlayCoordinator
+        session.wire()
+        defer { overlay.stop() }
+        session.initializeScreenPresentation(isScreenLocked: false)
+        let panel = try XCTUnwrap(overlay.boardPanelForTesting)
+        displays.connected = [b, c, a]
+        displays.reads = 0
+        session.onStatusIconNeedsUpdate = {
+            session.onStatusIconNeedsUpdate = nil
+            displays.connected = [b, a, c, d]
+            session.handleDisplayConfigurationChange()
+            XCTAssertTrue(panel.ignoresMouseEvents)
+        }
+        session.handleDisplayConfigurationChange()
+        XCTAssertEqual(displays.reads, 2)
+        XCTAssertTrue(overlay.boardPanelForTesting === panel)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), a.frame)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+        let moved = monitor(1, "A", 0, 0, 1440, 900)
+        let assigned = monitor(21, "A", 0, 0, 1440, 900)
+        for target in [moved, assigned] {
+            displays.connected = [target, d, c, b]
+            session.handleDisplayConfigurationChange()
+            XCTAssertEqual(settings.load().targetDisplayId, target.displayId)
+            XCTAssertEqual(DisplayRect(nsRect: panel.frame), target.frame)
+            XCTAssertFalse(panel.ignoresMouseEvents)
+        }
+        session.handleScreenUnlocked()
+        XCTAssertFalse(panel.ignoresMouseEvents)
+        let replacement = monitor(21, "E", 0, 0, 1440, 900)
+        let incomplete = monitor(9, nil, -1200, 0, 1200, 900)
+        for list in [[replacement, incomplete, c, b], [], [incomplete, b]] {
+            displays.connected = list
+            session.handleDisplayConfigurationChange()
+            XCTAssertNil(overlay.boardPanelForTesting)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            XCTAssertEqual(settings.load().targetDisplayUUID, "A")
+        }
+        displays.connected = [replacement, d, c, b]
+        session.handleDisplayConfigurationChange()
+        XCTAssertEqual(settings.load().targetDisplayUUID, "D")
+        displays.connected = [assigned, d, c, b]
+        session.handleDisplayConfigurationChange()
+        XCTAssertEqual(settings.load().targetDisplayUUID, "A")
+        let restored = try XCTUnwrap(overlay.boardPanelForTesting)
+        XCTAssertEqual(DisplayRect(nsRect: restored.frame), assigned.frame)
+        XCTAssertFalse(restored.ignoresMouseEvents)
+    }
+
     func testSingleDisplayStartsInBannerMode() throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let domain = "DoorayBoard.DisplayStartupTests.\(UUID().uuidString)"
@@ -2421,7 +2558,58 @@ final class EndToEndContractTests: XCTestCase {
         qc.dismiss()
     }
 
-    // 3. Live production-wired QuickControlPanel E2E loop, 20-item drawer cap, and tile mouseUp guard
+    func testQuickControlWithdrawsOnDisplayChangeAndSleep() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let domain = "DoorayBoard.QuickInput.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let display = monitor(1, "A", 0, 0, 1440, 900)
+        let delegate = AppDelegate(
+            settingsStore: UserDefaultsSettingsStore(defaults: defaults), logger: ConsoleLogger(),
+            updater: FakeAppUpdater(), displaysProvider: { [display] }, workspace: FakeWorkspace(),
+            loginItemManager: FakeLoginItemManager(), summarizer: FakeMessageSummarizer()
+        )
+        let session = delegate.sessionCoordinator
+        session.wire()
+        session.initializeScreenPresentation(isScreenLocked: false)
+        var escape: (@MainActor () -> Void)?
+        let panel = QuickControlPanel(callbacks: QuickControlCallbacks(), registerEscapeDismiss: { handler in
+            escape = handler
+            return { escape = nil }
+        })
+        delegate.quickControlPanel = panel
+        defer { panel.dismiss(); delegate.overlayCoordinator.stop() }
+        func open() {
+            panel.show(anchoredTo: NSRect(x: -7800, y: -7200, width: 30, height: 30),
+                       state: delegate.buildQuickControlState(), visibleFrameOverride: NSRect(displayRect: display.frame))
+            XCTAssertTrue(panel.isVisible)
+            XCTAssertFalse(panel.ignoresMouseEvents)
+            XCTAssertNotNil(escape)
+        }
+        open()
+        delegate.handleScreenParametersChanged()
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        XCTAssertNil(escape)
+        open()
+        delegate.handleScreensSleeping()
+        delegate.handleScreensSleeping()
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        XCTAssertNil(escape)
+        delegate.openBoardSettingsMenu(from: NSView())
+        XCTAssertFalse(panel.isVisible)
+        delegate.handleScreensWaking()
+        XCTAssertFalse(panel.isVisible)
+        open()
+        delegate.handleScreensWaking()
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertNil(escape)
+        open()
+        try XCTUnwrap(escape)()
+        XCTAssertFalse(panel.isVisible)
+    }
+
     func testProductionQuickControlPanelLoopDrawerCapAndTileMouseUpGuard() throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         var statusUpdateCount = 0

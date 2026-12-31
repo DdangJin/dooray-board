@@ -119,6 +119,8 @@ open class NonActivatingOverlayPanel: NSPanel {
         )
         self.appearance = NSAppearance(named: .darkAqua)
         self.isFloatingPanel = true
+        ignoresMouseEvents = true
+        animationBehavior = .none
         self.hidesOnDeactivate = false
         self.canHide = false
         self.isOpaque = false
@@ -130,8 +132,37 @@ open class NonActivatingOverlayPanel: NSPanel {
     override open var canBecomeKey: Bool { false }
     override open var canBecomeMain: Bool { false }
 
+    private(set) var isRetired = false
+    var allowsOverlayInput: Bool { true }
+
+    func suspendInput() {
+        ignoresMouseEvents = true
+    }
+
+    func retireInput() {
+        isRetired = true
+        suspendInput()
+    }
+
+    func resumeInputIfPresented() {
+        ignoresMouseEvents = isRetired || !isVisible || alphaValue <= 0 || frame.isEmpty
+            || contentView?.bounds.isEmpty != false || !allowsOverlayInput
+    }
+
     public func showWithoutActivating() {
+        guard !isRetired else { return }
         orderFrontRegardless()
+        resumeInputIfPresented()
+    }
+
+    override open func orderOut(_ sender: Any?) {
+        suspendInput()
+        super.orderOut(sender)
+    }
+
+    override open func close() {
+        retireInput()
+        super.close()
     }
 }
 
