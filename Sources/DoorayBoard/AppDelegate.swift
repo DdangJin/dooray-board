@@ -278,31 +278,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         statusItem = item
-        updateStatusIcon()
-
-        let displays = ScreenBridge.descriptors()
-        let currentSettings = settingsStore.load()
-        if currentSettings.targetDisplayName == nil,
-           currentSettings.cliDisplayOverride == nil,
-           displays.count > 1,
-           let defDisplay = ScreenMatcher.defaultDisplay(from: displays) {
-            settingsStore.update { settings in
-                settings.targetDisplayName = defDisplay.name
-                settings.targetDisplayId = defDisplay.displayId
-                settings.targetDisplayUUID = defDisplay.uuid
-            }
-            logger.log("screen", "defaultSelected", fields: ["displayId": .number(defDisplay.displayId)])
-        }
-
-        sessionCoordinator.syncTargetDisplayIdentity(with: displays)
-        if let resolved = ScreenMatcher.resolveTargetDisplay(for: settingsStore.load(), in: displays) {
-            logger.log("screen", "resolved", fields: [
-                "displayId": .number(resolved.displayId), "width": .number(Int(resolved.frame.width)),
-                "height": .number(Int(resolved.frame.height)),
-            ])
-        } else {
-            logger.log("screen", "unavailable", level: .warning, fields: ["displayCount": .number(displays.count)])
-        }
 
         sessionCoordinator.onStatusIconNeedsUpdate = { [weak self] in
             self?.updateStatusIcon()
@@ -398,19 +373,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                let displays = ScreenBridge.descriptors()
-                self.sessionCoordinator.syncTargetDisplayIdentity(with: displays)
-                if let resolved = ScreenMatcher.resolveTargetDisplay(for: self.settingsStore.load(), in: displays) {
-                    self.logger.log("screen", "changed", fields: [
-                        "displayId": .number(resolved.displayId), "width": .number(Int(resolved.frame.width)),
-                        "height": .number(Int(resolved.frame.height)),
-                    ])
-                } else {
-                    self.logger.log("screen", "disconnected", level: .warning)
-                }
-                self.overlayCoordinator.relayoutIfNeeded()
-                self.refreshControlSurfacesIfVisible()
+                self?.sessionCoordinator.handleDisplayConfigurationChange()
             }
         }
 

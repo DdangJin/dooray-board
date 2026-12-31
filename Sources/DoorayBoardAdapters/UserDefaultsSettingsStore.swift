@@ -1,7 +1,10 @@
+import CoreFoundation
 import DoorayBoardCore
 import Foundation
 
-public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStorePort {
+public final class UserDefaultsSettingsStore: @unchecked Sendable, DisplayProfileStorePort {
+    private static let profilesKey = "displayProfilesV1"
+    private static let legacyProfileKey = "@legacy"
     private static let knownThreadsKey = "knownThreads"
     private let defaults: UserDefaults
     private let lock = NSRecursiveLock()
@@ -10,6 +13,8 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
     private var isApplyingInternalWrite = false
     private var cliDisplayOverride: String?
     private var isMacOSFocusActive: Bool = false
+    private var activeDisplayProfileKey: String?
+    private var isDisplayProfileSuspended = false
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -50,6 +55,9 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         lock.lock()
         defer { lock.unlock() }
         var normalized = snapshot
+        if isDisplayProfileSuspended {
+            Self.copyDisplaySettings(from: cachedSnapshot ?? loadLocked(), to: &normalized)
+        }
         normalize(&normalized, previous: nil)
         saveLocked(normalized, previous: nil)
         cachedSnapshot = normalized
@@ -69,6 +77,9 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         }
         var snapshot = previous
         mutate(&snapshot)
+        // Flat settings are also the source of the next profile write. Never
+        // replace the chosen screen or geometry with a partial observation.
+        if isDisplayProfileSuspended { Self.copyDisplaySettings(from: previous, to: &snapshot) }
         normalize(&snapshot, previous: previous)
         cliDisplayOverride = snapshot.cliDisplayOverride
         isMacOSFocusActive = snapshot.isMacOSFocusActive
@@ -79,11 +90,70 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         return snapshot
     }
 
+    package func activateDisplayProfile(for displays: [DisplayDescriptor]) -> SettingsSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let key = ScreenMatcher.configurationKey(for: displays),
+              let target = ScreenMatcher.defaultDisplay(from: displays) else {
+            isDisplayProfileSuspended = true
+            return nil
+        }
+        isDisplayProfileSuspended = false
+        guard key != activeDisplayProfileKey else { return nil }
+
+        let current = loadLocked()
+        var profiles = defaults.dictionary(forKey: Self.profilesKey) ?? [:]
+        var restored = current
+        let existing = profiles[key] as? [String: Any]
+        if let existing, Self.isUsableDisplayProfile(existing) {
+            Self.readDisplaySettings(into: &restored) { existing[$0] }
+        } else {
+            Self.readDisplaySettings(into: &restored) { _ in nil }
+            restored.displayMode = displays.count == 1 ? .banner : .dedicatedBoard
+            restored.targetDisplayName = target.name
+            restored.targetDisplayId = target.displayId
+            restored.targetDisplayUUID = target.uuid
+
+            if defaults.object(forKey: Self.profilesKey) == nil {
+                let legacy = Self.displayFields.reduce(into: [String: Any]()) { record, field in
+                    record[field.key] = defaults.object(forKey: field.key)
+                }
+                if !legacy.isEmpty { profiles[Self.legacyProfileKey] = legacy }
+            }
+            if let legacy = profiles[Self.legacyProfileKey] as? [String: Any] {
+                let name = Self.nonEmptyString(legacy[SettingsKey.targetDisplayName.rawValue])
+                let id = Self.displayID(legacy[SettingsKey.targetDisplayId.rawValue])
+                let uuid = Self.nonEmptyString(legacy[SettingsKey.targetDisplayUUID.rawValue])
+                let hasTarget = name != nil || id != nil || uuid != nil
+                let matched = hasTarget ? ScreenMatcher.resolveTargetDisplay(
+                    named: name, preferredDisplayId: id, preferredDisplayUUID: uuid, in: displays
+                ) : target
+                if let matched {
+                    let defaultMode = restored.displayMode
+                    Self.readDisplaySettings(into: &restored) { legacy[$0] }
+                    restored.displayMode = Self.displayMode(legacy[SettingsKey.displayStyle.rawValue]) ?? defaultMode
+                    if name == nil && id == nil {
+                        restored.targetDisplayName = matched.name
+                        restored.targetDisplayId = matched.displayId
+                        restored.targetDisplayUUID = matched.uuid
+                    }
+                    profiles.removeValue(forKey: Self.legacyProfileKey)
+                }
+            }
+        }
+
+        activeDisplayProfileKey = key
+        saveLocked(restored, previous: current, activatingProfiles: profiles)
+        cachedSnapshot = restored
+        return restored
+    }
+
     // The cache and the next process must see exactly the same rules.
     private func normalize(_ snapshot: inout SettingsSnapshot, previous: SettingsSnapshot?) {
         func keywords(_ values: [String]) -> [String] {
             values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         }
+        if snapshot.boardWindowFrame == nil { snapshot.boardWindowReferenceVisibleFrame = nil }
         if previous?.mentionKeywords != snapshot.mentionKeywords {
             snapshot.mentionKeywords = keywords(snapshot.mentionKeywords)
         }
@@ -115,8 +185,6 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
     }
 
     private func loadLocked() -> SettingsSnapshot {
-        let displayMode = defaults.string(forKey: SettingsKey.displayStyle.rawValue)
-            .flatMap(DisplayMode.init(rawValue:)) ?? .dedicatedBoard
         let filterMode = defaults.string(forKey: SettingsKey.filterMode.rawValue)
             .flatMap(FilterMode.init(rawValue:)) ?? .priorityAll
         let includeChannelMention = defaults.bool(forKey: SettingsKey.includeChannelMention.rawValue)
@@ -140,23 +208,6 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         }
         let doorayMemberId = defaults.string(forKey: SettingsKey.doorayMemberId.rawValue)
 
-        let rawTargetName = defaults.string(forKey: SettingsKey.targetDisplayName.rawValue)
-        let targetDisplayName = (rawTargetName?.isEmpty == false) ? rawTargetName : nil
-
-        let targetDisplayId: UInt32? = {
-            guard defaults.object(forKey: SettingsKey.targetDisplayId.rawValue) != nil else { return nil }
-            let val = defaults.integer(forKey: SettingsKey.targetDisplayId.rawValue)
-            return (val > 0 && val <= Int(UInt32.max)) ? UInt32(val) : nil
-        }()
-
-        let toastDuration: Double = {
-            guard defaults.object(forKey: SettingsKey.toastDuration.rawValue) != nil else { return 6.0 }
-            return defaults.double(forKey: SettingsKey.toastDuration.rawValue)
-        }()
-
-        let bannerPosition = defaults.string(forKey: SettingsKey.toastPosition.rawValue)
-            .flatMap(BannerPosition.init(rawValue:)) ?? .topRight
-
         let isPaused = defaults.bool(forKey: SettingsKey.isPaused.rawValue)
         let pausedUntil = readOptionalDate(forKey: SettingsKey.pausedUntil.rawValue)
         let quietHoursOption = defaults.string(forKey: SettingsKey.quietHoursOption.rawValue)
@@ -165,10 +216,6 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         let focusSyncOverrideUntil = readOptionalDate(forKey: SettingsKey.focusSyncOverrideUntil.rawValue)
         let syncWithMacOSFocus = defaults.bool(forKey: SettingsKey.syncWithMacOSFocus.rawValue)
 
-        let fontScalePercent = (defaults.object(forKey: SettingsKey.fontScalePercent.rawValue) as? NSNumber)
-            .map { FontScale.normalized($0.doubleValue) } ?? FontScale.defaultPercent
-        let backdropOpacity = defaults.string(forKey: SettingsKey.backdropOpacity.rawValue)
-            .flatMap(BackdropOpacityOption.init(rawValue:)) ?? .normal
         let autoExpireOption: AutoExpireOption = {
             guard defaults.object(forKey: SettingsKey.autoExpireMinutes.rawValue) != nil else { return .off }
             return AutoExpireOption(rawValue: defaults.integer(forKey: SettingsKey.autoExpireMinutes.rawValue)) ?? .off
@@ -176,7 +223,6 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         let keepHighPriorityOnAutoExpire = readBool(forKey: SettingsKey.keepHighPriorityOnAutoExpire.rawValue, defaultValue: true)
         let playSoundOnHighPriority = defaults.bool(forKey: SettingsKey.playSoundOnHighPriority.rawValue)
         let isBoardHidden = defaults.bool(forKey: SettingsKey.isBoardHidden.rawValue)
-        let dimStandbyMode = defaults.bool(forKey: SettingsKey.dimStandbyMode.rawValue)
         let hideFromScreenSharing = defaults.bool(forKey: SettingsKey.hideFromScreenSharing.rawValue)
         let enableGlobalHotKeys = readBool(forKey: SettingsKey.enableGlobalHotKeys.rawValue, defaultValue: true)
         let useDeepLinkOnCardClick = readBool(forKey: SettingsKey.useDeepLinkOnCardClick.rawValue, defaultValue: true)
@@ -191,13 +237,8 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         let customQuietStartMinute = defaults.object(forKey: SettingsKey.customQuietStartMinute.rawValue) as? Int ?? (19 * 60)
         let customQuietEndMinute = defaults.object(forKey: SettingsKey.customQuietEndMinute.rawValue) as? Int ?? (9 * 60)
         let customQuietWeekdaysOnly = defaults.bool(forKey: SettingsKey.customQuietWeekdaysOnly.rawValue)
-        let boardPlacement = defaults.string(forKey: SettingsKey.boardPlacement.rawValue)
-            .flatMap(BoardPlacement.init(rawValue:)) ?? .fullScreen
-        let boardWindowAlwaysOnTop = defaults.bool(forKey: SettingsKey.boardWindowAlwaysOnTop.rawValue)
-        let boardWindowFrame = readOptionalRect(forKey: SettingsKey.boardWindowFrame.rawValue)
 
         var snapshot = SettingsSnapshot(
-            displayMode: displayMode,
             filterMode: filterMode,
             includeChannelMention: includeChannelMention,
             mentionKeywords: mentionKeywords,
@@ -205,24 +246,16 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
                 .filter(RoomRuleTarget.isValidConversationKey)),
             mutedUntilByChannelId: loadTemporaryMutes(),
             doorayMemberId: doorayMemberId,
-            targetDisplayName: targetDisplayName,
-            targetDisplayId: targetDisplayId,
-            targetDisplayUUID: defaults.string(forKey: SettingsKey.targetDisplayUUID.rawValue),
-            toastDuration: toastDuration,
-            bannerPosition: bannerPosition,
             isPaused: isPaused,
             pausedUntil: pausedUntil,
             quietHoursOption: quietHoursOption,
             quietHoursOverrideUntil: quietHoursOverrideUntil,
             focusSyncOverrideUntil: focusSyncOverrideUntil,
             syncWithMacOSFocus: syncWithMacOSFocus,
-            fontScalePercent: fontScalePercent,
-            backdropOpacity: backdropOpacity,
             autoExpireOption: autoExpireOption,
             keepHighPriorityOnAutoExpire: keepHighPriorityOnAutoExpire,
             playSoundOnHighPriority: playSoundOnHighPriority,
             isBoardHidden: isBoardHidden,
-            dimStandbyMode: dimStandbyMode,
             hideFromScreenSharing: hideFromScreenSharing,
             enableGlobalHotKeys: enableGlobalHotKeys,
             useDeepLinkOnCardClick: useDeepLinkOnCardClick,
@@ -234,15 +267,10 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             customQuietStartMinute: customQuietStartMinute,
             customQuietEndMinute: customQuietEndMinute,
             customQuietWeekdaysOnly: customQuietWeekdaysOnly,
-            boardPlacement: boardPlacement,
-            boardWindowAlwaysOnTop: boardWindowAlwaysOnTop,
-            boardWindowFrame: boardWindowFrame,
             cliDisplayOverride: cliDisplayOverride,
             isMacOSFocusActive: isMacOSFocusActive
         )
-        if boardWindowFrame != nil {
-            snapshot.boardWindowReferenceVisibleFrame = readOptionalRect(forKey: SettingsKey.boardWindowReferenceVisibleFrame.rawValue)
-        }
+        Self.readDisplaySettings(into: &snapshot, valueForKey: defaults.object(forKey:))
         if let encoded = defaults.dictionary(forKey: Self.knownThreadsKey),
            let account = encoded["accountDiscriminator"] as? String {
             snapshot.knownThreads = KnownThreads(
@@ -252,12 +280,26 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         return snapshot
     }
 
-    private func saveLocked(_ snapshot: SettingsSnapshot, previous: SettingsSnapshot?) {
+    private func saveLocked(
+        _ snapshot: SettingsSnapshot, previous: SettingsSnapshot?, activatingProfiles: [String: Any]? = nil
+    ) {
+        let profileKey = isDisplayProfileSuspended ? nil : activeDisplayProfileKey
+        let profilePrevious = profileKey == nil ? nil : (previous ?? cachedSnapshot ?? loadLocked())
         isApplyingInternalWrite = true
         defer { isApplyingInternalWrite = false }
 
-        if previous == nil || previous?.displayMode != snapshot.displayMode {
-            defaults.set(snapshot.displayMode.rawValue, forKey: SettingsKey.displayStyle.rawValue)
+        if !isDisplayProfileSuspended {
+            for field in Self.displayFields where previous.map({ field.differs($0, snapshot) }) ?? true {
+                defaults.set(field.encode(snapshot), forKey: field.key)
+            }
+        }
+        if let profileKey, let profilePrevious,
+           activatingProfiles != nil || Self.displayFields.contains(where: { $0.differs(profilePrevious, snapshot) }) {
+            var profiles = activatingProfiles ?? defaults.dictionary(forKey: Self.profilesKey) ?? [:]
+            profiles[profileKey] = Self.displayFields.reduce(into: [String: Any]()) { record, field in
+                record[field.key] = field.encode(snapshot)
+            }
+            defaults.set(profiles, forKey: Self.profilesKey)
         }
         if previous == nil || previous?.filterMode != snapshot.filterMode {
             defaults.set(snapshot.filterMode.rawValue, forKey: SettingsKey.filterMode.rawValue)
@@ -287,25 +329,6 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         if previous == nil || previous?.doorayMemberId != snapshot.doorayMemberId {
             writeOptionalString(snapshot.doorayMemberId, forKey: SettingsKey.doorayMemberId.rawValue)
         }
-        if previous == nil || previous?.targetDisplayName != snapshot.targetDisplayName {
-            writeOptionalString(snapshot.targetDisplayName, forKey: SettingsKey.targetDisplayName.rawValue)
-        }
-        if previous == nil || previous?.targetDisplayId != snapshot.targetDisplayId {
-            if let targetId = snapshot.targetDisplayId, targetId > 0 {
-                defaults.set(Int(targetId), forKey: SettingsKey.targetDisplayId.rawValue)
-            } else {
-                defaults.removeObject(forKey: SettingsKey.targetDisplayId.rawValue)
-            }
-        }
-        if previous == nil || previous?.targetDisplayUUID != snapshot.targetDisplayUUID {
-            writeOptionalString(snapshot.targetDisplayUUID, forKey: SettingsKey.targetDisplayUUID.rawValue)
-        }
-        if previous == nil || previous?.toastDuration != snapshot.toastDuration {
-            defaults.set(snapshot.toastDuration, forKey: SettingsKey.toastDuration.rawValue)
-        }
-        if previous == nil || previous?.bannerPosition != snapshot.bannerPosition {
-            defaults.set(snapshot.bannerPosition.rawValue, forKey: SettingsKey.toastPosition.rawValue)
-        }
         if previous == nil || previous?.isPaused != snapshot.isPaused {
             defaults.set(snapshot.isPaused, forKey: SettingsKey.isPaused.rawValue)
         }
@@ -324,12 +347,6 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         if previous == nil || previous?.syncWithMacOSFocus != snapshot.syncWithMacOSFocus {
             defaults.set(snapshot.syncWithMacOSFocus, forKey: SettingsKey.syncWithMacOSFocus.rawValue)
         }
-        if previous == nil || previous?.fontScalePercent != snapshot.fontScalePercent {
-            defaults.set(snapshot.fontScalePercent, forKey: SettingsKey.fontScalePercent.rawValue)
-        }
-        if previous == nil || previous?.backdropOpacity != snapshot.backdropOpacity {
-            defaults.set(snapshot.backdropOpacity.rawValue, forKey: SettingsKey.backdropOpacity.rawValue)
-        }
         if previous == nil || previous?.autoExpireOption != snapshot.autoExpireOption {
             defaults.set(snapshot.autoExpireOption.rawValue, forKey: SettingsKey.autoExpireMinutes.rawValue)
         }
@@ -341,9 +358,6 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         }
         if previous == nil || previous?.isBoardHidden != snapshot.isBoardHidden {
             defaults.set(snapshot.isBoardHidden, forKey: SettingsKey.isBoardHidden.rawValue)
-        }
-        if previous == nil || previous?.dimStandbyMode != snapshot.dimStandbyMode {
-            defaults.set(snapshot.dimStandbyMode, forKey: SettingsKey.dimStandbyMode.rawValue)
         }
         if previous == nil || previous?.hideFromScreenSharing != snapshot.hideFromScreenSharing {
             defaults.set(snapshot.hideFromScreenSharing, forKey: SettingsKey.hideFromScreenSharing.rawValue)
@@ -379,20 +393,6 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         if previous == nil || previous?.customQuietWeekdaysOnly != snapshot.customQuietWeekdaysOnly {
             defaults.set(snapshot.customQuietWeekdaysOnly, forKey: SettingsKey.customQuietWeekdaysOnly.rawValue)
         }
-        if previous == nil || previous?.boardPlacement != snapshot.boardPlacement {
-            defaults.set(snapshot.boardPlacement.rawValue, forKey: SettingsKey.boardPlacement.rawValue)
-        }
-        if previous == nil || previous?.boardWindowAlwaysOnTop != snapshot.boardWindowAlwaysOnTop {
-            defaults.set(snapshot.boardWindowAlwaysOnTop, forKey: SettingsKey.boardWindowAlwaysOnTop.rawValue)
-        }
-        if previous == nil || previous?.boardWindowFrame != snapshot.boardWindowFrame {
-            writeOptionalRect(snapshot.boardWindowFrame, forKey: SettingsKey.boardWindowFrame.rawValue)
-        }
-        let reference = snapshot.boardWindowFrame == nil ? nil : snapshot.boardWindowReferenceVisibleFrame
-        if previous == nil || previous?.boardWindowReferenceVisibleFrame != reference {
-            writeOptionalRect(reference, forKey: SettingsKey.boardWindowReferenceVisibleFrame.rawValue)
-        }
-
         cliDisplayOverride = snapshot.cliDisplayOverride
         isMacOSFocusActive = snapshot.isMacOSFocusActive
     }
@@ -417,21 +417,110 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         }
     }
 
-    /// Stored as `[x, y, width, height]`; anything else (or a non-positive size) reads as nil.
-    private func readOptionalRect(forKey key: String) -> DisplayRect? {
-        guard let values = defaults.array(forKey: key) as? [Double], values.count == 4,
-              values.allSatisfy(\.isFinite), values[2] > 0, values[3] > 0 else {
-            return nil
+    private struct DisplayField: Sendable {
+        let key: String
+        let decode: @Sendable (inout SettingsSnapshot, Any?) -> Void
+        let encode: @Sendable (SettingsSnapshot) -> Any?
+        let copy: @Sendable (SettingsSnapshot, inout SettingsSnapshot) -> Void
+        let differs: @Sendable (SettingsSnapshot, SettingsSnapshot) -> Bool
+
+        init<Value: Equatable & Sendable>(
+            _ key: SettingsKey, _ path: WritableKeyPath<SettingsSnapshot, Value> & Sendable,
+            decode: @escaping @Sendable (Any?) -> Value?, encode: @escaping @Sendable (Value) -> Any?
+        ) {
+            self.key = key.rawValue
+            let fallback = SettingsSnapshot()[keyPath: path]
+            self.decode = { snapshot, raw in snapshot[keyPath: path] = decode(raw) ?? fallback }
+            self.encode = { encode($0[keyPath: path]) }
+            self.copy = { source, target in target[keyPath: path] = source[keyPath: path] }
+            self.differs = { $0[keyPath: path] != $1[keyPath: path] }
         }
-        return DisplayRect(x: values[0], y: values[1], width: values[2], height: values[3])
+
+        init<Value: RawRepresentable & Equatable & Sendable>(
+            _ key: SettingsKey, _ path: WritableKeyPath<SettingsSnapshot, Value> & Sendable
+        ) where Value.RawValue == String {
+            self.init(key, path, decode: { ($0 as? String).flatMap(Value.init(rawValue:)) }, encode: { $0.rawValue })
+        }
+
+        init(_ key: SettingsKey, _ path: WritableKeyPath<SettingsSnapshot, Bool> & Sendable) {
+            self.init(key, path, decode: {
+                guard let value = $0 as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+                return value.boolValue
+            }, encode: { $0 })
+        }
+
+        init(_ key: SettingsKey, _ path: WritableKeyPath<SettingsSnapshot, String?> & Sendable) {
+            self.init(key, path, decode: { .some(UserDefaultsSettingsStore.nonEmptyString($0)) }, encode: { $0 })
+        }
+
+        init(_ key: SettingsKey, _ path: WritableKeyPath<SettingsSnapshot, DisplayRect?> & Sendable) {
+            self.init(key, path, decode: { .some(UserDefaultsSettingsStore.readOptionalRect($0)) }, encode: {
+                $0.map { [$0.x, $0.y, $0.width, $0.height] }
+            })
+        }
     }
 
-    private func writeOptionalRect(_ rect: DisplayRect?, forKey key: String) {
-        if let rect {
-            defaults.set([rect.x, rect.y, rect.width, rect.height], forKey: key)
-        } else {
-            defaults.removeObject(forKey: key)
-        }
+    private static let displayFields: [DisplayField] = [
+        DisplayField(.targetDisplayName, \.targetDisplayName),
+        DisplayField(.targetDisplayId, \.targetDisplayId, decode: { .some(displayID($0)) }, encode: {
+            guard let id = $0, id > 0 else { return nil }
+            return Int(id)
+        }),
+        DisplayField(.targetDisplayUUID, \.targetDisplayUUID),
+        DisplayField(.displayStyle, \.displayMode),
+        DisplayField(.boardPlacement, \.boardPlacement),
+        DisplayField(.boardWindowAlwaysOnTop, \.boardWindowAlwaysOnTop),
+        DisplayField(.boardWindowFrame, \.boardWindowFrame),
+        DisplayField(.boardWindowReferenceVisibleFrame, \.boardWindowReferenceVisibleFrame),
+        DisplayField(.fontScalePercent, \.fontScalePercent, decode: { number($0).map(FontScale.normalized) }, encode: { $0 }),
+        DisplayField(.backdropOpacity, \.backdropOpacity),
+        DisplayField(.dimStandbyMode, \.dimStandbyMode),
+        DisplayField(.toastPosition, \.bannerPosition),
+        DisplayField(.toastDuration, \.toastDuration, decode: {
+            guard let duration = number($0), duration.isFinite, duration >= 0 else { return nil }
+            return duration
+        }, encode: { $0 }),
+    ]
+
+    private static func nonEmptyString(_ raw: Any?) -> String? {
+        guard let value = raw as? String, !value.isEmpty else { return nil }
+        return value
+    }
+
+    private static func number(_ raw: Any?) -> Double? {
+        guard let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() else { return nil }
+        return value.doubleValue
+    }
+
+    private static func displayID(_ raw: Any?) -> UInt32? {
+        guard let value = number(raw), let id = UInt32(exactly: value), id > 0 else { return nil }
+        return id
+    }
+
+    private static func readOptionalRect(_ raw: Any?) -> DisplayRect? {
+        guard let values = raw as? [Any], values.count == 4,
+              let x = number(values[0]), x.isFinite, let y = number(values[1]), y.isFinite,
+              let w = number(values[2]), w.isFinite, w > 0, let h = number(values[3]), h.isFinite, h > 0 else { return nil }
+        return DisplayRect(x: x, y: y, width: w, height: h)
+    }
+
+    private static func readDisplaySettings(into snapshot: inout SettingsSnapshot, valueForKey: (String) -> Any?) {
+        for field in displayFields { field.decode(&snapshot, valueForKey(field.key)) }
+        if snapshot.boardWindowFrame == nil { snapshot.boardWindowReferenceVisibleFrame = nil }
+    }
+
+    private static func copyDisplaySettings(from source: SettingsSnapshot, to snapshot: inout SettingsSnapshot) {
+        for field in displayFields { field.copy(source, &snapshot) }
+    }
+
+    private static func displayMode(_ raw: Any?) -> DisplayMode? {
+        (raw as? String).flatMap(DisplayMode.init(rawValue:))
+    }
+
+    private static func isUsableDisplayProfile(_ record: [String: Any]) -> Bool {
+        guard displayMode(record[SettingsKey.displayStyle.rawValue]) != nil else { return false }
+        return nonEmptyString(record[SettingsKey.targetDisplayName.rawValue]) != nil
+            || displayID(record[SettingsKey.targetDisplayId.rawValue]) != nil
     }
 
     private func writeOptionalString(_ value: String?, forKey key: String) {

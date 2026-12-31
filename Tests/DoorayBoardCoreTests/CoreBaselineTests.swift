@@ -256,6 +256,22 @@ struct CoreBaselineTests {
         #expect(MotionPolicy.shouldReduceMotion(input: input) == expected)
     }
 
+    @Test
+    func screenConfigurationKeyUsesOnlyCompleteDistinctUUIDs() {
+        let rect = DisplayRect(x: 0, y: 0, width: 960, height: 540)
+        func display(_ id: UInt32, _ uuid: String?) -> DisplayDescriptor {
+            DisplayDescriptor(
+                displayId: id, name: "Display \(id)", frame: rect, visibleFrame: rect, isPrimary: id == 1, uuid: uuid
+            )
+        }
+        #expect(ScreenMatcher.configurationKey(for: [display(1, "B"), display(2, "A")]) == "A,B")
+        #expect(ScreenMatcher.configurationKey(for: [display(1, "A"), display(3, "B")]) == "A,B")
+        #expect(ScreenMatcher.configurationKey(for: []) == nil)
+        for invalid in [display(0, "B"), display(2, nil), display(2, ""), display(2, "B,C"), display(2, "A")] {
+            #expect(ScreenMatcher.configurationKey(for: [display(1, "A"), invalid]) == nil)
+        }
+    }
+
     @Test("ScreenMatcher uses ID and name together, or exact then partial name without an ID")
     func screenMatcherPriority() {
         let rect = DisplayRect(x: 0, y: 0, width: 1920, height: 1080)

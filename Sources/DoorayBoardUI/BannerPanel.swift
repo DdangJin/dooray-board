@@ -542,13 +542,12 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         self.settings = newSettings
         updateSharingType(hideFromScreenSharing: newSettings.hideFromScreenSharing)
         render(applyFrame: updateFrameImmediately)
-        if abs(previousDuration - newSettings.toastDuration) > 0.001 || totalDismissDuration <= 0 {
+        if previousDuration != newSettings.toastDuration || !hasDismissLifetime {
             scheduleDismiss(after: newSettings.toastDuration)
-        } else if dismissPaused {
+        } else if dismissPaused || totalDismissDuration == 0 {
             updateProgressBarForState(duration: totalDismissDuration, pausedOrDisabled: true)
         } else {
-            let resumeDur = max(0.25, remainingDismissDuration)
-            startResumedDismiss(after: resumeDur, fromFraction: pausedProgressFraction)
+            startResumedDismiss(after: remainingDismissDuration, fromFraction: pausedProgressFraction)
         }
     }
 
@@ -716,7 +715,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     private func startResumedDismiss(after duration: Double, fromFraction: Double) {
         dismissTimer.invalidate()
-        guard duration > 0, !dismissPaused else {
+        guard !dismissPaused else {
             updateProgressBarForState(duration: totalDismissDuration, pausedOrDisabled: true)
             return
         }
@@ -1822,20 +1821,16 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     private func captureRemainingDismissTime() {
         guard dismissStartedAt != nil, totalDismissDuration > 0 else { return }
-        remainingDismissDuration = max(0.25, remainingDismissDuration - elapsedDismissTime)
-        pausedProgressFraction = min(1.0, max(0.05, remainingDismissDuration / totalDismissDuration))
+        remainingDismissDuration = max(0, remainingDismissDuration - elapsedDismissTime)
+        pausedProgressFraction = min(1, remainingDismissDuration / totalDismissDuration)
     }
 
     private func syncPauseState() {
         if dismissPaused {
             captureRemainingDismissTime()
             cancelDismissTimer()
-        } else {
-            if totalDismissDuration > 0 && !isClosing {
-                let resumeDur = max(0.25, remainingDismissDuration)
-                let resumeFrac = pausedProgressFraction > 0 ? pausedProgressFraction : (resumeDur / totalDismissDuration)
-                startResumedDismiss(after: resumeDur, fromFraction: resumeFrac)
-            }
+        } else if totalDismissDuration > 0 && !isClosing {
+            startResumedDismiss(after: remainingDismissDuration, fromFraction: pausedProgressFraction)
         }
     }
 

@@ -2664,6 +2664,39 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.settings.load().fontScalePercent, FontScale.minPercent)
     }
 
+    func testBannerProfileRelayoutKeepsPanelAndOnlyRestartsAChangedDuration() throws {
+        let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let a = DisplayDescriptor(displayId: 1, name: "A", frame: frame, visibleFrame: frame, isPrimary: true)
+        let movedFrame = DisplayRect(x: -3720, y: -5000, width: 1280, height: 800)
+        let b = DisplayDescriptor(displayId: 2, name: "B", frame: movedFrame, visibleFrame: movedFrame, isPrimary: false)
+        for (duration, elapsed) in [(6.0, 2.0), (6.0, 5.9), (12.0, 2.0), (0.0, 2.0)] {
+            var uptime: TimeInterval = 0
+            var displays = [a]
+            let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 6),
+                                displaysProvider: { displays }, bannerUptimeProvider: { uptime })
+            defer { h.overlay.stop() }
+            h.roomFeed.deliver([DoorayNotification(
+                title: "Example", subtitle: nil, body: "Alert", deliveredDate: h.clock.now(),
+                isTest: false, channelId: "100", channelSeq: 1
+            )])
+            let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+            XCTAssertTrue(panel.hasDismissTimerForTesting)
+            uptime += elapsed
+            displays = [b]
+            h.settings.update { $0.toastDuration = duration }
+            h.overlay.prepareForDisplayProfileChange()
+            XCTAssertFalse(panel.isVisible || panel.hasDismissTimerForTesting)
+            uptime += 10
+            h.overlay.refreshAppearance()
+            XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.first === panel)
+            XCTAssertTrue(panel.isVisible)
+            XCTAssertTrue(NSRect(displayRect: b.frame).contains(panel.frame))
+            XCTAssertEqual(panel.hasDismissTimerForTesting, duration > 0)
+            let expectedFraction = duration == 6 ? (6 - elapsed) / 6 : (duration == 0 ? 0 : 1)
+            XCTAssertEqual(panel.progressRemainingFractionForTesting, expectedFraction, accuracy: 0.001)
+        }
+    }
+
     func testDisplayReconnectAppliesDurationToSplitBannerRow() throws {
         for (split, manual) in [(true, false), (false, true), (true, true)] {
             let rect = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
@@ -3983,9 +4016,10 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.applyDisplaySelection("TYPE-C", displayId: 3, displayUUID: "b")
         XCTAssertEqual(saved(), ["TYPE-C", "3", "b"])
 
-        h.settings.update { $0.cliDisplayOverride = "TYPE-C" }
+        h.settings.update { $0.cliDisplayOverride = "Temporary" }
         h.coordinator.syncTargetDisplayIdentity(with: [monitor(id: 9, uuid: "b")])
-        XCTAssertEqual(saved(), ["TYPE-C", "3", "b"], "A temporary override leaves the saved monitor alone")
+        XCTAssertEqual(saved(), ["TYPE-C", "9", "b"], "The saved monitor resolves independently of the override")
+        XCTAssertEqual(h.settings.load().cliDisplayOverride, "Temporary")
 
         h.coordinator.applyDisplaySelection("type")
         XCTAssertEqual(saved(), ["type", nil, nil], "A typed name stays a name-only selection")

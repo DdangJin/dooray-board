@@ -612,6 +612,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
     }
 
+    func cancelWindowInteraction() {
+        endWindowInteraction(cancelled: true)
+    }
+
     private func endWindowInteraction(cancelled: Bool = false) {
         guard let interaction = windowInteraction else { return }
         windowInteraction = nil

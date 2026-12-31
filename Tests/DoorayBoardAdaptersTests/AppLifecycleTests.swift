@@ -136,7 +136,11 @@ private enum LifecycleFixture: String, Sendable {
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         let runner = directory.appendingPathComponent("fixture")
+        // SwiftPM passes the checkout identity, not the manifest's display name.
+        let packageName = root.lastPathComponent.lowercased()
+            .replacingOccurrences(of: "[^a-z0-9_]", with: "_", options: .regularExpression)
         var arguments = ["swiftc", "-j", "1", "-whole-module-optimization", "-swift-version", "6", "-warnings-as-errors",
+                         "-package-name", packageName,
                          "-I", build.path, "-I", build.appendingPathComponent("Modules").path,
                          "-lsqlite3", "-o", runner.path]
         let delegate = sources.appendingPathComponent("AppDelegate.swift")

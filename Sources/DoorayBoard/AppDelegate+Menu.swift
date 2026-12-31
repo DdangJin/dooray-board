@@ -359,7 +359,7 @@ extension AppDelegate {
     }
 
     func buildQuickControlState() -> QuickControlState {
-        sessionCoordinator.buildQuickControlState()
+        sessionCoordinator.buildQuickControlState(displays: overlayCoordinator.currentDisplays())
     }
 
     private func performControlAction(_ action: () -> Void) {

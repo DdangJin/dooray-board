@@ -276,12 +276,25 @@ extension BoardEngine {
         return setDisplayModeLocked(mode)
     }
 
+    package func activateDisplayProfile(for displays: [DisplayDescriptor]) -> [BoardEffect]? {
+        lock.withLock {
+            guard let store = settingsStore as? any DisplayProfileStorePort,
+                  let settings = store.activateDisplayProfile(for: displays) else { return nil }
+            guard settings.displayMode != _snapshot.displayMode else { return [] }
+            return finishDisplayModeChangeLocked(settings)
+        }
+    }
+
     func setDisplayModeLocked(_ mode: DisplayMode) -> [BoardEffect] {
-        let previousMode = _snapshot.displayMode
         let updatedSettings = settingsStore.update { settings in
             settings.displayMode = mode
             settings.isBoardHidden = false
         }
+        return finishDisplayModeChangeLocked(updatedSettings)
+    }
+
+    private func finishDisplayModeChangeLocked(_ updatedSettings: SettingsSnapshot) -> [BoardEffect] {
+        let previousMode = _snapshot.displayMode
         _snapshot.displayMode = updatedSettings.displayMode
         _snapshot.isBoardHidden = updatedSettings.isBoardHidden
 

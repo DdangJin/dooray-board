@@ -100,7 +100,10 @@ _Avoid_: Deferred Card, Muted Card
 ### 표시 방식과 억제 상태
 
 **Display Mode (표시 방식)**:
-미확인 알림을 상시 전용 보드(Dedicated Board)로 띄울지 단발 Banner로 띄울지 결정하는 표현 모드로, 모드를 전환해도 미확인 대화방 카드 큐는 유지되며 전용 보드 재선택 시 보드 숨김 상태는 자동 해제된다.
+미확인 알림을 전용 보드(Dedicated Board)로 띄울지 배너(Banner)로 띄울지 정하는 설정.
+
+**Display Configuration (모니터 구성)**:
+현재 연결된 논리 화면의 조합으로, 화면 순서나 해상도는 구성 구분에 쓰지 않는다.
 
 **Alert Pause (알림 일시정지)**:
 수동 일시정지, 방해 금지 시간대(Quiet Hours), 또는 macOS 집중 모드 연동(Focus Sync)에 의해 신규 알림 표시가 억제되는 상태.

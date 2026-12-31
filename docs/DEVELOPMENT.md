@@ -148,7 +148,8 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
 - **Monitors**: `ScreenMatcher.resolveTargetDisplay(for:in:)` finds the saved display UUID first, because macOS can assign a new `NSScreenNumber` on reconnect. When either side has no UUID, it requires the saved `NSScreenNumber` and a compatible name. Only a trailing macOS duplicate-display number can differ, such as `DELL (2)` → `DELL (3)`. A display reporting a different UUID never matches.
   - Only name-only selections fall back from exact name to case-insensitive substring. `cliDisplayOverride` is always name-only.
   - Window placement uses the same saved display identity rules to decide whether to reuse previous visible bounds. It never uses the name-only substring fallback for this comparison.
-  - `AppSessionCoordinator.syncTargetDisplayIdentity(with:)` records the current ID and UUID at launch and on screen changes.
+  - Select the profile using the complete logical display UUID set before updating the saved target's numeric ID or placing any surface. Keep profile writes suspended across an incomplete observation.
+  - Startup, screen changes and resume share that order. The CLI override affects placement, not saved target validation. Cancel an old panel's unfinished move before presenting the new profile; deferred first placement must not overwrite saved geometry.
   - Display controls submit the UUID of the listed choice, not a fresh lookup by numeric ID when the click is handled.
 - **Korean copy**: always use natural counters (`"대화방 N개"`, `"BOT N건"`, `"중요 N건"`, `"숨긴 대화방 관리"`); never abbreviate room counts with a bare `"방"` suffix.
 

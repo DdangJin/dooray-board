@@ -856,6 +856,16 @@ public struct DisplayDescriptor: Equatable, Sendable {
 }
 
 public enum ScreenMatcher {
+    package static func configurationKey(for displays: [DisplayDescriptor]) -> String? {
+        guard !displays.isEmpty else { return nil }
+        var uuids = Set<String>(minimumCapacity: displays.count)
+        for display in displays {
+            guard display.displayId != 0, let uuid = display.uuid, !uuid.isEmpty,
+                  !uuid.contains(","), uuids.insert(uuid).inserted else { return nil }
+        }
+        return uuids.sorted().joined(separator: ",")
+    }
+
     public static func defaultDisplay(from displays: [DisplayDescriptor]) -> DisplayDescriptor? {
         displays.dropFirst().first ?? displays.first
     }
@@ -870,13 +880,14 @@ public enum ScreenMatcher {
         preferredDisplayUUID: String? = nil,
         in displays: [DisplayDescriptor]
     ) -> DisplayDescriptor? {
+        if let preferredDisplayUUID {
+            if let sameMonitor = displays.first(where: { $0.uuid == preferredDisplayUUID }) { return sameMonitor }
+            if preferredDisplayId == nil { return nil }
+        }
         if targetName == nil, preferredDisplayId == nil {
             return defaultDisplay(from: displays)
         }
         let targetName = targetName ?? defaultDisplayName(from: displays)
-        if let preferredDisplayUUID, let sameMonitor = displays.first(where: { $0.uuid == preferredDisplayUUID }) {
-            return sameMonitor
-        }
         if let preferredDisplayId {
             guard let preferred = displays.first(where: { $0.displayId == preferredDisplayId }),
                   matchesDisplayIdentity(preferred, name: targetName, id: preferredDisplayId, uuid: preferredDisplayUUID)

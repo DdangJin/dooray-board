@@ -6,6 +6,171 @@ import Testing
 
 @Suite("DoorayBoardAdapters Harness")
 struct AdaptersHarnessTests {
+    private func profileDisplay(_ id: UInt32, _ uuid: String?, name: String = "External") -> DisplayDescriptor {
+        let frame = DisplayRect(x: -1280, y: 0, width: 1280, height: 800)
+        return DisplayDescriptor(displayId: id, name: name, frame: frame, visibleFrame: frame, isPrimary: id == 1, uuid: uuid)
+    }
+
+    @Test
+    func displayProfilesRoundTripWithoutCopyingGlobalSettings() throws {
+        let (suiteName, defaults) = makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = UserDefaultsSettingsStore(defaults: defaults)
+        let a = profileDisplay(1, "A", name: "Built-in")
+        let b = profileDisplay(2, "B")
+        let c = profileDisplay(2, "C")
+        let bReconnected = profileDisplay(12, "B")
+        let frame = DisplayRect(x: -1000, y: 35, width: 700, height: 610)
+
+        #expect(store.activateDisplayProfile(for: []) == nil)
+        let single = try #require(store.activateDisplayProfile(for: [a]))
+        #expect(single.displayMode == .banner)
+        #expect(single.targetDisplayUUID == "A")
+        store.update { $0.toastDuration = 0 }
+        let dual = try #require(store.activateDisplayProfile(for: [a, b]))
+        #expect(dual.displayMode == .dedicatedBoard)
+        #expect(dual.targetDisplayUUID == "B")
+        var edited = dual
+        edited.displayMode = .banner
+        edited.fontScalePercent = 120
+        edited.toastDuration = 12
+        edited.boardWindowFrame = frame
+        edited.boardWindowReferenceVisibleFrame = b.visibleFrame
+        store.save(edited)
+        for invalid in [[], [a, profileDisplay(2, nil)], [a, profileDisplay(2, "A")], [a, profileDisplay(0, "B")]] {
+            #expect(store.activateDisplayProfile(for: invalid) == nil)
+            #expect(store.load().targetDisplayUUID == "B")
+        }
+        store.update {
+            $0.boardWindowFrame = nil
+            $0.filterMode = .humanOnly
+            $0.isBoardHidden = true
+            $0.isPaused = true
+            $0.playSoundOnHighPriority = true
+            $0.privacyModeEnabled = true
+            $0.hideFromScreenSharing = true
+            $0.cliDisplayOverride = a.name
+        }
+        #expect(store.activateDisplayProfile(for: [bReconnected, a]) == nil)
+        store.update { $0.targetDisplayId = bReconnected.displayId }
+        #expect(store.load().boardWindowFrame == frame)
+        #expect(store.load().boardWindowReferenceVisibleFrame == b.visibleFrame)
+
+        let replacement = try #require(store.activateDisplayProfile(for: [a, c]))
+        #expect(replacement.targetDisplayUUID == "C")
+        #expect(replacement.displayMode == .dedicatedBoard)
+        #expect(replacement.boardWindowFrame == nil)
+        #expect(replacement.fontScalePercent == SettingsSnapshot().fontScalePercent)
+        #expect(replacement.cliDisplayOverride == a.name)
+        #expect(ScreenMatcher.resolveTargetDisplay(for: replacement, in: [a, c]) == a)
+        let returned = try #require(store.activateDisplayProfile(for: [bReconnected, a]))
+        #expect(returned.targetDisplayUUID == "B")
+        #expect(returned.displayMode == .banner)
+        #expect(returned.fontScalePercent == 120)
+        #expect(returned.boardWindowFrame == frame)
+        #expect(returned.boardWindowReferenceVisibleFrame == b.visibleFrame)
+        #expect(returned.toastDuration == 12)
+        #expect(store.activateDisplayProfile(for: [a, bReconnected]) == nil)
+        #expect(store.activateDisplayProfile(for: [a])?.toastDuration == 0)
+
+        let reopened = UserDefaultsSettingsStore(defaults: defaults)
+        let afterRestart = try #require(reopened.activateDisplayProfile(for: [a, bReconnected]))
+        #expect(afterRestart.boardWindowFrame == frame)
+        #expect(afterRestart.toastDuration == 12)
+        #expect(afterRestart.filterMode == .humanOnly)
+        #expect(afterRestart.isBoardHidden && afterRestart.isPaused && afterRestart.playSoundOnHighPriority)
+        #expect(afterRestart.privacyModeEnabled && afterRestart.hideFromScreenSharing)
+        #expect(afterRestart.cliDisplayOverride == nil)
+        let record = try #require(defaults.dictionary(forKey: "displayProfilesV1")?["A,B"] as? [String: Any])
+        #expect(Set(record.keys) == Set([
+            "targetDisplayName", "targetDisplayId", "targetDisplayUUID", "displayStyle", "boardPlacement",
+            "boardWindowAlwaysOnTop", "boardWindowFrame", "boardWindowReferenceVisibleFrame", "fontScalePercent",
+            "backdropOpacity", "dimStandbyMode", "toastPosition", "toastDuration",
+        ]))
+        reopened.update {
+            $0.boardWindowFrame = nil
+            $0.targetDisplayId = nil
+            $0.targetDisplayUUID = nil
+        }
+        _ = reopened.activateDisplayProfile(for: [a])
+        let nameOnly = try #require(reopened.activateDisplayProfile(for: [a, b]))
+        #expect(nameOnly.targetDisplayName == b.name)
+        #expect(nameOnly.targetDisplayId == nil && nameOnly.targetDisplayUUID == nil)
+        #expect(nameOnly.boardWindowFrame == nil && nameOnly.boardWindowReferenceVisibleFrame == nil)
+    }
+
+    @Test
+    func displayProfileMigrationWaitsForPhysicalTargetAndConsumesLegacyOnce() throws {
+        let (suiteName, defaults) = makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let a = profileDisplay(1, "A", name: "Built-in")
+        let b = profileDisplay(2, "B")
+        let c = profileDisplay(2, "C")
+        defaults.set(b.name, forKey: "targetDisplayName")
+        defaults.set(Int(b.displayId), forKey: "targetDisplayId")
+        defaults.set("B", forKey: "targetDisplayUUID")
+        defaults.set(DisplayMode.banner.rawValue, forKey: "displayStyle")
+        defaults.set(140, forKey: "fontScalePercent")
+        defaults.set(0.0, forKey: "toastDuration")
+        let store = UserDefaultsSettingsStore(defaults: defaults)
+        #expect(store.activateDisplayProfile(for: [a])?.fontScalePercent == FontScale.defaultPercent)
+        #expect(store.activateDisplayProfile(for: [a, c])?.displayMode == .dedicatedBoard)
+        #expect(defaults.dictionary(forKey: "displayProfilesV1")?["@legacy"] != nil)
+        let reopened = UserDefaultsSettingsStore(defaults: defaults)
+        let migrated = try #require(reopened.activateDisplayProfile(for: [a, b]))
+        #expect(migrated.displayMode == .banner && migrated.targetDisplayUUID == "B")
+        #expect(migrated.fontScalePercent == 140 && migrated.toastDuration == 0)
+        #expect(defaults.dictionary(forKey: "displayProfilesV1")?["@legacy"] == nil)
+        #expect(reopened.activateDisplayProfile(for: [b])?.fontScalePercent == FontScale.defaultPercent)
+    }
+
+    @Test
+    func displayProfileMigrationKeepsNameOnlySelection() throws {
+        let (suiteName, defaults) = makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let a = profileDisplay(1, "A", name: "Built-in")
+        let b = profileDisplay(2, "B")
+        defaults.set("external", forKey: "targetDisplayName")
+        defaults.set(DisplayMode.banner.rawValue, forKey: "displayStyle")
+
+        let store = UserDefaultsSettingsStore(defaults: defaults)
+        let migrated = try #require(store.activateDisplayProfile(for: [a, b]))
+        #expect(migrated.targetDisplayName == "external")
+        #expect(migrated.targetDisplayId == nil && migrated.targetDisplayUUID == nil)
+        #expect(migrated.displayMode == .banner)
+        #expect(ScreenMatcher.resolveTargetDisplay(for: migrated, in: [a, b]) == b)
+    }
+
+    @Test
+    func displayProfilesDecodeAppearanceAndDoNotReplaceMissingPhysicalTarget() throws {
+        let (suiteName, defaults) = makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let a = profileDisplay(1, "A")
+        let b = profileDisplay(2, "B")
+        let store = UserDefaultsSettingsStore(defaults: defaults)
+        defaults.set(130, forKey: "fontScalePercent")
+        defaults.set("unknown", forKey: "displayStyle")
+        #expect(store.activateDisplayProfile(for: [a])?.displayMode == .banner)
+        #expect(store.load().fontScalePercent == 130)
+
+        defaults.set([
+            "A,B": [
+                "targetDisplayName": b.name, "targetDisplayId": 2, "targetDisplayUUID": "C",
+                "displayStyle": DisplayMode.banner.rawValue, "toastDuration": -1,
+                "boardWindowFrame": [0, 0, -1, 500], "boardWindowReferenceVisibleFrame": [0, 0, 1280, 800],
+                "backdropOpacity": "unknown",
+            ],
+            "B": ["displayStyle": "unknown", "targetDisplayName": b.name, "fontScalePercent": 140],
+        ], forKey: "displayProfilesV1")
+        let profile = try #require(store.activateDisplayProfile(for: [a, b]))
+        #expect(ScreenMatcher.resolveTargetDisplay(for: profile, in: [a, b]) == nil)
+        #expect(profile.displayMode == .banner && profile.targetDisplayUUID == "C")
+        #expect(profile.boardWindowFrame == nil && profile.boardWindowReferenceVisibleFrame == nil)
+        #expect(profile.toastDuration == SettingsSnapshot().toastDuration)
+        #expect(profile.backdropOpacity == SettingsSnapshot().backdropOpacity)
+        #expect(store.activateDisplayProfile(for: [b])?.fontScalePercent == FontScale.defaultPercent)
+    }
+
     @Test("Only account-scoped room rules and percent font sizes are used")
     func accountSettingsOnly() {
         let (suiteName, defaults) = makeIsolatedUserDefaults()

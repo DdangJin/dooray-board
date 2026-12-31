@@ -62,6 +62,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     // The intended frame and its reference display survive temporary fits and panel teardown.
     private var boardWindowPlacement: BoardWindowPlacement?
     private var boardWindowLayoutDeferred = false
+    var automaticallyPersistsWindowPlacement = true
+    private var observedDisplays: [DisplayDescriptor]?
     private var latestSnapshot: BoardSnapshot = BoardSnapshot()
     private var isScreenLocked = false
     private var isDisplaySleeping = false
@@ -441,10 +443,50 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         if navigationPanels.isEmpty { clearExpansion() }
     }
 
+    package func currentDisplays() -> [DisplayDescriptor] {
+        observedDisplays ?? displaysProvider()
+    }
+
+    func withCurrentDisplays(_ update: ([DisplayDescriptor]) -> Void) {
+        let previous = observedDisplays
+        let displays = currentDisplays()
+        observedDisplays = displays
+        defer { observedDisplays = previous }
+        update(displays)
+    }
+
+    func prepareForDisplayProfileChange() {
+        finishFadingBanners()
+        clearExpansion()
+        finishNavigation()
+        if let panel = boardPanel {
+            panel.onWindowFrameCommitted = nil
+            panel.onWindowPressReleased = nil
+            panel.onResetWindowFrame = nil
+            panel.onStepResizeWindow = nil
+            panel.onSelectDisplay = nil
+            panel.onSelectBoardPlacement = nil
+            panel.onToggleBoardWindowAlwaysOnTop = nil
+            panel.onPromptCustomDisplay = nil
+            panel.cancelWindowInteraction()
+            closeBoardPanel()
+        }
+        boardWindowPlacement = nil
+        boardWindowUsedDisplayOverride = false
+        for panel in activeBanners {
+            panel.setSpaceHidden(true)
+            panel.orderOut(nil)
+        }
+    }
+
     public func relayoutIfNeeded() {
+        relayoutIfNeeded(persistWindowPlacement: automaticallyPersistsWindowPlacement)
+    }
+
+    func relayoutIfNeeded(persistWindowPlacement: Bool) {
         let settings = settingsProvider()
         if settings.displayMode == .dedicatedBoard {
-            renderBoardIfEligible(latestSnapshot)
+            renderBoardIfEligible(latestSnapshot, persistWindowPlacement: persistWindowPlacement)
         }
         // Arrivals can still be reconciled after the sleep notification, but only wake can present them.
         guard !isDisplaySleeping, !activeBanners.isEmpty || !navigationPanels.isEmpty else { return }
@@ -465,7 +507,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     // MARK: - Board Panel Management
 
     private func resolveTargetDisplay(settings: SettingsSnapshot) -> DisplayDescriptor? {
-        resolveTargetDisplay(settings: settings, displays: displaysProvider())
+        resolveTargetDisplay(settings: settings, displays: currentDisplays())
     }
 
     private func resolveTargetDisplay(settings: SettingsSnapshot, displays: [DisplayDescriptor]) -> DisplayDescriptor? {
@@ -473,7 +515,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     func resolvesToSameSavedDisplay(_ old: SettingsSnapshot, _ new: SettingsSnapshot) -> Bool {
-        let displays = displaysProvider()
+        let displays = currentDisplays()
         var old = old
         old.cliDisplayOverride = nil
         guard let oldDisplay = resolveTargetDisplay(settings: old, displays: displays),
@@ -481,7 +523,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         return BoardWindowGeometry.isSameDisplay(oldDisplay, newDisplay)
     }
 
-    private func renderBoardIfEligible(_ snapshot: BoardSnapshot, persistWindowPlacement: Bool = true) {
+    private func renderBoardIfEligible(_ snapshot: BoardSnapshot, persistWindowPlacement: Bool? = nil) {
         let settings = settingsProvider()
         let shouldShow = !isScreenLocked
             && !snapshot.isScreenLocked
@@ -490,7 +532,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             && !snapshot.isBoardHidden
             && !settings.isBoardHidden
 
-        let displays = displaysProvider()
+        let displays = currentDisplays()
         guard shouldShow, let display = resolveTargetDisplay(settings: settings, displays: displays) else {
             closeBoardPanel()
             return
@@ -501,6 +543,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         // The sleep snapshot may arrive before the separate sleep callback.
         // Cancel an interrupted gesture before reading the panel's frame or interaction state.
         let sleeping = isDisplaySleeping || snapshot.isDisplaySleeping
+        guard !sleeping || boardPanel != nil else { return }
         if sleeping { interruptBoardSampling() }
         boardPanel?.setDisplaySleeping(sleeping)
 
@@ -544,17 +587,18 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                         target: display,
                         displays: displays
                     )
-                    let resolvedIntended = resolved.unclippedFrame ?? resolved.frame
-                    // Extra visible area does not redefine which part of an existing placement must stay visible.
+                    let commitsPlacement = resolved.shouldPersist && !usesDisplayOverride && observedDisplays == nil
+                        && (persistWindowPlacement ?? automaticallyPersistsWindowPlacement)
+                    // A temporary recenter must not become the starting frame for the next screen observation.
+                    let intendedFrame = (resolved.shouldPersist && !commitsPlacement ? intended : nil)
+                        ?? resolved.unclippedFrame ?? resolved.frame
                     boardWindowPlacement = BoardWindowPlacement(
                         target: display,
-                        frame: resolvedIntended,
-                        referenceVisibleFrame: intended == resolvedIntended ? reference : nil
+                        frame: intendedFrame,
+                        referenceVisibleFrame: intended == intendedFrame ? reference : nil
                     )
                     boardRect = NSRect(displayRect: resolved.frame)
-                    if persistWindowPlacement && resolved.shouldPersist && !usesDisplayOverride {
-                        placedFrameToPersist = resolved.frame
-                    }
+                    if commitsPlacement { placedFrameToPersist = resolved.frame }
                 }
             }
         }
@@ -618,7 +662,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             mentionMatcher: mentionMatcher,
             motionInputProvider: motionInputProvider,
             snoozeOptionsProvider: snoozeOptionsProvider,
-            displaysProvider: displaysProvider,
+            displaysProvider: { [weak self] in self?.currentDisplays() ?? [] },
             nowProvider: nowProvider,
             calendar: calendar
         )
@@ -701,7 +745,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         let settings = settingsProvider()
         guard settings.boardPlacement == .window,
               boardPanel?.isWindowInteractionActive != true,
-              let display = resolveTargetDisplay(settings: settings, displays: displaysProvider()) else { return }
+              let display = resolveTargetDisplay(settings: settings, displays: currentDisplays()) else { return }
         let windowPanel = boardPanel.flatMap { $0.placement == .window ? $0 : nil }
         let current = windowPanel.map { DisplayRect(nsRect: $0.frame) } ?? settings.boardWindowFrame
         let frame = makeFrame(current, display.visibleFrame)
@@ -721,7 +765,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         boardWindowLayoutDeferred = false
         defer { sampleBoardGeometry(.boardRelayoutFollowUp) }
         let settings = settingsProvider()
-        let displays = displaysProvider()
+        let displays = currentDisplays()
         let target = resolveTargetDisplay(settings: settings, displays: displays)
         let rect = DisplayRect(nsRect: frame)
         boardWindowUsedDisplayOverride = settings.cliDisplayOverride != nil

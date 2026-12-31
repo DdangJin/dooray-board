@@ -42,6 +42,10 @@ public protocol SettingsStorePort: Sendable {
     func update(_ mutate: (inout SettingsSnapshot) -> Void) -> SettingsSnapshot
 }
 
+package protocol DisplayProfileStorePort: SettingsStorePort {
+    func activateDisplayProfile(for displays: [DisplayDescriptor]) -> SettingsSnapshot?
+}
+
 public enum MemoryOperation: String, Sendable {
     case aiPrewarm, aiPrompt, aiSessionCreate, aiInference, aiCompactPrompt, aiCompactInference
     case imageDownload, imageDecode
