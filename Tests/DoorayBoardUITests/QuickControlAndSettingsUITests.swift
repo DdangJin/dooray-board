@@ -1009,9 +1009,11 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         })
         defer { panel.dismiss() }
         let state = makeFontScaleState(percent: 100)
-        @MainActor func show() {
-            tracking.panel?.show(anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24), state: state,
-                       visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 775))
+        let show: @MainActor @Sendable () -> Void = {
+            tracking.panel?.show(
+                anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24), state: state,
+                visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 775)
+            )
         }
         tracking.panel = panel
         show()

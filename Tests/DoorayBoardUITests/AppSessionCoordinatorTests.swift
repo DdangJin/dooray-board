@@ -3969,11 +3969,12 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         let quickSelect = h.coordinator.buildQuickControlCallbacks().onSelectDisplay
         let settingsSelect = h.coordinator.buildSettingsWindowCallbacks().onSelectDisplay
-        for (index, select) in [
+        let selections: [@MainActor () -> Void] = [
             { menu.dispatchEnabledItem(at: monitorIndex) },
             { quickSelect(selected.name, selected.displayId, selected.uuid) },
             { settingsSelect(selected.name, selected.displayId, selected.uuid) },
-        ].enumerated() {
+        ]
+        for index in selections.indices {
             if index != 0 {
                 h.coordinator.applyDisplaySelection("Another monitor")
                 menu.dispatchEnabledItem(at: monitorIndex)
@@ -3981,7 +3982,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                                "A menu retained after board teardown must not change the new selection")
             }
             displays = [replacement]
-            select()
+            selections[index]()
             XCTAssertEqual(h.settings.load().targetDisplayUUID, selected.uuid)
             XCTAssertNil(h.coordinator.buildQuickControlState(displays: displays).resolvedDisplay)
             XCTAssertFalse(boardPanel.isVisible, "A recycled numeric ID must not receive the board.")
